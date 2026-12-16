@@ -209,6 +209,7 @@ def main(argv: list[str] | None = None) -> int:
     where_help = "where the browsers run (default: SCOUT_WHERE, else vm)"
     rigor_help = ("how thoroughly to research: quick (concrete lookups), standard (sources kept, confidence shown), "
                   "thorough (corroboration and sufficiency checked before finishing); default: SCOUT_RIGOR, else quick")
+    log_help = "append one line per step to FILE, flushed as it is written (task.json stays the record)"
     run = sub.add_parser("run", help="run a new task")
     run.add_argument("objective")
     g = run.add_mutually_exclusive_group()
@@ -219,6 +220,7 @@ def main(argv: list[str] | None = None) -> int:
                      help="who approves irreversible actions (default: SCOUT_APPROVALS, else ask)")
     run.add_argument("--where", choices=["vm", "local"], default=None, help=where_help)
     run.add_argument("--rigor", choices=["quick", "standard", "thorough"], default=None, help=rigor_help)
+    run.add_argument("--log", metavar="FILE", help=log_help)
     _campaign_args(run)
     res = sub.add_parser("resume", help="continue a paused or unfinished task")
     res.add_argument("task_id")
@@ -230,6 +232,7 @@ def main(argv: list[str] | None = None) -> int:
     res.add_argument("--approvals", choices=["ask", "auto", "deny"],
                      help="must match the task's record (the approval mode is fixed when the task starts)")
     res.add_argument("--where", choices=["vm", "local"], default=None, help=where_help)
+    res.add_argument("--log", metavar="FILE", help=log_help)
     res.add_argument("--rigor", choices=["quick", "standard", "thorough"], default=None,
                      help="change the task's rigor level (default: keep the one it started with)")
     _campaign_args(res)
@@ -342,6 +345,14 @@ def main(argv: list[str] | None = None) -> int:
     if problem:
         print(f"error: startup check failed: {problem}", file=sys.stderr)
         return 1
+    steplog = None
+    if a.log:                                         # Q4: opened before the record is made, so a bad path leaves none
+        from .steplog import StepLog
+        try:
+            steplog = StepLog(a.log)
+        except OSError as e:
+            print(f"error: cannot open the log file {a.log}: {e}", file=sys.stderr)
+            return 2
     if a.cmd == "run":
         rec = TaskRecord.create(a.objective, tor=decide_tor(a.tor))
     if rec.approvals != policy.mode:
@@ -387,6 +398,8 @@ def main(argv: list[str] | None = None) -> int:
     if policy.mode != "ask":
         print(f"Approvals: {policy.mode}" + (" (no human in the loop)" if policy.mode == "auto" else " (dry run)"))
     from . import liveness
+    if steplog is not None:
+        rec.on_step = steplog                         # Q4: one flushed line per step
     try:
         with liveness.running(rec.dir, steps=len(rec.steps)):    # Q3: run.json while this process runs the task
             rec = Scout(rec, ask_approval=_approve, notify=lambda m: print("  " + m), max_steps=a.max_steps,
@@ -398,6 +411,8 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if minutes:
             campaign.release_lock(rec.dir)
+        if steplog is not None:
+            steplog.close()
     _print_result(rec)
     return 0 if rec.status in ("done", "paused") else 1
 

@@ -15,6 +15,7 @@ import asyncio
 import random
 import re
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Awaitable, Callable, Protocol
 from urllib.parse import parse_qs, quote_plus, urlencode, urlparse, urlunparse
 
@@ -321,13 +322,15 @@ def resolve_tor(cfg: BrowserConfig, tor: bool | None) -> tuple[str, bool]:
 
 
 async def web_search(query: str, want: int | None = None, *, tor: bool | None = None,
-                     ask: AskTor | None = None, profile: str | None = None) -> SearchOutcome:
+                     ask: AskTor | None = None, profile: str | None = None,
+                     scratch_dir: Path | None = None) -> SearchOutcome:
     """Open the search profile, run one query, close Scout's pages.
 
     tor:     True = through Tor, False = direct, None = use SCOUT_TOR.
     ask:     called when SCOUT_TOR=ask and tor is None; returns the user's answer.
              Without it, that case raises TorChoiceRequired.
     profile: an explicit profile overrides the Tor choice entirely.
+    scratch_dir: the task's scratch folder (Q4), for a temporary local profile's files.
     """
     cfg = load_browser_config()
     if profile:
@@ -339,7 +342,7 @@ async def web_search(query: str, want: int | None = None, *, tor: bool | None = 
             if ask is None:
                 raise
             profile, used_tor = resolve_tor(cfg, await ask())
-    async with open_browser(profile, cfg) as session:
+    async with open_browser(profile, cfg, **({"scratch_dir": scratch_dir} if scratch_dir else {})) as session:
         out = await search_with(session, query, cfg.search, want)
     out.tor = used_tor
     return out

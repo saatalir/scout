@@ -402,7 +402,9 @@ class Scout:
     def _web_search(self, a: dict) -> Any:
         from .tools.search import web_search
         fn = self.web_search_fn or web_search
-        out = asyncio.run(fn(a["query"], want=max(1, min(int(a.get("max_results") or 8), 10)), tor=self.rec.tor))
+        scratch = {"scratch_dir": self.rec.scratch} if fn is web_search else {}    # Q4: a temp profile's files
+        out = asyncio.run(fn(a["query"], want=max(1, min(int(a.get("max_results") or 8), 10)), tor=self.rec.tor,
+                             **scratch))
         res = {"results": [{"title": r.title, "url": r.url, "snippet": r.snippet[:300]} for r in out.results],
                "tor": out.tor}
         if out.needs_human:
@@ -507,6 +509,7 @@ class Scout:
             self._browser = BrowserRunner(profile, setup=self.browser_setup)
             self._browser.downloads_dir = self.rec.downloads
             self._browser.screens_dir = self.rec.dir / "screenshots"
+            self._browser.scratch_dir = self.rec.scratch       # Q4: temporary files stay in the task folder
         return self._browser
 
     def _browser_call(self, name: str, a: dict) -> Any:

@@ -50,6 +50,7 @@ python -m scout list                        # tasks; `show <id>` / `resume <id>`
 # run and resume first check that the model server answers and lists STRATA_MODEL (else: the cause and the fix);
 # resume keeps the task's Tor choice and approval mode (--tor/--no-tor/--approvals must match the record)
 python -m scout status [<id>]               # live, finished, died on launch, died mid-step; --live exits 0 if a run is live
+python -m scout run --log run.log "…"       # one flushed line per step (tail -f run.log); temp files stay in tasks/<id>/scratch/
 python -m evals.phase_tasks                 # the fixed task eval set (Phase 1 gate)
 ```
 

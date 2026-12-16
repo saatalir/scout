@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import AsyncIterator
 
 from playwright.async_api import Browser, BrowserContext, Page, async_playwright
@@ -48,11 +49,13 @@ class BrowserSession:
 
 
 @asynccontextmanager
-async def open_browser(profile: str | Profile, config: BrowserConfig | None = None) -> AsyncIterator[BrowserSession]:
+async def open_browser(profile: str | Profile, config: BrowserConfig | None = None, *,
+                       scratch_dir: Path | None = None) -> AsyncIterator[BrowserSession]:
+    """scratch_dir (Q4): the task's scratch folder, for a temporary local profile's files."""
     if isinstance(profile, str):
         profile = (config or load_browser_config()).profile(profile)
     async with async_playwright() as pw:
-        endpoint = await start_profile(profile, chromium_path=pw.chromium.executable_path)
+        endpoint = await start_profile(profile, chromium_path=pw.chromium.executable_path, temp_root=scratch_dir)
         try:
             browser = await pw.chromium.connect_over_cdp(endpoint.ws_url)
             # A persistent profile has one default context holding its cookies.

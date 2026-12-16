@@ -114,6 +114,7 @@ class BrowserRunner:
         self.view: PageView | None = None
         self.downloads_dir: Path | None = None      # set by the agent: the task's downloads folder
         self.screens_dir: Path | None = None
+        self.scratch_dir: Path | None = None        # set by the agent: the task's scratch folder (Q4)
         self.opener: dict[Any, Any] = {}             # tab or popup -> the page that opened it
         self._popups: list[Any] = []
         self._downloads: list[Any] = []
@@ -164,7 +165,8 @@ class BrowserRunner:
             if self.session is None:
                 self.stack = AsyncExitStack()
                 self.session = await self.stack.enter_async_context(
-                    open_browser(self.profile, self.config or load_browser_config()))
+                    open_browser(self.profile, self.config or load_browser_config(),
+                                 **({"scratch_dir": self.scratch_dir} if self.scratch_dir else {})))
                 if self.setup:
                     await self.setup(self.session.context)
                 if self.session.profile.host.kind != "local":
@@ -451,7 +453,7 @@ class BrowserRunner:
             data, suggested, url = got
         else:
             dl = self._downloads.pop(0)
-            tmp = dest / f".browser-download-{int(time.time() * 1000)}"
+            tmp = (self.scratch_dir or dest) / f".browser-download-{int(time.time() * 1000)}"
             try:
                 await dl.save_as(tmp)
                 data = tmp.read_bytes()

@@ -451,3 +451,118 @@ def test_resume_refuses_a_live_run(stub_scout, capsys):
     assert scout.cli.main(["resume", rec.id]) == 1
     assert scout.cli.main(["resume", rec.id, "--unattended"]) == 0
     assert stub_scout.made == [] and "already running" in capsys.readouterr().out
+
+
+# -- Q4: logs and scratch ----------------------------------------------------------------------------------
+
+import tempfile  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+from scout.steplog import StepLog  # noqa: E402
+
+
+def test_a_log_line_is_on_disk_before_the_next_step(monkeypatch, tmp_path):
+    log = tmp_path / "logs" / "run.log"
+    seen = []
+
+    class Watched(Fake):
+        def chat(self, role, messages, **kw):
+            seen.append(log.read_text().splitlines() if log.exists() else [])
+            return super().chat(role, messages, **kw)
+
+    script = [[call("search_papers", query="hydrogen", source="crossref")],
+              [call("search_papers", query="hydrogen storage", source="crossref")], FINISH]
+
+    def scout_factory(rec, **kw):
+        kw.pop("ask_approval", None)
+        return Scout(rec, llm=Watched(script), client_factory=mock_client,
+                     model_policy=RetryPolicy(attempts=1, sleep=lambda s: None), **kw)
+
+    monkeypatch.setattr(scout.agent, "Scout", scout_factory)
+    assert scout.cli.main(["run", "--no-tor", "--log", str(log), "find hydrogen papers"]) == 0
+    assert [len(s) for s in seen] == [0, 1, 2]                # each model turn sees every earlier step's line
+    lines = log.read_text().splitlines()
+    assert len(lines) == 3 and "[1] search_papers ok" in lines[0] and "[3] finish ok" in lines[2]
+    rec = TaskRecord.load(TaskRecord.list_ids()[-1])
+    assert rec.id in lines[0] and "on_step" not in (rec.dir / "task.json").read_text()
+
+
+def test_the_log_appends_and_never_fails_a_task(tmp_path):
+    rec = TaskRecord.create("q", tor=False)
+    path = tmp_path / "a.log"
+    path.write_text("earlier\n")
+    rec.on_step = StepLog(path)
+    rec.log("fetch_page", {"url": "https://x.test"}, False, "HTTP 404\nnot found")
+    assert path.read_text().splitlines()[1].endswith("-> HTTP 404 not found")
+
+    def broken(r, s):
+        raise OSError("disk full")
+    rec.on_step = broken
+    rec.log("fetch_page", {"url": "https://x.test"}, True, "ok")       # the step is still recorded
+    assert len(TaskRecord.load(rec.id).steps) == 2
+
+
+def test_a_bad_log_path_leaves_no_record(stub_scout, tmp_path):
+    (tmp_path / "file").write_text("")
+    assert scout.cli.main(["run", "--no-tor", "--log", str(tmp_path / "file" / "x.log"), "q"]) == 2
+    assert TaskRecord.list_ids() == []
+
+
+def test_the_record_owns_a_scratch_folder():
+    rec = TaskRecord.create("q", tor=False)
+    assert rec.scratch == rec.dir / "scratch" and rec.scratch.is_dir()
+
+
+def test_web_search_gets_the_scratch_folder(monkeypatch):
+    import scout.tools.search as search
+    opened = []
+
+    class FakeOpen:
+        def __init__(self, profile, cfg, **kw):
+            opened.append(kw)
+
+        async def __aenter__(self):
+            return type("S", (), {"live_view": None})()
+
+        async def __aexit__(self, *exc):
+            return False
+
+    async def fake_search_with(session, query, settings, want=None):
+        return search.SearchOutcome(query=query, results=[], attempts=[])
+    monkeypatch.setattr(search, "open_browser", FakeOpen)
+    monkeypatch.setattr(search, "search_with", fake_search_with)
+    s, _ = agent([[call("web_search", query="hydrogen")], FINISH])
+    s.web_search_fn = None
+    rec = s.run()
+    assert opened == [{"scratch_dir": rec.dir / "scratch"}]
+
+
+def test_a_browser_task_writes_temporary_files_only_in_its_folder(monkeypatch):
+    """A local temporary browser profile and a browser download: every temporary file is inside the task folder."""
+    from playwright.async_api._generated import Download
+    from test_browser_more import new, scout as browser_scout
+    temp_dirs, saved = [], []
+    real_mkdtemp, real_save_as = tempfile.mkdtemp, Download.save_as
+
+    def mkdtemp(*a, **kw):
+        path = real_mkdtemp(*a, **kw)
+        temp_dirs.append(Path(path))
+        return path
+
+    async def save_as(self, path):
+        saved.append(Path(path))
+        return await real_save_as(self, path)
+
+    monkeypatch.setattr(tempfile, "mkdtemp", mkdtemp)
+    monkeypatch.setattr(Download, "save_as", save_as)
+    rec = new()
+    rec = browser_scout(rec, [
+        [call("browser_open", url="https://members.test/files")],
+        lambda m: [call("browser_download", element_id=__import__("test_browser_tools").eid(m, "Download annual report"),
+                        expected_kind="pdf", expected_title="Annual Report 2025")],
+        [call("finish", report="[done]")]]).run()
+    assert rec.steps[1].ok
+    task_dir = rec.dir.resolve()
+    assert temp_dirs and all(task_dir in d.resolve().parents for d in temp_dirs)
+    assert saved and all(p.parent.resolve() == (rec.dir / "scratch").resolve() for p in saved)
+    assert not any((rec.dir / "scratch").iterdir())             # the temporary profile is removed with the browser

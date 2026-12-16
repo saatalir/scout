@@ -5,6 +5,7 @@ from its record. Layout under SCOUT_TASKS_DIR (default ./tasks, git-ignored):
 
     tasks/<task id>/task.json      this record
     tasks/<task id>/downloads/     files fetched for the task, before they go to the library
+    tasks/<task id>/scratch/       temporary files of the task's tools (Q4): never the system temp folder
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import secrets
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any, Callable, ClassVar
 
 from dotenv import load_dotenv
 
@@ -71,6 +73,8 @@ class TaskRecord:
     state: dict = field(default_factory=dict)            # loop bookkeeping (call counts, challenges), survives resume
     created: float = field(default_factory=time.time)
     updated: float = field(default_factory=time.time)
+    # Q4: called with (record, step) after each logged step (the CLI's --log). Not a field: never saved.
+    on_step: ClassVar[Callable[[Any, Step], None] | None] = None
 
     # -- paths ---------------------------------------------------------------
     @property
@@ -80,6 +84,13 @@ class TaskRecord:
     @property
     def downloads(self) -> Path:
         d = self.dir / "downloads"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    @property
+    def scratch(self) -> Path:
+        """Q4: the task's own folder for temporary files (browser profiles, partial downloads)."""
+        d = self.dir / "scratch"
         d.mkdir(parents=True, exist_ok=True)
         return d
 
@@ -98,6 +109,11 @@ class TaskRecord:
         if not ok:
             self.failures.append(f"{tool}({json.dumps(args, ensure_ascii=False)[:200]}): {summary[:200]}")
         self.save()
+        if self.on_step is not None:
+            try:
+                self.on_step(self, step)
+            except Exception:  # noqa: BLE001 - a log line never fails a task
+                pass
         return step
 
     def save(self) -> None:

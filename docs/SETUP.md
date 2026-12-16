@@ -595,6 +595,15 @@ python -m scout status <id> --fix    # a stale `running` record becomes `paused`
 `list` marks a record that says `running` with no live process. `resume` refuses a task whose run is live
 (`--unattended` skips it).
 
+**A log to follow.** `run` and `resume` take `--log FILE`: one line per step (time, task id, step, tool, ok/ERR,
+seconds, arguments, result), appended and flushed to disk as each step is recorded, so `tail -f FILE` follows the
+run. `task.json` and `events.jsonl` stay the record; the log is only a view.
+
+**Scratch.** Each task's temporary files live in `tasks/<id>/scratch/`, never in the system temp folder: a
+temporary local browser profile (with its log and the browser's own temp files) and the file a browser download
+is copied through. The download of a remote browser is saved on the VM (`/tmp/scout-downloads`) before Scout
+copies it back.
+
 ---
 
 ## 13. Known limits and open items
