@@ -58,6 +58,7 @@ This file is for coding agents. It gives you the facts you need to change this r
 | `scout/strata_info.py`, `evals/strata_pin.json` | X4: Strata fingerprint (model, context, slots, sampling, chat template hash, optional `STRATA_VERSION`) recorded with eval results; a passed gate pins it; `check_connection.py` warns when the server no longer matches | `current()`, `fingerprint_id()`, `differences()`, `save_pin()` |
 | `scripts/delegate.py` | Strata writes code from a spec in `docs/delegation/`; tests run sandboxed; Claude reviews and merges | `start/check/merge/drop <name>` |
 | `scout/cli.py` | `python -m scout run/resume/show/list/promote`; asks the Tor question and approvals on the terminal; `resume --tor/--no-tor/--approvals` must match the record (Q1) | `main()`, `startup_check()` |
+| `scout/liveness.py` | Q3: `run.json` in the task folder while a run is alive (pid, process start time from `ps -p <pid> -o lstart=`, host, command); a reused pid (start time differs) is not live; another host is unknown; `scout status [<id>] [--live] [--fix]` | `running()`, `classify()`, `alive()`, `process_start()` |
 | `scout/startup.py` | Q1: before the first step of `run`/`resume`, the model server answers and lists `STRATA_MODEL` (LiteLLM: the role `planner`); else the cause and the `.env` fix. The CLI calls it through `cli.startup_check`, which tests replace (`tests/conftest.py`) | `model_server_problem()` |
 | `evals/tasks/tasks.yaml`, `evals/phase_tasks.py` | The fixed task eval set (20 tasks for G1–G3, phase-tagged; r11–r13 test resilience; phase 4: o01–o06 open-ended at `thorough` and the campaign c01, gate G4) and its runner/checks | `python -m evals.phase_tasks`; G4: `--phase 4 --phase-only` |
 | `deploy/browser-vm/scout-browser` | Helper on the VM (stdlib-only Python); one JSON object per call | `start`, `stop`, `status`, `desktop-start/shot/act/files/fetch/stop/list` |
@@ -99,6 +100,8 @@ python scripts/browser_check.py research               # needs the browser VM
 python scripts/browser_check.py --no-tor --search "q"  # live search, Tor off (--tor: on)
 python scripts/browser_check.py research --capture     # refresh tests/fixtures/search/*_live.html (scrubbed)
 python -m evals.run --repeats 3                        # the model gate, ~15 min
+python -m scout status --live                          # exit 0 when a Scout run is live here (not pgrep)
+python -m scout status <id> [--fix]                    # live / finished / died / unknown; --fix a stale record
 ```
 
 **Which commands need the network:**

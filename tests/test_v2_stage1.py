@@ -295,3 +295,159 @@ def test_show_prints_the_reason(capsys):
     rec = stored("waiting", "model-timeout")
     assert scout.cli.main(["show", rec.id]) == 0
     assert "waiting (pause reason: model-timeout)" in capsys.readouterr().out
+
+
+# -- Q3: liveness ------------------------------------------------------------------------------------------
+
+import json  # noqa: E402
+import os  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
+from scout import liveness  # noqa: E402
+
+
+def running_task(steps: int = 0) -> TaskRecord:
+    rec = TaskRecord.create("find hydrogen papers", tor=False)
+    rec.approvals = "ask"
+    for i in range(steps):
+        rec.log("search_papers", {"query": f"q{i}"}, True, "ok")
+    rec.status = "running"
+    rec.save()
+    return rec
+
+
+def dead_pid() -> int:
+    p = subprocess.Popen([sys.executable, "-c", "pass"])
+    p.wait()
+    return p.pid
+
+
+def put_run(rec: TaskRecord, **changes) -> None:
+    info = liveness.write(rec.dir, steps=0)
+    info.update(changes)
+    (rec.dir / liveness.FILE).write_text(json.dumps(info))
+
+
+def test_process_start_reads_ps():
+    assert liveness.process_start(os.getpid())
+    assert liveness.process_start(dead_pid()) is None
+
+
+def test_a_live_pid_is_live(capsys):
+    rec = running_task(steps=1)
+    put_run(rec)                                        # this test process: alive, same start time
+    assert liveness.classify(rec)[0] == "live"
+    assert scout.cli.main(["status", "--live"]) == 0
+    assert capsys.readouterr().out.split() == [rec.id]
+
+
+def test_a_dead_pid_with_steps_died_mid_step(capsys):
+    rec = running_task(steps=2)
+    put_run(rec, pid=dead_pid())
+    assert liveness.classify(rec)[0] == "died mid-step"
+    assert scout.cli.main(["status", "--live"]) == 1
+    assert scout.cli.main(["status", rec.id]) == 0
+    assert "died mid-step" in capsys.readouterr().out
+
+
+def test_a_reused_pid_is_not_live():
+    rec = running_task(steps=1)
+    put_run(rec, started="Mon Jan  1 00:00:00 2001")    # our pid, but a process that started at another time
+    assert liveness.alive(liveness.read(rec.dir)) is False
+    assert liveness.classify(rec)[0] == "died mid-step"
+
+
+def test_a_record_with_no_steps_died_on_launch():
+    rec = running_task(steps=0)
+    put_run(rec, pid=dead_pid())
+    assert liveness.classify(rec)[0] == "died on launch"
+    (rec.dir / liveness.FILE).unlink()                  # an older run that left no run.json
+    assert liveness.classify(rec)[0] == "died on launch"
+
+
+def test_a_resumed_run_that_made_no_new_step_died_on_launch():
+    rec = running_task(steps=3)
+    put_run(rec, pid=dead_pid(), steps_at_start=3)
+    assert liveness.classify(rec)[0] == "died on launch"
+
+
+def test_another_host_is_unknown_and_named():
+    rec = running_task(steps=1)
+    put_run(rec, host="elsewhere-test")
+    kind, detail = liveness.classify(rec)
+    assert kind == "unknown" and "elsewhere-test" in detail
+    assert scout.cli.main(["status", rec.id, "--fix"]) == 1          # cannot be checked: not fixed
+    assert TaskRecord.load(rec.id).status == "running"
+
+
+def test_finished_and_the_listing(capsys):
+    done = running_task(steps=1)
+    done.status = "done"
+    done.save()
+    stale = running_task(steps=1)
+    assert liveness.classify(done)[0] == "finished"
+    assert scout.cli.main(["list"]) == 0
+    lines = {line.split()[0]: line for line in capsys.readouterr().out.splitlines()}
+    assert "no live process" in lines[stale.id] and "no live process" not in lines[done.id]
+    assert scout.cli.main(["status"]) == 0                           # only running tasks or ones with run.json
+    out = capsys.readouterr().out
+    assert stale.id in out and done.id not in out
+
+
+def test_fix_corrects_a_stale_record_and_refuses_a_live_one(capsys):
+    rec = running_task(steps=2)
+    put_run(rec)
+    assert scout.cli.main(["status", rec.id, "--fix"]) == 1          # live: refused
+    assert TaskRecord.load(rec.id).status == "running"
+    put_run(rec, pid=dead_pid())
+    rec.pending_approval = "Submit the form"
+    rec.save()
+    assert scout.cli.main(["status", rec.id, "--fix"]) == 0
+    fixed = TaskRecord.load(rec.id)
+    assert (fixed.status, fixed.pause_reason) == ("paused", "approval")
+    assert "died mid-step" in fixed.state["status_fixes"][-1]["why"]
+    assert not (rec.dir / liveness.FILE).exists()
+    from scout import trace
+    assert any(e["kind"] == "fix" for e in trace.read(rec.dir))
+
+
+def test_a_run_writes_run_json_and_removes_it(stub_scout, monkeypatch):
+    seen = []
+
+    class Watching(StubScout):
+        def run(self):
+            seen.append(liveness.read(self.rec.dir))
+            return super().run()
+
+    monkeypatch.setattr(scout.agent, "Scout", Watching)
+    assert scout.cli.main(["run", "--no-tor", "q"]) == 0
+    rec = TaskRecord.load(TaskRecord.list_ids()[-1])
+    info = seen[0]
+    assert info["pid"] == os.getpid() and info["started"] and info["host"] == liveness.host() and info["command"]
+    assert not (rec.dir / liveness.FILE).exists()
+
+
+@pytest.mark.parametrize("exc", [RuntimeError("boom"), KeyboardInterrupt()])
+def test_run_json_is_removed_on_an_exception_and_ctrl_c(stub_scout, monkeypatch, exc):
+    class Failing(StubScout):
+        def run(self):
+            assert (self.rec.dir / liveness.FILE).exists()
+            raise exc
+
+    monkeypatch.setattr(scout.agent, "Scout", Failing)
+    if isinstance(exc, KeyboardInterrupt):
+        assert scout.cli.main(["run", "--no-tor", "q"]) == 130
+    else:
+        with pytest.raises(RuntimeError):
+            scout.cli.main(["run", "--no-tor", "q"])
+    rec = TaskRecord.load(TaskRecord.list_ids()[-1])
+    assert not (rec.dir / liveness.FILE).exists()
+
+
+def test_resume_refuses_a_live_run(stub_scout, capsys):
+    rec = running_task(steps=1)
+    put_run(rec)
+    assert scout.cli.main(["resume", rec.id]) == 1
+    assert scout.cli.main(["resume", rec.id, "--unattended"]) == 0
+    assert stub_scout.made == [] and "already running" in capsys.readouterr().out

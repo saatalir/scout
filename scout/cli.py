@@ -10,6 +10,9 @@
     python -m scout resume <task id> --session 2h          # the next session, from compacted notes (RG9)
     python -m scout schedule <task id> --daily 09:00 --session 2h   # a session every day (RG10)
     python -m scout schedule --list | --remove <task id>
+    python -m scout status [<task id>]       # live, finished, died on launch, died mid-step, unknown (Q3)
+    python -m scout status --live            # exit 0 when a run is live on this host (use it, not pgrep)
+    python -m scout status <task id> --fix   # a stale `running` record becomes `paused`
 
 Tor (SCOUT_TOR): "ask" asks once at the start of the task; "on"/"off" decide;
 --tor/--no-tor override. The Tor choice and the approval mode are stored in the record: on `resume`,
@@ -113,6 +116,55 @@ def _campaign_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--max-sessions", type=int, metavar="N", help="campaign: end after N sessions")
 
 
+def _status(a) -> int:
+    """Q3: is a task's run live? `status <id>`, `status` (every task that is running or has a run.json),
+    `status --live` (exit 0 when a run is live on this host), `status <id> --fix` (a stale `running` record)."""
+    import time
+    from . import liveness, trace
+    if a.fix and not a.task_id:
+        print("error: --fix needs a task id", file=sys.stderr)
+        return 2
+    try:
+        ids = [a.task_id] if a.task_id else TaskRecord.list_ids()
+        recs = [TaskRecord.load(i) for i in ids]
+    except FileNotFoundError:
+        print(f"error: no task {a.task_id!r}", file=sys.stderr)
+        return 2
+    rows = []
+    for r in recs:
+        if a.task_id or r.status == "running" or (r.dir / liveness.FILE).exists():
+            rows.append((r, *liveness.classify(r)))
+    if a.live:
+        live = [r.id for r, kind, _ in rows if kind == liveness.LIVE]
+        for tid in live:
+            print(tid)
+        return 0 if live else 1
+    if a.fix:
+        r, kind, detail = rows[0]
+        if kind in (liveness.LIVE, liveness.UNKNOWN):
+            print(f"error: not fixed: task {r.id} is {kind} ({detail})", file=sys.stderr)
+            return 1
+        if r.status != "running":
+            liveness.remove(r.dir, force=True)            # a stale run.json, if any
+            print(f"{r.id}  nothing to fix: {detail}")
+            return 0
+        reason = "approval" if r.pending_approval else None
+        why = f"status --fix: the record said running but the run {kind} ({detail})"
+        r.status, r.pause_reason = "paused", reason
+        r.state.setdefault("status_fixes", []).append({"at": round(time.time(), 3), "was": "running",
+                                                       "now": "paused", "why": why})
+        r.save()
+        trace.event(r.dir, "fix", was="running", now="paused", pause_reason=reason, why=why)
+        liveness.remove(r.dir, force=True)
+        print(f"{r.id}  fixed: running -> paused ({kind}). Continue with `python -m scout resume {r.id}`.")
+        return 0
+    for r, kind, detail in rows:
+        print(f"{r.id}  {kind}  ({detail})")
+    if not rows:
+        print("No task is running.")
+    return 0
+
+
 def _schedule(a) -> int:
     from . import campaign
     from .schedule import ScheduleError, Scheduler, parse_time
@@ -191,6 +243,10 @@ def main(argv: list[str] | None = None) -> int:
     sch.add_argument("--max-sessions", type=int, metavar="N")
     sch.add_argument("--list", action="store_true")
     sch.add_argument("--remove", action="store_true")
+    st = sub.add_parser("status", help="is a task's run live, finished or dead? (Q3)")
+    st.add_argument("task_id", nargs="?")
+    st.add_argument("--live", action="store_true", help="exit 0 when a run is live on this host (prints the ids)")
+    st.add_argument("--fix", action="store_true", help="correct a stale `running` record so it can be resumed")
     show = sub.add_parser("show", help="print a task record")
     show.add_argument("task_id")
     sub.add_parser("list", help="list tasks")
@@ -214,10 +270,19 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "schedule":
         return _schedule(a)
 
+    if a.cmd == "status":
+        return _status(a)
+
     if a.cmd == "list":
+        from . import liveness
         for tid in TaskRecord.list_ids():
             r = TaskRecord.load(tid)
-            print(f"{tid}  {r.status:<11}  {len(r.steps):>3} steps  {r.objective[:60]}")
+            mark = ""
+            if r.status == "running":                    # Q3: a record that says running with no live process
+                kind, _ = liveness.classify(r)
+                mark = "" if kind == liveness.LIVE else f"  [{kind}: no live process]" if kind != liveness.UNKNOWN \
+                    else "  [other host: cannot check]"
+            print(f"{tid}  {r.status:<11}  {len(r.steps):>3} steps  {r.objective[:60]}{mark}")
         return 0
     if a.cmd == "show":
         r = TaskRecord.load(a.task_id)
@@ -259,6 +324,14 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         for n in notes:
             print(n)
+        from . import liveness
+        kind, detail = liveness.classify(rec)
+        if kind == liveness.LIVE:                       # Q3: never two runs of one task
+            if getattr(a, "unattended", False):
+                print(f"Task {rec.id}: skipped: it is already running ({detail})")
+                return 0
+            print(f"error: task {rec.id} is already running ({detail})", file=sys.stderr)
+            return 1
     try:
         policy = ApprovalPolicy.from_env(a.approvals if a.cmd == "run" else rec.approvals)
     except ValueError as e:
@@ -313,9 +386,15 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Task {rec.id} (Tor {'on' if rec.tor else 'off'}, rigor {rec.state.get('rigor', 'quick')})")
     if policy.mode != "ask":
         print(f"Approvals: {policy.mode}" + (" (no human in the loop)" if policy.mode == "auto" else " (dry run)"))
+    from . import liveness
     try:
-        rec = Scout(rec, ask_approval=_approve, notify=lambda m: print("  " + m), max_steps=a.max_steps,
-                    approvals=policy, session_minutes=minutes).run()
+        with liveness.running(rec.dir, steps=len(rec.steps)):    # Q3: run.json while this process runs the task
+            rec = Scout(rec, ask_approval=_approve, notify=lambda m: print("  " + m), max_steps=a.max_steps,
+                        approvals=policy, session_minutes=minutes).run()
+    except KeyboardInterrupt:
+        print(f"\nInterrupted. Task {rec.id}: see `python -m scout status {rec.id}`; continue with "
+              f"`python -m scout resume {rec.id}`.", file=sys.stderr)
+        return 130
     finally:
         if minutes:
             campaign.release_lock(rec.dir)

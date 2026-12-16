@@ -581,6 +581,20 @@ not touched.
 
 The reason is cleared when the task runs again.
 
+**Is it running?** A run writes `run.json` in its task folder (pid, the process's start time, host, command) and
+removes it when it ends, also on an error or Ctrl-C. A live pid whose start time differs is a reused pid, not the
+run.
+
+```bash
+python -m scout status <id>          # live | finished | died on launch | died mid-step | unknown (other host)
+python -m scout status               # every task that says running or has a run.json
+python -m scout status --live        # exit 0 when a run is live on this host (prints the ids); use it, not pgrep
+python -m scout status <id> --fix    # a stale `running` record becomes `paused` (refused while the run is live)
+```
+
+`list` marks a record that says `running` with no live process. `resume` refuses a task whose run is live
+(`--unattended` skips it).
+
 ---
 
 ## 13. Known limits and open items
