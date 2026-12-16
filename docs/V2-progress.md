@@ -1,0 +1,37 @@
+# Online Scout — Version 2 build progress
+
+The orchestrator keeps this file current on `v2` and pushes it whenever it changes. The plan is [V2.md](V2.md); its State column changes only when a package is merged.
+
+**If the build is stopped and started again:** read this file, then `git log v2`, then the builder's branch named below, and carry on from the next step. A package that already has commits is not started again unless the commits are unusable; if they are, say so here.
+
+Last updated: 2026-12-16.
+
+## Stage 1, group 1: Q1–Q4 (run control) — in hand
+
+| Package | Built (on the builder's branch) | Reviewed | Merged into `v2` |
+| --- | --- | --- | --- |
+| Q1 Flags and startup check | Yes, `19417a7` | No | No |
+| Q2 Pause reasons | In progress | No | No |
+| Q3 Liveness | Not yet | No | No |
+| Q4 Logs and scratch | Not yet | No | No |
+
+- **Builder:** Claude Opus, on branch `t3/v2-stage1-q1-q4-builder`, started from `v2` at `5bc40d0`. Last commit seen: `19417a7` (Q1). It commits after each package and never pushes. Its worktree is listed by `git worktree list` (paths stay out of the repository, AGENTS.md rule 7).
+- **Reviewer:** Gemini Neon, not started. It reads the builder's branch from its own worktree and edits nothing.
+- **Baseline:** 493 tests pass on `v2` at `5bc40d0`.
+- **Open review findings:** none yet.
+- **Next step:** wait for the builder's report on Q2–Q4. Then start the reviewer on `5bc40d0..t3/v2-stage1-q1-q4-builder`, check each finding against the code, fix or send back the real ones, run the full suite, merge into `v2` with a merge commit, and push.
+
+## Stage 1, group 2: Q5–Q8 (integrity and hints) — not started
+
+Starts from `v2` after group 1 is merged. One builder, then one review, as for group 1.
+
+Points the package rows leave open, decided for the builder brief (the builder records them in its commit messages):
+
+- **Q5.** Checks on the body go into `verify_bytes`, so every way a file arrives passes them; checks on the HTTP answer go into `download_file`. A body is refused when `expected_kind`, the `Content-Type` or the file extension names a type known from its first bytes (PDF, ZIP, gzip) and the body is something else; `application/octet-stream` claims nothing. A PDF must start with `%PDF-` at byte 0 and have `%%EOF` in its last 1024 bytes. `Content-Length` must equal the bytes received on the wire. A `206` to a request without a range is refused. One small ranged-request primitive for F1: accepted only with status 206, `Content-Range: bytes start-end/total` exactly (digits only), the range asked (or the end of the file when the range reaches past it), the known total, and a body of exactly that length; a `200` is reported as its own outcome. No chunk loop (that is F1). Nothing site-specific.
+- **Q6.** An inventory is built in code from `rec.files`, the library index and the files on disk (present, hash unchanged). One extractor call lists what the report says was saved and which edition it names; code decides whether each claim is true. An edition passes only when it is found in text extracted from that item's file; the agent's notes and the catalogue fields are never evidence for it. A failed claim is handled like an unsupported claim today. The check never blocks finishing when it fails itself.
+- **Q7.** One function repairs what is unambiguous (a JSON-encoded string, numbered lines, objects with one text field, numbering, whitespace, duplicates) and refuses the rest with a reason (not text, empty, under 3 words, over 1,000 characters, more than 6). Fewer than 2 valid questions: nothing fans out. A part with no progress for `SUB_STALL_SECONDS` (default 600) is reported as `stalled`, the other parts go on, and its record does not stay `running`.
+- **Q8.** A gate denial is a refusal by a safety gate in code (approval denied, password field, CAPTCHA or bot check, cookie accept, the desktop with Tor on, an unverified file at `save_to_library`). Each becomes one hint in the record: what, why, what would unlock it. The unlock names only what the person can do or set, never a way around a gate. A resumed run and a campaign session are told the hints once; two functions for N5 render the hints and carry them into a new record. `scout show` prints them.
+
+## Stage 2 and later
+
+Not started. Stage 2 is the first stage that changes invariants: the user decides when it begins.
