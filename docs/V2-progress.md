@@ -8,24 +8,24 @@ Last updated: 2026-12-16.
 
 ## State: paused on the user's word (2026-12-16)
 
-The user paused the build. Nothing new is started: no builder, no reviewer, not the Q5–Q8 builder. The second review of the group 1 fixes was already running and is allowed to finish; its result is recorded below when it arrives. **Wait for the user's word before continuing.**
+The user paused the build. Nothing new is started: no builder, no reviewer, not the Q5–Q8 builder. The second review of the group 1 fixes, which was already running, has finished: it found two defects and missing tests that need real work (R1–R6 below), so **group 1 is not merged**. Nothing of Stage 1 is on `v2` yet; `v2` holds only this file and the brief on top of `5bc40d0`. **Wait for the user's word before continuing.**
 
 **Open question for the user (approval mode on resume).** Q1 makes `resume` compare `--approvals` with the record, so the record now stores the mode a task started with. The builder made the record the only source on resume. Then a task started under `auto` keeps approving its own actions after the user tightens `SCOUT_APPROVALS`, and AGENTS.md rule 18 says a scheduled session follows `SCOUT_APPROVALS`. The fix commit (`6a4ae4b`) therefore uses, on each resumed run, the stricter of the record's mode and the current `SCOUT_APPROVALS` (deny over ask over auto) and prints a note. The catch: a task started with `run --approvals auto` while `SCOUT_APPROVALS=ask` goes back to `ask` on resume, as in Version 1; to resume it under `auto` the setting must allow `auto` too. The other choice is that the record alone decides. The user has not answered yet; the stricter rule is what is on the branch.
 
-## Stage 1, group 1: Q1–Q4 (run control) — built, reviewed once, fixes in second review, not merged
+## Stage 1, group 1: Q1–Q4 (run control) — built, reviewed twice, second-round fixes open, not merged
 
 | Package | Built (on the builder's branch) | Reviewed | Merged into `v2` |
 | --- | --- | --- | --- |
-| Q1 Flags and startup check | Yes, `19417a7` | Yes; fixes in hand | No |
-| Q2 Pause reasons | Yes, `d56598a` | Yes; fixes in hand | No |
-| Q3 Liveness | Yes, `a64756b` | Yes; fixes in hand | No |
-| Q4 Logs and scratch | Yes, `ec8c912` | Yes; fixes in hand | No |
+| Q1 Flags and startup check | Yes, `19417a7`; first-round fixes in `6a4ae4b` | Twice; second-round findings open | No |
+| Q2 Pause reasons | Yes, `d56598a`; first-round fixes in `6a4ae4b` | Twice; second-round findings open | No |
+| Q3 Liveness | Yes, `a64756b`; first-round fixes in `6a4ae4b` | Twice; second-round findings open | No |
+| Q4 Logs and scratch | Yes, `ec8c912`; first-round fixes in `6a4ae4b` | Twice; second-round findings open | No |
 
 - **Builder:** Claude Opus, on branch `t3/v2-stage1-q1-q4-builder`, started from `v2` at `5bc40d0`. Finished; its last commit is `ec8c912`, and the branch now ends at the fix commit `6a4ae4b`. At `ec8c912` 536 tests pass there (493 existing, 43 new in `tests/test_v2_stage1.py`). Nothing is pushed. Worktrees are listed by `git worktree list` (paths stay out of the repository, AGENTS.md rule 7).
 - **Reviewer:** Gemini Neon reviewed `5bc40d0..ec8c912` and reported 13 findings (F1–F13). It ran the suite (536 passed) and changed nothing.
 - **Baseline:** 493 tests pass on `v2` at `5bc40d0`.
-- **Fixes:** applied by the orchestrator as one commit on top of `ec8c912`, on the builder's branch, in the builder's worktree (never in the main checkout): `6a4ae4b`. Each fix has a test that fails without it; 560 tests pass on the branch.
-- **Second review:** Gemini Neon, running, on branch `t3/review-v2-q1-q4-fixes` (it commits nothing). It reviews `ec8c912..6a4ae4b` as new code and checks each fix below.
+- **Fixes, first round:** applied by the orchestrator as one commit on top of `ec8c912`, on the builder's branch, in the builder's worktree (never in the main checkout): `6a4ae4b`. 560 tests pass on the branch. Every new test fails on the unfixed code, but three fixes have no test of their own (R3 below); the commit message's "each fix has a test that fails without it" is too strong.
+- **Second review:** Gemini Neon reviewed `ec8c912..6a4ae4b` on branch `t3/review-v2-q1-q4-fixes` (it committed nothing) and ran the suite (560 passed). Of the first-round items it found F2–F5, F8–F12, O2 and O4 fixed, F1 and F6 partly fixed (R1, R2), F7 and F13 fixed but partly untested (R3), and the rejection in F13 defensible. It judged that the new wording of rules 5 and 18 does not weaken them. Its new findings are R1–R6 below.
 
 Findings and what was decided (each checked against the code):
 
@@ -47,7 +47,19 @@ Findings and what was decided (each checked against the code):
 | O2 | Orchestrator, Q1: `resume` takes the approval mode from the record alone, so a task started under `auto` keeps `auto` after `SCOUT_APPROVALS` was tightened; rule 18 says a scheduled session follows `SCOUT_APPROVALS` | **Decided:** the record keeps the mode fixed at the start (the Q1 row), and a run uses the stricter of the record and the current `SCOUT_APPROVALS` (deny over ask over auto), with a note. A flag on `resume` still cannot change the record. For the user to confirm. |
 | O4 | Orchestrator, Q4: a temporary local profile gets `TMPDIR` inside the task folder; on Linux Chromium aborts when its socket path under `TMPDIR` is over 108 bytes (read from Chromium's source, not run on Linux) | **Real on Linux.** `TMPDIR` is set only where the path fits; SETUP.md says so. |
 
-- **Next step when work continues:** take the second review's result (below). Small fixes go on the same branch. Then run the full suite on the branch, merge `t3/v2-stage1-q1-q4-builder` into `v2` with a merge commit (the State column of V2.md changes with that merge), push, and only then start the group 2 builder from the new `v2`.
+Second-round findings (each checked against the code at `6a4ae4b`; none is fixed yet):
+
+| Id | Finding | Decision |
+| --- | --- | --- |
+| R1 | Q2, medium: the model client is built with `max_retries=1` (`scout/llm.py`, from Version 1), so the SDK repeats every timed-out request once before `_model_turn` sees it. The 30/60/120 s schedule then sends 8 requests where 4 are meant and takes twice as long; a research turn past the deadline sends 2 | **Real.** Planned: a planner turn asks the client for no retry of its own (`LLM.chat(max_retries=0)` through `with_options`); the other roles keep the one retry, since nothing else retries them. A test through a real `LLM` whose transport times out. |
+| R2 | Q1, medium: `_resume_flags` sets `rec.approvals` (and `rec.tor`) in memory from a flag when the record has none, before the skip checks. A skipped unattended campaign then saves that mode with its skip note, and the "sets it to …" note is printed for runs that never start | **Real.** Planned: `_resume_flags` changes nothing; a value taken from a flag is applied, and its note printed, when the run starts. An unattended task with no Tor choice stays skipped (it must be run once by hand, as `schedule` already says). |
+| R3 | Medium: no test for three first-round fixes (the startup check closing its client; the log file closed on early exits; `start_local` actually using `browser_tmpdir_fits`), none for the stricter approval rule under `--unattended`, none for a skipped unattended campaign whose record has no mode | **Real.** Planned: add the five tests. |
+| R4 | Low: `_without_keys` removes keys in set order; when one key is the start of the other, the rest of the longer one can stay visible | **Real.** Planned: longest key first. |
+| R5 | Low: `pending_approval` is not cleared when a campaign ends inside `_begin_session` (the task returns before the line that clears it) | **Real.** Planned: clear it before `_begin_session`. |
+| R6 | Improvement: `Scout(record)` called without a policy takes `SCOUT_APPROVALS` alone and ignores a stricter mode in the record (the command line always passes one) | **Open with the approval question above.** Planned once the user has answered: the record bounds a direct caller too. |
+| — | Wording: rule 5 now says "a run never approves more than the setting allows now"; `run --approvals` may set a new task's own mode | **Real.** Planned: "a resumed run". |
+
+- **Next step when work continues:** (1) get the user's answer on the approval mode; (2) fix R1–R5, the wording and, per that answer, R6, as commits on `t3/v2-stage1-q1-q4-builder` after `6a4ae4b`, in the builder's worktree; (3) a third Gemini Neon review of the new commits only; (4) the full suite on the branch; (5) merge into `v2` with a merge commit (the State column of V2.md changes with that merge) and push; (6) only then start the group 2 builder from the new `v2`.
 
 ## Stage 1, group 2: Q5–Q8 (integrity and hints) — not started
 
