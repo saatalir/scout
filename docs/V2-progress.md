@@ -10,16 +10,17 @@ Last updated: 2026-12-16.
 
 | Package | Built (on the builder's branch) | Reviewed | Merged into `v2` |
 | --- | --- | --- | --- |
-| Q1 Flags and startup check | Yes, `19417a7` | No | No |
-| Q2 Pause reasons | In progress | No | No |
-| Q3 Liveness | Not yet | No | No |
-| Q4 Logs and scratch | Not yet | No | No |
+| Q1 Flags and startup check | Yes, `19417a7` | In review | No |
+| Q2 Pause reasons | Yes, `d56598a` | In review | No |
+| Q3 Liveness | Yes, `a64756b` | In review | No |
+| Q4 Logs and scratch | Yes, `ec8c912` | In review | No |
 
-- **Builder:** Claude Opus, on branch `t3/v2-stage1-q1-q4-builder`, started from `v2` at `5bc40d0`. Last commit seen: `19417a7` (Q1). It commits after each package and never pushes. Its worktree is listed by `git worktree list` (paths stay out of the repository, AGENTS.md rule 7).
-- **Reviewer:** Gemini Neon, not started. It reads the builder's branch from its own worktree and edits nothing.
+- **Builder:** Claude Opus, on branch `t3/v2-stage1-q1-q4-builder`, started from `v2` at `5bc40d0`. Finished; last commit `ec8c912`. It reports 536 tests passing on its branch (493 existing, 43 new in `tests/test_v2_stage1.py`). Nothing is pushed. Its worktree is listed by `git worktree list` (paths stay out of the repository, AGENTS.md rule 7).
+- **Reviewer:** Gemini Neon, running, on branch `t3/v2-stage1-q1-q4-review` (it commits nothing). It reviews `5bc40d0..ec8c912` against the Q1–Q4 rows of V2.md and AGENTS.md §3, and edits nothing.
 - **Baseline:** 493 tests pass on `v2` at `5bc40d0`.
-- **Open review findings:** none yet.
-- **Next step:** wait for the builder's report on Q2–Q4. Then start the reviewer on `5bc40d0..t3/v2-stage1-q1-q4-builder`, check each finding against the code, fix or send back the real ones, run the full suite, merge into `v2` with a merge commit, and push.
+- **Open review findings:** none yet (the review is running).
+- **Things the builder reported outside the rows**, to be judged with the review: `resume` now uses the approval mode stored in the record; a failed startup check under `--unattended` exits 1 where a campaign used to record a skip and exit 0; `resume` refuses a task whose run is live.
+- **Next step:** when the reviewer reports, check each finding against the code, fix the small real ones on a fix branch or send the larger ones back to a builder, get a fresh review after substantive fixes, run the full suite, merge into `v2` with a merge commit, and push.
 
 ## Stage 1, group 2: Q5–Q8 (integrity and hints) — not started
 
