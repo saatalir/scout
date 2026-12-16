@@ -19,7 +19,7 @@ Last updated: 2026-12-16.
 - **Reviewer:** Gemini Neon reviewed `5bc40d0..ec8c912` and reported 13 findings (F1–F13). It ran the suite (536 passed) and changed nothing.
 - **Baseline:** 493 tests pass on `v2` at `5bc40d0`.
 - **Fixes:** applied by the orchestrator as one commit on top of `ec8c912`, on the builder's branch, in the builder's worktree (never in the main checkout): `6a4ae4b`. Each fix has a test that fails without it; 560 tests pass on the branch.
-- **Second review:** Gemini Neon, running, on branch `t3/v2-stage1-q1-q4-fixes-review` (it commits nothing). It reviews `ec8c912..6a4ae4b` as new code and checks each fix below.
+- **Second review:** Gemini Neon, running, on branch `t3/review-v2-q1-q4-fixes` (it commits nothing). It reviews `ec8c912..6a4ae4b` as new code and checks each fix below.
 
 Findings and what was decided (each checked against the code):
 
