@@ -10,21 +10,37 @@ Last updated: 2026-12-16.
 
 | Package | Built (on the builder's branch) | Reviewed | Merged into `v2` |
 | --- | --- | --- | --- |
-| Q1 Flags and startup check | Yes, `19417a7` | In review | No |
-| Q2 Pause reasons | Yes, `d56598a` | In review | No |
-| Q3 Liveness | Yes, `a64756b` | In review | No |
-| Q4 Logs and scratch | Yes, `ec8c912` | In review | No |
+| Q1 Flags and startup check | Yes, `19417a7` | Yes; fixes in hand | No |
+| Q2 Pause reasons | Yes, `d56598a` | Yes; fixes in hand | No |
+| Q3 Liveness | Yes, `a64756b` | Yes; fixes in hand | No |
+| Q4 Logs and scratch | Yes, `ec8c912` | Yes; fixes in hand | No |
 
-- **Builder:** Claude Opus, on branch `t3/v2-stage1-q1-q4-builder`, started from `v2` at `5bc40d0`. Finished; last commit `ec8c912`. It reports 536 tests passing on its branch (493 existing, 43 new in `tests/test_v2_stage1.py`). Nothing is pushed. Its worktree is listed by `git worktree list` (paths stay out of the repository, AGENTS.md rule 7).
-- **Reviewer:** Gemini Neon, running, on branch `t3/v2-stage1-q1-q4-review` (it commits nothing). It reviews `5bc40d0..ec8c912` against the Q1–Q4 rows of V2.md and AGENTS.md §3, and edits nothing.
+- **Builder:** Claude Opus, on branch `t3/v2-stage1-q1-q4-builder`, started from `v2` at `5bc40d0`. Finished; last commit `ec8c912`; 536 tests pass there (493 existing, 43 new in `tests/test_v2_stage1.py`). Nothing is pushed. Worktrees are listed by `git worktree list` (paths stay out of the repository, AGENTS.md rule 7).
+- **Reviewer:** Gemini Neon reviewed `5bc40d0..ec8c912` and reported 13 findings (F1–F13). It ran the suite (536 passed) and changed nothing.
 - **Baseline:** 493 tests pass on `v2` at `5bc40d0`.
-- **Open review findings:** the reviewer has not reported yet. The orchestrator's own reading of `5bc40d0..ec8c912` found these, to be settled together with the review:
-  - **O1 (Q3, real).** A sub-agent's record says `running` and has no `run.json` (it runs inside its parent's process), so `status` and `list` call it dead while the parent is live, and `status <child> --fix` would change a live record. Planned fix: a record with `state["parent"]` takes its liveness from the parent's `run.json`.
-  - **O2 (Q1, decision needed).** `resume` now takes the approval mode from the record alone. AGENTS.md rule 18 says a scheduled session runs with approvals per `SCOUT_APPROVALS`. A task started under `auto` would keep `auto` after the user tightened `SCOUT_APPROVALS`. Planned: the stricter of the record's mode and the current `SCOUT_APPROVALS` applies (deny over ask over auto), with a note; a flag on `resume` still cannot change the record.
-  - **O3 (Q1, real, small).** Under `--unattended` the startup check runs before the checks that need no model (finished, hand-off, campaign ended), and a campaign session whose model server is down no longer records its skip reason (docs/RIGOR.md says it does). Planned fix: blocked checks first; a campaign records the skip; the exit status stays non-zero.
-  - **O4 (Q4, real on Linux, read from Chromium's source, not run).** A temporary local profile started for a task gets `TMPDIR` inside the task folder. On Linux Chromium puts its singleton socket under `TMPDIR` and aborts when the path is longer than 108 bytes, which a task folder always is; macOS allows long paths, which is why the tests pass here. Planned fix: set `TMPDIR` only where the path fits (macOS; short paths), and say so in SETUP.md.
-- **Things the builder reported outside the rows**, to be judged with the review: `resume` now uses the approval mode stored in the record; a failed startup check under `--unattended` exits 1 where a campaign used to record a skip and exit 0; `resume` refuses a task whose run is live.
-- **Next step:** when the reviewer reports, check each finding against the code, fix the small real ones on a fix branch or send the larger ones back to a builder, get a fresh review after substantive fixes, run the full suite, merge into `v2` with a merge commit, and push.
+- **Fixes:** the orchestrator applies them as commits on top of `ec8c912`, on the builder's branch, in the builder's worktree (never in the main checkout). After that: a fresh review of the fix commits, the full suite, the merge.
+
+Findings and what was decided (each checked against the code):
+
+| Id | Finding | Decision |
+| --- | --- | --- |
+| F1 | Q2: a timed-out model turn is retried by the outage policy and again by the new loop in `_model_turn`, so the attempts multiply (up to 4 rounds of the policy); a closing turn retries after the time box | **Real.** Timeouts are taken out of the outage policy: one schedule (30, 60, 120 s). After the deadline a research turn is not retried and a closing turn once. |
+| F2 | Q1: the startup check prints the server's error text, which can contain the key; the test's fake server never echoes it | **Real.** The configured keys are removed from the message; the test echoes the key. |
+| F3 | Q2: `pending_approval` is not cleared when a task runs again, so a later Ctrl-C or `--fix` reports `approval` wrongly | **Real.** Cleared with `pause_reason` when the task runs again. |
+| F4 | Q3: `ps … lstart=` prints local time, so two environments with different `TZ` disagree about the same process | **Real, low** (the daylight-saving part of the finding is wrong: the same instant prints the same). `TZ=UTC` for the `ps` call. |
+| F5 | Q3: a live sub-agent has no `run.json`: `status` and `list` call it dead, `--fix` would change it (the orchestrator's O1) | **Real.** A sub-agent run writes `run.json` in its own folder. |
+| F6 | Q1: `resume --unattended` writes the approval mode, rigor and campaign settings before it decides to skip (the orchestrator's O3) | **Real.** The checks that need no model come first; nothing is written for a skipped run; a campaign records its skip reason as before. |
+| F7 | A bad `--session`, `--until` or `--max-sessions` on `run` is found after the record is made, leaving a `running` record with 0 steps; the log file stays open on early exits | **Real** (older than Q1–Q4, small). Validated before the record is made; the log is closed on every exit. |
+| F8 | Q3: a damaged `run.json` with pid 0, a negative pid or `true` counts as live | **Real, low.** Refused. |
+| F9 | Q3: `resume` runs a task whose `run.json` is from another host, while `--fix` refuses it | **Real, low.** `resume` refuses and says what to do; `--unattended` skips. |
+| F10 | Q1: any bad value in `.env` is blamed on `SCOUT_ROUTER` | **Real, low.** The message names the variable. |
+| F11 | Q3: `classify` fails on a damaged `steps_at_start` | **Real, low.** Read defensively. |
+| F12 | Q4: no test for `resume --log` | **Real.** Test added. |
+| F13 | `--unattended` on a terminal still asks for approvals; the startup check leaves its client open | **First part rejected:** that is Version 1 behaviour, it is documented (approvals are denied without a terminal), and at a terminal a person is there to answer; outside Q1–Q4. **Second part done:** the client is closed. |
+| O2 | Orchestrator, Q1: `resume` takes the approval mode from the record alone, so a task started under `auto` keeps `auto` after `SCOUT_APPROVALS` was tightened; rule 18 says a scheduled session follows `SCOUT_APPROVALS` | **Decided:** the record keeps the mode fixed at the start (the Q1 row), and a run uses the stricter of the record and the current `SCOUT_APPROVALS` (deny over ask over auto), with a note. A flag on `resume` still cannot change the record. For the user to confirm. |
+| O4 | Orchestrator, Q4: a temporary local profile gets `TMPDIR` inside the task folder; on Linux Chromium aborts when its socket path under `TMPDIR` is over 108 bytes (read from Chromium's source, not run on Linux) | **Real on Linux.** `TMPDIR` is set only where the path fits; SETUP.md says so. |
+
+- **Next step:** finish the fix commits on `t3/v2-stage1-q1-q4-builder`, run the full suite there, start a fresh Gemini Neon review of `ec8c912..<fix head>`, settle its findings, merge into `v2` with a merge commit, and push.
 
 ## Stage 1, group 2: Q5–Q8 (integrity and hints) — not started
 
