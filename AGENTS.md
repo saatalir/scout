@@ -57,7 +57,8 @@ This file is for coding agents. It gives you the facts you need to change this r
 | `scout/trace.py` | X2: `events.jsonl` per task (model turns with time and tokens, tool calls, notes, run ends); `scout show` prints where the time went | `event()`, `read()`, `summary()` |
 | `scout/strata_info.py`, `evals/strata_pin.json` | X4: Strata fingerprint (model, context, slots, sampling, chat template hash, optional `STRATA_VERSION`) recorded with eval results; a passed gate pins it; `check_connection.py` warns when the server no longer matches | `current()`, `fingerprint_id()`, `differences()`, `save_pin()` |
 | `scripts/delegate.py` | Strata writes code from a spec in `docs/delegation/`; tests run sandboxed; Claude reviews and merges | `start/check/merge/drop <name>` |
-| `scout/cli.py` | `python -m scout run/resume/show/list/promote`; asks the Tor question and approvals on the terminal | `main()` |
+| `scout/cli.py` | `python -m scout run/resume/show/list/promote`; asks the Tor question and approvals on the terminal; `resume --tor/--no-tor/--approvals` must match the record (Q1) | `main()`, `startup_check()` |
+| `scout/startup.py` | Q1: before the first step of `run`/`resume`, the model server answers and lists `STRATA_MODEL` (LiteLLM: the role `planner`); else the cause and the `.env` fix. The CLI calls it through `cli.startup_check`, which tests replace (`tests/conftest.py`) | `model_server_problem()` |
 | `evals/tasks/tasks.yaml`, `evals/phase_tasks.py` | The fixed task eval set (20 tasks for G1–G3, phase-tagged; r11–r13 test resilience; phase 4: o01–o06 open-ended at `thorough` and the campaign c01, gate G4) and its runner/checks | `python -m evals.phase_tasks`; G4: `--phase 4 --phase-only` |
 | `deploy/browser-vm/scout-browser` | Helper on the VM (stdlib-only Python); one JSON object per call | `start`, `stop`, `status`, `desktop-start/shot/act/files/fetch/stop/list` |
 | `deploy/browser-vm/setup.sh` | Idempotent VM setup (root) | — |

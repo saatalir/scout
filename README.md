@@ -47,6 +47,8 @@ python -m evals.run --repeats 3             # the model eval gate
 
 python -m scout run "Find 5 papers since 2023 on hydrogen blending in gas pipelines and download 2 PDFs"
 python -m scout list                        # tasks; `show <id>` / `resume <id>`
+# run and resume first check that the model server answers and lists STRATA_MODEL (else: the cause and the fix);
+# resume keeps the task's Tor choice and approval mode (--tor/--no-tor/--approvals must match the record)
 python -m evals.phase_tasks                 # the fixed task eval set (Phase 1 gate)
 ```
 

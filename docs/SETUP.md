@@ -554,6 +554,21 @@ virsh -c qemu:///system start <vm-name>
 | Searches look wrong | Step 6, then `pytest` |
 | Before relying on Tor | Step 7 |
 
+### Running tasks
+
+```bash
+python -m scout run --no-tor --approvals ask "…"   # Tor and the approval mode are stored in the task record
+python -m scout resume <id>                         # keeps the record's Tor choice and approval mode
+python -m scout resume <id> --no-tor                # a flag equal to the record is ignored with a note;
+                                                    # a different value exits with status 2 and names the record's value
+```
+
+**Startup check.** Before the first step, `run` and `resume` (also `--unattended`) ask the model server for its
+model list. It must answer and list `STRATA_MODEL` (with `STRATA_MODEL=auto` it only has to answer; with
+`SCOUT_ROUTER=litellm` the proxy must list the role `planner`). If not, Scout exits with status 1, the URL it
+tried and the `.env` variable to fix. A failed check on `run` leaves no task record; on `resume` the record is
+not touched.
+
 ---
 
 ## 13. Known limits and open items

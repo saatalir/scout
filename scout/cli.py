@@ -12,7 +12,9 @@
     python -m scout schedule --list | --remove <task id>
 
 Tor (SCOUT_TOR): "ask" asks once at the start of the task; "on"/"off" decide;
---tor/--no-tor override. --where overrides SCOUT_WHERE for this task. Approval
+--tor/--no-tor override. The Tor choice and the approval mode are stored in the record: on `resume`,
+--tor/--no-tor/--approvals equal to the record are ignored with a note, a different value exits with status 2.
+Before the first step, run and resume check that the model server answers and lists STRATA_MODEL (Q1). --where overrides SCOUT_WHERE for this task. Approval
 gates ask on the terminal; without a terminal every approval is denied.
 
 A schedule is only ever installed by the user's own `schedule` command; Scout never
@@ -48,6 +50,42 @@ def decide_tor(flag: bool | None) -> bool:
     if not sys.stdin.isatty():
         raise SystemExit("SCOUT_TOR=ask: pass --tor or --no-tor (no terminal to ask on).")
     return _yes("Use Tor for this task (searches and downloads)? [y/N] ")
+
+
+def startup_check() -> str | None:
+    """Q1: the model server answers and lists the configured model (scout.startup). None when fine. Tests replace
+    this function; the eval runner builds Scout directly and does not go through it."""
+    from .startup import model_server_problem
+    return model_server_problem()
+
+
+def _resume_flags(rec: TaskRecord, a) -> tuple[list[str], list[str]]:
+    """Q1: --tor/--no-tor and --approvals on resume. A value equal to the record is ignored with a note; a
+    different one is an error naming the record's value (the Tor choice and the approver are fixed per task).
+    A record that never got a value (made before it was stored) takes the flag. Returns (errors, notes)."""
+    errors, notes = [], []
+    onoff = {True: "on", False: "off"}
+    if a.tor is not None:
+        flag = "--tor" if a.tor else "--no-tor"
+        if rec.tor is None:
+            rec.tor = a.tor
+            notes.append(f"note: this task had no Tor choice; {flag} sets it to {onoff[a.tor]}.")
+        elif rec.tor == a.tor:
+            notes.append(f"note: {flag} ignored: task {rec.id} already has Tor {onoff[rec.tor]}.")
+        else:
+            errors.append(f"error: {flag} conflicts with task {rec.id}: its record has Tor {onoff[rec.tor]}. "
+                          "The Tor choice is made once per task; start a new task to change it.")
+    if a.approvals is not None:
+        if rec.approvals is None:
+            rec.approvals = a.approvals
+            notes.append(f"note: this task had no stored approval mode; --approvals sets it to {a.approvals}.")
+        elif rec.approvals == a.approvals:
+            notes.append(f"note: --approvals {a.approvals} ignored: task {rec.id} already has approvals "
+                         f"{rec.approvals}.")
+        else:
+            errors.append(f"error: --approvals {a.approvals} conflicts with task {rec.id}: its record has approvals "
+                          f"{rec.approvals}. The approval mode is fixed per task; start a new task to change it.")
+    return errors, notes
 
 
 def _approve(summary: str) -> bool:
@@ -132,6 +170,12 @@ def main(argv: list[str] | None = None) -> int:
     res = sub.add_parser("resume", help="continue a paused or unfinished task")
     res.add_argument("task_id")
     res.add_argument("--max-steps", type=int, default=40)
+    rg = res.add_mutually_exclusive_group()
+    rg.add_argument("--tor", dest="tor", action="store_true", default=None,
+                    help="must match the task's record (the Tor choice is made once per task)")
+    rg.add_argument("--no-tor", dest="tor", action="store_false")
+    res.add_argument("--approvals", choices=["ask", "auto", "deny"],
+                     help="must match the task's record (the approval mode is fixed when the task starts)")
     res.add_argument("--where", choices=["vm", "local"], default=None, help=where_help)
     res.add_argument("--rigor", choices=["quick", "standard", "thorough"], default=None,
                      help="change the task's rigor level (default: keep the one it started with)")
@@ -199,10 +243,36 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    from .approvals import ApprovalPolicy
+    if a.cmd == "resume":
+        try:
+            rec = TaskRecord.load(a.task_id)
+        except FileNotFoundError:
+            from .task import tasks_dir
+            print(f"error: no task {a.task_id!r} in {tasks_dir()}", file=sys.stderr)
+            return 2
+        errors, notes = _resume_flags(rec, a)
+        if errors:                                    # before anything else happens: nothing is written
+            for e in errors:
+                print(e, file=sys.stderr)
+            return 2
+        for n in notes:
+            print(n)
+    try:
+        policy = ApprovalPolicy.from_env(a.approvals if a.cmd == "run" else rec.approvals)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    # Q1: the model server must answer before the first step; for `run` before the record exists.
+    problem = startup_check()
+    if problem:
+        print(f"error: startup check failed: {problem}", file=sys.stderr)
+        return 1
     if a.cmd == "run":
         rec = TaskRecord.create(a.objective, tor=decide_tor(a.tor))
-    else:
-        rec = TaskRecord.load(a.task_id)
+    if rec.approvals != policy.mode:
+        rec.approvals = policy.mode
+        rec.save()
     if rigor:
         rec.state["rigor"] = rigor
         rec.save()
@@ -234,8 +304,6 @@ def main(argv: list[str] | None = None) -> int:
             print(f"error: another session of task {rec.id} is running", file=sys.stderr)
             return 1
     print(f"Task {rec.id} (Tor {'on' if rec.tor else 'off'}, rigor {rec.state.get('rigor', 'quick')})")
-    from .approvals import ApprovalPolicy
-    policy = ApprovalPolicy.from_env(getattr(a, "approvals", None))
     if policy.mode != "ask":
         print(f"Approvals: {policy.mode}" + (" (no human in the loop)" if policy.mode == "auto" else " (dry run)"))
     try:

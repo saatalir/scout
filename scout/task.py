@@ -59,6 +59,7 @@ class TaskRecord:
     files: list[str] = field(default_factory=list)       # library items this task saved (paths to their .md)
     failures: list[str] = field(default_factory=list)    # what did not work, so it is not retried blindly
     pending_approval: str | None = None                  # the action waiting at a gate
+    approvals: str | None = None                         # who approves (ask/auto/deny), fixed when the task starts
     report: str = ""
     messages: list[dict] = field(default_factory=list)   # model conversation, for resuming
     state: dict = field(default_factory=dict)            # loop bookkeeping (call counts, challenges), survives resume

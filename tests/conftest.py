@@ -10,3 +10,11 @@ def _neutral_policy_env(monkeypatch):
     monkeypatch.setenv("SCOUT_AUTO_APPROVE_PAYMENTS", "no")
     monkeypatch.delenv("SCOUT_CHAOS_DOWN", raising=False)
     monkeypatch.setenv("SCOUT_CONSENT_WAIT", "0")          # no waiting for late consent banners (tests that need it set it)
+
+
+@pytest.fixture(autouse=True)
+def _model_server_answers(monkeypatch):
+    """Q1: the CLI's startup check asks the model server; offline tests assume it answers. Tests of the check
+    itself call scout.startup.model_server_problem directly, or put it back with monkeypatch."""
+    import scout.cli
+    monkeypatch.setattr(scout.cli, "startup_check", lambda: None)
