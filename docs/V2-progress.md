@@ -18,7 +18,8 @@ Last updated: 2026-12-16.
 - **Builder:** Claude Opus, on branch `t3/v2-stage1-q1-q4-builder`, started from `v2` at `5bc40d0`. Finished; last commit `ec8c912`; 536 tests pass there (493 existing, 43 new in `tests/test_v2_stage1.py`). Nothing is pushed. Worktrees are listed by `git worktree list` (paths stay out of the repository, AGENTS.md rule 7).
 - **Reviewer:** Gemini Neon reviewed `5bc40d0..ec8c912` and reported 13 findings (F1–F13). It ran the suite (536 passed) and changed nothing.
 - **Baseline:** 493 tests pass on `v2` at `5bc40d0`.
-- **Fixes:** the orchestrator applies them as commits on top of `ec8c912`, on the builder's branch, in the builder's worktree (never in the main checkout). After that: a fresh review of the fix commits, the full suite, the merge.
+- **Fixes:** applied by the orchestrator as one commit on top of `ec8c912`, on the builder's branch, in the builder's worktree (never in the main checkout): `6a4ae4b`. Each fix has a test that fails without it; 560 tests pass on the branch.
+- **Second review:** Gemini Neon, running, on branch `t3/v2-stage1-q1-q4-fixes-review` (it commits nothing). It reviews `ec8c912..6a4ae4b` as new code and checks each fix below.
 
 Findings and what was decided (each checked against the code):
 
@@ -29,7 +30,7 @@ Findings and what was decided (each checked against the code):
 | F3 | Q2: `pending_approval` is not cleared when a task runs again, so a later Ctrl-C or `--fix` reports `approval` wrongly | **Real.** Cleared with `pause_reason` when the task runs again. |
 | F4 | Q3: `ps … lstart=` prints local time, so two environments with different `TZ` disagree about the same process | **Real, low** (the daylight-saving part of the finding is wrong: the same instant prints the same). `TZ=UTC` for the `ps` call. |
 | F5 | Q3: a live sub-agent has no `run.json`: `status` and `list` call it dead, `--fix` would change it (the orchestrator's O1) | **Real.** A sub-agent run writes `run.json` in its own folder. |
-| F6 | Q1: `resume --unattended` writes the approval mode, rigor and campaign settings before it decides to skip (the orchestrator's O3) | **Real.** The checks that need no model come first; nothing is written for a skipped run; a campaign records its skip reason as before. |
+| F6 | Q1: `resume --unattended` writes the approval mode, rigor and campaign settings before it decides to skip (the orchestrator's O3) | **Real for the approval mode** (it is taken from the setting, so a skipped run fixed it for the task). The checks that need no model come first, and the mode is written only when the run starts. `--rigor` and the campaign values given on the command line are still kept with a campaign's skip note, as in Version 1 (an existing test relies on it). |
 | F7 | A bad `--session`, `--until` or `--max-sessions` on `run` is found after the record is made, leaving a `running` record with 0 steps; the log file stays open on early exits | **Real** (older than Q1–Q4, small). Validated before the record is made; the log is closed on every exit. |
 | F8 | Q3: a damaged `run.json` with pid 0, a negative pid or `true` counts as live | **Real, low.** Refused. |
 | F9 | Q3: `resume` runs a task whose `run.json` is from another host, while `--fix` refuses it | **Real, low.** `resume` refuses and says what to do; `--unattended` skips. |
@@ -40,7 +41,7 @@ Findings and what was decided (each checked against the code):
 | O2 | Orchestrator, Q1: `resume` takes the approval mode from the record alone, so a task started under `auto` keeps `auto` after `SCOUT_APPROVALS` was tightened; rule 18 says a scheduled session follows `SCOUT_APPROVALS` | **Decided:** the record keeps the mode fixed at the start (the Q1 row), and a run uses the stricter of the record and the current `SCOUT_APPROVALS` (deny over ask over auto), with a note. A flag on `resume` still cannot change the record. For the user to confirm. |
 | O4 | Orchestrator, Q4: a temporary local profile gets `TMPDIR` inside the task folder; on Linux Chromium aborts when its socket path under `TMPDIR` is over 108 bytes (read from Chromium's source, not run on Linux) | **Real on Linux.** `TMPDIR` is set only where the path fits; SETUP.md says so. |
 
-- **Next step:** finish the fix commits on `t3/v2-stage1-q1-q4-builder`, run the full suite there, start a fresh Gemini Neon review of `ec8c912..<fix head>`, settle its findings, merge into `v2` with a merge commit, and push.
+- **Next step:** when the second review reports, settle its findings (small fixes go on the same branch), run the full suite, merge `t3/v2-stage1-q1-q4-builder` into `v2` with a merge commit, push, then start the group 2 builder from the new `v2`.
 
 ## Stage 1, group 2: Q5–Q8 (integrity and hints) — not started
 
