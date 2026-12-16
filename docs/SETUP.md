@@ -563,17 +563,30 @@ python -m scout resume <id> --no-tor                # a flag equal to the record
                                                     # a different value exits with status 2 and names the record's value
 ```
 
+**The approval mode of a resumed task.** The record keeps the mode the task started with (`--approvals`, else
+`SCOUT_APPROVALS`), and a flag on `resume` cannot change it. Each run then uses the stricter of that mode and the
+current `SCOUT_APPROVALS` (`deny` over `ask` over `auto`), and prints a note when the setting is the stricter one.
+So tightening `SCOUT_APPROVALS` reaches tasks that were already started, and loosening it does not: start a new
+task for that.
+
 **Startup check.** Before the first step, `run` and `resume` (also `--unattended`) ask the model server for its
 model list. It must answer and list `STRATA_MODEL` (with `STRATA_MODEL=auto` it only has to answer; with
 `SCOUT_ROUTER=litellm` the proxy must list the role `planner`). If not, Scout exits with status 1, the URL it
-tried and the `.env` variable to fix. A failed check on `run` leaves no task record; on `resume` the record is
-not touched.
+tried and the `.env` variable to fix; a key is never printed, also not when the server echoes it. A failed check
+on `run` leaves no task record; on `resume` the record's status is not touched (an unattended campaign session
+notes in its record why it was skipped). Campaign values (`--session`, `--until`, `--max-sessions`) are checked
+before the record is made as well.
+
+**Unattended runs** (`resume --unattended`, used by schedules) first decide what needs no model: a task that is
+finished, waits for a person, is already running, or whose last run was on another host is skipped with exit
+status 0, and the approval mode is not written for a run that did not start (a campaign notes the reason in its
+record, except while another run of it is live: that run owns the record). Only then is the model server asked.
 
 **Pause reasons.** A task that stops short of finishing records why in `pause_reason`; `show` prints it:
 
 | Reason | Status | What happened | Next |
 | --- | --- | --- | --- |
-| `model-timeout` | `waiting` | The model did not answer: a timed-out turn is retried in place 3 times (waits of 30, 60, 120 s), an unreachable server for up to 10 minutes | `resume`; `resume --unattended` also resumes it |
+| `model-timeout` | `waiting` | The model did not answer: a timed-out turn is retried in place 3 times (waits of 30, 60, 120 s; after the time box only a closing turn, once), an unreachable server for up to 10 minutes. The two do not add up: a timeout is retried on that one schedule only | `resume`; `resume --unattended` also resumes it |
 | `handoff` | `needs_human` | Scout handed the task to a person (sign-in, CAPTCHA) | Do what it asked, then `resume` by hand; `--unattended` never resumes it |
 | `step-cap` / `wall` | `partial` or `failed` | The step or time budget ran out; the report says what is done | `resume` for more steps |
 | `approval` | `paused` | Stopped (Ctrl-C) while an action waited at the approval gate | `resume` asks again |
@@ -592,17 +605,25 @@ python -m scout status --live        # exit 0 when a run is live on this host (p
 python -m scout status <id> --fix    # a stale `running` record becomes `paused` (refused while the run is live)
 ```
 
-`list` marks a record that says `running` with no live process. `resume` refuses a task whose run is live
-(`--unattended` skips it).
+`list` marks a record that says `running` with no live process. `resume` refuses a task whose run is live, and
+one whose `run.json` was written on another host (it names the host; if that run has ended, remove the file and
+resume again); `--unattended` skips both. A research sub-agent writes its own `run.json` while its parent's
+process runs it, so it shows as live, not dead. The start time is read with the time zone fixed, so a shell, cron
+and launchd read the same process the same way.
 
 **A log to follow.** `run` and `resume` take `--log FILE`: one line per step (time, task id, step, tool, ok/ERR,
 seconds, arguments, result), appended and flushed to disk as each step is recorded, so `tail -f FILE` follows the
 run. `task.json` and `events.jsonl` stay the record; the log is only a view.
 
 **Scratch.** Each task's temporary files live in `tasks/<id>/scratch/`, never in the system temp folder: a
-temporary local browser profile (with its log and the browser's own temp files) and the file a browser download
+temporary local browser profile (with its log) and the file a browser download
 is copied through. The download of a remote browser is saved on the VM (`/tmp/scout-downloads`) before Scout
 copies it back.
+
+The browser's own temp files (`TMPDIR`) go into that profile folder only where the path allows. A Chromium browser
+makes a socket under `TMPDIR` and, on Linux, aborts at start when the socket's path is longer than a Unix socket
+address (108 bytes); a task folder is usually deeper than that. So on Linux the browser's own temp files stay in
+the system temp folder, and the profile, its log and the downloads are in `scratch/`. macOS allows the long path.
 
 ---
 

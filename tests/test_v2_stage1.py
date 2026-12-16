@@ -49,11 +49,11 @@ def settings(**kw) -> Settings:
     return Settings(**{**base, **kw})
 
 
-def models_client(ids: list[str] | None = None, status: int = 200) -> httpx.Client:
+def models_client(ids: list[str] | None = None, status: int = 200, message: str = "no") -> httpx.Client:
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path.endswith("/models")
         if status != 200:
-            return httpx.Response(status, json={"error": {"message": "no"}})
+            return httpx.Response(status, json={"error": {"message": message}})
         return httpx.Response(200, json={"object": "list", "data": [{"id": i, "object": "model"} for i in ids or []]})
     return httpx.Client(transport=httpx.MockTransport(handler))
 
@@ -107,6 +107,37 @@ def test_resume_uses_the_stored_approval_mode(stub_scout, monkeypatch):
     assert stub_scout.made[0]["approvals"].mode == "deny"
 
 
+def test_a_tightened_setting_reaches_a_task_already_started(stub_scout, monkeypatch, capsys):
+    rec = paused_task(approvals="auto")
+    monkeypatch.setenv("SCOUT_APPROVALS", "deny")           # the user tightened the setting after the task started
+    assert scout.cli.main(["resume", rec.id]) == 0
+    assert stub_scout.made[0]["approvals"].mode == "deny"
+    assert "SCOUT_APPROVALS=deny is stricter" in capsys.readouterr().out
+    assert TaskRecord.load(rec.id).approvals == "auto"      # the record keeps the task's own mode
+    monkeypatch.setenv("SCOUT_APPROVALS", "ask")
+    assert scout.cli.main(["resume", rec.id, "--approvals", "auto"]) == 0     # equal to the record: ignored,
+    assert stub_scout.made[1]["approvals"].mode == "ask"                      # so it loosens nothing
+    monkeypatch.setenv("SCOUT_APPROVALS", "auto")
+    assert scout.cli.main(["resume", rec.id]) == 0
+    assert stub_scout.made[2]["approvals"].mode == "auto"
+
+
+def test_the_stricter_mode():
+    from scout.approvals import stricter
+    assert stricter("auto", "ask") == stricter("ask", "auto") == "ask"
+    assert stricter("deny", "auto") == stricter("ask", "deny") == "deny"
+    assert stricter("auto", "auto") == "auto"
+    with pytest.raises(ValueError):
+        stricter("auto", "sometimes")
+
+
+@pytest.mark.parametrize("extra", [["--session", "bogus"], ["--session", "1h", "--until", "someday"],
+                                   ["--session", "1h", "--max-sessions", "0"]])
+def test_a_bad_campaign_value_leaves_no_record(stub_scout, extra):
+    assert scout.cli.main(["run", "--no-tor", *extra, "q"]) == 2
+    assert TaskRecord.list_ids() == [] and stub_scout.made == []
+
+
 def test_run_stores_the_approval_mode(stub_scout):
     assert scout.cli.main(["run", "--no-tor", "--approvals", "deny", "q"]) == 0
     rec = TaskRecord.load(TaskRecord.list_ids()[-1])
@@ -145,6 +176,25 @@ def test_check_through_litellm_wants_the_planner_role():
 def test_check_never_prints_the_key():
     p = startup.model_server_problem(settings(), http_client=models_client(status=401))
     assert "STRATA_API_KEY" in p and "sk-secret-123" not in p
+
+
+@pytest.mark.parametrize("router, key, var", [("direct", "sk-secret-123", "STRATA_API_KEY"),
+                                              ("litellm", "sk-proxy-456", "LITELLM_API_KEY")])
+def test_check_removes_a_key_the_server_echoes(router, key, var):
+    echo = models_client(status=401, message=f"Incorrect API key provided: {key}. Check it.")
+    p = startup.model_server_problem(settings(router=router), http_client=echo)
+    assert var in p and "Incorrect API key provided" in p          # the cause is still shown
+    assert key not in p and "[key removed]" in p
+
+
+def test_check_names_the_variable_that_could_not_be_read(monkeypatch):
+    monkeypatch.setenv("SCOUT_ROUTER", "direct")
+    monkeypatch.setenv("SCOUT_REQUEST_TIMEOUT", "soon")
+    p = startup.model_server_problem()
+    assert "SCOUT_REQUEST_TIMEOUT" in p and "SCOUT_ROUTER" not in p
+    monkeypatch.setenv("SCOUT_REQUEST_TIMEOUT", "30")
+    monkeypatch.setenv("SCOUT_ROUTER", "sideways")
+    assert "Fix SCOUT_ROUTER in .env" in startup.model_server_problem()
 
 
 def test_check_dead_url_names_the_variable():
@@ -203,7 +253,7 @@ def timeout_error() -> Exception:
 
 def agent(script, *, sleeps=None, **kw):
     sleeps = sleeps if sleeps is not None else []
-    policy = RetryPolicy(attempts=2, base=0, cap=0, max_elapsed=10, sleep=sleeps.append)
+    policy = RetryPolicy(attempts=kw.pop("attempts", 2), base=0, cap=0, max_elapsed=600, sleep=sleeps.append)
     llm = Fake(script)
     rec = kw.pop("rec", None) or TaskRecord.create("Find papers on hydrogen.", tor=False)
     return Scout(rec, llm=llm, client_factory=mock_client, model_policy=policy, **kw), llm
@@ -214,21 +264,43 @@ FINISH = [call("finish", report="Nothing to report.")]
 
 def test_a_timed_out_turn_is_retried_in_place_with_growing_waits():
     notes, sleeps = [], []
-    s, llm = agent([timeout_error()] * 2 + [timeout_error()] * 2 + [FINISH], sleeps=sleeps, notify=notes.append)
+    s, llm = agent([timeout_error()] * 2 + [FINISH], sleeps=sleeps, notify=notes.append)
     rec = s.run()
     assert rec.status == "done" and rec.pause_reason is None
-    assert [w for w in sleeps if w] == [30, 60]                 # policy: 2 attempts per try; waits grow
+    assert sleeps == [30, 60] and len(llm.calls) == 3           # the waits grow; no other retry is added
     assert any("timed out" in n and "retry 1 of 3" in n for n in notes)
 
 
-def test_a_model_that_keeps_timing_out_pauses_with_model_timeout():
+@pytest.mark.parametrize("attempts", [2, 12])
+def test_a_model_that_keeps_timing_out_pauses_with_model_timeout(attempts):
     sleeps = []
-    s, llm = agent([timeout_error()] * 20, sleeps=sleeps)
+    s, llm = agent([timeout_error()] * 60, sleeps=sleeps, attempts=attempts)
     rec = s.run()
     assert rec.status == "waiting" and rec.pause_reason == "model-timeout"
-    assert [w for w in sleeps if w] == [30, 60, 120]            # growing backoff, then pause
-    assert len(llm.calls) == 8                                  # (1 + 3 retries) x 2 policy attempts
+    assert sleeps == [30, 60, 120]                              # growing backoff, then pause
+    assert len(llm.calls) == 4                                  # 1 + 3 retries: the outage policy does not multiply them
     assert TaskRecord.load(rec.id).pause_reason == "model-timeout"
+
+
+def test_after_the_deadline_only_a_closing_turn_is_retried_and_only_once():
+    from scout.resilience import Deadline
+    sleeps = []
+    s, llm = agent([timeout_error()] * 10, sleeps=sleeps, task_minutes=1e-6)     # the time box is already used
+    rec = s.run()
+    assert rec.pause_reason == "wall" and rec.status in ("partial", "failed")
+    assert sleeps == [30] and len(llm.calls) == 2               # the closing report: one retry
+    now, sleeps = [0.0], []
+    s, llm = agent([timeout_error()] * 10, sleeps=sleeps)
+    s.deadline = Deadline(60, clock=lambda: now[0])
+    chat = llm.chat
+
+    def slow(*a, **kw):
+        now[0] += 120                                           # the turn itself runs past the time box
+        return chat(*a, **kw)
+    llm.chat = slow
+    rec = s.run()
+    assert (rec.status, rec.pause_reason) == ("waiting", "model-timeout")
+    assert sleeps == [] and len(llm.calls) == 1                 # a research turn past the time box: not retried
 
 
 def test_an_unreachable_model_pauses_with_model_timeout():
@@ -262,6 +334,24 @@ def test_an_interrupt_at_the_approval_gate_pauses_with_approval():
     assert (rec.status, rec.pause_reason) == ("paused", "approval") and rec.pending_approval == "Submit the form"
 
 
+def test_an_approval_left_pending_is_cleared_when_the_task_runs_again():
+    def interrupted(summary):
+        raise KeyboardInterrupt
+    s, _ = agent([[call("request_approval", action_summary="Submit the form")]], ask_approval=interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        s.run()
+    assert TaskRecord.load(s.rec.id).pending_approval == "Submit the form"
+    s2, llm = agent([], rec=TaskRecord.load(s.rec.id))
+
+    def interrupt(*a, **kw):                                    # Ctrl-C later, away from any approval gate
+        raise KeyboardInterrupt
+    llm.chat = interrupt
+    with pytest.raises(KeyboardInterrupt):
+        s2.run()
+    rec = TaskRecord.load(s.rec.id)
+    assert rec.pending_approval is None and rec.pause_reason is None and rec.status == "running"
+
+
 def test_the_reason_is_cleared_when_the_task_runs_again():
     rec = agent([timeout_error()] * 20)[0].run()
     assert rec.pause_reason == "model-timeout"
@@ -289,6 +379,41 @@ def test_unattended_resumes_a_model_timeout_but_never_a_handoff(stub_scout, caps
     assert [m["id"] for m in stub_scout.made] == [waiting.id]           # not run
     assert "waits for a person" in capsys.readouterr().out
     assert TaskRecord.load(handed.id).status == "needs_human" and "campaign" not in TaskRecord.load(handed.id).state
+
+
+def campaign_task(status: str = "paused", reason: str | None = "session-end") -> TaskRecord:
+    from scout import campaign
+    rec = stored(status, reason)
+    campaign.configure(rec.state, minutes=30)
+    rec.save()
+    return rec
+
+
+def test_a_skipped_unattended_run_writes_nothing(stub_scout, monkeypatch, capsys):
+    rec = stored("needs_human", "handoff")
+    rec.approvals = None                                        # a record from before the mode was stored
+    rec.save()
+    before = (rec.dir / "task.json").read_bytes()
+    monkeypatch.setattr(scout.cli, "startup_check", lambda: "the model server did not answer")
+    assert scout.cli.main(["resume", rec.id, "--unattended", "--rigor", "thorough", "--log",
+                           str(rec.dir / "run.log")]) == 0      # skipped before the model server is asked
+    assert "waits for a person" in capsys.readouterr().out
+    assert (rec.dir / "task.json").read_bytes() == before and not (rec.dir / "run.log").exists()
+    assert stub_scout.made == []
+
+
+def test_an_unattended_campaign_records_why_it_was_skipped(stub_scout, monkeypatch):
+    handed = campaign_task("needs_human", "handoff")
+    assert scout.cli.main(["resume", handed.id, "--unattended"]) == 0
+    after = TaskRecord.load(handed.id)
+    assert "waits for a person" in after.state["campaign"]["skipped"][-1]["reason"] and after.status == "needs_human"
+    paused = campaign_task()
+    monkeypatch.setattr(scout.cli, "startup_check", lambda: "the model server did not answer")
+    assert scout.cli.main(["resume", paused.id, "--unattended"]) == 1
+    after = TaskRecord.load(paused.id)
+    assert after.status == "paused" and after.pause_reason == "session-end"
+    assert "startup check failed" in after.state["campaign"]["skipped"][-1]["reason"]
+    assert stub_scout.made == []
 
 
 def test_show_prints_the_reason(capsys):
@@ -381,6 +506,60 @@ def test_another_host_is_unknown_and_named():
     assert TaskRecord.load(rec.id).status == "running"
 
 
+def test_the_start_time_does_not_depend_on_the_time_zone(monkeypatch):
+    rec = running_task(steps=1)
+    monkeypatch.setattr(liveness, "_own_start", {})
+    monkeypatch.setenv("TZ", "UTC")
+    put_run(rec)                                        # written by a job whose environment has one zone ...
+    monkeypatch.setenv("TZ", "Pacific/Auckland")
+    assert liveness.alive(liveness.read(rec.dir)) is True          # ... and read from a shell that has another
+    assert liveness.classify(rec)[0] == "live"
+
+
+@pytest.mark.parametrize("pid", [0, -1, True, "12", None])
+def test_a_damaged_pid_is_not_live(pid):
+    rec = running_task(steps=1)
+    put_run(rec, pid=pid, started=None)
+    assert liveness.pid_exists(pid) is False and liveness.process_start(pid) is None
+    assert liveness.alive(liveness.read(rec.dir)) is False
+    assert liveness.classify(rec)[0] == "died mid-step"
+
+
+def test_a_damaged_step_count_does_not_break_status(capsys):
+    rec = running_task(steps=2)
+    put_run(rec, pid=dead_pid(), steps_at_start=None)
+    assert liveness.classify(rec)[0] == "died mid-step"
+    put_run(rec, pid=dead_pid(), steps_at_start="many")
+    assert scout.cli.main(["status", rec.id]) == 0 and scout.cli.main(["list"]) == 0
+    assert "died mid-step" in capsys.readouterr().out
+
+
+def test_a_sub_agent_is_live_while_its_parent_runs_it():
+    from test_subagents import Router, client, save
+    seen = []
+
+    class Watching(Router):
+        def chat(self, role, messages, **kw):
+            for tid in TaskRecord.list_ids():
+                r = TaskRecord.load(tid)
+                if r.state.get("parent") and r.status == "running":
+                    seen.append(liveness.classify(r)[0])
+            return super().chat(role, messages, **kw)
+
+    router = Watching({
+        "Survey hydrogen": [[call("research_subtasks", subtasks=["salt caverns", "LOHC"])],
+                            [call("finish", report="[done] 2 parts")]],
+        "salt caverns\n": [save("Salt cavern storage", "10.1/salt"), [call("finish", report="saved 10.1/salt")]],
+        "LOHC\n": [save("LOHC carriers", "10.1/lohc"), [call("finish", report="saved 10.1/lohc")]],
+    })
+    parent = TaskRecord.create("Survey hydrogen storage: salt caverns, LOHC.", tor=False)
+    Scout(parent, llm=router, client_factory=client,
+          model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None)).run()
+    assert seen and set(seen) == {"live"}               # never "died": status and list do not call a live part dead
+    children = [r for r in map(TaskRecord.load, TaskRecord.list_ids()) if r.state.get("parent") == parent.id]
+    assert len(children) == 2 and not any((c.dir / liveness.FILE).exists() for c in children)
+
+
 def test_finished_and_the_listing(capsys):
     done = running_task(steps=1)
     done.status = "done"
@@ -453,6 +632,17 @@ def test_resume_refuses_a_live_run(stub_scout, capsys):
     assert stub_scout.made == [] and "already running" in capsys.readouterr().out
 
 
+def test_resume_refuses_a_run_on_another_host(stub_scout, capsys):
+    rec = running_task(steps=1)
+    put_run(rec, host="elsewhere-test")
+    assert scout.cli.main(["resume", rec.id]) == 1
+    err = capsys.readouterr().err
+    assert "elsewhere-test" in err and "run.json" in err           # which host, and what to do if that run is gone
+    assert scout.cli.main(["resume", rec.id, "--unattended"]) == 0
+    assert stub_scout.made == [] and "skipped" in capsys.readouterr().out
+    assert liveness.read(rec.dir)["host"] == "elsewhere-test"      # the other host's run.json is left alone
+
+
 # -- Q4: logs and scratch ----------------------------------------------------------------------------------
 
 import tempfile  # noqa: E402
@@ -487,6 +677,23 @@ def test_a_log_line_is_on_disk_before_the_next_step(monkeypatch, tmp_path):
     assert rec.id in lines[0] and "on_step" not in (rec.dir / "task.json").read_text()
 
 
+def test_resume_appends_to_the_log(monkeypatch, tmp_path):
+    log = tmp_path / "run.log"
+    log.write_text("earlier\n")
+    rec = paused_task()
+
+    def scout_factory(rec, **kw):
+        kw.pop("ask_approval", None)
+        return Scout(rec, llm=Fake([[call("search_papers", query="hydrogen", source="crossref")], FINISH]),
+                     client_factory=mock_client, model_policy=RetryPolicy(attempts=1, sleep=lambda s: None), **kw)
+
+    monkeypatch.setattr(scout.agent, "Scout", scout_factory)
+    assert scout.cli.main(["resume", rec.id, "--log", str(log)]) == 0
+    lines = log.read_text().splitlines()
+    assert lines[0] == "earlier" and len(lines) == 3
+    assert "[1] search_papers ok" in lines[1] and "[2] finish ok" in lines[2] and rec.id in lines[1]
+
+
 def test_the_log_appends_and_never_fails_a_task(tmp_path):
     rec = TaskRecord.create("q", tor=False)
     path = tmp_path / "a.log"
@@ -506,6 +713,17 @@ def test_a_bad_log_path_leaves_no_record(stub_scout, tmp_path):
     (tmp_path / "file").write_text("")
     assert scout.cli.main(["run", "--no-tor", "--log", str(tmp_path / "file" / "x.log"), "q"]) == 2
     assert TaskRecord.list_ids() == []
+
+
+def test_the_browser_temp_folder_is_set_only_where_its_socket_path_fits(monkeypatch):
+    from scout.browser import hosts
+    deep = Path("/home/someone/online-scout/tasks/20261216-212950-find-papers-on-hydrogen-1a2b/scratch/"
+                "scout-local-test-abcd1234")
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert hosts.browser_tmpdir_fits(deep) is False     # Chromium would abort: its socket path is over 108 bytes
+    assert hosts.browser_tmpdir_fits(Path("/tmp/scout-x-abcd1234")) is True
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert hosts.browser_tmpdir_fits(deep) is True      # macOS builds allow the long path
 
 
 def test_the_record_owns_a_scratch_folder():

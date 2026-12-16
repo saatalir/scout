@@ -28,12 +28,20 @@ def host() -> str:
     return socket.gethostname()
 
 
+def _is_pid(pid: object) -> bool:
+    """A process id a run can have. 0 and negative numbers mean process groups to kill(2), and True is an int."""
+    return isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+
+
 def process_start(pid: int) -> str | None:
     """The process's start time as `ps` prints it (whitespace normalised), or None when there is no such process
-    or `ps` cannot tell."""
+    or `ps` cannot tell. `ps` prints local time, so the zone and the language are fixed here: the same process
+    must read the same from a shell, from cron and from launchd."""
+    if not _is_pid(pid):
+        return None
     try:
-        out = subprocess.run(["ps", "-p", str(int(pid)), "-o", "lstart="], capture_output=True, text=True,
-                             timeout=10, env={**os.environ, "LC_ALL": "C"})
+        out = subprocess.run(["ps", "-p", str(pid), "-o", "lstart="], capture_output=True, text=True,
+                             timeout=10, env={**os.environ, "LC_ALL": "C", "TZ": "UTC"})
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
     text = " ".join(out.stdout.split())
@@ -41,8 +49,10 @@ def process_start(pid: int) -> str | None:
 
 
 def pid_exists(pid: int) -> bool:
+    if not _is_pid(pid):
+        return False
     try:
-        os.kill(int(pid), 0)
+        os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:               # exists, owned by someone else
@@ -52,9 +62,22 @@ def pid_exists(pid: int) -> bool:
     return True
 
 
+_own_start: dict[int, str] = {}           # pid -> start time: one `ps` per process, however many runs it starts
+
+
+def own_start() -> str | None:
+    pid = os.getpid()
+    if pid not in _own_start:
+        started = process_start(pid)
+        if started is None:
+            return None
+        _own_start[pid] = started
+    return _own_start[pid]
+
+
 def write(folder: Path, *, steps: int = 0, argv: list[str] | None = None) -> dict:
     pid = os.getpid()
-    info = {"pid": pid, "started": process_start(pid), "host": host(), "command": list(argv or sys.argv),
+    info = {"pid": pid, "started": own_start(), "host": host(), "command": list(argv or sys.argv),
             "steps_at_start": steps, "written": round(time.time(), 3)}
     folder.mkdir(parents=True, exist_ok=True)
     tmp = folder / (FILE + ".tmp")
@@ -99,7 +122,7 @@ def alive(info: dict) -> bool | None:
     if info.get("host") != host():
         return None
     pid = info.get("pid")
-    if not isinstance(pid, int) or not pid_exists(pid):
+    if not _is_pid(pid) or not pid_exists(pid):
         return False
     recorded = info.get("started")
     if not recorded:
@@ -119,7 +142,10 @@ def classify(rec) -> tuple[str, str]:
             return LIVE, f"pid {info.get('pid')} on this host, started {info.get('started') or '?'}"
     if rec.status != "running":
         return FINISHED, f"status {rec.status}" + (f", pause reason {rec.pause_reason}" if rec.pause_reason else "")
-    base = int(info.get("steps_at_start", 0)) if info else 0
+    try:
+        base = int(info.get("steps_at_start") or 0) if info else 0
+    except (TypeError, ValueError):       # a damaged run.json: count every step as that run's
+        base = 0
     how = f"pid {info.get('pid')} is gone" if info else "no run.json (the run left none)"
     if len(rec.steps) <= base:
         return DIED_ON_LAUNCH, f"{how}; no step recorded by that run"

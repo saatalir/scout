@@ -25,7 +25,7 @@ from .library import Item, find_existing, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
 from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_with_time_limit
-from . import campaign, evidence, sufficiency, trace
+from . import campaign, evidence, liveness, sufficiency, trace
 from .task import TaskRecord
 from .tools import academic, web
 
@@ -255,6 +255,12 @@ def _timed_out(e: BaseException) -> bool:
     """A model call that hit its time limit (slow, not unreachable)."""
     import openai
     return isinstance(e, (openai.APITimeoutError, httpx.TimeoutException, TimeoutError))
+
+
+def _outage(e: BaseException) -> bool:
+    """What the outage policy retries: transient errors other than a timeout. A timed-out turn has its own
+    schedule in Scout._model_turn; were the policy to retry it too, the two would multiply."""
+    return is_transient(e) and not _timed_out(e)
 
 
 def _signature(name: str, args: dict) -> str:
@@ -740,7 +746,8 @@ class Scout:
                         task_minutes=minutes, tool_seconds=self.tool_seconds, model_policy=self.model_policy,
                         tools=sub_tools, save_task_id=self.save_task_id, verify=False)
             try:
-                child = sub.run()
+                with liveness.running(child.dir):      # Q3: a sub-agent is live for as long as this process runs it
+                    child = sub.run()
             except Exception as e:  # noqa: BLE001
                 child.status, child.report = "failed", f"{type(e).__name__}: {e}"
                 child.save()
@@ -786,12 +793,14 @@ class Scout:
 
     # -- model -------------------------------------------------------------------------------
     def _model_turn(self, tools: list[dict] | None = None, tool_choice: Any = None, *, final: bool = False) -> Any:
-        """One planner turn. Outages are retried patiently (R6); a turn that timed out (a slow model, Q2) is
-        retried in place MODEL_TIMEOUT_RETRIES more times with growing waits before the task pauses; a turn cut off
-        by the length limit is retried with a bigger budget, since this model reasons before it answers. A final
-        turn (the closing report or the session notes) is a long answer: it starts with the bigger budget. A
-        research turn cut off or timed out after the deadline has passed is not retried: the loop goes straight to
-        the closing report (each retry is another full turn, 1-2 minutes, past the time box)."""
+        """One planner turn. Outages are retried patiently by the policy (R6). A turn that timed out (a slow
+        model, Q2) is not the policy's to retry: it is retried here, in place, MODEL_TIMEOUT_RETRIES more times
+        with growing waits, and then the task pauses (model-timeout). A turn cut off by the length limit is
+        retried with a bigger budget, since this model reasons before it answers. A final turn (the closing
+        report or the session notes) is a long answer: it starts with the bigger budget. After the deadline has
+        passed, a research turn that was cut off goes straight to the closing report and one that timed out
+        pauses the task; a final turn that timed out is retried once (each retry is another full turn past the
+        time box)."""
         budget = 4096 if final else 2048
         cuts = timeouts = 0
         while True:
@@ -799,16 +808,17 @@ class Scout:
             try:
                 r = self.model_policy.call(
                     self.llm.chat, "planner", self.rec.messages, tools=tools if tools is not None else self.tools,
-                    max_tokens=budget, **({"tool_choice": tool_choice} if tool_choice else {}),
+                    max_tokens=budget, **({"tool_choice": tool_choice} if tool_choice else {}), classify=_outage,
                     on_retry=lambda n, e, w: self.notify(f"model unreachable ({type(e).__name__}); retry {n} in {w:.0f}s"))
             except Exception as e:  # noqa: BLE001
                 trace.event(self.rec.dir, "model_error", seconds=round(time.perf_counter() - t0, 2),
                             error=f"{type(e).__name__}: {str(e)[:300]}")
-                if _timed_out(e) and timeouts < MODEL_TIMEOUT_RETRIES and (final or not self.deadline.expired):
+                allowed = MODEL_TIMEOUT_RETRIES if not self.deadline.expired else (1 if final else 0)
+                if _timed_out(e) and timeouts < allowed:
                     timeouts += 1
                     wait = MODEL_TIMEOUT_BACKOFF * 2 ** (timeouts - 1)
                     self.notify(f"model turn timed out ({type(e).__name__}); retry {timeouts} of "
-                                f"{MODEL_TIMEOUT_RETRIES} in {wait:.0f}s")
+                                f"{allowed} in {wait:.0f}s")
                     self.model_policy.sleep(wait)
                     continue
                 if is_transient(e):
@@ -1097,6 +1107,7 @@ class Scout:
                         + " If it still needs the person, hand over again.")
             self.notify("resumed after the hand-off to a person")
         rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
+        rec.pending_approval = None      # an approval an earlier run died at is asked again, not still "pending"
         rec.save()
         idle = 0
         try:
