@@ -230,10 +230,11 @@ def blocked_reason(rec) -> str | None:
     """Why an unattended session must not start (it is skipped, and tried again next time)."""
     if rec.status in ("done", "failed"):
         return f"the task is {rec.status}; remove its schedule (python -m scout schedule --remove {rec.id})"
-    if rec.status == "needs_human":
+    if rec.status == "needs_human" or getattr(rec, "pause_reason", None) == "handoff":
         return "the task waits for a person (a hand-off); run it by hand after doing what it asked"
-    if campaign(rec.state).get("ended"):
-        return f"the campaign has ended ({campaign(rec.state)['ended']})"
+    ended = rec.state.get("campaign", {}).get("ended")      # read only: a plain task gets no campaign entry
+    if ended:
+        return f"the campaign has ended ({ended})"
     if rec.tor is None:
         return "the Tor choice was never made for this task"
     return None

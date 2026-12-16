@@ -34,7 +34,7 @@ This file is for coding agents. It gives you the facts you need to change this r
 | `scout/tools/search.py` | Engines, fallback, Tor choice | `web_search()`, `search_with()`, `resolve_tor()`, `TorChoiceRequired`, `ENGINES`, `SearchOutcome` |
 | `scout/tools/scrub.py` | Removes location and session data from captured HTML | `scrub_html()` |
 | `scout/agent.py` | Orchestrator: planner loop over the tools; approval gate; hand-off to a human | `Scout(record, llm=, ask_approval=).run()`, `TOOLS`, `SYSTEM`, `run_task()` |
-| `scout/task.py` | Task record, saved atomically after every step; pause/resume | `TaskRecord.create/load/log/save`, `tasks_dir()` |
+| `scout/task.py` | Task record, saved atomically after every step; pause/resume; `pause_reason` says why a task stopped short (Q2: model-timeout, handoff, step-cap, wall, approval, session-end); `approvals` stores the approval mode | `TaskRecord.create/load/log/save`, `tasks_dir()`, `PAUSE_REASONS` |
 | `scout/library.py` | Knowledge-library output contract and deduplication | `save_item(Item, task_id=, body=, file=)`, `find_existing()`, `read_front_matter()` |
 | `scout/net.py` | HTTP client for tools; Tor on = SOCKS over an SSH tunnel to the VM's tor | `http_client(tor)`, `TorUnavailable` |
 | `scout/tools/academic.py` | Tier 1: arXiv, OpenAlex, Crossref → one `Paper` shape | `search_papers(client, query, source, …)` |

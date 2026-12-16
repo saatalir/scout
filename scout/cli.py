@@ -96,7 +96,8 @@ def _approve(summary: str) -> bool:
 
 
 def _print_result(rec: TaskRecord) -> None:
-    print(f"\nTask {rec.id}: {rec.status} after {len(rec.steps)} steps. Tor: {'on' if rec.tor else 'off'}.")
+    why = f" (pause reason: {rec.pause_reason})" if rec.pause_reason else ""
+    print(f"\nTask {rec.id}: {rec.status}{why} after {len(rec.steps)} steps. Tor: {'on' if rec.tor else 'off'}.")
     if rec.files:
         print(f"Saved to {library_dir()}:")
         for f in rec.files:
@@ -287,6 +288,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     # a campaign task keeps its session length: a plain `resume` runs its next session
     minutes = minutes or rec.state.get("campaign", {}).get("session_minutes")
+    if getattr(a, "unattended", False) and not minutes:
+        # Q2: a plain task resumed unattended goes on after a model-timeout pause, never after a hand-off (rule 18)
+        why = campaign.blocked_reason(rec)
+        if why:
+            print(f"Task {rec.id}: skipped: {why}")
+            return 0
     if minutes:
         if getattr(a, "unattended", False):
             why = campaign.blocked_reason(rec) or (None if campaign.acquire_lock(rec.dir) else

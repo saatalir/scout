@@ -23,6 +23,11 @@ from .config import ROOT
 STATUSES = ("running", "paused", "done", "partial", "failed", "needs_human", "waiting")
 # partial: budget ran out or parts could not be done; the report says which. waiting: the model was
 # unreachable; `scout resume <id>` continues where it stopped.
+PAUSE_REASONS = ("model-timeout", "handoff", "step-cap", "wall", "approval", "session-end")
+# Q2: why a task stopped short of finishing. model-timeout: the model did not answer (status waiting); handoff: a
+# person must act (needs_human); step-cap / wall: the step or time budget ran out (partial or failed, with an honest
+# report); approval: stopped while an action waited at the approval gate (paused); session-end: a campaign session's
+# time box ended (paused). None while running and after a normal finish.
 
 
 def tasks_dir() -> Path:
@@ -60,6 +65,7 @@ class TaskRecord:
     failures: list[str] = field(default_factory=list)    # what did not work, so it is not retried blindly
     pending_approval: str | None = None                  # the action waiting at a gate
     approvals: str | None = None                         # who approves (ask/auto/deny), fixed when the task starts
+    pause_reason: str | None = None                      # Q2: one of PAUSE_REASONS when the task stopped short
     report: str = ""
     messages: list[dict] = field(default_factory=list)   # model conversation, for resuming
     state: dict = field(default_factory=dict)            # loop bookkeeping (call counts, challenges), survives resume

@@ -184,3 +184,114 @@ def test_resume_with_a_failed_check_keeps_the_status(stub_scout, monkeypatch, ex
     assert scout.cli.main(["resume", rec.id, *extra]) == 1
     assert (rec.dir / "task.json").read_bytes() == before and TaskRecord.load(rec.id).status == "waiting"
     assert stub_scout.made == []
+
+
+# -- Q2: pause reasons -------------------------------------------------------------------------------------
+
+import openai  # noqa: E402
+from contextlib import contextmanager  # noqa: E402
+
+from scout.agent import Scout  # noqa: E402
+from scout.resilience import RetryPolicy  # noqa: E402
+from test_agent_resilience import Fake  # noqa: E402
+from test_phase1 import call, mock_client  # noqa: E402
+
+
+def timeout_error() -> Exception:
+    return openai.APITimeoutError(request=httpx.Request("POST", "http://model.invalid/v1/chat/completions"))
+
+
+def agent(script, *, sleeps=None, **kw):
+    sleeps = sleeps if sleeps is not None else []
+    policy = RetryPolicy(attempts=2, base=0, cap=0, max_elapsed=10, sleep=sleeps.append)
+    llm = Fake(script)
+    rec = kw.pop("rec", None) or TaskRecord.create("Find papers on hydrogen.", tor=False)
+    return Scout(rec, llm=llm, client_factory=mock_client, model_policy=policy, **kw), llm
+
+
+FINISH = [call("finish", report="Nothing to report.")]
+
+
+def test_a_timed_out_turn_is_retried_in_place_with_growing_waits():
+    notes, sleeps = [], []
+    s, llm = agent([timeout_error()] * 2 + [timeout_error()] * 2 + [FINISH], sleeps=sleeps, notify=notes.append)
+    rec = s.run()
+    assert rec.status == "done" and rec.pause_reason is None
+    assert [w for w in sleeps if w] == [30, 60]                 # policy: 2 attempts per try; waits grow
+    assert any("timed out" in n and "retry 1 of 3" in n for n in notes)
+
+
+def test_a_model_that_keeps_timing_out_pauses_with_model_timeout():
+    sleeps = []
+    s, llm = agent([timeout_error()] * 20, sleeps=sleeps)
+    rec = s.run()
+    assert rec.status == "waiting" and rec.pause_reason == "model-timeout"
+    assert [w for w in sleeps if w] == [30, 60, 120]            # growing backoff, then pause
+    assert len(llm.calls) == 8                                  # (1 + 3 retries) x 2 policy attempts
+    assert TaskRecord.load(rec.id).pause_reason == "model-timeout"
+
+
+def test_an_unreachable_model_pauses_with_model_timeout():
+    err = openai.APIConnectionError(request=httpx.Request("POST", "http://model.invalid/v1"))
+    rec = agent([err] * 5)[0].run()
+    assert rec.status == "waiting" and rec.pause_reason == "model-timeout"
+
+
+def test_handoff_step_cap_and_wall_are_written():
+    rec = agent([[call("hand_to_human", reason="A sign-in is needed.")]])[0].run()
+    assert (rec.status, rec.pause_reason) == ("needs_human", "handoff")
+    rec = agent([[call("search_papers", query="h2", source="crossref")], FINISH], max_steps=1)[0].run()
+    assert rec.pause_reason == "step-cap" and rec.status in ("partial", "failed")
+    rec = agent([FINISH, FINISH], task_minutes=1e-6)[0].run()
+    assert rec.pause_reason == "wall" and rec.status in ("partial", "failed")
+
+
+def test_session_end_is_written():
+    rec = agent([[call("search_papers", query="h2", source="crossref")],
+                 [call("session_notes", notes="Searched once.")]], max_steps=1, session_minutes=30)[0].run()
+    assert (rec.status, rec.pause_reason) == ("paused", "session-end")
+
+
+def test_an_interrupt_at_the_approval_gate_pauses_with_approval():
+    def interrupted(summary):
+        raise KeyboardInterrupt
+    s, _ = agent([[call("request_approval", action_summary="Submit the form")]], ask_approval=interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        s.run()
+    rec = TaskRecord.load(s.rec.id)
+    assert (rec.status, rec.pause_reason) == ("paused", "approval") and rec.pending_approval == "Submit the form"
+
+
+def test_the_reason_is_cleared_when_the_task_runs_again():
+    rec = agent([timeout_error()] * 20)[0].run()
+    assert rec.pause_reason == "model-timeout"
+    s, llm = agent([FINISH], rec=TaskRecord.load(rec.id))
+    seen, chat = [], llm.chat
+    llm.chat = lambda *a, **kw: seen.append(TaskRecord.load(rec.id).pause_reason) or chat(*a, **kw)
+    rec = s.run()
+    assert seen == [None]                                       # on disk, before the first model turn
+    assert rec.status == "done" and rec.pause_reason is None
+
+
+def stored(status: str, reason: str | None) -> TaskRecord:
+    rec = TaskRecord.create("find hydrogen papers", tor=False)
+    rec.status, rec.pause_reason, rec.approvals = status, reason, "ask"
+    rec.save()
+    return rec
+
+
+def test_unattended_resumes_a_model_timeout_but_never_a_handoff(stub_scout, capsys):
+    waiting = stored("waiting", "model-timeout")
+    assert scout.cli.main(["resume", waiting.id, "--unattended"]) == 0
+    assert [m["id"] for m in stub_scout.made] == [waiting.id]
+    handed = stored("needs_human", "handoff")
+    assert scout.cli.main(["resume", handed.id, "--unattended"]) == 0
+    assert [m["id"] for m in stub_scout.made] == [waiting.id]           # not run
+    assert "waits for a person" in capsys.readouterr().out
+    assert TaskRecord.load(handed.id).status == "needs_human" and "campaign" not in TaskRecord.load(handed.id).state
+
+
+def test_show_prints_the_reason(capsys):
+    rec = stored("waiting", "model-timeout")
+    assert scout.cli.main(["show", rec.id]) == 0
+    assert "waiting (pause reason: model-timeout)" in capsys.readouterr().out

@@ -569,6 +569,18 @@ model list. It must answer and list `STRATA_MODEL` (with `STRATA_MODEL=auto` it 
 tried and the `.env` variable to fix. A failed check on `run` leaves no task record; on `resume` the record is
 not touched.
 
+**Pause reasons.** A task that stops short of finishing records why in `pause_reason`; `show` prints it:
+
+| Reason | Status | What happened | Next |
+| --- | --- | --- | --- |
+| `model-timeout` | `waiting` | The model did not answer: a timed-out turn is retried in place 3 times (waits of 30, 60, 120 s), an unreachable server for up to 10 minutes | `resume`; `resume --unattended` also resumes it |
+| `handoff` | `needs_human` | Scout handed the task to a person (sign-in, CAPTCHA) | Do what it asked, then `resume` by hand; `--unattended` never resumes it |
+| `step-cap` / `wall` | `partial` or `failed` | The step or time budget ran out; the report says what is done | `resume` for more steps |
+| `approval` | `paused` | Stopped (Ctrl-C) while an action waited at the approval gate | `resume` asks again |
+| `session-end` | `paused` | A campaign session's time box ended | The next session: `resume --session …` |
+
+The reason is cleared when the task runs again.
+
 ---
 
 ## 13. Known limits and open items
