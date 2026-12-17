@@ -4,7 +4,7 @@ The orchestrator keeps this file current on `v2` and pushes it whenever it chang
 
 **If the build is stopped and started again:** read this file, then `git log v2`, then the builder's branch named below, and carry on from the next step. A package that already has commits is not started again unless the commits are unusable; if they are, say so here.
 
-Last updated: 2026-12-16.
+Last updated: 2026-12-17.
 
 ## State: paused on the user's word (2026-12-16)
 
@@ -68,6 +68,10 @@ Starts from `v2` after group 1 is merged. One builder, then one review, as for g
 The builder brief is written and kept in [V2-brief-q5-q8.md](V2-brief-q5-q8.md), with the points the package rows leave open already decided (the builder records them in its commit messages). Three things are filled in before it is sent: the path of the main checkout, the commit of `v2` it starts from, and the number of tests passing there.
 
 In short: Q5 puts the body checks into `verify_bytes` and the HTTP checks into `download_file`, with one small ranged-request primitive for F1 and no chunk loop; Q6 lets one extractor call list what a report says was saved while code decides from the record, the library and the file's own text; Q7 repairs or refuses sub-task payloads in one function and reports a part with no progress for 600 s as `stalled`; Q8 records each gate denial as a hint (what, why, what would unlock it) and shows the hints to a resumed run and to a new task that carries them.
+
+## Stage 1, Q9 (vision coordinates) — not started
+
+Added to the plan on 2026-12-17 from the baseline: the vision role fails its gate on qwen4-35b because a located point comes back with x on a 0–1000 grid and y in pixels (the row in [V2.md](V2.md) has the fix). It touches `scout/vision.py`, the eval suites and their tests only, so it gets its own builder and branch from `v2`, beside either group, and its own review. Its last check is on the engine: the vision suite over 3 repeats. It starts on the user's word, like everything else while the build is paused.
 
 ## Stage 2 and later
 
