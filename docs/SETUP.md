@@ -625,6 +625,15 @@ temporary local browser profile (with its log) and the file a browser download
 is copied through. The download of a remote browser is saved on the VM (`/tmp/scout-downloads`) before Scout
 copies it back.
 
+**Downloads are checked against what they claim.** Every file, whether it came by HTTP, from the browser or from
+the desktop, is refused when the expected kind, the `Content-Type` or a name (the URL, the `Content-Disposition`
+filename, the filename asked for) says PDF, ZIP (also `.docx`, `.xlsx`, `.epub` and the other ZIP-based formats) or
+gzip, and the bytes are something else: an HTML or text error page, JSON, an unknown binary.
+`application/octet-stream` claims nothing. A PDF must start with `%PDF-` and end with `%%EOF` (within its last
+1024 bytes), or it is refused as cut off before it is opened. Over HTTP, the bytes received must equal the
+`Content-Length` when the server sends one (both numbers are in the refusal), and a `206` partial answer to a request
+for the whole file is refused. A body cut off short is tried once more, then reported; no unverified file is kept.
+
 The browser's own temp files (`TMPDIR`) go into that profile folder only where the path allows. A Chromium browser
 makes a socket under `TMPDIR` and, on Linux, aborts at start when the socket's path is longer than a Unix socket
 address (108 bytes); a task folder is usually deeper than that. So on Linux the browser's own temp files stay in

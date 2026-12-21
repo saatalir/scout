@@ -465,7 +465,8 @@ class BrowserRunner:
         kind = web.sniff_kind(data[:4096], "")
         name = web.safe_name(a.get("filename") or suggested, kind)
         return web.verify_bytes(data, url, "", name, dest, kind=kind, expected_title=a.get("expected_title"),
-                                expected_kind=a.get("expected_kind"))
+                                expected_kind=a.get("expected_kind"),
+                                names=[n for n in (suggested, a.get("filename")) if n])    # Q5: what the names claim
 
     async def _back(self) -> dict:
         page = await self._ensure()

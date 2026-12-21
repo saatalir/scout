@@ -83,20 +83,135 @@ class Download:
     pdf_pages: int | None = None
     pdf_title: str | None = None
     first_text: str = ""               # opening text of a PDF, to identify it
+    cut_off: bool = False              # Q5: the body ended short of its Content-Length (worth one more try)
 
     def for_model(self) -> dict:
         d = asdict(self)
         d["first_text"] = d["first_text"][:400]
+        if not d["cut_off"]:
+            del d["cut_off"]
         return {k: v for k, v in d.items() if v not in (None, "", [])}
 
 
+class CutOff(ConnectionError):
+    """Q5: a whole-file download ended short of its Content-Length. Transient (resilience.is_transient), so the
+    caller's retry policy may fetch it once more; `download` is the refusal to report if it does not."""
+
+    def __init__(self, download: "Download"):
+        super().__init__("; ".join(download.problems))
+        self.download = download
+
+# -- Q5: what a body is, and what it claims to be ------------------------------------------------------
+# File types Scout recognises from their bytes: one entry per kind. `heads` are the possible first bytes (at
+# byte 0); `trailer`, when the format has one, must appear within the last `trailer_window` bytes, or the file
+# was cut off. A new file type is one entry here (and, if it has them, its Content-Types and extensions below).
+
+@dataclass(frozen=True)
+class Signature:
+    label: str
+    heads: tuple[bytes, ...]
+    trailer: bytes | None = None
+    trailer_window: int = 0
+
+    def starts(self, data: bytes) -> bool:
+        return data.startswith(self.heads)
+
+    def trailer_problem(self, data: bytes) -> str | None:
+        if self.trailer is None or self.trailer in data[-self.trailer_window:]:
+            return None
+        return (f"cut off or not a {self.label}: no {self.trailer.decode('latin-1')} in its last "
+                f"{self.trailer_window} bytes")
+
+
+SIGNATURES: dict[str, Signature] = {
+    "pdf": Signature("PDF", (b"%PDF-",), trailer=b"%%EOF", trailer_window=1024),
+    "zip": Signature("ZIP archive", (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")),
+    "gzip": Signature("gzip file", (b"\x1f\x8b",)),
+}
+
+# What the HTTP answer or the name says the body is. `application/octet-stream` claims nothing.
+CONTENT_TYPE_KINDS = {
+    "application/pdf": "pdf", "application/x-pdf": "pdf",
+    "application/zip": "zip", "application/x-zip-compressed": "zip", "application/epub+zip": "zip",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "zip",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "zip",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "zip",
+    "application/vnd.oasis.opendocument.text": "zip", "application/vnd.oasis.opendocument.spreadsheet": "zip",
+    "application/vnd.oasis.opendocument.presentation": "zip",
+    "application/gzip": "gzip", "application/x-gzip": "gzip",
+}
+EXTENSION_KINDS = {
+    ".pdf": "pdf",
+    ".zip": "zip", ".epub": "zip", ".docx": "zip", ".xlsx": "zip", ".pptx": "zip", ".odt": "zip",
+    ".ods": "zip", ".odp": "zip",
+    ".gz": "gzip", ".tgz": "gzip",
+}
+
+
+@dataclass
+class ClaimContext:
+    """Everything a body can be claimed by: the caller's expected kind, the Content-Type, and names
+    (the final URL, the Content-Disposition filename, the filename asked for)."""
+    expected_kind: str | None = None
+    content_type: str = ""
+    names: tuple[str, ...] = ()
+    gzip_encoded: bool = False          # the transport decoded a gzip Content-Encoding: a gzip claim is moot
+
+
+def _claim_expected(ctx: ClaimContext) -> list[tuple[str, str]]:
+    k = (ctx.expected_kind or "").lower()
+    return [(k, f"the expected kind ({k})")] if k in SIGNATURES else []
+
+
+def _claim_content_type(ctx: ClaimContext) -> list[tuple[str, str]]:
+    k = CONTENT_TYPE_KINDS.get(ctx.content_type)
+    return [(k, f"the Content-Type ({ctx.content_type})")] if k else []
+
+
+def _claim_extension(ctx: ClaimContext) -> list[tuple[str, str]]:
+    out = []
+    for name in ctx.names:
+        path = unquote(urlparse(name).path if "://" in name or name.startswith("desktop:") else name)
+        m = re.search(r"(\.[A-Za-z0-9]{1,5})$", path.strip().rstrip("/"))
+        k = EXTENSION_KINDS.get(m.group(1).lower()) if m else None
+        if k:
+            out.append((k, f"the name {Path(path).name!r}"))
+    return out
+
+
+# The claim sources, in the order their problems are listed. A new source is one function and one entry.
+CLAIM_SOURCES = (_claim_expected, _claim_content_type, _claim_extension)
+
+
+def claimed_kinds(ctx: ClaimContext) -> list[tuple[str, str]]:
+    """(kind, where the claim comes from) for every claim of a recognisable file type."""
+    out: list[tuple[str, str]] = []
+    for source in CLAIM_SOURCES:
+        for kind, where in source(ctx):
+            if ctx.gzip_encoded and kind == "gzip":
+                continue
+            if (kind, where) not in out:
+                out.append((kind, where))
+    return out
+
+
+def claim_problems(kind: str, ctx: ClaimContext) -> list[str]:
+    """Q5: a body that a claim names as a recognisable file type, but that is something else, is refused."""
+    return [f"{where} says {SIGNATURES[claim].label}, but the body is {_kind_label(kind)}"
+            for claim, where in claimed_kinds(ctx) if claim != kind]
+
+
+def _kind_label(kind: str) -> str:
+    if kind in SIGNATURES:
+        return f"a {SIGNATURES[kind].label}"
+    return {"html": "an HTML page", "text": "plain text", "json": "JSON", "csv": "CSV text",
+            "binary": "an unknown binary"}.get(kind, kind)
+
+
 def sniff_kind(head: bytes, ctype: str) -> str:
-    if head.startswith(b"%PDF-"):
-        return "pdf"
-    if head.startswith(b"PK\x03\x04"):
-        return "zip"
-    if head.startswith(b"\x1f\x8b"):
-        return "gzip"
+    for kind, sig in SIGNATURES.items():
+        if sig.starts(head):
+            return kind
     text = head[:2048].decode("utf-8", errors="ignore").lstrip().lower()
     if text.startswith(("<!doctype html", "<html")) or "<head" in text[:500] or ctype == "text/html":
         return "html"
@@ -111,15 +226,6 @@ def sniff_kind(head: bytes, ctype: str) -> str:
 
 
 EXT = {"pdf": ".pdf", "zip": ".zip", "gzip": ".gz", "csv": ".csv", "json": ".json", "html": ".html", "text": ".txt"}
-
-
-def _filename(url: str, resp: httpx.Response, kind: str, wanted: str | None) -> str:
-    name = wanted
-    if not name:
-        cd = resp.headers.get("content-disposition", "")
-        m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', cd, re.I)
-        name = unquote(m.group(1)) if m else unquote(Path(urlparse(str(resp.url)).path).name)
-    return safe_name(name, kind)
 
 
 def _words(s: str) -> list[str]:
@@ -144,30 +250,144 @@ def title_in_text(title: str, text: str, threshold: float = 0.8) -> bool:
     return bool(want) and sum(w in have for w in want) / len(want) >= threshold
 
 
+def _content_disposition_name(resp: httpx.Response) -> str | None:
+    m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', resp.headers.get("content-disposition", ""), re.I)
+    return unquote(m.group(1)) if m else None
+
+
+def _content_length(resp: httpx.Response) -> int | None:
+    """The Content-Length the server sent, or None (none, or not a number: then it claims no size)."""
+    raw = resp.headers.get("content-length")
+    if raw is None:
+        return None
+    values = {v.strip() for v in raw.split(",")}
+    return int(values.pop()) if len(values) == 1 and next(iter(values)).isdigit() else None
+
+
 def download_file(client: httpx.Client, url: str, dest_dir: Path, *, filename: str | None = None,
                   expected_title: str | None = None, expected_kind: str | None = None,
                   max_bytes: int = MAX_BYTES) -> Download:
+    """One whole-file GET, then verify_bytes. Q5: the HTTP answer is checked too: a 206 (a part) to a request for
+    the whole file is refused, and the bytes received on the wire must equal the Content-Length when the server
+    sends one. A body cut off short comes back as a refusal with cut_off=True; nothing is written for it."""
     dest_dir.mkdir(parents=True, exist_ok=True)
-    problems: list[str] = []
     with client.stream("GET", url) as r:
         r.raise_for_status()
         ctype = r.headers.get("content-type", "").split(";")[0].strip().lower()
-        declared = int(r.headers.get("content-length") or 0)
-        if declared > max_bytes:
-            return Download(url=url, path=None, bytes=declared, content_type=ctype, kind="binary", verified=False,
-                            problems=[f"too large: {declared} bytes (limit {max_bytes})"])
-        buf = io.BytesIO()
-        for chunk in r.iter_bytes():
-            buf.write(chunk)
-            if buf.tell() > max_bytes:
-                return Download(url=url, path=None, bytes=buf.tell(), content_type=ctype, kind="binary",
-                                verified=False, problems=[f"too large: over {max_bytes} bytes"])
-        data = buf.getvalue()
         final_url = str(r.url)
+
+        def refused(problem: str, *, got: int = 0, cut_off: bool = False) -> Download:
+            return Download(url=final_url, path=None, bytes=got, content_type=ctype, kind="binary", verified=False,
+                            problems=[problem], cut_off=cut_off)
+
+        if r.status_code == 206:
+            return refused(f"the server answered 206 (a part of the file, Content-Range "
+                           f"{r.headers.get('content-range')!r}) to a request for the whole file")
+        declared = _content_length(r)
+        if declared is not None and declared > max_bytes:
+            return refused(f"too large: {declared} bytes (limit {max_bytes})", got=declared)
+        buf = io.BytesIO()
+        try:
+            for chunk in r.iter_bytes():
+                buf.write(chunk)
+                if buf.tell() > max_bytes:
+                    return refused(f"too large: over {max_bytes} bytes", got=buf.tell())
+        except (httpx.RemoteProtocolError, httpx.ReadError) as e:
+            got = r.num_bytes_downloaded
+            of = f" of the {declared} its Content-Length announced" if declared is not None else ""
+            return refused(f"cut off: the connection ended after {got} bytes{of} ({type(e).__name__})",
+                           got=got, cut_off=True)
+        # On the wire, before any content decoding. A response held in memory (no transport read) counts no
+        # wire bytes at all; its decoded length is then all there is.
+        received = r.num_bytes_downloaded or buf.tell()
+        if declared is not None and received != declared:
+            short = received < declared
+            return refused(f"{'cut off' if short else 'longer than announced'}: received {received} bytes, "
+                           f"but the Content-Length says {declared}", got=received, cut_off=short)
+        data = buf.getvalue()
         kind = sniff_kind(data[:4096], ctype)
-        name = _filename(final_url, r, kind, filename)
+        cd_name = _content_disposition_name(r)
+        name = safe_name(filename or cd_name or unquote(Path(urlparse(final_url).path).name), kind)
+        gzip_encoded = "gzip" in r.headers.get("content-encoding", "").lower()
     return verify_bytes(data, final_url, ctype, name, dest_dir, kind=kind, expected_title=expected_title,
-                        expected_kind=expected_kind)
+                        expected_kind=expected_kind, names=[n for n in (cd_name, filename) if n],
+                        gzip_encoded=gzip_encoded)
+
+
+# -- Q5: one ranged request, checked (the resumable download of package F1 builds on it) --------------------
+
+CONTENT_RANGE = re.compile(r"bytes ([0-9]+)-([0-9]+)/([0-9]+)")
+
+
+@dataclass
+class RangePart:
+    """The answer to one ranged request. outcome: "ok" (exactly the bytes asked), "whole" (the host ignores
+    ranges and answered 200: fetch the file whole instead) or "refused" (anything else; `problem` says why)."""
+    outcome: str
+    start: int
+    end: int | None = None
+    total: int | None = None
+    data: bytes = b""
+    status: int | None = None
+    content_range: str | None = None
+    problem: str | None = None
+
+
+def content_range_problem(header: str | None, start: int, end: int, total: int | None) -> tuple[str | None, int, int]:
+    """Q5: (problem or None, end served, total) for a 206's Content-Range against the range asked. It must be
+    exactly `bytes <start>-<end>/<total>` in digits; the end may be total-1 when the range asked reaches past the
+    end of the file; the total must equal the one already known."""
+    if header is None:
+        return "the 206 answer has no Content-Range", -1, -1
+    m = CONTENT_RANGE.fullmatch(header.strip())
+    if not m:
+        return f"Content-Range {header!r} is not 'bytes <start>-<end>/<total>'", -1, -1
+    s, e, t = (int(g) for g in m.groups())
+    if s != start:
+        return f"Content-Range {header!r} starts at {s}, not at the {start} asked", e, t
+    if total is not None and t != total:
+        return f"Content-Range {header!r} gives the file as {t} bytes, not the {total} already known", e, t
+    if e != (end if end < t else t - 1) or e < s:
+        return f"Content-Range {header!r} ends at {e}; asked for bytes {start}-{end} of {t}", e, t
+    return None, e, t
+
+
+def fetch_range(client: httpx.Client, url: str, start: int, end: int, total: int | None = None) -> RangePart:
+    """Ask for bytes start..end (inclusive) and accept only exactly those bytes (see content_range_problem)."""
+    if start < 0 or end < start:
+        raise ValueError(f"bad range {start}-{end}")
+    with client.stream("GET", url, headers={"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}) as r:
+        cr = r.headers.get("content-range")
+
+        def refused(problem: str) -> RangePart:
+            return RangePart("refused", start, status=r.status_code, content_range=cr, problem=problem)
+
+        if r.status_code == 200:
+            return RangePart("whole", start, status=200, content_range=cr,
+                             problem="the host ignores ranges (it answered 200 with the whole file)")
+        if r.status_code != 206:
+            return refused(f"HTTP {r.status_code} to a request for bytes {start}-{end}"
+                           + (f" (Content-Range {cr!r})" if cr else ""))
+        problem, got_end, got_total = content_range_problem(cr, start, end, total)
+        if problem:
+            return refused(problem)
+        encoding = r.headers.get("content-encoding", "").strip().lower()
+        if encoding not in ("", "identity"):
+            return refused(f"the part came with Content-Encoding {encoding!r}; its bytes are not the file's")
+        want = got_end - start + 1
+        buf = io.BytesIO()
+        try:
+            for chunk in r.iter_raw():
+                buf.write(chunk)
+                if buf.tell() > want:
+                    break
+        except (httpx.RemoteProtocolError, httpx.ReadError) as e:
+            return refused(f"cut off after {buf.tell()} of {want} bytes (Content-Range {cr!r}; {type(e).__name__})")
+        if buf.tell() != want:
+            return refused(f"the body is {buf.tell()} bytes{' or more' if buf.tell() > want else ''}; "
+                           f"Content-Range {cr!r} announces {want}")
+        return RangePart("ok", start, end=got_end, total=got_total, data=buf.getvalue(), status=206,
+                         content_range=cr)
 
 
 def safe_name(name: str | None, kind: str) -> str:
@@ -181,9 +401,12 @@ def safe_name(name: str | None, kind: str) -> str:
 
 
 def verify_bytes(data: bytes, url: str, ctype: str, name: str, dest_dir: Path, *, kind: str | None = None,
-                 expected_title: str | None = None, expected_kind: str | None = None) -> Download:
-    """The checks every download passes, whichever way it arrived (HTTP or the real browser): size, kind
-    from the first bytes, not an HTML page, PDF opens and contains the expected title. Writes the file."""
+                 expected_title: str | None = None, expected_kind: str | None = None,
+                 names: list[str] | tuple[str, ...] | None = None, gzip_encoded: bool = False) -> Download:
+    """The checks every download passes, whichever way it arrived (HTTP, the real browser, the desktop): size,
+    kind from the first bytes, not an HTML page, not other than what it claims (Q5: the expected kind, the
+    Content-Type, the extension of the URL and of `names`), a format's trailer (a PDF's %%EOF), PDF opens and
+    contains the expected title. Writes the file (the caller deletes it when it is not verified)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     problems: list[str] = []
     kind = kind or sniff_kind(data[:4096], ctype)
@@ -195,12 +418,18 @@ def verify_bytes(data: bytes, url: str, ctype: str, name: str, dest_dir: Path, *
         problems.append(f"too small: {len(data)} bytes")      # tiny files are usually error notes, unless any file was asked for
     if kind == "html":
         problems.append("got an HTML page, not a file (a landing, login or paywall page?)")
-    if expected_kind and expected_kind != "any" and kind != expected_kind:
-        problems.append(f"expected a {expected_kind} file, got {kind}")
+    ctx = ClaimContext(expected_kind=expected_kind, content_type=(ctype or "").split(";")[0].strip().lower(),
+                       names=(url, *(n for n in (names or ()) if n)), gzip_encoded=gzip_encoded)
+    problems += claim_problems(kind, ctx)
+    if expected_kind and expected_kind != "any" and expected_kind not in SIGNATURES and kind != expected_kind:
+        problems.append(f"expected a {expected_kind} file, got {kind}")     # text kinds: today's rule
+    structure = SIGNATURES[kind].trailer_problem(data) if kind in SIGNATURES else None
+    if structure:
+        problems.append(structure)
 
     pages = pdf_title = None
     first_text = ""
-    if kind == "pdf":
+    if kind == "pdf" and not structure:          # a cut-off PDF is refused before pypdf is asked
         try:
             from pypdf import PdfReader
             reader = PdfReader(io.BytesIO(data))

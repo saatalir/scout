@@ -68,7 +68,7 @@ scout/browser/          profiles and hosts (config.py), SSH helper + tunnel (hos
 scout/tools/search.py   browser search: DuckDuckGo → Brave Search → Google; Tor on/off (resolve_tor, web_search)
 scout/tools/scrub.py    removes location and session data from captured result pages
 scout/tools/academic.py tier 1: arXiv, OpenAlex, Crossref (no keys)
-scout/tools/web.py      tier 2: fetch page → Markdown; downloads with verification
+scout/tools/web.py      tier 2: fetch page → Markdown; downloads verified against what they claim (type, size, trailer)
 scripts/                check_connection.py, browser_check.py, render_litellm_config.py
 evals/                  run.py, suites/ (model gate); tasks/tasks.yaml + phase_tasks.py (the fixed task eval set); thresholds.yaml
 config/                 browsers.yaml (profiles, search, Tor), litellm.template.yaml

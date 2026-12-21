@@ -428,9 +428,18 @@ class Scout:
 
     def _try_download(self, client: httpx.Client, url: str, a: dict) -> web.Download:
         # One retry of the whole download covers a connection lost mid-body (the transport retries the rest).
-        return RetryPolicy(attempts=2, base=2, max_elapsed=60).call(
-            web.download_file, client, url, self.rec.downloads, filename=a.get("filename"),
-            expected_title=a.get("expected_title"), expected_kind=a.get("expected_kind"))
+        # Q5: a body cut off short of its Content-Length comes back refused (cut_off); it is raised as CutOff so
+        # the same policy tries it once more, and its refusal is what is reported if that fails too.
+        def attempt() -> web.Download:
+            d = web.download_file(client, url, self.rec.downloads, filename=a.get("filename"),
+                                  expected_title=a.get("expected_title"), expected_kind=a.get("expected_kind"))
+            if d.cut_off:
+                raise web.CutOff(d)
+            return d
+        try:
+            return RetryPolicy(attempts=2, base=2, max_elapsed=60).call(attempt)
+        except web.CutOff as e:
+            return e.download
 
     def _download(self, client: httpx.Client, a: dict) -> Any:
         existing = find_existing(url=a["url"])
@@ -606,7 +615,7 @@ class Scout:
                         continue
                     kind = web.sniff_kind(data[:4096], "")
                     got = web.verify_bytes(data, f"desktop:{d.name}/{f['name']}", "", web.safe_name(f["name"], kind),
-                                           self.rec.downloads, kind=kind, expected_kind="any")
+                                           self.rec.downloads, kind=kind, expected_kind="any", names=[f["name"]])
                     files.append({"file": f["name"], **self._register(got)})
             finally:
                 self._close_desktop()
