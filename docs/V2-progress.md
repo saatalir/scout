@@ -64,11 +64,12 @@ Second-round findings (each checked against the code at `6a4ae4b`; all fixed in 
 - **Third review:** Gemini Neon reviewed `6a4ae4b..093de63` (572 passed) and found R1–R6 and the wording fixed, with no high or medium findings. Its small findings were fixed by the orchestrator in `b66e35e`: the "is stricter" note is printed only when the run starts, after the notes of flags taken then (low); the AGENTS.md §5 row names the flag on `run` and `resume` (improvement); tests close their clients and server (improvement). It also found an older bug: an attended `resume` of a record with no Tor choice and no flag saved the approval mode and then failed to start. Now the Tor question is asked first (rule 3), before anything is written. 574 tests pass on the branch and on the merge.
 - **Merged** into `v2` with a merge commit, `fa4c0d7`, and pushed. The State of Q1–Q4 in V2.md is Merged.
 
-## Stage 1, group 2: Q5–Q8 (integrity and hints) — built; review running; not merged (branch `t3/v2-stage1-q5-q8-download-report-checks`, from `07e8b00`)
+## Stage 1, group 2: Q5–Q8 (integrity and hints) — built, reviewed, fixed; re-review running; not merged (branch `t3/v2-stage1-q5-q8-download-report-checks`, from `07e8b00`)
 
 - **Builder:** Claude Opus, one commit per package: `b9fe1cc` Q5 (download gate, `fetch_range`), `14bfb03` Q6 (`scout/filecheck.py`), `b240e67` Q7 (`scout/subtasks.py`, stall timeout), `feafbbb` Q8 (`scout/hints.py`). 644 tests pass there (574 + 70). Deviations it reported: Q6 skips its model call when the report names nothing saved (a word list), and may run up to 60 s past `_check_report`'s limit; no ZIP trailer check. It changed inputs of three existing test files (questions of 3 words or more for Q7; one test now reads planner calls only); their checks are unchanged.
 - **Orchestrator's own note:** the brief's "fewer than 3 words" refusal rejects ordinary two-word sub-topics ("salt caverns"); to be relaxed to fewer than 2 words with the review fixes.
-- **Review** of `07e8b00..feafbbb` by Gemini Neon is running.
+- **Review** (Gemini Neon, `07e8b00..feafbbb`, 644 passed): Q6 high, both real: edition numbers read from ordinary text ("Published 9 May", a printer's key on the next line, "Figure 9E"), so a wrong edition could pass; the word-list shortcut skipped the claim check for reports worded otherwise. Medium: the claim check got a second full time limit on a budget-ended task, and a misleading send-back note (Q6); the stall timeout could cut a part waiting on the model's retry schedule (Q7). Low: races at the stall boundary, an empty first text field (Q7); file types spread over four tables, capitals in `expected_kind`, an undecodable body raising (Q5); hints without a site (Q8). All fixed by the orchestrator in `65d00e2`, with the 2-word minimum for sub-task questions. A task that saved anything is now always checked; one that saved nothing is checked when its report has any of a wider, accent-folded set of words (always asking would rework the scripted turns of 17 unrelated tests). Left and recorded: the claim check's 60 s floor; the shared 8-worker pool of `run_with_time_limit` (older). 661 tests pass.
+- **Re-review** of `feafbbb..65d00e2` by Gemini Neon is running.
 
 Starts from `v2` after group 1's merge, with 574 tests passing there. One builder, then one review, as for group 1.
 
@@ -76,7 +77,7 @@ The builder brief is written and kept in [V2-brief-q5-q8.md](V2-brief-q5-q8.md),
 
 In short: Q5 puts the body checks into `verify_bytes` and the HTTP checks into `download_file`, with one small ranged-request primitive for F1 and no chunk loop; Q6 lets one extractor call list what a report says was saved while code decides from the record, the library and the file's own text; Q7 repairs or refuses sub-task payloads in one function and reports a part with no progress for 600 s as `stalled`; Q8 records each gate denial as a hint (what, why, what would unlock it) and shows the hints to a resumed run and to a new task that carries them.
 
-## Stage 1, Q9 (vision coordinates) — built, reviewed four times, fixed four times; fifth review running; not merged
+## Stage 1, Q9 (vision coordinates) — built, reviewed five times, fixed five times; sixth review running; not merged
 
 Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md](V2-brief-q9.md)).
 
@@ -88,7 +89,8 @@ Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md]
 - **Pre-existing gaps found by the reviews, outside Q9, recorded for a later package (the computer-use stage, C-packages):** `vision_key` with Enter on a focused button outside a form, and Space on any focused button, are not gated by the submit words or the cookie gate; a planner-written `action_summary` is shown as written (the element's names are now appended).
 - **Fourth review** (Gemini Neon, `60e05fe..892e76e`, 568 passed): one high finding, real: `vision_type` with no target typed into a focused submit or cookie button (a space or line break presses it). Medium: the "consent" accept word added in `892e76e` refused consent-management and decline controls. Low: a shortened label ("Cancel" for "Cancel order") read as its opposite; vision_type's approval did not list the element's names. Fixed by the orchestrator in `fc3853a` (also: a line break typed into a form field is approved first, as Enter is). 575 tests pass there.
 - **More pre-existing gaps recorded for the later package:** a password field inside an iframe is not recognised (the element at the point is the iframe); clicking a `<label for>` of a submit button submits it while the label is not seen as submit-like; cookie accepts in other languages and "Enable cookies" are not caught by the vision cookie gate.
-- **Fifth review** of `892e76e..fc3853a` by Gemini Neon is running.
+- **Fifth review** (Gemini Neon, `892e76e..fc3853a`, 575 passed): no high finding. Medium: affirmative consent wordings ("Consent to all cookies", "Yes, I consent") passed the cookie gate; a focused element that does not say whether it is a field skipped the submit and line-break gates. Fixed by the orchestrator in `e7f02a3` (585 tests pass).
+- **Sixth review** of `fc3853a..e7f02a3` by Gemini Neon is running. If it finds nothing high or medium, Q9 merges.
 - **Left for the user:** the engine check (the vision suite over 3 repeats under `grid`); the orchestrator runs nothing against the model server.
 
 ## Stage 2 and later
