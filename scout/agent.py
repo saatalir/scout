@@ -725,13 +725,15 @@ class Scout:
               tool: str | None = None) -> None:
         """Q8: the one place a gate denial becomes a hint in the record (scout/hints.py). Called by every gate:
         here in the agent, and through _denied_by_tool by the browser's and the vision tools' own gates."""
-        if url is None and self._desktop is None:          # the site, when the caller did not name it: the browser's
-            url = self.rec.state.get("browser_url")       # page (the desktop has no URL to name)
         with self._files_lock:
             hints.record(self.rec, tool=tool or self._tool_now or "?", gate=gate, refused=refused, url=url, why=why)
         self.notify(f"denied by a gate ({gate}): {refused[:120]}")
 
     def _denied_by_tool(self, gate: str, refused: str, url: str | None = None) -> None:
+        """A gate of the browser or vision tools: with no URL of its own, the site is the browser's page (the
+        desktop has no URL to name)."""
+        if url is None and self._desktop is None:
+            url = self.rec.state.get("browser_url")
         self._deny(gate, refused, url=url)
 
     def _show_hints(self) -> None:
@@ -989,12 +991,14 @@ class Scout:
                             error=f"{type(e).__name__}: {str(e)[:300]}")
                 allowed = MODEL_TIMEOUT_RETRIES if not self.deadline.expired else (1 if final else 0)
                 if _timed_out(e) and timeouts < allowed:
+                    self._check_stop()      # a part given up while its turn hung: no retry, no sign of life
                     timeouts += 1
                     wait = MODEL_TIMEOUT_BACKOFF * 2 ** (timeouts - 1)
                     self.notify(f"model turn timed out ({type(e).__name__}); retry {timeouts} of "
                                 f"{allowed} in {wait:.0f}s")
                     self._progress()        # Q7: a model call that ended (timed out) is a sign of life
                     self.model_policy.sleep(wait)
+                    self._check_stop()
                     continue
                 if is_transient(e):
                     raise ModelUnavailable(f"{type(e).__name__}: {e}") from e
@@ -1454,7 +1458,7 @@ class Scout:
                                               "unsupported": [c.get("claim", "")[:200] for c in v.unsupported]}
                     # Q6: what the report says was saved, against the record, the library and the files
                     saved = self._check_saved(report, time.monotonic() - t0)
-                    if v is not None or saved.asked or saved.failed:
+                    if saved.asked or saved.failed:
                         st.setdefault("verification", {})["saved_claims"] = saved.for_record()
                     rec.save()
                     unsupported = v.unsupported if v is not None else []

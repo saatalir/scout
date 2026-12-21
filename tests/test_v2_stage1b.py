@@ -375,7 +375,7 @@ def test_a_missing_or_changed_file_is_flagged_without_the_model(tmp_path):
     (changed.parent / filecheck.read_front_matter(changed)["file"]).write_bytes(make_pdf("Something else"))
     rec, _ = run_with([[call("finish", report="[done] Two textbooks.")],
                        [call("finish", report="[partial] Two textbooks; their files are not on disk as saved.")]],
-                      [{"claims": []}], files=[gone, changed])     # the report mentions no save: no Q6 model call
+                      [{"claims": []}, items()], files=[gone, changed])  # asked (it saved items); lists nothing
     back = sent_back(rec)
     assert "its file" in back and "is missing" in back and "hash changed" in back
 
@@ -790,3 +790,49 @@ def test_a_part_retrying_the_model_shows_life_and_stops_when_given_up():
     stop.set()
     with pytest.raises(PartStopped):
         s._on_outage_retry(2, RuntimeError("down"), 5.0)
+
+
+def lines_pdf(path, *lines: str):
+    """A one-page PDF with each of `lines` on its own line (pypdf extracts them on separate lines)."""
+    from test_phase1 import make_pdf
+    body = " T* ".join(f"({l}) Tj" for l in lines)
+    stream = f"BT /F1 12 Tf 14 TL 72 720 Td {body} ET".encode()
+    one = make_pdf("X")
+    old = b"BT /F1 12 Tf 72 720 Td (X) Tj ET"
+    data = one.replace(b"<< /Length %d >>" % len(old), b"<< /Length %d >>" % len(stream)).replace(old, stream)
+    # the offsets in the xref table are now off; pypdf repairs that, which is enough for the text
+    path.write_bytes(data)
+    return path
+
+
+def test_a_real_pdf_keeps_its_lines_for_the_edition_check(tmp_path):
+    key = lines_pdf(tmp_path / "eighth.pdf", "Eighth Edition", "9 8 7 6 5 4 3 2 1")
+    assert filecheck.editions_in(filecheck.file_text(key)) == {8}          # the printer's key is not an edition
+    title = lines_pdf(tmp_path / "ninth.pdf", "Campbell Biology 9e", "Pearson Education")
+    assert filecheck.editions_in(filecheck.file_text(title)) == {9}
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Campbell Biology 9e.", {9}), ("Campbell Biology 9e (Pearson)", {9}), ("Campbell Biology 9E", {9}),
+    ("Campbell Biology 9/E", {9}), ("9Η ΕΚΔΟΣΗ", {9}), ("9η έκδοση", {9}), ("9ª EDICION", {9}),
+    ("9.ª edición", {9}), ("9e éd.", {9}), ("9ème édition", {9}), ("9. Auflage", {9}), ("Ninth Edition", {9}),
+    ("9 Edna Street", set()), ("Published in 3 editions", set()), ("Edition 9 8 7 6 5 4 3 2 1", set()),
+])
+def test_edition_forms_on_title_pages(text, expected):
+    assert filecheck.editions_in(text) == expected
+
+
+def test_a_task_that_saved_anything_is_always_asked(tmp_path):
+    md = library_item(tmp_path, "Campbell Biology", "10.1/bio", pdf_text="Campbell Biology Ninth Edition")
+    rec, llm = run_with([[call("finish", report="[done] Two textbooks.")]], [{"claims": []}, items()], files=[md])
+    assert any("List what this REPORT says was saved" in p for p in llm.extractor_prompts)
+
+
+def test_a_bot_check_hint_takes_no_site_from_the_browser(tmp_path):
+    rec = TaskRecord.create("q", tor=False)
+    rec.state["browser_url"] = "https://unrelated.example.org/article"
+    s = Scout(rec, llm=FakeLLM([]), client_factory=mock)
+    s._deny("bot-check", "web_search 'salt caverns'", tool="web_search")
+    s._denied_by_tool("password", "browser_type into a password field")
+    sites = [h.get("site") for h in rec.denial_hints]
+    assert sites == [None, "example.org"]

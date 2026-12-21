@@ -34,7 +34,7 @@ CLAIMS_TOKENS = 2048           # one short answer; never below 512 (AGENTS.md §
 # ends with (items saved, how many with a file) shows a count of 0 in any case.
 SAVE_CLAIM_WORDS = re.compile(
     r"sav(e|ed|ing)\b|download|\bfil(e|ed|es|ing)\b|stor(e|ed|ing)\b|attach|librar|inbox|archiv|obtain|retriev|"
-    r"collect|fetch|\bkept\b|\bkeep\b|\bcop(y|ies)\b|\b(pdf|epub|csv|zip|docx?|xlsx?|json|txt)\b|edition|\bedn\b|"
+    r"collect|fetch|\bkept\b|\bkeep\b|\bcop(y|ies)\b|\b(pdf|epub|csv|zip|docx?|xlsx?|json|txt)\b|\bedn\b|"
     r"\bed\.|\b\d{1,2}/?e\b|\b\d{1,2}(st|nd|rd|th)\b|"
     r"αποθηκ|κατεβ|βιβλιοθ|εκδοσ|εκδ\.|speicher|herunterge|herunterlad|bibliothek|auflage|abgelegt|"
     r"enregistr|telecharg|bibliotheque|edition|guardad|guardar|descarg|biblioteca|edicion", re.I)
@@ -67,27 +67,29 @@ REPORT:
 ORDINAL_WORDS = {w: i for i, w in enumerate(
     "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth "
     "fifteenth sixteenth seventeenth eighteenth nineteenth twentieth".split(), 1)}
+# Matched on the text with accents folded and in lower case (_fold), so "ÉDITION", "edición" and "ΕΚΔΟΣΗ" read alike.
 # Whole words only, and never across a line break: a copyright page puts the edition on one line and a printer's
-# key ("10 9 8 7 6 5 4 3 2 1") or an ISBN on the next. "Published 9 May" is not "ed 9".
-EDITION_WORD = r"\b(?:edition|edn\.?|ed\.|ed\b|auflage|édition|edición|έκδοση|έκδ\.)"
-_ORD = r"(?<![\w.\-/])(\d{1,2})(?:st|nd|rd|th|η|ª|a|e|\.)?"
+# key ("10 9 8 7 6 5 4 3 2 1") or an ISBN on the next. "Published 9 May" is not "ed 9"; "3 editions" is no edition.
+EDITION_WORD = r"\b(?:edition\b|edn\b\.?|ed\.|ed\b|auflage\b|aufl\.|edicion\b|εκδοση\b|εκδ\.)"
+_ORD = r"(?<![\w.\-/])(\d{1,2})(?:st|nd|rd|th|ieme|eme|η|\.?ª|\.?º|a|e|\.)?"
 _H = r"[ \t]*"                                                             # horizontal space only
 EDITION_PATTERNS = (
-    re.compile(_ORD + _H + EDITION_WORD, re.I),                            # 9th edition, 9th ed., 9. Auflage, 9η έκδοση
-    re.compile(EDITION_WORD + _H + r"(?:no\.?" + _H + r")?(\d{1,2})\b(?![-.,]?\d)", re.I),   # edition 9, ed. 9
+    re.compile(_ORD + _H + EDITION_WORD),                                  # 9th edition, 9th ed., 9. auflage, 9η εκδοση
+    # edition 9, ed. 9; never the start of a printer's key on the same line ("Edition 9 8 7 6 5")
+    re.compile(EDITION_WORD + _H + r"(?:no\.?" + _H + r")?(\d{1,2})\b(?![-.,]?\d)(?!(?:[ \t]+\d{1,2}\b){2,})"),
     re.compile(r"(?<![\w.\-/])(\d{1,2})/e\b"),                              # 9/e
-    # 9e (lower case) only at the end of a line or before punctuation, as in a title ("Campbell Biology 9e"):
-    # never "Figure 9E", "Table 2e for details", "2e to NAD+" or "9e tirage" (a printing)
-    re.compile(r"(?<![\w.\-/])(\d{1,2})e(?=[ \t]*(?:$|[,;:)\]]))", re.M),
-    re.compile(r"\b(" + "|".join(ORDINAL_WORDS) + r")" + _H + EDITION_WORD, re.I),   # ninth edition
+    # 9e only at the end of a line or before punctuation, as in a title ("Campbell Biology 9e", "9e."): never
+    # "Table 2e for details", "2e to NAD+" or "9e tirage" (a printing); "Figure 9E" is ruled out below
+    re.compile(r"(?<![\w.\-/])(\d{1,2})e(?=[ \t]*(?:$|[,;:.()\[\]]))", re.M),
+    re.compile(r"\b(" + "|".join(ORDINAL_WORDS) + r")" + _H + EDITION_WORD),       # ninth edition
 )
-NOT_EDITION_BEFORE = re.compile(r"\b(fig(ure)?|tab(le)?|chap(ter)?|sec(tion)?|eq(uation)?|p(p|age)?)\.?[ \t]*$", re.I)
+NOT_EDITION_BEFORE = re.compile(r"\b(fig(ure)?|tab(le)?|chap(ter)?|sec(tion)?|eq(uation)?|p(p|age)?)\.?[ \t]*$")
 
 
 def editions_in(text: str) -> set[int]:
     """Every edition number a text names, however it is written ("9th", "ninth", "9e", "9/e", "edition 9")."""
     found: set[int] = set()
-    text = text or ""
+    text = _fold(text or "")
     for pattern in EDITION_PATTERNS:
         for m in pattern.finditer(text):
             if NOT_EDITION_BEFORE.search(text[max(0, m.start() - 12):m.start()]):
@@ -219,7 +221,7 @@ def match(claim: dict, items: list[Holding], library: list[dict]) -> Holding | N
 def file_text(path: Path) -> str:
     """The text a file states about itself (first pages of a PDF, the start of a text file); "" if none."""
     if path.suffix.lower() == ".pdf":
-        return pdf_text(path, pages=EDITION_PAGES)
+        return pdf_text(path, pages=EDITION_PAGES, keep_lines=True)      # lines matter to the edition check
     if path.suffix.lower() in (".txt", ".md", ".html", ".htm", ".xml"):
         try:
             return path.read_text(errors="ignore")[:TEXT_CHARS]

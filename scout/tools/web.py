@@ -104,7 +104,7 @@ class CutOff(ConnectionError):
 # -- Q5: what a body is, and what it claims to be ------------------------------------------------------
 # File types Scout recognises from their bytes: one entry per kind. `heads` are the possible first bytes (at
 # byte 0); `trailer`, when the format has one, must appear within the last `trailer_window` bytes, or the file
-# was cut off. A new file type is one entry here (and, if it has them, its Content-Types and extensions below).
+# was cut off. A new file type is one entry in SIGNATURES below, with its Content-Types and name endings.
 
 @dataclass(frozen=True)
 class Signature:
@@ -144,6 +144,7 @@ SIGNATURES: dict[str, Signature] = {
 
 def content_type_kind(content_type: str) -> str | None:
     """The kind a Content-Type claims (from SIGNATURES); `application/octet-stream` claims nothing."""
+    content_type = (content_type or "").split(";")[0].strip().lower()
     return next((k for k, sig in SIGNATURES.items() if content_type in sig.content_types), None)
 
 
@@ -241,14 +242,18 @@ def _words(s: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", s.lower())
 
 
-def pdf_text(path: Path, pages: int = 2) -> str:
-    """Title metadata plus the text of the first pages of a PDF file ("" if unreadable)."""
+def pdf_text(path: Path, pages: int = 2, *, keep_lines: bool = False) -> str:
+    """Title metadata plus the text of the first pages of a PDF file ("" if unreadable). keep_lines keeps the line
+    breaks (spaces within a line are collapsed): what is on one line matters to the edition check (Q6)."""
     try:
         from pypdf import PdfReader
         reader = PdfReader(str(path))
         title = reader.metadata.title if reader.metadata and reader.metadata.title else ""
-        body = " ".join((reader.pages[i].extract_text() or "") for i in range(min(pages, len(reader.pages))))
-        return re.sub(r"\s+", " ", f"{title} {body}").strip()
+        body = "\n".join((reader.pages[i].extract_text() or "") for i in range(min(pages, len(reader.pages))))
+        text = f"{title}\n{body}"
+        if keep_lines:
+            return "\n".join(l for l in (re.sub(r"[ \t\f\v]+", " ", line).strip() for line in text.splitlines()) if l)
+        return re.sub(r"\s+", " ", text).strip()
     except Exception:  # noqa: BLE001
         return ""
 
