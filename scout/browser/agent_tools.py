@@ -126,6 +126,15 @@ class BrowserRunner:
         self._remote: dict[str, dict] = {}           # download guid -> {url, name, state}
         self._remote_order: list[str] = []
         self._consent_tried: set[str] = set()        # page URLs where a banner was already handled (B6)
+        self.on_denial: Callable[..., None] | None = None   # Q8: set by the agent; told when a gate here refuses
+
+    def _denied(self, gate: str, refused: str, url: str | None = None) -> None:
+        """Q8: a gate here refused: the agent keeps a denial hint (never a value that was to be typed)."""
+        if self.on_denial is not None:
+            try:
+                self.on_denial(gate, refused, url=url)
+            except Exception:  # noqa: BLE001 - a hint never breaks a tool
+                pass
 
     def _watch(self, page) -> None:
         """Listen for popups, dialogs and downloads on a page, and at once on every popup it opens (a link may
@@ -261,6 +270,7 @@ class BrowserRunner:
                 consent_note = await self._decline_cookies(page) or NO_SAFE_CHOICE
         out = self.view.for_model()
         if consent_note == NO_SAFE_CHOICE:
+            self._denied("cookie", f"accept the consent banner on {self.view.url}", self.view.url)
             out.pop("cookie_banner", None)
             out = {"cookie_banner": NO_SAFE_CHOICE, **out}
         elif consent_note:
@@ -384,6 +394,7 @@ class BrowserRunner:
             return self.run(self._act(eid, lambda loc: loc.click(timeout=15000)))
         if name == "browser_type":
             if el.type == "password":
+                self._denied("password", f'type into "{el.name or eid}" (a password field)', self.view.url)
                 return {"error": "this is a password field: Scout never enters passwords. Use hand_to_human so the "
                                  "person signs in through the live view."}
             return self.run(self._act(eid, lambda loc: loc.fill(str(a.get("text", "")), timeout=15000)))

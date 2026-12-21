@@ -634,6 +634,16 @@ edition. A claim that fails is sent back once to fix the report (`state.verifica
 keeps the result); when the task ends on its budget, it is named in the report. Items of the task whose file is
 missing or changed are flagged without the model. If the check itself fails, the task still finishes.
 
+**Denial hints.** Every refusal by a safety gate is kept in the record (`denial_hints`): an approval denied (by
+the person, by `SCOUT_APPROVALS=deny`, by the payment rule, by `SCOUT_AUTO_APPROVE_DOMAINS`), a password field, a
+CAPTCHA or a bot check on every search engine, a cookie banner Scout would not accept, the desktop while Tor is on,
+and `save_to_library` refusing an unverified download. Each hint says when, the step, the tool, what was refused
+(the action, never a typed value), the site, why, and what would unlock it: only something the person does or sets
+(approve it when asked, a setting such as `SCOUT_APPROVALS`, `SCOUT_AUTO_APPROVE_DOMAINS`,
+`SCOUT_AUTO_APPROVE_PAYMENTS`, the Tor choice, or a hand-off for a sign-in or a CAPTCHA). When the task runs again,
+the model is told them once, before its first turn, with the instruction not to retry them as they are; a
+campaign's next session gets them in its compacted transcript. `python -m scout show <id>` prints them.
+
 **Sub-tasks.** Before `research_subtasks` fans out, its list is normalised: a JSON-encoded string, one string of
 numbered or bulleted lines, objects with a text field (`question`, `subtask`, `task`, `query`, `objective`,
 `description`, `text`) and a list nested one level are repaired; numbering, bullets, extra whitespace and exact

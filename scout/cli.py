@@ -331,6 +331,10 @@ def main(argv: list[str] | None = None) -> int:
         for s in r.steps:
             print(f"[{s.n:>2}] {s.tool:<16} {'ok ' if s.ok else 'ERR'} {s.seconds:>5.1f}s  {s.summary[:110]}")
         _print_result(r)
+        if r.denial_hints:                                 # Q8
+            from .hints import for_show
+            print(f"\nRefused by safety gates ({len(r.denial_hints)}):")
+            print("\n".join(for_show(r.denial_hints)))
         from . import trace
         t = trace.summary(trace.read(r.dir))
         if t["model_turns"] or t["tool_calls"]:

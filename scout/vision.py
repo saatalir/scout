@@ -132,6 +132,20 @@ class VisionTools:
     approve: Callable[[str], bool]
     shots_dir: Path | None = None
     actions: list[dict] | None = None
+    on_denial: Callable[..., None] | None = None     # Q8: told when a gate here refuses (the agent keeps a hint)
+
+    def _denied(self, gate: str, refused: str, scr: "Screen | None" = None) -> None:
+        """Q8: a gate here refused: the agent keeps a denial hint (never the text that was to be typed)."""
+        if self.on_denial is None:
+            return
+        try:
+            url = scr.state().get("url") if scr is not None else None
+        except Exception:  # noqa: BLE001
+            url = None
+        try:
+            self.on_denial(gate, refused, url=url)
+        except Exception:  # noqa: BLE001 - a hint never breaks a tool
+            pass
 
     def _save(self, png: bytes) -> str | None:
         if self.shots_dir is None:
@@ -163,11 +177,13 @@ class VisionTools:
         if not target:
             return {"error": "describe the target to click (its visible text and where it is)"}
         if CAPTCHA_WORDS.search(target):
+            self._denied("captcha", f'click "{target}"')
             return {"error": "Scout never solves CAPTCHAs or bot checks: use hand_to_human."}
         scr = self.screen()
         before = scr.shot()
         where = locate(self.llm, before, target)
         if where.get("captcha"):
+            self._denied("captcha", f'click "{target}" (a CAPTCHA was on screen)', scr)
             return {"error": "a CAPTCHA or bot check is on screen: Scout never solves it. Use hand_to_human.",
                     "screenshot": self._save(before)}
         if "missing" in where:
@@ -176,11 +192,14 @@ class VisionTools:
         x, y, label = where["x"], where["y"], where["label"]
         el = scr.at(x, y) or {}
         if el.get("password"):
+            self._denied("password", f'click "{target}" (a password field)', scr)
             return {"error": "that is a password field: Scout never enters passwords. Use hand_to_human."}
         if CAPTCHA_WORDS.search(label) or el.get("captcha"):
+            self._denied("captcha", f'click "{target}"', scr)
             return {"error": "that is a CAPTCHA or bot check: Scout never solves it. Use hand_to_human."}
         names = " ".join(filter(None, [target, label, el.get("label")]))
         if self._accepts_cookies(target, label or el.get("label") or ""):
+            self._denied("cookie", f'click "{label or target}" (accepts cookies or tracking)', scr)
             return {"error": "Scout never accepts cookies or tracking for the user: decline non-essential cookies "
                              "(\"Reject all\", \"Necessary only\"), or get the content another way."}
         decision = None
@@ -216,26 +235,31 @@ class VisionTools:
     def type(self, a: dict) -> dict:
         target, text = str(a.get("target") or "").strip(), str(a.get("text") or "")
         if PASSWORD_WORDS.search(target):
+            self._denied("password", f'type into "{target}"')
             return {"error": "Scout never types passwords or PINs: use hand_to_human so the person signs in."}
         if CAPTCHA_WORDS.search(target):
+            self._denied("captcha", f'type into "{target}"')
             return {"error": "Scout never solves CAPTCHAs or bot checks: use hand_to_human."}
         scr = self.screen()
         before = scr.shot()
         if target:
             where = locate(self.llm, before, target)
             if where.get("captcha"):
+                self._denied("captcha", f'type into "{target}" (a CAPTCHA was on screen)', scr)
                 return {"error": "a CAPTCHA or bot check is on screen: Scout never solves it. Use hand_to_human."}
             if "missing" in where:
                 return {"error": f"could not find {target!r} on screen: {where['missing']}"}
             el = scr.at(where["x"], where["y"])
             if (el or {}).get("password") or PASSWORD_WORDS.search(where.get("label", "")) or (
                     el is None and self._password_on_screen(before, where["x"], where["y"])):
+                self._denied("password", f'type into "{target}" (a password field)', scr)
                 return {"error": "that is a password field: Scout never enters passwords. Use hand_to_human."}
             scr.click(where["x"], where["y"])
         elif scr.focused() is None:
             return {"error": "on this screen Scout cannot tell which field has focus: describe the field (target)."}
         focus = scr.focused() or {}
         if focus.get("password"):
+            self._denied("password", f'type into "{target or "the focused field"}" (a password field)', scr)
             return {"error": "the focused field is a password field: nothing was typed. Use hand_to_human."}
         scr.type_text(text)
         self._record("vision_type", {"target": target, "text": text}, target)
@@ -250,6 +274,7 @@ class VisionTools:
         if k == "enter":            # Enter can submit a form: same gate as a submit click
             el = scr.focused()
             if (el or {}).get("password"):
+                self._denied("password", "press Enter in a password field", scr)
                 return {"error": "the focused field is a password field: Scout does not sign in. Use hand_to_human."}
             if el is None or el.get("in_form") or el.get("submit_like"):    # a screen that cannot tell: ask
                 summary = str(a.get("action_summary") or f"Press Enter to submit the form on "

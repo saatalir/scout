@@ -46,6 +46,7 @@ PAYMENT = re.compile(r"\b(pay|payment|purchase|buy|checkout|check out|place orde
 class Decision:
     approved: bool
     how: str                     # "human", "auto", or why it was denied
+    gate: str | None = None      # Q8: the gate that denied it (a key of scout.hints.GATES); None when approved
 
 
 @dataclass
@@ -73,12 +74,14 @@ class ApprovalPolicy:
 
     def decide(self, summary: str, url: str | None, ask_human: Callable[[str], bool]) -> Decision:
         if self.mode == "ask":
-            return Decision(bool(ask_human(summary)), "human")
+            ok = bool(ask_human(summary))
+            return Decision(ok, "human", None if ok else "approval-person")
         if self.mode == "deny":
-            return Decision(False, "denied: SCOUT_APPROVALS=deny (dry run)")
+            return Decision(False, "denied: SCOUT_APPROVALS=deny (dry run)", "approval-deny-mode")
         if PAYMENT.search(summary) and not self.allow_payments:
-            return Decision(False, "denied: payment-like action; auto mode needs SCOUT_AUTO_APPROVE_PAYMENTS=yes")
+            return Decision(False, "denied: payment-like action; auto mode needs SCOUT_AUTO_APPROVE_PAYMENTS=yes",
+                            "approval-payment")
         if not self._domain_ok(url):
             return Decision(False, f"denied: {urlparse(url).hostname if url else 'unknown site'} is not in "
-                                   "SCOUT_AUTO_APPROVE_DOMAINS")
+                                   "SCOUT_AUTO_APPROVE_DOMAINS", "approval-domain")
         return Decision(True, "auto")

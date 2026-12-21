@@ -26,7 +26,7 @@ from .library import Item, find_existing, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
 from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_with_time_limit
-from . import campaign, evidence, liveness, subtasks, sufficiency, trace
+from . import campaign, evidence, hints, liveness, subtasks, sufficiency, trace
 from .subtasks import Part, PartStopped
 from .task import TaskRecord
 from .tools import academic, web
@@ -356,6 +356,8 @@ class Scout:
         # turn and tool call. `on_progress` is called when a model turn finishes or a step is logged.
         self.sub_stall_seconds = sub_stall_seconds
         self.stop, self.on_progress = stop, on_progress
+        self._tool_now: str | None = None        # Q8: the tool being run, for the denial hints its gates record
+        self._hints_shown = False                # Q8: the record's hints are shown once per run
         st = self.rec.state
         st.setdefault("calls", {})              # signature -> times called
         st.setdefault("fail_streak", 0)
@@ -433,6 +435,7 @@ class Scout:
         res = {"results": [{"title": r.title, "url": r.url, "snippet": r.snippet[:300]} for r in out.results],
                "tor": out.tor}
         if out.needs_human:
+            self._deny("bot-check", f'search "{a["query"]}"', tool="web_search")
             res["needs_human"] = f"Every search engine showed a bot check. A person can solve it " + (f"at {out.live_view}." if out.live_view else "in the browser window on this machine.")
         return res
 
@@ -511,6 +514,8 @@ class Scout:
             if d is None:
                 return {"error": f"unknown download_path {dp!r}: pass the path download_file returned"}
             if not d.verified:
+                self._deny("unverified-download", f'save "{a.get("title", "")}" with the file {Path(dp).name}',
+                           url=d.url, why="; ".join(d.problems)[:200], tool="save_to_library")
                 return {"error": "that download failed verification; it cannot be saved as a file",
                         "problems": d.problems}
             file = Path(dp)
@@ -544,6 +549,7 @@ class Scout:
             self._browser.downloads_dir = self.rec.downloads
             self._browser.screens_dir = self.rec.dir / "screenshots"
             self._browser.scratch_dir = self.rec.scratch       # Q4: temporary files stay in the task folder
+            self._browser.on_denial = self._denied_by_tool     # Q8: its gates record denial hints
         return self._browser
 
     def _browser_call(self, name: str, a: dict) -> Any:
@@ -595,7 +601,7 @@ class Scout:
     def vision(self) -> VisionTools:
         if self._vision is None:
             self._vision = VisionTools(llm=self.llm, screen=self._screen, approve=self._gate,
-                                       shots_dir=self.rec.dir / "screenshots")
+                                       shots_dir=self.rec.dir / "screenshots", on_denial=self._denied_by_tool)
         return self._vision
 
     def _screen(self):
@@ -633,6 +639,8 @@ class Scout:
                     "note": "Back on the browser. Pass a verified file's path to save_to_library." if files else
                             "Back on the browser. The desktop downloaded no files."}
         if self.rec.tor:
+            self._deny("desktop-tor", f"open {a.get('url') or 'a page'} in the desktop", url=a.get("url"),
+                       tool="desktop_open")
             return {"error": "The desktop has no Tor route, and this task's Tor choice is on: Scout does not open it "
                              "(it would leave without Tor). Use the browser (the vision tools work there too) or "
                              "hand_to_human."}
@@ -711,6 +719,25 @@ class Scout:
         self.notify(f"approval for {summary!r}: {out['decision']} ({out['by']})")
         return out["decision"] == "approved"
 
+    def _deny(self, gate: str, refused: str, *, url: str | None = None, why: str | None = None,
+              tool: str | None = None) -> None:
+        """Q8: the one place a gate denial becomes a hint in the record (scout/hints.py). Called by every gate:
+        here in the agent, and through _denied_by_tool by the browser's and the vision tools' own gates."""
+        with self._files_lock:
+            hints.record(self.rec, tool=tool or self._tool_now or "?", gate=gate, refused=refused, url=url, why=why)
+        self.notify(f"denied by a gate ({gate}): {refused[:120]}")
+
+    def _denied_by_tool(self, gate: str, refused: str, url: str | None = None) -> None:
+        self._deny(gate, refused, url=url)
+
+    def _show_hints(self) -> None:
+        """Q8: once per run, before the first turn, the model is told what the gates refused and what would unlock
+        it (a resumed task, or a new task that carries another task's hints)."""
+        if self._hints_shown or not self.rec.denial_hints:
+            return
+        self._hints_shown = True
+        self._nudge(hints.render(self.rec.denial_hints))
+
     def _approval(self, a: dict, url: str | None = None) -> Any:
         """Who approves depends on SCOUT_APPROVALS: the human (ask), Scout itself within limits (auto), or no one (deny)."""
         summary = a.get("action_summary", "").strip()
@@ -720,6 +747,9 @@ class Scout:
         self.rec.pending_approval = None
         self.rec.state.setdefault("approvals", []).append({"action": summary, "url": url,
                                                            "approved": d.approved, "by": d.how})
+        if not d.approved:
+            self._deny(d.gate or "approval-person", summary, url=url,
+                       why=None if d.how == "human" else d.how.removeprefix("denied: "))
         return {"decision": "approved" if d.approved else "denied", "by": d.how}
 
     def call(self, client: httpx.Client, name: str, a: dict) -> Any:
@@ -804,6 +834,7 @@ class Scout:
             self.rec.files.extend(f for f in child.files if f not in self.rec.files)
             evidence.merge(self.rec.state, child.state.get("evidence", []))
             sufficiency.merge_searches(self.rec.state, child.state)
+            hints.merge(child, self.rec)                 # Q8: a part's gate denials are the task's too
 
     def _merge_part(self, part: Part) -> dict:
         r = part.result
@@ -1167,6 +1198,7 @@ class Scout:
             campaign.archive_transcript(rec, n - 1)
             rec.messages = [rec.messages[0], rec.messages[1],
                             {"role": "user", "content": campaign.compacted(rec, titles=self._titles(), session_n=n)}]
+            self._hints_shown = bool(rec.denial_hints)     # Q8: compacted() carries them
             self.notify(f"session {n}: transcript compacted (earlier sessions archived in sessions/)")
         for k, v in (("calls", {}), ("fail_streak", 0), ("steps_since_progress", 0), ("finish_challenged", False),
                      ("wrapup_sent", False), ("verified", False), ("sufficiency_refusals", 0)):
@@ -1275,6 +1307,7 @@ class Scout:
                            "in the browser profile) and read the page." if h.get("url") else ".")
                         + " If it still needs the person, hand over again.")
             self.notify("resumed after the hand-off to a person")
+        self._show_hints()                                       # Q8: what the gates refused, once per run
         rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
         rec.save()
         idle = 0
@@ -1463,6 +1496,7 @@ class Scout:
                 step = rec.log(name, args, ok, _short(result, 500), call_id=c.id)
             else:
                 t0 = time.perf_counter()
+                self._tool_now = name
                 try:
                     limit = None if name == "research_subtasks" else self.tool_seconds   # it has its own budgets
                     result = run_with_time_limit(self.call, limit, client, name, args)

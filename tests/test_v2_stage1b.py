@@ -541,3 +541,200 @@ def test_a_part_that_hangs_on_its_first_turn_fails_as_stalled():
     stalled = result["parts"][0]
     assert stalled["status"] == "stalled" and stalled["saved"] == 0 and stalled["last_step"] is None
     assert TaskRecord.load(stalled["task_id"]).status == "failed"
+
+
+# -- Q8: denial hints ----------------------------------------------------------------------------------------
+
+import json                                                       # noqa: E402
+
+import scout.cli                                                  # noqa: E402
+from scout import hints, vision                         # noqa: E402
+from scout.approvals import ApprovalPolicy                        # noqa: E402
+from scout.browser.agent_tools import BrowserRunner               # noqa: E402
+from scout.browser.page import Element, PageView                  # noqa: E402
+from test_phase1 import FakeLLM                                   # noqa: E402
+
+PNG = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x05\0\0\0\x03\x20" + b"\0" * 40
+
+
+class Screen:
+    """A desktop-like screen that cannot see inside the page."""
+    name = "desktop"
+
+    def shot(self):
+        return PNG
+
+    def at(self, x, y):
+        return None
+
+    def focused(self):
+        return None
+
+    def state(self):
+        return {"url": "https://www.shop.example.co.uk/login"}
+
+
+def scout_with_gates(script, **kw):
+    """A Scout whose browser and vision tools are fakes with the real gates (no browser is started)."""
+    rec = TaskRecord.create("Buy the book.", tor=False)
+    s = Scout(rec, llm=FakeLLM(script), client_factory=mock, browser_profile="local-test", **kw)
+    runner = BrowserRunner("local-test")
+    runner.view = PageView(url="https://accounts.shop.example.co.uk/signin", title="Sign in",
+                           elements=[Element(id="e1", tag="input", name="Password", type="password")])
+    runner.on_denial = s._denied_by_tool
+    s._browser = runner
+    s._vision = vision.VisionTools(llm=None, screen=lambda: Screen(), approve=s._gate, on_denial=s._denied_by_tool)
+    return s
+
+
+def test_a_denied_approval_a_password_field_and_a_captcha_are_in_the_record():
+    s = scout_with_gates([[call("request_approval", action_summary="Place the order for 1 book")],
+                          [call("browser_type", element_id="e1", text="hunter2")],
+                          [call("vision_click", target="the CAPTCHA checkbox")],
+                          [call("vision_type", target="the password box", text="hunter2")],
+                          [call("finish", report="[not done] needs the person")],
+                          [call("finish", report="[not done] needs the person: sign-in, CAPTCHA, approval")]])
+    rec = s.run()
+    by_gate = {h["gate"]: h for h in reversed(rec.denial_hints)}      # the first of each gate
+    assert set(by_gate) == {"approval-person", "password", "captcha"}
+    a = by_gate["approval-person"]
+    assert (a["tool"], a["step"], a["refused"]) == ("request_approval", 1, "Place the order for 1 book")
+    assert "approves it when Scout asks" in a["unlock"]
+    p = by_gate["password"]
+    assert p["tool"] == "browser_type" and p["site"] == "example.co.uk" and "sign" in p["unlock"]
+    c = by_gate["captcha"]
+    assert c["tool"] == "vision_click" and c["step"] == 3 and "solves it" in c["unlock"]
+    assert all(set(h) >= {"at", "step", "tool", "gate", "refused", "site", "why", "unlock"} for h in rec.denial_hints)
+    assert "hunter2" not in json.dumps(rec.denial_hints)               # never a typed value
+    assert sum(h["gate"] == "password" for h in rec.denial_hints) == 2   # browser_type and vision_type differ
+    assert TaskRecord.load(rec.id).denial_hints == rec.denial_hints
+
+
+@pytest.mark.parametrize("policy, summary, gate, unlock", [
+    (ApprovalPolicy(mode="deny"), "Submit the form", "approval-deny-mode", "SCOUT_APPROVALS=ask"),
+    (ApprovalPolicy(mode="auto"), "Pay for the order", "approval-payment", "SCOUT_AUTO_APPROVE_PAYMENTS=yes"),
+    (ApprovalPolicy(mode="auto", domains=["other.example"]), "Submit the form", "approval-domain",
+     "SCOUT_AUTO_APPROVE_DOMAINS"),
+])
+def test_each_approval_rule_names_its_gate_and_its_setting(policy, summary, gate, unlock):
+    s = scout_with_gates([], approvals=policy)
+    s._approval({"action_summary": summary}, url="https://shop.example.org/checkout")
+    [h] = s.rec.denial_hints
+    assert h["gate"] == gate and unlock in h["unlock"] and h["site"] == "example.org"
+
+
+def test_other_gates_record_hints():
+    s = scout_with_gates([])
+    s.rec.tor = True
+    s._desktop_call("desktop_open", {"url": "https://maps.example.org/"})
+
+    async def blocked(query, **kw):                 # every engine showed a bot check
+        return SimpleNamespace(results=[], tor=True, needs_human=True, live_view=None)
+    s.web_search_fn = blocked
+    s._web_search({"query": "salt caverns"})
+    s.downloads["x.pdf"] = web.Download(url="https://files.example.org/x.pdf", path="x.pdf", bytes=10,
+                                        content_type="", kind="text", verified=False, problems=["too small"])
+    s._save({"title": "X", "kind": "paper", "download_path": "x.pdf"})
+    gates = [h["gate"] for h in s.rec.denial_hints]
+    assert gates == ["desktop-tor", "bot-check", "unverified-download"]
+    assert "Tor off" in s.rec.denial_hints[0]["unlock"] and "too small" in s.rec.denial_hints[2]["why"]
+
+
+def test_identical_hints_are_kept_once():
+    rec = TaskRecord.create("x", tor=False)
+    for _ in range(3):
+        hints.record(rec, tool="browser_type", gate="password", refused='type into "Password"',
+                     url="https://a.example.org/login")
+    assert len(rec.denial_hints) == 1 and rec.denial_hints[0]["times"] == 3
+
+
+def test_a_tool_usage_correction_is_not_a_denial():
+    s = scout_with_gates([])
+    s._browser.view = PageView(url="https://shop.example.org/", title="Shop",
+                               elements=[Element(id="e2", tag="button", name="Place order", type="submit",
+                                                 form="f1")])
+    out = s._browser_call("browser_click", {"element_id": "e2"})
+    assert "click_submit" in out["error"] and s.rec.denial_hints == []
+
+
+def test_old_records_load_without_the_field():
+    rec = TaskRecord.create("x", tor=False)
+    raw = json.loads((rec.dir / "task.json").read_text())
+    del raw["denial_hints"]
+    (rec.dir / "task.json").write_text(json.dumps(raw))
+    assert TaskRecord.load(rec.id).denial_hints == []
+
+
+def _denied_task() -> TaskRecord:
+    s = scout_with_gates([[call("request_approval", action_summary="Submit the application")],
+                          [call("browser_type", element_id="e1", text="hunter2")],
+                          [call("finish", report="[not done] needs the person")],
+                          [call("finish", report="[not done] needs the person")]])
+    return s.run()
+
+
+def _hint_message(messages) -> str:
+    found = [m["content"] for m in messages if m["role"] == "user" and "safety gates refused" in m["content"]]
+    assert len(found) == 1, found
+    return found[0]
+
+
+def test_a_resumed_run_is_told_the_hints_once_before_its_first_turn():
+    rec = _denied_task()
+    rec.status = "paused"
+    rec.save()
+    llm = FakeLLM([[call("search_papers", query="application rules", source="crossref")],
+                   [call("finish", report="[not done] approval and sign-in need the person")]])
+    Scout(TaskRecord.load(rec.id), llm=llm, client_factory=mock).run()
+    text = _hint_message(llm.seen[0])
+    assert "Do not retry them as they are" in text and "Submit the application" in text
+    assert "What would unlock it: The person approves it when Scout asks" in text
+    assert "A person signs in (hand_to_human)" in text
+    assert _hint_message(llm.seen[1]) == text                       # told once: still one message on the next turn
+
+
+def test_a_new_task_carrying_the_hints_sees_them_on_its_first_turn():
+    old = _denied_task()
+    new = TaskRecord.create("Complete the application.", tor=False)
+    added = hints.carry(old, new)
+    new.save()
+    assert len(added) == 2 and all(h["from_task"] == old.id for h in new.denial_hints)
+    assert TaskRecord.load(new.id).state["hints_from"] == [old.id]
+    llm = FakeLLM([[call("finish", report="[not done] the approval needs the person")]])
+    Scout(TaskRecord.load(new.id), llm=llm, client_factory=mock).run()
+    first = llm.seen[0]
+    assert [m["role"] for m in first] == ["system", "user", "user"]
+    text = _hint_message(first)
+    assert f"(from task {old.id})" in text and "Submit the application" in text
+    assert hints.render(old.denial_hints, from_task=old.id).startswith(f"[Scout] In task {old.id}")
+
+
+def test_a_campaign_session_carries_the_hints_in_its_compacted_transcript():
+    from test_campaign import FETCH_ALL, NOTES, new_task, session
+    rec, _ = session(new_task(), FETCH_ALL[:2] + [[call("session_notes", notes=NOTES)]])
+    hints.record(rec, tool="request_approval", gate="approval-person", refused="Send the enquiry form")
+    rec.save()
+    rec, llm = session(TaskRecord.load(rec.id), [[call("finish", report="[partial] done for now")]], steps=3,
+                       extractor=[{"claims": []}, {"judgements": []}])
+    first = llm.seen[0]
+    assert [m["role"] for m in first] == ["system", "user", "user"]
+    assert "Refused by Scout's safety gates" in first[2]["content"] and "Send the enquiry form" in first[2]["content"]
+    _hint_message(first)                                            # once: not again as a separate message
+
+
+def test_show_prints_the_hints(capsys):
+    rec = _denied_task()
+    capsys.readouterr()
+    assert scout.cli.main(["show", rec.id]) == 0
+    out = capsys.readouterr().out
+    assert "Refused by safety gates (2):" in out and "[approval-person]" in out and "[password]" in out
+    assert "unlock: A person signs in" in out
+
+
+def test_a_new_gate_is_one_entry(monkeypatch):
+    monkeypatch.setitem(hints.GATES, "age-check", hints.Gate("Scout never confirms an age", "A person confirms it."))
+    rec = TaskRecord.create("x", tor=False)
+    h = hints.record(rec, tool="browser_click", gate="age-check", refused="confirm being 18")
+    assert h["unlock"] == "A person confirms it."
+    with pytest.raises(ValueError):
+        hints.record(rec, tool="x", gate="no-such-gate", refused="y")

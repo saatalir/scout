@@ -164,6 +164,10 @@ def compacted(rec, *, titles: list[str], session_n: int) -> str:
         lines += ["", f"## Searches already run ({len(searches)})"]
         lines += [f"- {'[counter] ' if s.get('purpose') == 'counter' else ''}{s['query']} ({s.get('new', 0)} new results)"
                   for s in searches[-LIST_SEARCHES:]]
+    denied = getattr(rec, "denial_hints", None)
+    if denied:                                  # Q8: what the gates refused, so the next session does not retry it
+        from .hints import render
+        lines += ["", "## Refused by Scout's safety gates", render(denied)]
     lines += ["", f"Today is {date.today().isoformat()}. Look for what is new or still missing: follow the open leads "
               "and next searches in the notes, phrase searches differently from the ones above, and look for newer "
               "material (add the year or 'latest'). Call finish only when the whole objective is done."]

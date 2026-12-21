@@ -68,6 +68,7 @@ scout/browser/          profiles and hosts (config.py), SSH helper + tunnel (hos
 scout/tools/search.py   browser search: DuckDuckGo → Brave Search → Google; Tor on/off (resolve_tor, web_search)
 scout/tools/scrub.py    removes location and session data from captured result pages
 scout/tools/academic.py tier 1: arXiv, OpenAlex, Crossref (no keys)
+scout/hints.py          denial hints: what the safety gates refused, why, and what would unlock it
 scout/subtasks.py       research_subtasks payloads normalised and validated; a part's stop flag and stall timeout
 scout/filecheck.py      the report's claims about saved items checked against the record, the library and the files
 scout/tools/web.py      tier 2: fetch page → Markdown; downloads verified against what they claim (type, size, trailer)
