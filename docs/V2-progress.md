@@ -4,13 +4,18 @@ The orchestrator keeps this file current on `v2` and pushes it whenever it chang
 
 **If the build is stopped and started again:** read this file, then `git log v2`, then the builder's branch named below, and carry on from the next step. A package that already has commits is not started again unless the commits are unusable; if they are, say so here.
 
-Last updated: 2026-12-21.
+Last updated: 2026-12-22.
 
-## State: running again (2026-12-21)
+## State: Stage 1 is merged (2026-12-22); the build stops here
 
-The user said to continue on 2026-12-21, and asked that everything be built modular and extensible so cases can be added later: the briefs now ask for one table or registry per varying part and an AGENTS.md §5 row per extension point. The approval question below was not answered; the build goes on with the stricter rule that is on the branch (the safer of the two), and R6 follows it. It can still be changed.
+All of Stage 1 (Q1–Q9) is merged into `v2` and pushed: group 1 (Q1–Q4) in `fa4c0d7`, Q9 in `ec8d5d6`, group 2 (Q5–Q8) in `5f703f1`. 803 tests pass on `v2`. Nothing is running. Stage 2 changes invariants: it starts only on the user's word.
 
-Group 1 (Q1–Q4) is merged into `v2` (`fa4c0d7`, 574 tests pass) and pushed. The Q9 builder is running on its own branch from `v2` (brief: [V2-brief-q9.md](V2-brief-q9.md)). The group 2 (Q5–Q8) builder is running on `t3/v2-stage1-q5-q8-download-report-checks`, from `v2` at `07e8b00`.
+On 2026-12-21 the user said to continue and asked that everything be built modular and extensible, so cases can be added later; each package keeps its varying parts in one table, and AGENTS.md §5 has a row per extension point (values fixed per task, pause reasons, file types, claim checks, sub-task repairs, denial gates, vision coordinate conventions, the element check, eval cases kept out of a gate).
+
+**Left for the user:**
+- The engine check of Q9: `python -m evals.run --suites vision --repeats 3` on the engine (grid is the default convention); the orchestrator ran nothing against the model server. The rest of V0 (the third repeat, the thorough part G4, the pin) also runs on the engine.
+- The approval question below (the build went on with the stricter rule).
+- Recorded gaps for later packages (below, under Q9 and group 2).
 
 **Open question for the user (approval mode on resume).** Q1 makes `resume` compare `--approvals` with the record, so the record now stores the mode a task started with. The builder made the record the only source on resume. Then a task started under `auto` keeps approving its own actions after the user tightens `SCOUT_APPROVALS`, and AGENTS.md rule 18 says a scheduled session follows `SCOUT_APPROVALS`. The fix commit (`6a4ae4b`) therefore uses, on each resumed run, the stricter of the record's mode and the current `SCOUT_APPROVALS` (deny over ask over auto) and prints a note. The catch: a task started with `run --approvals auto` while `SCOUT_APPROVALS=ask` goes back to `ask` on resume, as in Version 1; to resume it under `auto` the setting must allow `auto` too. The other choice is that the record alone decides. The user has not answered; on 2026-12-21 the build continued with the stricter rule.
 
@@ -64,13 +69,15 @@ Second-round findings (each checked against the code at `6a4ae4b`; all fixed in 
 - **Third review:** Gemini Neon reviewed `6a4ae4b..093de63` (572 passed) and found R1–R6 and the wording fixed, with no high or medium findings. Its small findings were fixed by the orchestrator in `b66e35e`: the "is stricter" note is printed only when the run starts, after the notes of flags taken then (low); the AGENTS.md §5 row names the flag on `run` and `resume` (improvement); tests close their clients and server (improvement). It also found an older bug: an attended `resume` of a record with no Tor choice and no flag saved the approval mode and then failed to start. Now the Tor question is asked first (rule 3), before anything is written. 574 tests pass on the branch and on the merge.
 - **Merged** into `v2` with a merge commit, `fa4c0d7`, and pushed. The State of Q1–Q4 in V2.md is Merged.
 
-## Stage 1, group 2: Q5–Q8 (integrity and hints) — built, reviewed twice, fixed twice; third review running; not merged (branch `t3/v2-stage1-q5-q8-download-report-checks`, from `07e8b00`)
+## Stage 1, group 2: Q5–Q8 (integrity and hints) — merged into `v2` on 2026-12-22 (`5f703f1`) (branch `t3/v2-stage1-q5-q8-download-report-checks`, from `07e8b00`)
 
 - **Builder:** Claude Opus, one commit per package: `b9fe1cc` Q5 (download gate, `fetch_range`), `14bfb03` Q6 (`scout/filecheck.py`), `b240e67` Q7 (`scout/subtasks.py`, stall timeout), `feafbbb` Q8 (`scout/hints.py`). 644 tests pass there (574 + 70). Deviations it reported: Q6 skips its model call when the report names nothing saved (a word list), and may run up to 60 s past `_check_report`'s limit; no ZIP trailer check. It changed inputs of three existing test files (questions of 3 words or more for Q7; one test now reads planner calls only); their checks are unchanged.
 - **Orchestrator's own note:** the brief's "fewer than 3 words" refusal rejects ordinary two-word sub-topics ("salt caverns"); to be relaxed to fewer than 2 words with the review fixes.
 - **Review** (Gemini Neon, `07e8b00..feafbbb`, 644 passed): Q6 high, both real: edition numbers read from ordinary text ("Published 9 May", a printer's key on the next line, "Figure 9E"), so a wrong edition could pass; the word-list shortcut skipped the claim check for reports worded otherwise. Medium: the claim check got a second full time limit on a budget-ended task, and a misleading send-back note (Q6); the stall timeout could cut a part waiting on the model's retry schedule (Q7). Low: races at the stall boundary, an empty first text field (Q7); file types spread over four tables, capitals in `expected_kind`, an undecodable body raising (Q5); hints without a site (Q8). All fixed by the orchestrator in `65d00e2`, with the 2-word minimum for sub-task questions. A task that saved anything is now always checked; one that saved nothing is checked when its report has any of a wider, accent-folded set of words (always asking would rework the scripted turns of 17 unrelated tests). Left and recorded: the claim check's 60 s floor; the shared 8-worker pool of `run_with_time_limit` (older). 661 tests pass.
 - **Re-review** (Gemini Neon, `feafbbb..65d00e2`, 661 passed): Q6 high, real: `pdf_text` flattens a PDF into one line, so the edition check's line rules did not hold on real files. Medium: edition forms missed in several languages and cases, two false positives; a hint took the browser's page as its site for a search's bot check. Low: a part given up during a timed-out turn still slept; `saved_claims` recorded when nothing was asked. Fixed by the orchestrator in `97243a8` (679 tests pass).
-- **Third review** of `65d00e2..97243a8` by Gemini Neon is running.
+- **Third review** (Gemini Neon, `65d00e2..97243a8`, 679 passed): one high finding, real and older than Q8: while the desktop was the screen, the approval gate used the browser's last page as the site, so under `SCOUT_APPROVALS=auto` an allowlisted browser domain could approve a desktop action. Medium: claim side of the edition check not folded like the file side; no-break spaces; "9e" false positives in contents pages and labels. Fixed by the orchestrator in `582f583` (700 tests pass) and merged without a fourth review: the gate fix is one line with a test, the rest narrows a heuristic.
+- **Merged** with a merge commit, `5f703f1`. Conflicts with Q9 in `scout/vision.py` were resolved by keeping both (Q9's gate order, Q8's denial hints, also at the refusals Q9 added). 803 tests pass on the merge.
+- **Recorded for later:** the claim check's 60 s floor past `_check_report`'s limit; the shared 8-worker pool of `run_with_time_limit` (hung tools hold workers; older); a bare "2e." in prose can read as an edition; `pdf_candidates` downloads a failed binary twice; SETUP.md §13's "not built yet" list is stale.
 
 Starts from `v2` after group 1's merge, with 574 tests passing there. One builder, then one review, as for group 1.
 
@@ -78,7 +85,7 @@ The builder brief is written and kept in [V2-brief-q5-q8.md](V2-brief-q5-q8.md),
 
 In short: Q5 puts the body checks into `verify_bytes` and the HTTP checks into `download_file`, with one small ranged-request primitive for F1 and no chunk loop; Q6 lets one extractor call list what a report says was saved while code decides from the record, the library and the file's own text; Q7 repairs or refuses sub-task payloads in one function and reports a part with no progress for 600 s as `stalled`; Q8 records each gate denial as a hint (what, why, what would unlock it) and shows the hints to a resumed run and to a new task that carries them.
 
-## Stage 1, Q9 (vision coordinates) — built, reviewed five times, fixed five times; sixth review running; not merged
+## Stage 1, Q9 (vision coordinates) — merged into `v2` on 2026-12-21 (`ec8d5d6`)
 
 Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md](V2-brief-q9.md)).
 
@@ -91,9 +98,10 @@ Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md]
 - **Fourth review** (Gemini Neon, `60e05fe..892e76e`, 568 passed): one high finding, real: `vision_type` with no target typed into a focused submit or cookie button (a space or line break presses it). Medium: the "consent" accept word added in `892e76e` refused consent-management and decline controls. Low: a shortened label ("Cancel" for "Cancel order") read as its opposite; vision_type's approval did not list the element's names. Fixed by the orchestrator in `fc3853a` (also: a line break typed into a form field is approved first, as Enter is). 575 tests pass there.
 - **More pre-existing gaps recorded for the later package:** a password field inside an iframe is not recognised (the element at the point is the iframe); clicking a `<label for>` of a submit button submits it while the label is not seen as submit-like; cookie accepts in other languages and "Enable cookies" are not caught by the vision cookie gate.
 - **Fifth review** (Gemini Neon, `892e76e..fc3853a`, 575 passed): no high finding. Medium: affirmative consent wordings ("Consent to all cookies", "Yes, I consent") passed the cookie gate; a focused element that does not say whether it is a field skipped the submit and line-break gates. Fixed by the orchestrator in `e7f02a3` (585 tests pass).
-- **Sixth review** of `fc3853a..e7f02a3` by Gemini Neon is running. If it finds nothing high or medium, Q9 merges.
+- **Sixth review** (Gemini Neon, `fc3853a..e7f02a3`, 585 passed): no high finding. Medium: on the desktop, with no label from the model, a described consent target ("the blue Consent button") passed the cookie gate. Low: a few more consent wordings; a known non-field clicked before typing was refused. Fixed by the orchestrator in `65d8c95` (596 tests pass) and merged without a seventh review: the fixes are narrow and each has a test.
+- **Merged** with a merge commit, `ec8d5d6`; with the merge the startup check names `SCOUT_VISION_COORDS` when that setting is bad (the orchestrator's own finding). 677 tests passed on the merge.
 - **Left for the user:** the engine check (the vision suite over 3 repeats under `grid`); the orchestrator runs nothing against the model server.
 
 ## Stage 2 and later
 
-Not started. Stage 2 is the first stage that changes invariants: the user decides when it begins.
+Not started. **Next step when work continues:** the user decides whether Stage 2 begins; the briefs for Stage 1 (`V2-brief-q5-q8.md`, `V2-brief-q9.md`) are the pattern for its briefs. Stage 2 is the first stage that changes invariants: the user decides when it begins.
