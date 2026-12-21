@@ -148,16 +148,24 @@ def locate(llm, png: bytes, target: str, coords: str | None = None) -> dict:
     return {"x": x, "y": y, "label": str(got.get("label") or "")[:120], "coords": conv.name, "answer": [ax, ay]}
 
 
-# Words that name opposite actions: two labels that differ by such a pair never agree ("Reject all" / "Accept all").
-# Add a pair here when a new one turns up.
-OPPOSITES: tuple[frozenset[str], ...] = tuple(frozenset(p) for p in (
-    ("accept", "reject"), ("accept", "decline"), ("allow", "deny"), ("allow", "block"), ("agree", "disagree"),
-    ("yes", "no"), ("ok", "cancel"), ("confirm", "cancel"), ("place", "cancel"), ("save", "cancel"),
-    ("save", "delete"), ("keep", "delete"), ("keep", "remove"), ("add", "remove"), ("next", "previous"),
-    ("next", "prev"), ("next", "back"), ("in", "out"), ("on", "off"), ("enable", "disable"), ("show", "hide"),
-    ("open", "close"), ("subscribe", "unsubscribe"), ("follow", "unfollow"), ("buy", "sell"), ("up", "down"),
-    ("increase", "decrease"), ("first", "last"), ("login", "logout"), ("signin", "signout"),
-))
+# Opposite actions: two labels that differ by them never agree ("Reject all" / "Accept all"). Add a word to a group,
+# a group, or a phrase pair when a new one turns up.
+OPPOSITE_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...] = tuple(
+    (frozenset(yes.split()), frozenset(no.split())) for yes, no in (
+        ("accept allow agree approve consent", "reject decline deny refuse disagree block"),
+        ("ok confirm place save submit send apply pay buy continue yes", "cancel discard"),
+        ("save keep add create", "delete remove"),
+        ("next", "previous prev back"),
+        ("enable", "disable"), ("show", "hide"), ("open", "close"), ("subscribe", "unsubscribe"),
+        ("follow", "unfollow"), ("buy", "sell"), ("increase", "decrease"), ("first", "last"),
+        ("login signin", "logout signout"),
+    ))
+OPPOSITE_PHRASES: tuple[tuple[str, str], ...] = (
+    ("sign in", "sign out"), ("sign in", "sign up"), ("log in", "log out"), ("opt in", "opt out"),
+    ("turn on", "turn off"), ("switch on", "switch off"), ("zoom in", "zoom out"), ("scroll up", "scroll down"),
+)
+NEGATIONS = frozenset({"not", "no", "without", "never", "don", "dont"})    # a negation in one label only: opposite
+OPPOSITES: tuple[frozenset[str], ...] = tuple(frozenset((a, b)) for yes, no in OPPOSITE_GROUPS for a in yes for b in no)
 
 
 def _label_words(text: str) -> list[str]:
@@ -171,16 +179,26 @@ def _contains(words: list[str], part: list[str]) -> bool:
 
 
 def _opposed(a: list[str], b: list[str]) -> bool:
+    """Whether two labels differ by opposite actions: a word pair, a phrase pair, or a negation in one only."""
     sa, sb = set(a), set(b)
-    return any(len(pair & sa - sb) == 1 and len(pair & sb - sa) == 1 and (pair & sa) != (pair & sb)
-               for pair in OPPOSITES)
+    if bool(sa & NEGATIONS) != bool(sb & NEGATIONS):
+        return True
+    if any(len(pair & sa - sb) == 1 and len(pair & sb - sa) == 1 and (pair & sa) != (pair & sb)
+           for pair in OPPOSITES):
+        return True
+    for p, q in OPPOSITE_PHRASES:
+        p, q = p.split(), q.split()
+        for x, y in ((a, b), (b, a)):
+            if _contains(x, p) and _contains(y, q) and not _contains(x, q) and not _contains(y, p):
+                return True
+    return False
 
 
 def labels_agree(said: str, seen: str) -> bool:
     """Whether the label the vision role read and the label of the element at the point name the same thing.
 
-    Lower case, punctuation read as a space. They disagree when they differ by a pair of opposite words
-    (OPPOSITES); they agree when they are the same written together ("Sign-in" / "Signin"), when the words of one
+    Lower case, punctuation read as a space. They disagree when they differ by opposite actions (`_opposed`:
+    OPPOSITE_GROUPS, OPPOSITE_PHRASES, a negation in one only); they agree when they are the same written together ("Sign-in" / "Signin"), when the words of one
     occur in order in the other, or when at least half of the words of the shorter one occur in the longer. A
     label that is empty after this agrees (no check can be made). One function, so a better rule can replace it."""
     a, b = _label_words(said), _label_words(seen)
@@ -252,21 +270,25 @@ class VisionTools:
         el = scr.at(x, y) or {}
         # The hard limits first: they refuse whatever the point is. Then the element check (Q9), so the cookie and
         # approval gates below only ever judge the point that is clicked.
+        seen = self._names(el)                        # every name of the element at the point; each gate reads all
         if el.get("password"):
             return {"error": "that is a password field: Scout never enters passwords. Use hand_to_human."}
-        if CAPTCHA_WORDS.search(label) or el.get("captcha"):
+        if el.get("captcha") or any(CAPTCHA_WORDS.search(n) for n in [label, *seen]):
             return {"error": "that is a CAPTCHA or bot check: Scout never solves it. Use hand_to_human."}
         miss = self._label_miss(label, el, x, y, "clicked")
         if miss:
             return {**miss, "screenshot": self._save(before)}
-        names = " ".join(filter(None, [target, label, el.get("label")]))
-        seen = str(el.get("label") or "")
-        if self._accepts_cookies(target, label or seen) or (seen and self._accepts_cookies(target, seen)):
+        names = " ".join(filter(None, [target, label, *seen]))
+        if self._accepts_cookies(target, label or (seen[0] if seen else "")) or any(
+                self._accepts_cookies(target, n) for n in seen):
             return {"error": "Scout never accepts cookies or tracking for the user: decline non-essential cookies "
                              "(\"Reject all\", \"Necessary only\"), or get the content another way."}
         decision = None
         if el.get("submit_like") or SUBMIT_WORDS.search(names):
-            summary = str(a.get("action_summary") or f'Click "{label or target}" on {scr.state().get("url", scr.name)}')
+            what = f'"{label or target}"'
+            if seen and seen[0].lower() != (label or target).lower():     # the person sees what is really there
+                what += f' (the element there reads "{seen[0]}")'
+            summary = str(a.get("action_summary") or f'Click {what} on {scr.state().get("url", scr.name)}')
             if not self.approve(summary):
                 return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
             decision = "approved"
@@ -289,11 +311,16 @@ class VisionTools:
                     and re.search(r"\b(accept|allow|agree|ok|got it|continue)\b", label or target, re.I))
 
     @staticmethod
+    def _names(el: dict) -> list[str]:
+        """Every name the screen gives the element at a point (the browser: aria, label, text, title, alt)."""
+        return [str(n).strip() for n in (el.get("labels") or [el.get("label")]) if str(n or "").strip()]
+
+    @staticmethod
     def _label_miss(label: str, el: dict, x: int, y: int, verb: str) -> dict | None:
         """Q9: the label the vision role read against the names of the element the screen finds at the point (any one
         of them may agree); None = no miss. Called after the password and CAPTCHA refusals, so it never sees such
         an element; it would not name one."""
-        names = [str(n).strip() for n in (el.get("labels") or [el.get("label")]) if str(n or "").strip()]
+        names = VisionTools._names(el)
         if el.get("password") or not label.strip() or not names or any(labels_agree(label, n) for n in names):
             return None
         error = (f"the vision model chose {label!r}, but the element at pixel ({x}, {y}) is {names[0]!r}: nothing was "
@@ -325,14 +352,20 @@ class VisionTools:
             if "missing" in where:
                 return {"error": f"could not find {target!r} on screen: {where['missing']}"}
             el = scr.at(where["x"], where["y"])
-            if (el or {}).get("password") or PASSWORD_WORDS.search(where.get("label", "")) or (
+            seen = self._names(el or {})
+            said = [n for n in (where.get("label", ""), *seen) if n]
+            if (el or {}).get("captcha") or any(CAPTCHA_WORDS.search(n) for n in said):
+                return {"error": "that is a CAPTCHA or bot check: Scout never solves it. Use hand_to_human."}
+            if (el or {}).get("password") or any(PASSWORD_WORDS.search(n) for n in said) or (
                     el is None and self._password_on_screen(before, where["x"], where["y"])):
                 return {"error": "that is a password field: Scout never enters passwords. Use hand_to_human."}
-            if (el or {}).get("captcha") or CAPTCHA_WORDS.search(where.get("label", "")):
-                return {"error": "that is a CAPTCHA or bot check: Scout never solves it. Use hand_to_human."}
             miss = self._label_miss(where.get("label", ""), el or {}, where["x"], where["y"], "typed")
             if miss:
                 return miss
+            # Typing first clicks the point: a button there (a submit, a cookie accept) would be pressed ungated.
+            if (el or {}).get("submit_like") or any(self._accepts_cookies(target, n) for n in seen):
+                return {"error": "the point is a button, not a field: nothing was clicked or typed. Describe the "
+                                 "field, or use vision_click for the button."}
             scr.click(where["x"], where["y"])
         elif scr.focused() is None:
             return {"error": "on this screen Scout cannot tell which field has focus: describe the field (target)."}

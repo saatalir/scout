@@ -527,13 +527,15 @@ AT_POINT_JS = r"""
   const names = [hit.getAttribute('aria-label')];
   const by = hit.getAttribute('aria-labelledby');
   if (by) names.push(by.split(/\s+/).map(id => document.getElementById(id)).filter(Boolean).map(n => n.innerText).join(' '));
-  if (['input', 'select', 'textarea'].includes(t)) {
+  if (['input', 'select', 'textarea'].includes(t) || hit.isContentEditable) {     // a field: never its content
     if (hit.id) { const l = document.querySelector(`label[for="${CSS.escape(hit.id)}"]`); if (l) names.push(l.innerText); }
     const wrap = hit.closest('label'); if (wrap) names.push(wrap.innerText);
     if (t === 'input' && ['submit', 'button', 'reset'].includes(type)) names.push(hit.value);
+    if (t === 'input' && type === 'image') names.push(hit.alt);
     names.push(hit.placeholder, hit.title);
   } else {
-    names.push(hit.innerText, hit.title);
+    const img = hit.querySelector('img[alt]');
+    names.push(hit.innerText, hit.title, hit.alt, img && img.alt);
   }
   const labels = [...new Set(names.map(text).filter(Boolean))];
   const label = labels[0] || '';

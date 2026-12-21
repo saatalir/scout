@@ -174,6 +174,15 @@ def test_an_out_of_range_answer_clicks_nothing():
     ("Cancel order", "Place order", False),
     ("Save account", "Delete account", False),
     ("Sign in", "Sign out", False),
+    ("Cancel order", "Submit order", False),
+    ("Do not consent", "Consent", False),                         # a negation in one label only
+    ("Refuse all", "Accept all", False),
+    ("Reject all", "Allow all", False),
+    ("Create account", "Delete account", False),
+    ("Discard changes", "Save changes", False),
+    ("Sign in", "Sign up", False),
+    ("Cookies off", "Disable cookies on this site", True),        # "on" and "off" alone are not opposites
+    ("Fill out form", "Fill in form", True),
     ("…", "Delete", True),                                        # nothing left to compare: no check
 ])
 def test_labels_agree(said, seen, agree):
@@ -449,3 +458,56 @@ def test_a_small_case_that_raises_stays_apart():
 def test_results_written_before_q9_still_load():
     row = {"suite": "vision", "case": "ground_next_button", "passed": True, "score": 1.0}
     assert eval_core.CaseResult(**row).gated is True
+
+
+def test_every_gate_reads_every_name_of_the_element():
+    """An element named "Continue" for screen readers that shows "Accept all cookies" or "Place order"."""
+    scr = FakeScreen(element={"label": "Continue", "labels": ["Continue", "Accept all cookies"]})
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": "Continue"}), scr, coords="pixels").call(
+        "vision_click", {"target": "the Continue button"})
+    assert "never accepts cookies" in out["error"] and not scr.clicks
+    asked = []
+    scr = FakeScreen(element={"label": "Continue", "labels": ["Continue", "Place order"]})
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": "Continue"}), scr, coords="pixels",
+                approve=lambda s: asked.append(s) or False).call("vision_click", {"target": "the Continue button"})
+    assert out["decision"] == "denied" and not scr.clicks
+    scr = FakeScreen(element={"label": "Go", "labels": ["Go", "Verify you are human"]})
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": "Go"}), scr, coords="pixels").call(
+        "vision_click", {"target": "Go"})
+    assert "CAPTCHA" in out["error"] and not scr.clicks
+
+
+def test_the_person_is_shown_what_the_element_really_reads():
+    asked = []
+    scr = FakeScreen(element={"label": "Submit application", "submit_like": True})
+    tools(Eyes(where={"x": 10, "y": 10, "label": "Submit"}), scr, coords="pixels",
+          approve=lambda s: asked.append(s) or True).call("vision_click", {"target": "the submit button"})
+    assert asked and 'Click "Submit" (the element there reads "Submit application")' in asked[0]
+
+
+def test_typing_never_presses_a_button_at_the_point():
+    for element in ({"label": "Send", "submit_like": True}, {"label": "Accept all cookies"},
+                    {"label": "PIN code"}):
+        scr = FakeScreen(element=element)
+        out = tools(Eyes(where={"x": 10, "y": 10, "label": ""}), scr, coords="pixels").call(
+            "vision_type", {"target": "the box", "text": "x"})
+        assert "error" in out and not scr.clicks and not scr.typed, element
+
+
+def test_a_captcha_named_by_the_model_is_refused_without_asking_about_passwords():
+    eyes = Eyes(where={"x": 10, "y": 10, "label": "I am not a robot"}, answer="yes")
+    out = tools(eyes, FakeScreen(element=None), coords="pixels").call("vision_type", {"target": "the box", "text": "a"})
+    assert "CAPTCHA" in out["error"] and len(eyes.prompts) == 1          # only the locate call
+
+
+def test_the_reply_placeholder_comes_from_the_convention(monkeypatch):
+    frac = vision_coords.Convention(
+        name="fraction", ask=lambda w, h: "Give its centre as fractions of the width and height.",
+        phrase=lambda x, y: f"at ({x:.2f}, {y:.2f}) as fractions", in_range=lambda x, y, w, h: 0 <= x <= 1 and 0 <= y <= 1,
+        to_pixels=lambda x, y, w, h: (round(x * (w - 1)), round(y * (h - 1))),
+        from_pixels=lambda px, py, w, h: (px / (w - 1), py / (h - 1)), range_text=lambda w, h: "0-1", number="<float>")
+    monkeypatch.setitem(vision_coords.CONVENTIONS, "fraction", frac)
+    eyes = Eyes(where={"x": 0.5, "y": 0.5, "label": ""})
+    out = vision.locate(eyes, png(), "Next", "fraction")
+    assert (out["x"], out["y"]) == (round(0.5 * (W - 1)), round(0.5 * (H - 1)))
+    assert '"x": <float>' in eyes.prompts[-1] and "<int>" not in eyes.prompts[-1]

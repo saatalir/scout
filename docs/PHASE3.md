@@ -23,12 +23,15 @@ Screenshots are kept in the task folder (`screenshots/vision-N.png`).
 
 **The element check (V2 Q9):** in the browser, one of the names of the element at the converted point (its labels,
 as the page model reads them; never a value typed into a field) must agree with the label the vision role read
-(`labels_agree`: punctuation splits words; two labels that differ by opposite action words such as accept/reject or
-next/previous never agree, `OPPOSITES`; otherwise they agree when the words of one occur in order in the other, or
+(`labels_agree`: punctuation splits words; two labels that differ by opposite actions never agree: accept/reject,
+submit/cancel, save/delete, next/previous, sign in/sign out, or a negation in one only such as "Do not consent" /
+"Consent" (`OPPOSITE_GROUPS`, `OPPOSITE_PHRASES`, `NEGATIONS`); otherwise they agree when the words of one occur in order in the other, or
 when half the words of the shorter occur in the longer). If they disagree, nothing is clicked or typed and the result
 names both labels and the point. The password and CAPTCHA refusals come first, so such an element is refused as such
 and its text is never repeated; the cookie and approval gates come after, so they only judge the point that is
-clicked, and the cookie gate looks at the element's own label as well as the model's. The desktop's password
+clicked; every gate reads every name of the element (a button named "Continue" for screen readers that shows
+"Accept all cookies" is refused), and an approval shows what the element really reads. Typing never presses a
+button: a submit or cookie button at the point is refused by `vision_type`. The desktop's password
 question names the point in the same convention as the answer.
 
 **Gates, in code, on every screen:**
