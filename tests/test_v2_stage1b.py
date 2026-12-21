@@ -251,3 +251,156 @@ def test_a_total_that_differs_from_the_known_one_is_refused(server):
 def test_a_host_that_ignores_ranges_is_its_own_outcome(server):
     part = ranged(server, "/ignores-ranges", 0, 9)
     assert part.outcome == "whole" and part.status == 200 and not part.data
+
+
+# -- Q6: the report check against files ------------------------------------------------------------------------
+
+from scout.agent import Scout                                     # noqa: E402
+from scout.library import Item, save_item                         # noqa: E402
+from scout.resilience import RetryPolicy                          # noqa: E402
+from scout.task import TaskRecord                                 # noqa: E402
+from test_phase1 import call, handler                             # noqa: E402
+from test_verify import Fake                                      # noqa: E402
+
+from scout import filecheck                                       # noqa: E402
+
+
+def mock(tor=False):
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def library_item(tmp_path, title, doi, *, pdf_text=None, notes="", task_id="earlier-task"):
+    f = None
+    if pdf_text is not None:
+        f = tmp_path / f"{doi.replace('/', '_')}.pdf"
+        f.write_bytes(make_pdf(pdf_text))
+    md, _ = save_item(Item(title=title, doi=doi, kind="paper"), task_id=task_id, body=notes, file=f)
+    return md
+
+
+def run_with(planner, extractor, files=(), **kw):
+    llm = Fake(planner, extractor)
+    rec = TaskRecord.create("Get the textbook.", tor=False)
+    rec.files = [str(f) for f in files]
+    rec.save()
+    rec = Scout(rec, llm=llm, client_factory=mock, model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None),
+                **kw).run()
+    return rec, llm
+
+
+def items(*entries):
+    return {"items": [dict(zip(("title", "id", "file", "edition"), e)) for e in entries]}
+
+
+def sent_back(rec) -> str:
+    return "\n".join(m["content"] for m in rec.messages if m["role"] == "tool" and "Verification" in m["content"])
+
+
+def test_a_report_claiming_a_file_that_is_not_there_fails(tmp_path):
+    md = library_item(tmp_path, "Campbell Biology", "10.1/bio", task_id="x")        # saved without a file
+    rec, llm = run_with([[call("finish", report="[done] Downloaded the PDF of Campbell Biology (10.1/bio).")],
+                         [call("finish", report="[partial] Saved Campbell Biology (10.1/bio), metadata only.")]],
+                        [{"claims": []}, items(("Campbell Biology", "10.1/bio", True, ""))], files=[md])
+    assert rec.status == "done" and "metadata only" in rec.report
+    assert "has no file" in sent_back(rec) and "Do not start new searches" in sent_back(rec)
+    saved = rec.state["verification"]["saved_claims"]
+    assert saved["checked"] == 1 and "has no file" in saved["failed"][0]
+    assert len(llm.extractor_prompts) == 2                    # once per task: the corrected report is not re-checked
+
+
+def test_a_saved_claim_with_no_item_anywhere_fails(tmp_path):
+    rec, _ = run_with([[call("finish", report="[done] Saved Molecular Biology of the Cell (10.1/cell) as a PDF.")],
+                       [call("finish", report="[not done] Nothing was saved.")]],
+                      [items(("Molecular Biology of the Cell", "10.1/cell", True, ""))])
+    assert "no item of this task or of the library matches it" in sent_back(rec)
+
+
+def test_an_edition_the_files_text_contradicts_fails(tmp_path):
+    # the agent's own notes say 9th edition; the file says eighth: only the file counts
+    md = library_item(tmp_path, "Campbell Biology", "10.1/bio", pdf_text="Campbell Biology Eighth Edition Pearson",
+                      notes="This is the 9th edition.")
+    rec, _ = run_with([[call("finish", report="[done] Saved Campbell Biology, 9th edition (10.1/bio), PDF.")],
+                       [call("finish", report="[done] Saved Campbell Biology (10.1/bio), PDF; the file is the 8th edition.")]],
+                      [{"claims": []}, items(("Campbell Biology", "10.1/bio", True, "9th edition"))], files=[md])
+    assert "the file names the 8th edition, not the 9th" in sent_back(rec)
+    assert rec.status == "done" and "8th edition" in rec.report
+
+
+def test_an_edition_the_files_text_confirms_passes(tmp_path):
+    md = library_item(tmp_path, "Campbell Biology", "10.1/bio", pdf_text="Campbell Biology Ninth Edition Pearson")
+    rec, _ = run_with([[call("finish", report="[done] Saved Campbell Biology 9e (10.1/bio) with its PDF.")]],
+                      [{"claims": []}, items(("Campbell Biology", "10.1/bio", True, "9e"))], files=[md])
+    assert rec.status == "done" and not sent_back(rec)
+    assert rec.state["verification"]["saved_claims"]["failed"] == []
+
+
+def test_an_edition_the_file_does_not_name_is_not_confirmed(tmp_path):
+    md = library_item(tmp_path, "Campbell Biology", "10.1/bio", pdf_text="Campbell Biology Pearson")
+    rec, _ = run_with([[call("finish", report="[done] Saved the ninth edition of Campbell Biology (10.1/bio).")],
+                       [call("finish", report="[done] Saved Campbell Biology (10.1/bio).")]],
+                      [{"claims": []}, items(("Campbell Biology", "10.1/bio", True, "ninth edition"))], files=[md])
+    assert "not confirmed by the file" in sent_back(rec)
+
+
+def test_an_item_already_in_the_library_passes(tmp_path):
+    library_item(tmp_path, "Campbell Biology", "10.1/bio", pdf_text="Campbell Biology Ninth Edition")
+    rec, llm = run_with([[call("finish", report="[done] Campbell Biology (10.1/bio) was already in the library, "
+                                                  "with its PDF.")]],
+                        [items(("Campbell Biology", "10.1/bio", True, ""))])
+    assert rec.status == "done" and not sent_back(rec) and len(llm.extractor_prompts) == 1
+    assert rec.state["verification"]["saved_claims"] == {"checked": 1, "failed": [], "flags": [], "error": None,
+                                                          "asked": True}
+
+
+def test_an_extractor_failure_blocks_nothing(tmp_path):
+    md = library_item(tmp_path, "Campbell Biology", "10.1/bio", pdf_text="Campbell Biology Ninth Edition")
+    rec, _ = run_with([[call("finish", report="[done] Saved Campbell Biology (10.1/bio).")]],
+                      [{"claims": []}, RuntimeError("model hiccup")], files=[md])
+    assert rec.status == "done" and not sent_back(rec)
+    assert "RuntimeError" in rec.state["verification"]["saved_claims"]["error"]
+
+
+def test_a_missing_or_changed_file_is_flagged_without_the_model(tmp_path):
+    gone = library_item(tmp_path, "Campbell Biology", "10.1/bio", pdf_text="Campbell Biology Ninth Edition")
+    changed = library_item(tmp_path, "Raven Biology", "10.1/raven", pdf_text="Raven Biology Tenth Edition")
+    (gone.parent / filecheck.read_front_matter(gone)["file"]).unlink()
+    (changed.parent / filecheck.read_front_matter(changed)["file"]).write_bytes(make_pdf("Something else"))
+    rec, _ = run_with([[call("finish", report="[done] Two textbooks.")],
+                       [call("finish", report="[partial] Two textbooks; their files are not on disk as saved.")]],
+                      [{"claims": []}], files=[gone, changed])     # the report mentions no save: no Q6 model call
+    back = sent_back(rec)
+    assert "its file" in back and "is missing" in back and "hash changed" in back
+
+
+def test_a_budget_ended_report_names_the_failures(tmp_path):
+    rec, _ = run_with([[call("search_papers", query="biology textbook", source="crossref")],
+                       [call("finish", report="[done] Saved Campbell Biology (10.1/bio) as a PDF.")]],
+                      [items(("Campbell Biology", "10.1/bio", True, ""))], max_steps=1)
+    assert rec.status == "failed" and rec.pause_reason == "step-cap"
+    assert "Not matching the task record, the library or the files" in rec.report
+    assert "no item of this task or of the library matches it" in rec.report
+
+
+def test_sub_agents_skip_the_check(tmp_path):
+    rec, llm = run_with([[call("finish", report="[done] Saved Campbell Biology (10.1/bio) as a PDF.")]], [],
+                        verify=False)
+    assert rec.status == "done" and llm.extractor_prompts == []
+
+
+@pytest.mark.parametrize("words, n", [("9th edition", 9), ("ninth edition", 9), ("9e", 9), ("9/e", 9),
+                                      ("edition 9", 9), ("Ninth", 9), ("2nd ed.", 2), ("9. Auflage", 9)])
+def test_edition_words_normalise(words, n):
+    assert filecheck.edition_number(words) == n
+
+
+def test_years_and_numbers_are_not_editions():
+    assert filecheck.editions_in("Copyright 2011, 2008. The 2020 edition. 1e-5. Page 9 e.") == set()
+
+
+def test_a_new_claim_kind_is_one_function_and_one_entry(monkeypatch):
+    def check_year(claim, h):
+        return "the year is wrong" if h is not None and claim.get("title") == "Campbell Biology" else None
+    monkeypatch.setattr(filecheck, "CLAIM_CHECKS", filecheck.CLAIM_CHECKS + (("year", check_year),))
+    md = save_item(Item(title="Campbell Biology", doi="10.1/bio"), task_id="t")[0]
+    [c] = filecheck.judge([{"title": "Campbell Biology", "id": "10.1/bio"}], filecheck.inventory([str(md)]))
+    assert c["problems"] == ["the year is wrong"]

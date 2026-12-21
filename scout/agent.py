@@ -215,6 +215,9 @@ FAIL_STREAK = 3                    # consecutive failed steps before a reflectio
 MODEL_OUTAGE_MINUTES = 10          # keep retrying an unreachable model this long, then pause as "waiting"
 MODEL_TIMEOUT_RETRIES = 3          # Q2: a model turn that timed out is retried in place this many times ...
 MODEL_TIMEOUT_BACKOFF = 30         # ... waiting 30 s, then 60 s, then 120 s, before the task pauses (model-timeout)
+REPORT_CHECK_SECONDS = {"quick": 300, "standard": 900, "thorough": 900}   # _check_report's time limit; the
+                                   # Q6 saved-items check runs in what is left of it (at least SAVED_CHECK_MIN)
+SAVED_CHECK_MIN = 60
 SUB_PARALLEL = 2                   # Strata answers about two requests at once (measured)
 SUB_STEPS, SUB_MINUTES = 15, 15    # budget per research sub-agent
 SUB_RESERVE_SHARE, SUB_RESERVE_MIN = 0.15, 180   # parent time kept back from sub-agents for its own wrap-up (s)
@@ -913,8 +916,8 @@ class Scout:
         except Exception as e:  # noqa: BLE001
             rec.report = f"{why} (No report: {type(e).__name__}.)"
         st = rec.state
-        if (self.rigor != "quick" and self.verify and not st.get("verified")
-                and (rec.files or st.get("evidence")) and not rec.report.startswith(why)):
+        unchecked = self.verify and not st.get("verified") and not rec.report.startswith(why)
+        if unchecked and self.rigor != "quick" and (rec.files or st.get("evidence")):
             # RG2/RG5 on a budget-ended report too: no step is left to fix claims, so unsupported ones are named.
             st["verified"] = True
             self.notify("verifying the report against stored sources")
@@ -925,6 +928,15 @@ class Scout:
                          + "\n".join(f"- {c.get('claim', '')}" for c in v.unsupported[:8]))
             st["verification_note"] = note
             rec.report = f"{rec.report}\n\n{self._findings_section()}{note}"
+        if unchecked:
+            # Q6 at every rigor level: claims about what was saved that the record, the library or the files
+            # contradict are named, since no step is left to fix them.
+            st["verified"] = True
+            saved = self._check_saved(rec.report)
+            st.setdefault("verification", {})["saved_claims"] = saved.for_record()
+            if saved.failed:
+                rec.report += ("\n\n_Not matching the task record, the library or the files (no budget left to "
+                               "fix):_\n" + "\n".join(f"- {f}" for f in saved.failed[:8]))
         rec.report += self._rules_line()
         rec.report += self._record_line()
         found = rec.files or (self.rigor != "quick" and st.get("evidence"))
@@ -942,14 +954,31 @@ class Scout:
             return Corroboration(claims=cached["claims"], sources=cached["sources"], unchecked=cached.get("unchecked", 0))
         try:
             if self.rigor == "quick":
-                return run_with_time_limit(verify_report, 300, self.llm, report, self.rec.files)
-            c = run_with_time_limit(corroborate_report, 900, self.llm, report, self.rec.files,
+                return run_with_time_limit(verify_report, REPORT_CHECK_SECONDS["quick"], self.llm, report,
+                                           self.rec.files)
+            c = run_with_time_limit(corroborate_report, REPORT_CHECK_SECONDS[self.rigor], self.llm, report, self.rec.files,
                                     list(self.rec.state.get("evidence", [])))
         except Exception as e:  # noqa: BLE001 - verification never blocks finishing
             return (Verification if self.rigor == "quick" else Corroboration)(error=type(e).__name__)
         self.rec.state["corroboration"] = {"claims": c.claims, "sources": c.sources, "unchecked": c.unchecked,
                                            "error": c.error, "report_sha": digest}
         return c
+
+    def _check_saved(self, report: str, used: float = 0.0) -> Any:
+        """Q6: what the report says was saved, downloaded or filed, checked in code against the record, the library
+        and the files (scout/filecheck.py). Runs in what is left of _check_report's time limit after `used`
+        seconds. Never blocks finishing: a failure is recorded as not checked; the record's own flags (a file
+        missing or changed) are kept even then."""
+        from . import filecheck
+        seconds = max(SAVED_CHECK_MIN, REPORT_CHECK_SECONDS[self.rigor] - used)
+        try:
+            return run_with_time_limit(filecheck.check_report_files, seconds, self.llm, report, list(self.rec.files))
+        except Exception as e:  # noqa: BLE001
+            try:
+                flags = filecheck.record_flags(filecheck.inventory(list(self.rec.files)))
+            except Exception:  # noqa: BLE001
+                flags = []
+            return filecheck.SavedCheck(flags=flags, error=type(e).__name__, asked=True)
 
     def _rules_line(self) -> str:
         """At rigor thorough, which thoroughness rules the finished task met (computed, not claimed)."""
@@ -1237,30 +1266,49 @@ class Scout:
                         self.notify(f"thoroughness: {len(misses)} rule(s) not met, sent back")
                         continue
                 has_sources = bool(rec.files) or (self.rigor != "quick" and bool(st.get("evidence")))
-                if self.verify and has_sources and not st["verified"]:
-                    st["verified"] = True                    # check claims against stored sources, once
-                    self.notify("verifying the report against stored sources")
-                    v = self._check_report(report)
-                    # A check by Scout, not an action of the agent: recorded in the task state, not as a step,
-                    # so it does not use the agent's step budget.
-                    st["verification"] = {"ok": v.ok, "note": v.note(), "checked": v.checked,
-                                          "partial": len(v.partial), "error": v.error,
-                                          "unsupported": [c.get("claim", "")[:200] for c in v.unsupported]}
+                if self.verify and not st["verified"]:
+                    st["verified"] = True                    # check the report once
+                    t0 = time.monotonic()
+                    v = None
+                    if has_sources:                          # claims against stored sources
+                        self.notify("verifying the report against stored sources")
+                        v = self._check_report(report)
+                        # A check by Scout, not an action of the agent: recorded in the task state, not as a step,
+                        # so it does not use the agent's step budget.
+                        st["verification"] = {"ok": v.ok, "note": v.note(), "checked": v.checked,
+                                              "partial": len(v.partial), "error": v.error,
+                                              "unsupported": [c.get("claim", "")[:200] for c in v.unsupported]}
+                    # Q6: what the report says was saved, against the record, the library and the files
+                    saved = self._check_saved(report, time.monotonic() - t0)
+                    if v is not None or saved.asked or saved.failed:
+                        st.setdefault("verification", {})["saved_claims"] = saved.for_record()
                     rec.save()
-                    if v.unsupported and self._used() < self.max_steps - 1:
-                        listing = "\n".join(f"- {c.get('claim', '')}" for c in v.unsupported[:8])
+                    unsupported = v.unsupported if v is not None else []
+                    if (unsupported or saved.failed) and self._used() < self.max_steps - 1:
+                        parts = []
+                        if unsupported:
+                            listing = "\n".join(f"- {c.get('claim', '')}" for c in unsupported[:8])
+                            parts.append("Verification: these claims in your report are not supported by the sources "
+                                         "you saved:\n" + listing)
+                        if saved.failed:
+                            parts.append("Verification: these statements about what was saved or downloaded do not "
+                                         "match the task record, the library or the files themselves:\n"
+                                         + "\n".join(f"- {f}" for f in saved.failed[:8]))
                         rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": (
-                            "Verification: these claims in your report are not supported by the sources you saved:\n"
-                            + listing + "\nFix the report, not the research: remove these claims or reword them to "
+                            "\n".join(parts) + "\nFix the report, not the research: remove these claims or reword them to "
                               "say only what the saved sources say. Do not start new searches for them. Then call "
                               "finish again with the corrected report.")})
                         st["finish_only_next"] = True
-                        if self.rigor != "quick":            # the findings table still goes with the corrected report
-                            st["verification_note"] = (f"{v.note()} _{len(v.unsupported)} unsupported claim(s) were sent "
+                        if self.rigor != "quick" and v is not None:  # the findings table still goes with the corrected report
+                            st["verification_note"] = (f"{v.note()} _{len(unsupported)} unsupported claim(s) were sent "
                                                        "back; the corrected wording was not checked again._")
-                        self.notify(f"verification: {len(v.unsupported)} unsupported claims sent back")
+                        self.notify(f"verification: {len(unsupported) + len(saved.failed)} claims sent back")
                         continue
-                    st["verification_note"] = v.note()
+                    if v is not None:
+                        st["verification_note"] = v.note()
+                    if saved.failed:                         # no step left to send them back: named instead
+                        report += ("\n\n_Not matching the task record, the library or the files (no step left to "
+                                   "fix):_\n" + "\n".join(f"- {f}" for f in saved.failed[:8]))
                 if st.get("verification_note"):
                     report = f"{report}\n\n{self._findings_section()}{st['verification_note']}"
                 report += self._rules_line()

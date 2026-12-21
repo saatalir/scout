@@ -625,6 +625,15 @@ temporary local browser profile (with its log) and the file a browser download
 is copied through. The download of a remote browser is saved on the VM (`/tmp/scout-downloads`) before Scout
 copies it back.
 
+**The report is checked against the files.** When a task finishes, what its report says was saved, downloaded,
+filed or already in the library is checked in code, at every rigor level: the model only lists those claims (one
+short call); each must match an item of the task or of the library (by identifier, then title), a claimed file
+must be on disk with the hash recorded when it was saved, and a named edition must be found in the file's own
+text (its first pages). The agent's notes, the catalogue fields and the report never count as evidence for an
+edition. A claim that fails is sent back once to fix the report (`state.verification.saved_claims` in the record
+keeps the result); when the task ends on its budget, it is named in the report. Items of the task whose file is
+missing or changed are flagged without the model. If the check itself fails, the task still finishes.
+
 **Downloads are checked against what they claim.** Every file, whether it came by HTTP, from the browser or from
 the desktop, is refused when the expected kind, the `Content-Type` or a name (the URL, the `Content-Disposition`
 filename, the filename asked for) says PDF, ZIP (also `.docx`, `.xlsx`, `.epub` and the other ZIP-based formats) or

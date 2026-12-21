@@ -116,6 +116,7 @@ def test_step_budget_ends_with_a_final_report_and_partial_status():
     searches = [[call("search_papers", query=f"q{i}", source="crossref")] for i in range(3)]
     final = [call("finish", report="[partial] saved 1 of 5 papers")]
     rec, llm = run([save] + searches + [final], max_steps=4)
+    llm.calls = [c for c in llm.calls if c["tools"]]              # planner turns (Q6's check after them has none)
     assert rec.status == "partial" and "[partial]" in rec.report
     assert llm.calls[-1]["tools"] == ["finish"]                   # the last turn could only report
     assert any("Budget almost used" in n for n in user_nudges(llm))

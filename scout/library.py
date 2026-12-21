@@ -212,6 +212,11 @@ def _save_item(item: Item, *, task_id: str, body: str = "", file: Path | None = 
     return md, True
 
 
+def index_entries() -> list[dict]:
+    """Every entry of the library's index (Q6: a report may truthfully say an item was already there)."""
+    return _read_index(library_dir())
+
+
 def items_for_task(task_id: str) -> list[dict]:
     return [e for e in _read_index(library_dir()) if e.get("task_id") == task_id]
 
