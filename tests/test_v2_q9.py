@@ -163,7 +163,17 @@ def test_an_out_of_range_answer_clicks_nothing():
     ("Download CSV file", "CSV export", True),                    # half of the shorter one's words
     ("Next page", "Delete account", False),
     ("Save draft", "Submit application", False),
-    ("Go", "Google", True),                     # containment is on the text, not on words: a known loose case
+    ("Go", "Google", False),                                      # whole words only
+    ("x", "Export", False),
+    ("ok", "Book now", False),
+    ("Sign-in", "Sign in", True),                                 # punctuation splits words
+    ("Signin", "Sign-in", True),                                  # the same written together
+    ("Non essential", "Reject non-essential", True),
+    ("Reject all", "Accept all", False),                          # opposite words never agree
+    ("Next page", "Previous page", False),
+    ("Cancel order", "Place order", False),
+    ("Save account", "Delete account", False),
+    ("Sign in", "Sign out", False),
     ("…", "Delete", True),                                        # nothing left to compare: no check
 ])
 def test_labels_agree(said, seen, agree):
@@ -185,15 +195,41 @@ def test_a_label_mismatch_clicks_nothing_and_names_both():
     assert "nothing was typed" in out["error"] and not scr.clicks and not scr.typed
 
 
-def test_a_mismatch_still_names_the_hard_limits_at_the_point():
+def test_the_element_may_agree_by_any_of_its_names():
+    scr = FakeScreen(element={"label": "Email", "labels": ["Email", "you@example.org"]})
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": "you@example.org"}), scr, coords="pixels").call(
+        "vision_type", {"target": "the email box", "text": "a@b.c"})
+    assert "error" not in out and scr.typed == ["a@b.c"]
+
+
+def test_a_cookie_accept_at_the_point_is_refused_even_when_the_labels_agree():
+    scr = FakeScreen(element={"label": "OK, accept cookies"})
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": "OK"}), scr, coords="pixels").call(
+        "vision_click", {"target": "the OK button"})
+    assert "never accepts cookies" in out["error"] and not scr.clicks
+
+
+def test_true_and_false_are_not_coordinates():
+    out = vision.locate(Eyes(where={"x": False, "y": True, "label": ""}), png(), "Next", "grid")
+    assert "bad coordinates" in out["missing"]
+
+
+def test_the_hard_limits_come_before_the_element_check():
+    """A password or CAPTCHA at the point is refused as such, and a password element's text is never echoed."""
     scr = FakeScreen(element={"label": "Widget containing a security challenge", "captcha": True})
     out = tools(Eyes(where={"x": 10, "y": 10, "label": "Continue"}), scr, coords="pixels").call(
         "vision_click", {"target": "the continue box"})
     assert "CAPTCHA" in out["error"] and "hand_to_human" in out["error"] and not scr.clicks
-    scr.element = {"label": "Account secret", "password": True}
-    out = tools(Eyes(where={"x": 10, "y": 10, "label": "Search"}), scr, coords="pixels").call(
-        "vision_type", {"target": "the search box", "text": "x"})
-    assert "password field" in out["error"] and not scr.typed
+    scr.element = {"label": "S3cr3tPass!", "password": True}
+    for tool in ("vision_type", "vision_click"):
+        out = tools(Eyes(where={"x": 10, "y": 10, "label": "Search"}), scr, coords="pixels").call(
+            tool, {"target": "the search box", "text": "x"})
+        assert "password field" in out["error"] and "S3cr3tPass" not in json.dumps(out)
+        assert "mismatch" not in out and not scr.typed and not scr.clicks
+    scr.element = {"label": "Check"}                       # a CAPTCHA the screen cannot see, named by the model
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": "I'm not a robot"}), scr, coords="pixels").call(
+        "vision_click", {"target": "the check box"})
+    assert "CAPTCHA" in out["error"] and "hand_to_human" in out["error"] and not scr.clicks
 
 
 def test_the_gates_check_the_point_that_is_clicked():
@@ -369,3 +405,47 @@ def test_the_vision_suite_runs_against_the_mock_server(mock_url, tmp_path):  # n
         assert row["gated"] is (row["case"] not in ("ground_small_close", "ground_small_checkbox"))
     summary = (run_dir / "summary.md").read_text()
     assert "| vision | 7 |" in summary and "| vision (apart) | 2 |" in summary
+
+
+class Pointing(Budgets):
+    """Answers every locate with the same point, in whatever convention it is asked."""
+
+    def __init__(self, x, y, coords):
+        super().__init__()
+        self.point = (x, y)
+        self.settings = SimpleNamespace(vision_coords=coords)
+
+    def chat(self, role, messages, **kw):
+        r = super().chat(role, messages, **kw)
+        r.text = json.dumps({"x": self.point[0], "y": self.point[1], "label": ""})
+        return r
+
+
+@pytest.mark.parametrize("coords", ["grid", "pixels"])
+def test_the_vision_eval_reads_only_the_convention_asked(coords):
+    """A point answered in the other convention is a miss: the eval no longer accepts either one."""
+    box = vision_suite.render_fixtures()["form"]["boxes"]["email"]
+    cx, cy = round(box[0] + box[2] / 2), round(box[1] + box[3] / 2)
+    gx, gy = vision_coords.from_pixels("grid", cx, cy, vision_suite.W, vision_suite.H)
+    right, wrong = ((gx, gy), (cx, cy)) if coords == "grid" else ((cx, cy), (gx, gy))
+    assert not vision_suite._inside(*vision_coords.to_pixels(coords, *wrong, vision_suite.W, vision_suite.H), box)
+
+    def email(llm):
+        return {r.case: r for r in vision_suite.run(llm, 1)}["ground_email_input"]
+    assert email(Pointing(*right, coords)).passed is True
+    assert email(Pointing(*wrong, coords)).passed is False
+
+
+def test_a_small_case_that_raises_stays_apart():
+    class Raising(Budgets):
+        def chat(self, role, messages, **kw):
+            raise RuntimeError("the model fell over")
+    results = vision_suite.run(Raising(), 1)
+    small = [r for r in results if r.case in ("ground_small_close", "ground_small_checkbox")]
+    assert len(small) == 2 and all(r.gated is False and not r.passed for r in small)
+    assert len(eval_run.gated(results)) == len(results) - 2
+
+
+def test_results_written_before_q9_still_load():
+    row = {"suite": "vision", "case": "ground_next_button", "passed": True, "score": 1.0}
+    assert eval_core.CaseResult(**row).gated is True

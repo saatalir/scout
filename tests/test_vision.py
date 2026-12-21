@@ -40,6 +40,13 @@ FORM = """<!doctype html><html><head><title>Order</title></head><body><main>
 <button id=go style="position:absolute;left:20px;top:140px;width:120px;height:40px">Go</button>
 </form></main></body></html>"""
 
+LABELS = """<!doctype html><html><head><title>Sign in</title></head><body><main><form>
+<label for=email style="position:absolute;left:20px;top:0px">Email</label>
+<input id=email value="someone@example.org" placeholder="you@example.org" style="position:absolute;left:20px;top:20px;width:200px">
+<input id=pw type=password value="S3cr3tPass!" aria-label="Password" style="position:absolute;left:20px;top:80px;width:200px">
+<input id=go type=submit value="Sign in" style="position:absolute;left:20px;top:140px;width:120px;height:40px">
+</form></main></body></html>"""
+
 DONE = "<!doctype html><html><head><title>Done</title></head><body><main>Order placed</main></body></html>"
 
 CAPTCHA = """<!doctype html><html><head><title>Check</title></head><body><main>
@@ -48,7 +55,7 @@ challenge" style="position:absolute;left:20px;top:20px;width:300px;height:80px">
 
 
 async def routes(context):
-    pages = {"/chart": CHART, "/widget": WIDGET, "/form": FORM, "/captcha": CAPTCHA}
+    pages = {"/chart": CHART, "/widget": WIDGET, "/form": FORM, "/captcha": CAPTCHA, "/labels": LABELS}
 
     async def serve(route):
         path = "/" + route.request.url.split("/", 3)[3].split("?")[0]
@@ -250,3 +257,15 @@ def test_the_agent_reads_a_canvas_with_vision():
     looked = json.loads([m for m in rec.messages if m["role"] == "tool"][1]["content"])
     assert looked["answer"] == "January, February" and (rec.dir / "screenshots" / "vision-1.png").exists()
     assert {"vision_look", "vision_click"} <= set(TOOL_NAMES) and "vision_click" in SUB_EXCLUDED
+
+
+def test_the_screen_names_an_element_by_its_labels_never_by_a_typed_value(runner):
+    """Q9: the element check compares names; a field's value (a password above all) is never one of them."""
+    runner.call("browser_open", {"url": "https://v.test/labels"}, approve=lambda s: False)
+    scr = runner.screen()
+    email = scr.at(**centre(runner, "#email"))
+    assert email["label"] == "Email" and "you@example.org" in email["labels"]
+    assert not any("someone@" in n for n in email["labels"])
+    pw = scr.at(**centre(runner, "#pw"))
+    assert pw["password"] and pw["label"] == "Password" and "S3cr3tPass" not in json.dumps(pw)
+    assert scr.at(**centre(runner, "#go"))["label"] == "Sign in"

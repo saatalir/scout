@@ -21,11 +21,15 @@ of each package is in [ROADMAP §3](ROADMAP.md#phase-3--desktop-vision).
 result says so ("it may have missed"), so the planner tries another description instead of assuming success.
 Screenshots are kept in the task folder (`screenshots/vision-N.png`).
 
-**The element check (V2 Q9):** in the browser, the element at the converted point must carry the label the vision
-role read (`labels_agree`: either contains the other, or half the words of the shorter occur in the longer). If they
-disagree, nothing is clicked or typed and the result names both labels and the point. The check runs before the
-gates below, so an approval is never asked for a point other than the one described. The desktop's password question
-names the point in the same convention as the answer.
+**The element check (V2 Q9):** in the browser, one of the names of the element at the converted point (its labels,
+as the page model reads them; never a value typed into a field) must agree with the label the vision role read
+(`labels_agree`: punctuation splits words; two labels that differ by opposite action words such as accept/reject or
+next/previous never agree, `OPPOSITES`; otherwise they agree when the words of one occur in order in the other, or
+when half the words of the shorter occur in the longer). If they disagree, nothing is clicked or typed and the result
+names both labels and the point. The password and CAPTCHA refusals come first, so such an element is refused as such
+and its text is never repeated; the cookie and approval gates come after, so they only judge the point that is
+clicked, and the cookie gate looks at the element's own label as well as the model's. The desktop's password
+question names the point in the same convention as the answer.
 
 **Gates, in code, on every screen:**
 

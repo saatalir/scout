@@ -11,8 +11,8 @@ says so, so the planner can try another target instead of assuming success.
 Positions (V2 Q9): the vision role answers in the convention of `SCOUT_VISION_COORDS` (`grid`, 0–1000 on both
 axes, by default; or `pixels`), and code converts the answer to screenshot pixels (`scout/vision_coords.py`).
 Where the screen knows the element at the point and both it and the answer carry a label, the two must agree
-(`labels_agree`); otherwise it is a miss and nothing is clicked or typed. This check comes before the gates that
-use the point, so an approval is never asked for a point that is not the one described.
+(`labels_agree`); otherwise it is a miss and nothing is clicked or typed. The password and CAPTCHA refusals come
+first; the cookie and approval gates after, so an approval is never asked for a point that is not the one described.
 
 Gates, enforced here in code for every screen:
 - A click whose target, or the element found at the point, looks like it submits or commits something goes
@@ -123,9 +123,9 @@ def locate(llm, png: bytes, target: str, coords: str | None = None) -> dict:
     conv = vision_coords.convention(coords or coords_for(llm))
     w, h = png_size(png)
     prompt = (f"Find: {target}\n{conv.ask(w, h)}\n"
-              'Reply with only a JSON object: {"x": <int>, "y": <int>, "label": "<the visible text of what you '
-              'chose>"}; or {"missing": "<why>"} if it is not visible; or {"captcha": true} if a CAPTCHA or bot '
-              'check is showing.')
+              f'Reply with only a JSON object: {{"x": {conv.number}, "y": {conv.number}, "label": "<the visible text '
+              'of what you chose>"}; or {"missing": "<why>"} if it is not visible; or {"captcha": true} if a CAPTCHA '
+              'or bot check is showing.')
     r = llm.chat("vision", _image_message(png, prompt), max_tokens=LOOK_TOKENS)
     got = parse_json(r.text)
     if not isinstance(got, dict):
@@ -134,6 +134,8 @@ def locate(llm, png: bytes, target: str, coords: str | None = None) -> dict:
         return {"captcha": True}
     if "x" not in got or "y" not in got:
         return {"missing": str(got.get("missing") or "not found")[:200]}
+    if isinstance(got["x"], bool) or isinstance(got["y"], bool):      # JSON true/false are not positions
+        return {"missing": f"bad coordinates {got!r}"[:200]}
     try:
         ax, ay = float(got["x"]), float(got["y"])
     except (TypeError, ValueError):
@@ -146,21 +148,47 @@ def locate(llm, png: bytes, target: str, coords: str | None = None) -> dict:
     return {"x": x, "y": y, "label": str(got.get("label") or "")[:120], "coords": conv.name, "answer": [ax, ay]}
 
 
+# Words that name opposite actions: two labels that differ by such a pair never agree ("Reject all" / "Accept all").
+# Add a pair here when a new one turns up.
+OPPOSITES: tuple[frozenset[str], ...] = tuple(frozenset(p) for p in (
+    ("accept", "reject"), ("accept", "decline"), ("allow", "deny"), ("allow", "block"), ("agree", "disagree"),
+    ("yes", "no"), ("ok", "cancel"), ("confirm", "cancel"), ("place", "cancel"), ("save", "cancel"),
+    ("save", "delete"), ("keep", "delete"), ("keep", "remove"), ("add", "remove"), ("next", "previous"),
+    ("next", "prev"), ("next", "back"), ("in", "out"), ("on", "off"), ("enable", "disable"), ("show", "hide"),
+    ("open", "close"), ("subscribe", "unsubscribe"), ("follow", "unfollow"), ("buy", "sell"), ("up", "down"),
+    ("increase", "decrease"), ("first", "last"), ("login", "logout"), ("signin", "signout"),
+))
+
+
 def _label_words(text: str) -> list[str]:
-    return re.sub(r"[^\w\s]", "", str(text or "").lower()).split()
+    """Lower case; punctuation (a hyphen, a slash) splits words, so "Sign-in" reads as "sign in"."""
+    return re.sub(r"[^\w\s]|_", " ", str(text or "").lower()).split()
+
+
+def _contains(words: list[str], part: list[str]) -> bool:
+    n = len(part)
+    return any(words[i:i + n] == part for i in range(len(words) - n + 1))
+
+
+def _opposed(a: list[str], b: list[str]) -> bool:
+    sa, sb = set(a), set(b)
+    return any(len(pair & sa - sb) == 1 and len(pair & sb - sa) == 1 and (pair & sa) != (pair & sb)
+               for pair in OPPOSITES)
 
 
 def labels_agree(said: str, seen: str) -> bool:
     """Whether the label the vision role read and the label of the element at the point name the same thing.
 
-    Lower case, whitespace collapsed, punctuation dropped; they agree when either contains the other, or when at
-    least half of the words of the shorter one occur in the longer. A label that is empty after this agrees (no
-    check can be made). One function, so a better rule can replace it."""
+    Lower case, punctuation read as a space. They disagree when they differ by a pair of opposite words
+    (OPPOSITES); they agree when they are the same written together ("Sign-in" / "Signin"), when the words of one
+    occur in order in the other, or when at least half of the words of the shorter one occur in the longer. A
+    label that is empty after this agrees (no check can be made). One function, so a better rule can replace it."""
     a, b = _label_words(said), _label_words(seen)
     if not a or not b:
         return True
-    ja, jb = " ".join(a), " ".join(b)
-    if ja in jb or jb in ja:
+    if _opposed(a, b):
+        return False
+    if "".join(a) == "".join(b) or _contains(a, b) or _contains(b, a):
         return True
     short, long_ = (a, b) if len(a) <= len(b) else (b, a)
     longer = set(long_)
@@ -222,15 +250,18 @@ class VisionTools:
                     "screenshot": self._save(before)}
         x, y, label = where["x"], where["y"], where["label"]
         el = scr.at(x, y) or {}
-        miss = self._label_miss(label, el, x, y, "clicked")
-        if miss:
-            return {**miss, "screenshot": self._save(before)}
+        # The hard limits first: they refuse whatever the point is. Then the element check (Q9), so the cookie and
+        # approval gates below only ever judge the point that is clicked.
         if el.get("password"):
             return {"error": "that is a password field: Scout never enters passwords. Use hand_to_human."}
         if CAPTCHA_WORDS.search(label) or el.get("captcha"):
             return {"error": "that is a CAPTCHA or bot check: Scout never solves it. Use hand_to_human."}
+        miss = self._label_miss(label, el, x, y, "clicked")
+        if miss:
+            return {**miss, "screenshot": self._save(before)}
         names = " ".join(filter(None, [target, label, el.get("label")]))
-        if self._accepts_cookies(target, label or el.get("label") or ""):
+        seen = str(el.get("label") or "")
+        if self._accepts_cookies(target, label or seen) or (seen and self._accepts_cookies(target, seen)):
             return {"error": "Scout never accepts cookies or tracking for the user: decline non-essential cookies "
                              "(\"Reject all\", \"Necessary only\"), or get the content another way."}
         decision = None
@@ -259,17 +290,15 @@ class VisionTools:
 
     @staticmethod
     def _label_miss(label: str, el: dict, x: int, y: int, verb: str) -> dict | None:
-        """Q9: the label the vision role read against the element the screen finds at the point; None = no miss."""
-        seen = str(el.get("label") or "").strip()
-        if not label.strip() or not seen or labels_agree(label, seen):
+        """Q9: the label the vision role read against the names of the element the screen finds at the point (any one
+        of them may agree); None = no miss. Called after the password and CAPTCHA refusals, so it never sees such
+        an element; it would not name one."""
+        names = [str(n).strip() for n in (el.get("labels") or [el.get("label")]) if str(n or "").strip()]
+        if el.get("password") or not label.strip() or not names or any(labels_agree(label, n) for n in names):
             return None
-        error = (f"the vision model chose {label!r}, but the element at pixel ({x}, {y}) is {seen!r}: nothing was "
+        error = (f"the vision model chose {label!r}, but the element at pixel ({x}, {y}) is {names[0]!r}: nothing was "
                  f"{verb}. Describe the target differently, or look first.")
-        if el.get("password"):          # say what the gates would have said, so the planner hands off
-            error += " That element is a password field: Scout never enters passwords. Use hand_to_human."
-        if el.get("captcha"):
-            error += " That element is a CAPTCHA or bot check: Scout never solves it. Use hand_to_human."
-        return {"error": error, "mismatch": {"label": label, "element": seen, "x": x, "y": y}}
+        return {"error": error, "mismatch": {"label": label, "element": names[0], "x": x, "y": y}}
 
     def _password_on_screen(self, png: bytes, x: int, y: int) -> bool:
         """A screen that cannot see inside the page (the desktop): ask the vision role about the field, naming the
@@ -296,12 +325,14 @@ class VisionTools:
             if "missing" in where:
                 return {"error": f"could not find {target!r} on screen: {where['missing']}"}
             el = scr.at(where["x"], where["y"])
-            miss = self._label_miss(where.get("label", ""), el or {}, where["x"], where["y"], "typed")
-            if miss:
-                return miss
             if (el or {}).get("password") or PASSWORD_WORDS.search(where.get("label", "")) or (
                     el is None and self._password_on_screen(before, where["x"], where["y"])):
                 return {"error": "that is a password field: Scout never enters passwords. Use hand_to_human."}
+            if (el or {}).get("captcha") or CAPTCHA_WORDS.search(where.get("label", "")):
+                return {"error": "that is a CAPTCHA or bot check: Scout never solves it. Use hand_to_human."}
+            miss = self._label_miss(where.get("label", ""), el or {}, where["x"], where["y"], "typed")
+            if miss:
+                return miss
             scr.click(where["x"], where["y"])
         elif scr.focused() is None:
             return {"error": "on this screen Scout cannot tell which field has focus: describe the field (target)."}

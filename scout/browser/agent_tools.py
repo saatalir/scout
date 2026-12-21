@@ -521,12 +521,26 @@ AT_POINT_JS = r"""
   const hit = el.closest('a[href], button, input, select, textarea, [role=button], [role=link], [contenteditable]') || el;
   const t = hit.tagName.toLowerCase();
   const type = t === 'input' ? (hit.type || 'text') : null;
-  const label = ((hit.getAttribute('aria-label') || hit.innerText || hit.value || hit.title || hit.placeholder || '')
-                 + '').replace(/\s+/g, ' ').trim().slice(0, 100);
+  // Every name the element goes by, as the page model reads them (scout/browser/page.py): never a value typed into
+  // a field (a password above all), only a button's own value.
+  const text = (s) => ((s || '') + '').replace(/\s+/g, ' ').trim().slice(0, 100);
+  const names = [hit.getAttribute('aria-label')];
+  const by = hit.getAttribute('aria-labelledby');
+  if (by) names.push(by.split(/\s+/).map(id => document.getElementById(id)).filter(Boolean).map(n => n.innerText).join(' '));
+  if (['input', 'select', 'textarea'].includes(t)) {
+    if (hit.id) { const l = document.querySelector(`label[for="${CSS.escape(hit.id)}"]`); if (l) names.push(l.innerText); }
+    const wrap = hit.closest('label'); if (wrap) names.push(wrap.innerText);
+    if (t === 'input' && ['submit', 'button', 'reset'].includes(type)) names.push(hit.value);
+    names.push(hit.placeholder, hit.title);
+  } else {
+    names.push(hit.innerText, hit.title);
+  }
+  const labels = [...new Set(names.map(text).filter(Boolean))];
+  const label = labels[0] || '';
   const form = hit.form || hit.closest('form');
   const submit = (t === 'button' && form && (!hit.getAttribute('type') || hit.type === 'submit')) ||
                  (t === 'input' && ['submit', 'image'].includes(type));
-  return {tag: t, type, label, password: type === 'password', submit_like: !!submit,
+  return {tag: t, type, label, labels, password: type === 'password', submit_like: !!submit,
           in_form: !!form && (t === 'input' && !['checkbox', 'radio', 'button'].includes(type))};
 }
 """

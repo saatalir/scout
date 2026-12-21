@@ -28,8 +28,9 @@ class Convention:
     phrase: Callable[[float, float], str]                     # (x, y) in this convention → "at …" for a question
     in_range: Callable[[float, float, int, int], bool]        # (x, y, w, h): is the answer on the screenshot?
     to_pixels: Callable[[float, float, int, int], tuple[int, int]]     # (x, y, w, h) → screenshot pixels
-    from_pixels: Callable[[int, int, int, int], tuple[int, int]]       # (px, py, w, h) → this convention
+    from_pixels: Callable[[int, int, int, int], tuple[float, float]]   # (px, py, w, h) → this convention
     range_text: Callable[[int, int], str]                     # (w, h) → the valid range, for a miss
+    number: str = "<int>"                                     # the placeholder for a value in the reply's JSON
 
 
 def _grid_to_pixels(x: float, y: float, w: int, h: int) -> tuple[int, int]:
@@ -78,6 +79,6 @@ def to_pixels(name: str, x: float, y: float, w: int, h: int) -> tuple[int, int]:
     return convention(name).to_pixels(x, y, w, h)
 
 
-def from_pixels(name: str, px: int, py: int, w: int, h: int) -> tuple[int, int]:
+def from_pixels(name: str, px: int, py: int, w: int, h: int) -> tuple[float, float]:
     """Pixels of a w×h image → the same point in convention `name`."""
     return convention(name).from_pixels(px, py, w, h)
