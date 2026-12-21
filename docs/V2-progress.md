@@ -10,18 +10,18 @@ Last updated: 2026-12-21.
 
 The user said to continue on 2026-12-21, and asked that everything be built modular and extensible so cases can be added later: the briefs now ask for one table or registry per varying part and an AGENTS.md §5 row per extension point. The approval question below was not answered; the build goes on with the stricter rule that is on the branch (the safer of the two), and R6 follows it. It can still be changed.
 
-Order now: R1–R6 are fixed on the group 1 branch (`093de63`, 572 tests pass); a third Gemini Neon review of `6a4ae4b..093de63` is running (its branch: a detached worktree at `093de63`); then merge group 1. The Q9 builder runs meanwhile on its own branch from `v2` (brief: [V2-brief-q9.md](V2-brief-q9.md)). Then the group 2 builder from the new `v2`.
+Group 1 (Q1–Q4) is merged into `v2` (`fa4c0d7`, 574 tests pass) and pushed. The Q9 builder is running on its own branch from `v2` (brief: [V2-brief-q9.md](V2-brief-q9.md)). The group 2 (Q5–Q8) builder starts from `v2` after this file is pushed.
 
 **Open question for the user (approval mode on resume).** Q1 makes `resume` compare `--approvals` with the record, so the record now stores the mode a task started with. The builder made the record the only source on resume. Then a task started under `auto` keeps approving its own actions after the user tightens `SCOUT_APPROVALS`, and AGENTS.md rule 18 says a scheduled session follows `SCOUT_APPROVALS`. The fix commit (`6a4ae4b`) therefore uses, on each resumed run, the stricter of the record's mode and the current `SCOUT_APPROVALS` (deny over ask over auto) and prints a note. The catch: a task started with `run --approvals auto` while `SCOUT_APPROVALS=ask` goes back to `ask` on resume, as in Version 1; to resume it under `auto` the setting must allow `auto` too. The other choice is that the record alone decides. The user has not answered; on 2026-12-21 the build continued with the stricter rule.
 
-## Stage 1, group 1: Q1–Q4 (run control) — built, reviewed twice, second-round fixes in `093de63`, third review running, not merged
+## Stage 1, group 1: Q1–Q4 (run control) — merged into `v2` on 2026-12-21 (`fa4c0d7`)
 
 | Package | Built (on the builder's branch) | Reviewed | Merged into `v2` |
 | --- | --- | --- | --- |
-| Q1 Flags and startup check | Yes, `19417a7`; first-round fixes in `6a4ae4b` | Twice; second-round findings open | No |
-| Q2 Pause reasons | Yes, `d56598a`; first-round fixes in `6a4ae4b` | Twice; second-round findings open | No |
-| Q3 Liveness | Yes, `a64756b`; first-round fixes in `6a4ae4b` | Twice; second-round findings open | No |
-| Q4 Logs and scratch | Yes, `ec8c912`; first-round fixes in `6a4ae4b` | Twice; second-round findings open | No |
+| Q1 Flags and startup check | Yes, `19417a7`; first-round fixes in `6a4ae4b` | Three times; all findings fixed (`6a4ae4b`, `093de63`, `b66e35e`) | Yes, `fa4c0d7` |
+| Q2 Pause reasons | Yes, `d56598a`; first-round fixes in `6a4ae4b` | Three times; all findings fixed (`6a4ae4b`, `093de63`, `b66e35e`) | Yes, `fa4c0d7` |
+| Q3 Liveness | Yes, `a64756b`; first-round fixes in `6a4ae4b` | Three times; all findings fixed (`6a4ae4b`, `093de63`, `b66e35e`) | Yes, `fa4c0d7` |
+| Q4 Logs and scratch | Yes, `ec8c912`; first-round fixes in `6a4ae4b` | Three times; all findings fixed (`6a4ae4b`, `093de63`, `b66e35e`) | Yes, `fa4c0d7` |
 
 - **Builder:** Claude Opus, on branch `t3/v2-stage1-q1-q4-builder`, started from `v2` at `5bc40d0`. Finished; its last commit is `ec8c912`, and the branch now ends at the fix commit `6a4ae4b`. At `ec8c912` 536 tests pass there (493 existing, 43 new in `tests/test_v2_stage1.py`). Nothing is pushed. Worktrees are listed by `git worktree list` (paths stay out of the repository, AGENTS.md rule 7).
 - **Reviewer:** Gemini Neon reviewed `5bc40d0..ec8c912` and reported 13 findings (F1–F13). It ran the suite (536 passed) and changed nothing.
@@ -61,11 +61,12 @@ Second-round findings (each checked against the code at `6a4ae4b`; all fixed in 
 | R6 | Improvement: `Scout(record)` called without a policy takes `SCOUT_APPROVALS` alone and ignores a stricter mode in the record (the command line always passes one) | **Open with the approval question above.** Planned once the user has answered: the record bounds a direct caller too. |
 | — | Wording: rule 5 now says "a run never approves more than the setting allows now"; `run --approvals` may set a new task's own mode | **Real.** Planned: "a resumed run". |
 
-- **Next step when work continues:** (1) get the user's answer on the approval mode; (2) fix R1–R5, the wording and, per that answer, R6, as commits on `t3/v2-stage1-q1-q4-builder` after `6a4ae4b`, in the builder's worktree; (3) a third Gemini Neon review of the new commits only; (4) the full suite on the branch; (5) merge into `v2` with a merge commit (the State column of V2.md changes with that merge) and push; (6) only then start the group 2 builder from the new `v2`.
+- **Third review:** Gemini Neon reviewed `6a4ae4b..093de63` (572 passed) and found R1–R6 and the wording fixed, with no high or medium findings. Its small findings were fixed by the orchestrator in `b66e35e`: the "is stricter" note is printed only when the run starts, after the notes of flags taken then (low); the AGENTS.md §5 row names the flag on `run` and `resume` (improvement); tests close their clients and server (improvement). It also found an older bug: an attended `resume` of a record with no Tor choice and no flag saved the approval mode and then failed to start. Now the Tor question is asked first (rule 3), before anything is written. 574 tests pass on the branch and on the merge.
+- **Merged** into `v2` with a merge commit, `fa4c0d7`, and pushed. The State of Q1–Q4 in V2.md is Merged.
 
-## Stage 1, group 2: Q5–Q8 (integrity and hints) — not started
+## Stage 1, group 2: Q5–Q8 (integrity and hints) — builder starting
 
-Starts from `v2` after group 1 is merged. One builder, then one review, as for group 1.
+Starts from `v2` after group 1's merge, with 574 tests passing there. One builder, then one review, as for group 1.
 
 The builder brief is written and kept in [V2-brief-q5-q8.md](V2-brief-q5-q8.md), with the points the package rows leave open already decided (the builder records them in its commit messages). Three things are filled in before it is sent: the path of the main checkout, the commit of `v2` it starts from, and the number of tests passing there.
 
