@@ -43,6 +43,7 @@ PASSWORD_WORDS = re.compile(r"pass(word|code|phrase)|\bpin\b|κωδικ|passwort
 CAPTCHA_WORDS = re.compile(r"captcha|recaptcha|hcaptcha|turnstile|not a robot|verify (that )?you are (a )?human|"
                            r"bot check|security check|puzzle|select all (the )?(images|squares)", re.I)
 COOKIE_WORDS = re.compile(r"cookie|consent|tracking|privacy choices", re.I)
+CONSENT_ONLY = re.compile(r"^\s*(i\s+|yes,?\s+)?consent(\s+(to\s+)?all)?(\s+and\s+continue)?\s*[.!]?\s*$", re.I)   # "Consent"
 ACCEPT_ALL = re.compile(r"\b(accept|allow|agree)\b.{0,12}\b(all|cookies|tracking)\b", re.I)
 KEYS = {"enter", "tab", "escape", "backspace", "delete", "space", "pageup", "pagedown", "home", "end",
         "arrowup", "arrowdown", "arrowleft", "arrowright"}
@@ -168,7 +169,8 @@ OPPOSITE_PHRASES: tuple[tuple[str, str], ...] = (
     ("turn on", "turn off"), ("switch on", "switch off"), ("zoom in", "zoom out"), ("scroll up", "scroll down"),
 )
 NEGATIONS = frozenset({"not", "no", "without", "never", "don", "dont"})    # a negation in one label only: opposite
-OPPOSITES: tuple[frozenset[str], ...] = tuple(frozenset((a, b)) for yes, no in OPPOSITE_GROUPS for a in yes for b in no)
+# (an action, its opposite): "Cancel order" is the opposite of "Order", not of "Cancel".
+OPPOSITE_PAIRS: tuple[tuple[str, str], ...] = tuple((y, n) for yes, no in OPPOSITE_GROUPS for y in yes for n in no)
 
 
 def _label_words(text: str) -> list[str]:
@@ -186,9 +188,12 @@ def _opposed(a: list[str], b: list[str]) -> bool:
     sa, sb = set(a), set(b)
     if bool(sa & NEGATIONS) != bool(sb & NEGATIONS):
         return True
-    # Both words of a pair occur, and not in the same way on both sides: "Decline consent" / "Consent" too.
-    if any(pair <= (sa | sb) and (pair & sa) != (pair & sb) for pair in OPPOSITES):
-        return True
+    for y, n in OPPOSITE_PAIRS:
+        for x, z in ((sa, sb), (sb, sa)):
+            if y in x and n not in x and n in z and y not in z:      # "Accept all" / "Reject all"
+                return True
+            if y in x and n in x and y in z and n not in z:          # "Cancel order" / "Order", "Decline consent" / "Consent"
+                return True
     for p, q in OPPOSITE_PHRASES:
         p, q = p.split(), q.split()
         for x, y in ((a, b), (b, a)):
@@ -288,9 +293,8 @@ class VisionTools:
         decision = None
         if el.get("submit_like") or SUBMIT_WORDS.search(names):
             shown = label or target
-            other = [n for n in seen if n.lower() != shown.lower()]
-            note = f' (the element there reads "{"; ".join(other)}")' if other else ""   # what is really there
-            summary = str(a.get("action_summary") or f'Click "{shown}" on {scr.state().get("url", scr.name)}') + note
+            summary = str(a.get("action_summary") or f'Click "{shown}" on {scr.state().get("url", scr.name)}')
+            summary += self._reads(shown, seen)
             if not self.approve(summary):
                 return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
             decision = "approved"
@@ -309,15 +313,22 @@ class VisionTools:
         from .browser.consent import is_reject_label
         if is_reject_label(label) or (not label and is_reject_label(target)):
             return False
-        if ACCEPT_ALL.search(label or target):
+        if ACCEPT_ALL.search(label or target) or CONSENT_ONLY.match(label or ""):
             return True
         return bool(COOKIE_WORDS.search(" ".join((target, label, context)))
-                    and re.search(r"\b(accept|allow|agree|consent|ok|got it|continue)\b", label or target, re.I))
+                    and re.search(r"\b(accept|allow|agree|ok|got it|continue)\b", label or target, re.I))
 
     def _cookie_accept(self, target: str, label: str, seen: list[str]) -> bool:
         """The cookie gate over every name: the model's label and each name of the element, in the element's context."""
         context = " ".join(seen)
         return any(self._accepts_cookies(target, n, context) for n in (label or (seen[0] if seen else ""), *seen))
+
+    @staticmethod
+    def _reads(shown: str, seen: list[str]) -> str:
+        """For an approval: the element's names that differ from what the model called it, so the person sees what
+        is really there."""
+        other = [n for n in seen if n.lower() != shown.lower()]
+        return f' (the element there reads "{"; ".join(other)}")' if other else ""
 
     @staticmethod
     def _names(el: dict) -> list[str]:
@@ -375,13 +386,15 @@ class VisionTools:
             # The browser says whether the point is a field; a screen that cannot tell (the desktop) is judged by
             # the words: a cookie accept is refused, a submit is approved first, as by vision_click.
             label = where.get("label", "")
-            if self._cookie_accept(target, label, seen) or (el or {}).get("submit_like") or (
+            field = el is not None and el.get("editable") is True        # the browser says: a field
+            if (not field and self._cookie_accept(target, label, seen)) or (el or {}).get("submit_like") or (
                     el is not None and el.get("editable") is False):
                 return {"error": "the point is a button or a link, not a field: nothing was clicked or typed. Describe "
                                  "the field, or use vision_click for the button."}
             if el is None or "editable" not in el:
                 if SUBMIT_WORDS.search(" ".join(said + [target])):
-                    summary = f'Click "{label or target}" to type into it on {scr.state().get("url", scr.name)}'
+                    summary = (f'Click "{label or target}" to type into it on {scr.state().get("url", scr.name)}'
+                               + self._reads(label or target, seen))
                     if not self.approve(summary):
                         return {"decision": "denied", "note": "The human did not approve; nothing was clicked or typed."}
             scr.click(where["x"], where["y"])
@@ -394,6 +407,16 @@ class VisionTools:
         if focus.get("captcha") or any(CAPTCHA_WORDS.search(n) for n in names):
             return {"error": "the focused field belongs to a CAPTCHA or bot check: Scout never solves it. Use "
                              "hand_to_human."}
+        # Typed keys reach whatever has focus: a space or a line break on a focused button presses it.
+        if focus.get("editable") is False or focus.get("submit_like") or (
+                focus.get("editable") is not True and self._cookie_accept("", "", names)):
+            return {"error": "the focused element is a button or a link, not a field: nothing was typed. Describe "
+                             "the field (target), or use vision_click for the button."}
+        if "\n" in text or "\r" in text:          # a line break can submit a form, as Enter does
+            if not focus or focus.get("in_form") or focus.get("submit_like"):
+                summary = f"Type text with a line break (it may submit the form) on {scr.state().get('url', scr.name)}"
+                if not self.approve(summary):
+                    return {"decision": "denied", "note": "The human did not approve; nothing was typed."}
         scr.type_text(text)
         self._record("vision_type", {"target": target, "text": text}, target)
         return {"typed": len(text), **self._after(scr, before)}

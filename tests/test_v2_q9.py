@@ -189,6 +189,9 @@ def test_an_out_of_range_answer_clicks_nothing():
     ("Continue to payment", "Back to payment", False),
     ("Disable cookies", "Accept cookies", False),
     ("Grant access", "Revoke access", False),
+    ("Cancel", "Cancel order", True),                             # a shortened label of the same action
+    ("Decline", "Decline consent", True),
+    ("Cancel order", "Order", False),
     ("…", "Delete", True),                                        # nothing left to compare: no check
 ])
 def test_labels_agree(said, seen, agree):
@@ -543,3 +546,47 @@ def test_the_focused_field_is_checked_by_its_names():
     scr = FakeScreen(element=None, focused={"label": "PIN code"})
     out = tools(Eyes(), scr, coords="pixels").call("vision_type", {"target": "", "text": "1234"})
     assert "password field" in out["error"] and not scr.typed
+
+
+def test_typing_into_a_focused_button_is_refused():
+    for focus in ({"label": "Place order", "editable": False}, {"label": "Go", "submit_like": True},
+                  {"label": "Accept all cookies"}):
+        scr = FakeScreen(element=None, focused=focus)
+        out = tools(Eyes(), scr, coords="pixels").call("vision_type", {"target": "", "text": " "})
+        assert "not a field" in out["error"] and not scr.typed, focus
+
+
+def test_a_line_break_that_may_submit_is_approved_first():
+    asked = []
+    scr = FakeScreen(element=None, focused={"label": "Name", "editable": True, "in_form": True})
+    out = tools(Eyes(), scr, coords="pixels", approve=lambda s: asked.append(s) or False).call(
+        "vision_type", {"target": "", "text": "Alice\n"})
+    assert out["decision"] == "denied" and asked and not scr.typed
+    scr = FakeScreen(element=None, focused={"label": "Notes", "editable": True, "in_form": False})
+    tools(Eyes(), scr, coords="pixels").call("vision_type", {"target": "", "text": "line one\nline two"})
+    assert scr.typed == ["line one\nline two"]                           # a text area: a line break is text
+
+
+def test_consent_controls_that_do_not_accept_are_not_refused():
+    for name in ("Manage consent", "Consent settings", "Decline consent", "Informed consent form"):
+        scr = FakeScreen(element={"label": name})
+        out = tools(Eyes(where={"x": 10, "y": 10, "label": name}), scr, coords="pixels").call(
+            "vision_click", {"target": f"the {name} button"})
+        assert "error" not in out and scr.clicks, name
+    scr = FakeScreen(element={"label": "Consent"})
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": "Consent"}), scr, coords="pixels").call(
+        "vision_click", {"target": "the Consent button"})
+    assert "never accepts cookies" in out["error"] and not scr.clicks
+    scr = FakeScreen(element={"label": "Consent ID", "editable": True})
+    tools(Eyes(where={"x": 10, "y": 10, "label": "Consent ID"}), scr, coords="pixels").call(
+        "vision_type", {"target": "the Consent ID field", "text": "42"})
+    assert scr.typed == ["42"]
+
+
+def test_a_planner_summary_still_shows_what_the_element_reads():
+    asked = []
+    scr = FakeScreen(element={"label": "Continue", "labels": ["Continue", "Place order"], "submit_like": True})
+    tools(Eyes(where={"x": 10, "y": 10, "label": "Continue"}), scr, coords="pixels",
+          approve=lambda s: asked.append(s) or False).call(
+        "vision_click", {"target": "the Continue button", "action_summary": "Continue to the next page"})
+    assert asked[0].startswith("Continue to the next page") and "Place order" in asked[0]
