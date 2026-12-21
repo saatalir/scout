@@ -1,0 +1,371 @@
+"""V2 Q9: vision coordinates. The vision role answers on a 0–1000 grid (or in pixels, by setting); code converts the
+answer to screenshot pixels; a label that disagrees with the element at the point is a miss; the desktop password
+question names the point in the same convention; the vision eval goes through `vision.locate`/`vision.look`; no eval
+suite asks for fewer than 512 tokens. Offline: a fake vision model and a fake screen."""
+
+from __future__ import annotations
+
+import ast
+import inspect
+import json
+import struct
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from evals import core as eval_core
+from evals import run as eval_run
+from evals.suites import SUITES
+from evals.suites import vision as vision_suite
+from scout import config, vision, vision_coords
+from scout.llm import LLM
+from test_smoke import _env, mock_url  # noqa: F401  (the mock server fixture)
+
+ROOT = Path(__file__).resolve().parent.parent
+W, H = 1280, 800
+
+
+def png(w: int = W, h: int = H, tag: bytes = b"") -> bytes:
+    """Enough of a PNG for `png_size` (the fake model never decodes it)."""
+    return b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + struct.pack(">II", w, h) + b"\0" * 8 + tag
+
+
+class Eyes:
+    """A fake vision model: `where` answers a locate prompt, `answer` any other question."""
+
+    def __init__(self, where=None, answer="no", settings=None):
+        self.where, self.answer, self.prompts = where, answer, []
+        if settings is not None:
+            self.settings = settings
+
+    def chat(self, role, messages, **kw):
+        assert role == "vision" and kw.get("max_tokens", 0) >= 512
+        prompt = messages[-1]["content"][1]["text"]
+        self.prompts.append(prompt)
+        text = (self.where if isinstance(self.where, str) else json.dumps(self.where)) if "Find:" in prompt \
+            else self.answer
+        return SimpleNamespace(text=text, tool_calls=[], raw=None, latency_s=0.0,
+                               prompt_tokens=None, completion_tokens=None)
+
+
+class FakeScreen:
+    """A screen that records what reached it; `element` is what `at()` finds (None: the screen cannot tell)."""
+    name = "fake"
+
+    def __init__(self, element=None, focused=None):
+        self.element, self._focused = element, focused
+        self.clicks: list[tuple[int, int]] = []
+        self.typed: list[str] = []
+        self.points: list[tuple[int, int]] = []
+
+    def shot(self) -> bytes:
+        return png(tag=str(len(self.clicks) + len(self.typed)).encode())
+
+    def click(self, x, y):
+        self.clicks.append((x, y))
+
+    def type_text(self, text):
+        self.typed.append(text)
+
+    def key(self, key):
+        pass
+
+    def scroll(self, dy):
+        pass
+
+    def at(self, x, y):
+        self.points.append((x, y))
+        return self.element
+
+    def focused(self):
+        return self._focused
+
+    def state(self):
+        return {"url": "https://example.test/"}
+
+
+def tools(eyes, screen, coords=None, approve=lambda s: True):
+    return vision.VisionTools(llm=eyes, screen=lambda: screen, approve=approve, coords=coords)
+
+
+# -- conversion -----------------------------------------------------------------------------------------------------
+
+def test_a_grid_answer_converts_to_pixels():
+    eyes = Eyes(where={"x": 500, "y": 250, "label": "Next"})
+    got = vision.locate(eyes, png(), "the Next button", coords="grid")
+    assert (got["x"], got["y"]) == (round(500 * 1279 / 1000), round(250 * 799 / 1000)) == (640, 200)
+    assert got["coords"] == "grid" and got["answer"] == [500, 250] and got["label"] == "Next"
+    prompt = eyes.prompts[-1]
+    assert "0-1000 grid" in prompt and "1280" not in prompt and "800" not in prompt   # the size is not stated
+    assert "Find: the Next button" in prompt
+    for gx, gy, px, py in [(0, 0, 0, 0), (1000, 1000, 1279, 799), (1000, 0, 1279, 0), (333.3, 666.6, 426, 533)]:
+        eyes.where = {"x": gx, "y": gy, "label": ""}
+        got = vision.locate(eyes, png(), "it", coords="grid")
+        assert (got["x"], got["y"]) == (px, py)
+
+
+def test_a_pixel_answer_is_read_as_pixels():
+    eyes = Eyes(where={"x": 640, "y": 200, "label": "Next"})
+    got = vision.locate(eyes, png(), "the Next button", coords="pixels")
+    assert (got["x"], got["y"], got["coords"]) == (640, 200, "pixels")
+    assert "The screenshot is 1280x800 pixels" in eyes.prompts[-1]
+    eyes.where = {"x": 1279.4, "y": 799.4}
+    assert (vision.locate(eyes, png(), "it", coords="pixels")["x"]) == 1279
+
+
+def test_the_conversion_maps_back_both_ways_without_state():
+    # C8 will locate on a crop and map the point back: the functions take a point and a size, nothing else.
+    for w, h in [(1280, 800), (640, 400), (300, 300), (1920, 1080)]:
+        for px in range(0, w, 7):
+            g, _ = vision_coords.from_pixels("grid", px, 0, w, h)
+            assert 0 <= g <= 1000
+            assert abs(vision_coords.to_pixels("grid", g, 0, w, h)[0] - px) <= 1
+        for g in range(0, 1001, 9):
+            px, _ = vision_coords.to_pixels("grid", g, 0, w, h)
+            assert 0 <= px < w
+            assert abs(vision_coords.from_pixels("grid", px, 0, w, h)[0] - g) <= max(1, round(1000 / (w - 1)))
+    assert vision_coords.to_pixels("pixels", 12, 34, W, H) == (12, 34) == vision_coords.from_pixels("pixels", 12, 34, W, H)
+
+
+@pytest.mark.parametrize("coords, answer, said", [
+    ("grid", {"x": 1001, "y": 5}, "(1001, 5) is outside the 0-1000 grid"),
+    ("grid", {"x": 10, "y": -1}, "(10, -1) is outside the 0-1000 grid"),
+    ("grid", {"x": 1280, "y": 400}, "(1280, 400) is outside the 0-1000 grid"),     # a pixel answer on the grid
+    ("pixels", {"x": 1280, "y": 5}, "(1280, 5) is outside the 1280x800 screen"),
+    ("pixels", {"x": 5, "y": -3}, "(5, -3) is outside the 1280x800 screen"),
+    ("grid", {"x": "left", "y": 5}, "bad coordinates"),
+    ("grid", {"x": None, "y": 5}, "bad coordinates"),
+    ("grid", '{"x": NaN, "y": 5}', "bad coordinates"),
+    ("pixels", '{"x": Infinity, "y": 5}', "bad coordinates"),
+])
+def test_a_value_outside_the_range_is_a_miss(coords, answer, said):
+    got = vision.locate(Eyes(where=answer), png(), "it", coords=coords)
+    assert said in got["missing"] and "x" not in got
+
+
+def test_an_out_of_range_answer_clicks_nothing():
+    scr = FakeScreen(element={"label": "Next"})
+    out = tools(Eyes(where={"x": 1200, "y": 300, "label": "Next"}), scr, coords="grid").call(
+        "vision_click", {"target": "Next"})
+    assert "outside the 0-1000 grid" in out["error"] and not scr.clicks and not scr.points
+
+
+# -- the element check ----------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("said, seen, agree", [
+    ("Next", "Next »", True),
+    ("Submit application", "Submit", True),                       # one contains the other
+    ("reject  non-essential", "Reject non-essential cookies", True),
+    ("Email me when dataset changes", "Email me when this dataset changes", True),
+    ("Download CSV file", "CSV export", True),                    # half of the shorter one's words
+    ("Next page", "Delete account", False),
+    ("Save draft", "Submit application", False),
+    ("Go", "Google", True),                     # containment is on the text, not on words: a known loose case
+    ("…", "Delete", True),                                        # nothing left to compare: no check
+])
+def test_labels_agree(said, seen, agree):
+    assert vision.labels_agree(said, seen) is agree
+    assert vision.labels_agree(seen, said) is agree
+
+
+def test_a_label_mismatch_clicks_nothing_and_names_both():
+    asked = []
+    scr = FakeScreen(element={"label": "Delete account", "submit_like": True})
+    eyes = Eyes(where={"x": 500, "y": 500, "label": "Next page"})
+    out = tools(eyes, scr, coords="grid", approve=lambda s: asked.append(s) or True).call(
+        "vision_click", {"target": "the Next page link"})
+    assert "'Next page'" in out["error"] and "'Delete account'" in out["error"] and "(640, 400)" in out["error"]
+    assert out["mismatch"] == {"label": "Next page", "element": "Delete account", "x": 640, "y": 400}
+    assert not scr.clicks and not asked                       # checked before the approval gate: nothing asked
+    scr.element = {"label": "Search datasets"}
+    out = tools(eyes, scr, coords="grid").call("vision_type", {"target": "the search box", "text": "gas"})
+    assert "nothing was typed" in out["error"] and not scr.clicks and not scr.typed
+
+
+def test_a_mismatch_still_names_the_hard_limits_at_the_point():
+    scr = FakeScreen(element={"label": "Widget containing a security challenge", "captcha": True})
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": "Continue"}), scr, coords="pixels").call(
+        "vision_click", {"target": "the continue box"})
+    assert "CAPTCHA" in out["error"] and "hand_to_human" in out["error"] and not scr.clicks
+    scr.element = {"label": "Account secret", "password": True}
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": "Search"}), scr, coords="pixels").call(
+        "vision_type", {"target": "the search box", "text": "x"})
+    assert "password field" in out["error"] and not scr.typed
+
+
+def test_the_gates_check_the_point_that_is_clicked():
+    asked = []
+    scr = FakeScreen(element={"label": "Place order", "submit_like": True})
+    vt = tools(Eyes(where={"x": 250, "y": 750, "label": "Place order"}), scr, coords="grid",
+               approve=lambda s: asked.append(s) or True)
+    out = vt.call("vision_click", {"target": "the Place order button"})
+    assert out["decision"] == "approved" and len(asked) == 1
+    assert scr.points == scr.clicks == [(round(250 * 1279 / 1000), round(750 * 799 / 1000))]
+
+
+def test_a_missing_label_skips_the_check():
+    scr = FakeScreen(element={"label": "Delete account"})
+    out = tools(Eyes(where={"x": 100, "y": 100, "label": ""}), scr, coords="pixels").call(
+        "vision_click", {"target": "the first link"})
+    assert out["clicked"]["x"] == 100 and scr.clicks == [(100, 100)]
+    scr = FakeScreen(element={"label": ""})
+    out = tools(Eyes(where={"x": 100, "y": 100, "label": "Next"}), scr, coords="pixels").call(
+        "vision_click", {"target": "Next"})
+    assert scr.clicks == [(100, 100)] and "error" not in out
+    scr = FakeScreen(element=None)                             # a screen that cannot tell (the desktop)
+    out = tools(Eyes(where={"x": 100, "y": 100, "label": "Next"}), scr, coords="pixels").call(
+        "vision_click", {"target": "Next"})
+    assert scr.clicks == [(100, 100)] and "error" not in out
+
+
+# -- the password question --------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("coords, answer", [("grid", {"x": 500, "y": 500, "label": ""}),
+                                            ("pixels", {"x": 640, "y": 400, "label": ""})])
+def test_the_password_question_uses_the_convention(coords, answer):
+    eyes = Eyes(where=answer, answer="Yes, the characters are masked.")
+    scr = FakeScreen(element=None)                             # the desktop: the vision role is asked
+    out = tools(eyes, scr, coords=coords).call("vision_type", {"target": "the second box", "text": "secret"})
+    assert "password field" in out["error"] and not scr.typed and not scr.clicks
+    question = eyes.prompts[-1]
+    px, py = (640, 400)
+    conv = vision_coords.convention(coords)
+    assert conv.phrase(*conv.from_pixels(px, py, W, H)) in question
+    if coords == "grid":
+        assert "at (500, 501) on a 0-1000 grid" in question and "pixel" not in question
+    else:
+        assert "at pixel (640, 400)" in question
+
+
+# -- the setting ------------------------------------------------------------------------------------------------
+
+def test_the_setting_and_a_bad_value_is_refused(monkeypatch, tmp_path):
+    no_env = tmp_path / "none.env"                              # never read the checkout's own .env
+    monkeypatch.delenv("SCOUT_VISION_COORDS", raising=False)
+    assert config.vision_coords_setting() == "grid" == config.load_settings(no_env).vision_coords
+    monkeypatch.setenv("SCOUT_VISION_COORDS", " Pixels ")
+    assert config.load_settings(no_env).vision_coords == "pixels"
+    monkeypatch.setenv("SCOUT_VISION_COORDS", "percent")
+    with pytest.raises(ValueError) as e:
+        config.load_settings(no_env)
+    assert "SCOUT_VISION_COORDS" in str(e.value) and "'grid'" in str(e.value) and "'pixels'" in str(e.value)
+    with pytest.raises(ValueError, match="unknown vision coordinate convention"):
+        vision.VisionTools(llm=Eyes(), screen=FakeScreen, approve=lambda s: True, coords="percent")
+
+
+def test_the_convention_comes_from_the_model_clients_settings(monkeypatch):
+    monkeypatch.setenv("SCOUT_VISION_COORDS", "grid")
+    eyes = Eyes(where={"x": 640, "y": 400, "label": ""}, settings=SimpleNamespace(vision_coords="pixels"))
+    assert vision.coords_for(eyes) == "pixels" and vision.VisionTools(eyes, FakeScreen, lambda s: True).coords == "pixels"
+    assert (vision.locate(eyes, png(), "it")["x"]) == 640                     # read as pixels
+    assert vision.coords_for(Eyes()) == "grid"                              # no settings: the environment
+    monkeypatch.setenv("SCOUT_VISION_COORDS", "pixels")
+    assert vision.coords_for(Eyes()) == "pixels"
+
+
+def test_a_new_convention_is_one_entry(monkeypatch, tmp_path):
+    fractions = vision_coords.Convention(
+        name="fraction", ask=lambda w, h: "Give its centre as fractions of the width and height (0 to 1).",
+        phrase=lambda x, y: f"at ({x:.2f}, {y:.2f}) as fractions", in_range=lambda x, y, w, h: 0 <= x <= 1 and 0 <= y <= 1,
+        to_pixels=lambda x, y, w, h: (round(x * (w - 1)), round(y * (h - 1))),
+        from_pixels=lambda px, py, w, h: (px / (w - 1), py / (h - 1)), range_text=lambda w, h: "0 to 1")
+    monkeypatch.setitem(vision_coords.CONVENTIONS, "fraction", fractions)
+    monkeypatch.setenv("SCOUT_VISION_COORDS", "fraction")
+    assert config.load_settings(tmp_path / "none.env").vision_coords == "fraction"
+    got = vision.locate(Eyes(where={"x": 0.5, "y": 1, "label": ""}), png(), "it")
+    assert (got["x"], got["y"], got["coords"]) == (640, 799, "fraction")
+
+
+# -- the eval ---------------------------------------------------------------------------------------------------
+
+class Budgets:
+    """A model client that records the max_tokens of every call a suite makes (chat and streamed)."""
+
+    def __init__(self):
+        self.seen: list[tuple[str, int]] = []
+        self.settings = SimpleNamespace(vision_coords="grid")
+        self.client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=self._create)))
+
+    def model_for(self, role):
+        return "fake"
+
+    def chat(self, role, messages, **kw):
+        default = inspect.signature(LLM.chat).parameters["max_tokens"].default
+        self.seen.append((role, kw.get("max_tokens", default)))
+        return SimpleNamespace(text='{"x": 500, "y": 500, "label": ""}', tool_calls=[], latency_s=0.0, raw=None,
+                               prompt_tokens=1, completion_tokens=1,
+                               message=SimpleNamespace(content="ok", tool_calls=None))
+
+    def _create(self, **kw):
+        self.seen.append(("stream", kw.get("max_tokens")))
+        return iter([])
+
+
+def test_no_eval_suite_asks_for_fewer_than_512_tokens():
+    # In the source: every literal max_tokens= in the evals.
+    for path in sorted((ROOT / "evals").rglob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.keyword) and node.arg == "max_tokens" and isinstance(node.value, ast.Constant):
+                assert node.value.value >= 512, f"{path.name}:{node.value.lineno} max_tokens={node.value.value}"
+    # At run time: every call every suite makes, whatever the budget is computed from.
+    assert vision.LOOK_TOKENS >= 512
+    for name, suite in SUITES.items():
+        llm = Budgets()
+        suite.run(llm, 1)
+        assert llm.seen, f"suite {name} made no model call"
+        low = [(role, n) for role, n in llm.seen if n is None or n < 512]
+        assert not low, f"suite {name} asks for fewer than 512 tokens: {low}"
+
+
+def test_the_vision_suite_goes_through_locate_and_look():
+    llm = Budgets()
+    results = {r.case: r for r in vision_suite.run(llm, 1)}
+    assert set(results) == {c.name for c in vision_suite.CASES}
+    assert all(n == vision.LOOK_TOKENS for _, n in llm.seen)            # one budget: Scout's own
+    for case in vision_suite.CASES:
+        r = results[case.name]
+        assert r.gated is case.gated
+        if case.kind == "point":
+            assert r.extra["convention"] == "grid" and "point" in r.extra and r.extra["point"] == [640, 400]
+    small = [c for c in vision_suite.CASES if not c.gated]
+    assert len(small) == 2 and all(c.kind == "point" for c in small)
+    boxes = vision_suite.render_fixtures()["small"]["boxes"]
+    for c in small:
+        assert max(boxes[c.target][2], boxes[c.target][3]) <= 16, (c.target, boxes[c.target])
+    # The existing cases keep their names and targets.
+    old = {"read_primary_button": "", "read_field_value": "", "read_error_message": "", "compare_table_values": "",
+           "ground_next_button": "next", "ground_email_input": "email", "ground_reject_cookies": "reject"}
+    assert {c.name: c.target for c in vision_suite.CASES if c.gated} == old
+
+
+def test_cases_apart_stay_out_of_the_gate(tmp_path):
+    R = eval_core.CaseResult
+    results = [R("vision", f"g{i}", passed=True, score=1.0) for i in range(7)] + \
+              [R("vision", f"s{i}", passed=False, gated=False) for i in range(2)]
+    stats = eval_run.suite_stats(eval_run.gated(results))
+    assert stats["cases"] == 7 and stats["pass_rate"] == 1.0
+    th = {"vision": {"pass_rate": 0.7}, "roles": {"vision": ["vision"]}}
+    verdicts = {"vision": eval_run.suite_verdict("vision", stats, eval_run.gated(results), th)}
+    meta = {"started": "now", "model": "m", "router": "direct", "endpoint": "e", "repeats": 1, "wall_s": 1.0}
+    text = eval_run.write_report(tmp_path, meta, {"vision": results}, verdicts, th)
+    assert "| vision | 7 | 100% |" in text and "| vision (apart) | 2 | 0% |" in text
+    assert "| vision | s0 (apart) | FAIL |" in text and verdicts["vision"][0] is True
+
+
+def test_the_vision_suite_runs_against_the_mock_server(mock_url, tmp_path):  # noqa: F811
+    env = dict(_env(mock_url), SCOUT_VISION_COORDS="grid")
+    r = subprocess.run([sys.executable, "-m", "evals.run", "--suites", "vision", "--out", str(tmp_path)], cwd=ROOT,
+                       env=env, capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-2000:]
+    run_dir = next(tmp_path.iterdir())
+    rows = [json.loads(line) for line in (run_dir / "results.jsonl").read_text().splitlines()]
+    assert {row["case"] for row in rows} == {c.name for c in vision_suite.CASES}
+    for row in rows:
+        if row["case"].startswith("ground_"):
+            assert row["extra"]["convention"] == "grid", row
+        assert row["gated"] is (row["case"] not in ("ground_small_close", "ground_small_checkbox"))
+    summary = (run_dir / "summary.md").read_text()
+    assert "| vision | 7 |" in summary and "| vision (apart) | 2 |" in summary

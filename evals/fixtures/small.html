@@ -1,0 +1,35 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Dataset</title>
+<style>
+  body { font-family: Helvetica, Arial, sans-serif; margin: 0; background: #fff; color: #1d2330; }
+  .notice { display: flex; align-items: center; gap: 12px; background: #fff7d6; border-bottom: 1px solid #e3d48a;
+            padding: 10px 40px; font-size: 14px; }
+  .notice p { flex: 1; margin: 0; }
+  #close { width: 14px; height: 14px; padding: 0; margin: 0; border: none; background: none; font-size: 13px;
+           line-height: 14px; color: #555; cursor: pointer; }
+  main { width: 760px; margin: 40px auto; }
+  h1 { font-size: 24px; }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; }
+  td { border-bottom: 1px solid #e1e4ea; padding: 10px 8px; }
+  .watch { display: flex; align-items: center; gap: 8px; margin-top: 28px; font-size: 14px; }
+  #watch { width: 13px; height: 13px; margin: 0; }
+</style></head>
+<body>
+<div class="notice">
+  <p>Scheduled maintenance on Saturday from 02:00 to 04:00 UTC: downloads may be slow.</p>
+  <button id="close" aria-label="Close notice">×</button>
+</div>
+<main>
+  <h1>Daily gas flows at interconnection points</h1>
+  <table>
+    <tr><td>Publisher</td><td>Transmission system operator</td></tr>
+    <tr><td>Update frequency</td><td>Daily, 10:00 UTC</td></tr>
+    <tr><td>Format</td><td>CSV, JSON</td></tr>
+    <tr><td>Licence</td><td>CC BY 4.0</td></tr>
+  </table>
+  <div class="watch">
+    <input type="checkbox" id="watch">
+    <label for="watch">Email me when this dataset changes</label>
+  </div>
+</main>
+</body></html>

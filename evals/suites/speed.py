@@ -22,12 +22,14 @@ def _long_context(target_tokens: int) -> str:
     return (chunk * (target_tokens * 4 // len(chunk) + 1))[: target_tokens * 4]
 
 
+# Every case asks for at least 512 tokens (AGENTS.md §3 rule 2): the model reasons first. Prefill rates come from
+# the time to the first token, so a larger budget does not change them.
 CASES = [
-    ("short_prompt_decode", "Write a 150-word description of how a gas transmission network works.", 400),
+    ("short_prompt_decode", "Write a 150-word description of how a gas transmission network works.", 512),
     ("long_prompt_8k_prefill",
-     _long_context(8000) + "\n\nIn one sentence: what is this text about?", 60),
+     _long_context(8000) + "\n\nIn one sentence: what is this text about?", 512),
     ("long_prompt_24k_prefill",
-     _long_context(24000) + "\n\nIn one sentence: what is this text about?", 60),
+     _long_context(24000) + "\n\nIn one sentence: what is this text about?", 512),
 ]
 
 

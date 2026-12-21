@@ -101,8 +101,10 @@ def centre(runner, css: str) -> dict:
 
 
 def tools(runner, eyes, approve=lambda s: True, tmp_path=None):
+    # The fake answers with the element's centre in CSS pixels, so these tests use the `pixels` convention
+    # (the `grid` default and the conversions are tested in tests/test_v2_q9.py).
     return vision.VisionTools(llm=eyes, screen=runner.screen, approve=approve,
-                              shots_dir=tmp_path / "shots" if tmp_path else None, actions=[])
+                              shots_dir=tmp_path / "shots" if tmp_path else None, actions=[], coords="pixels")
 
 
 # -- helpers ----------------------------------------------------------------------------------------------------

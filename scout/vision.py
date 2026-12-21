@@ -8,6 +8,12 @@ Every action is located by the vision role from a description ("the Download but
 from raw coordinates the planner guesses, and is followed by a fresh screenshot: if nothing changed, the result
 says so, so the planner can try another target instead of assuming success.
 
+Positions (V2 Q9): the vision role answers in the convention of `SCOUT_VISION_COORDS` (`grid`, 0–1000 on both
+axes, by default; or `pixels`), and code converts the answer to screenshot pixels (`scout/vision_coords.py`).
+Where the screen knows the element at the point and both it and the answer carry a label, the two must agree
+(`labels_agree`); otherwise it is a miss and nothing is clicked or typed. This check comes before the gates that
+use the point, so an approval is never asked for a point that is not the one described.
+
 Gates, enforced here in code for every screen:
 - A click whose target, or the element found at the point, looks like it submits or commits something goes
   through the same approval gate as `click_submit` (`approve(summary)`); denied → nothing is clicked.
@@ -22,13 +28,16 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from . import vision_coords
 from .browser.agent_tools import SUBMIT_WORDS   # one rule for what counts as submitting
+from .config import vision_coords_setting
 
 PASSWORD_WORDS = re.compile(r"pass(word|code|phrase)|\bpin\b|κωδικ|passwort|mot de passe|contraseña", re.I)
 CAPTCHA_WORDS = re.compile(r"captcha|recaptcha|hcaptcha|turnstile|not a robot|verify (that )?you are (a )?human|"
@@ -100,13 +109,23 @@ def look(llm, png: bytes, question: str) -> str:
     return answer
 
 
-def locate(llm, png: bytes, target: str) -> dict:
-    """Where to click for `target`: {"x", "y"} in screenshot pixels, or {"missing": reason}, or {"captcha": True}."""
+def coords_for(llm) -> str:
+    """The coordinate convention: the one the model client's settings carry, else `SCOUT_VISION_COORDS`."""
+    name = getattr(getattr(llm, "settings", None), "vision_coords", None)
+    return vision_coords.convention(name).name if isinstance(name, str) else vision_coords_setting()
+
+
+def locate(llm, png: bytes, target: str, coords: str | None = None) -> dict:
+    """Where to click for `target`, asked in convention `coords` (default: `coords_for(llm)`).
+
+    Returns {"x", "y"} in screenshot pixels with the "label" the model read, the convention and the model's own
+    numbers ("answer"); or {"missing": reason}; or {"captcha": True}."""
+    conv = vision_coords.convention(coords or coords_for(llm))
     w, h = png_size(png)
-    prompt = (f"The screenshot is {w}x{h} pixels. Find: {target}\n"
+    prompt = (f"Find: {target}\n{conv.ask(w, h)}\n"
               'Reply with only a JSON object: {"x": <int>, "y": <int>, "label": "<the visible text of what you '
-              'chose>"} giving the pixel coordinates of its centre; or {"missing": "<why>"} if it is not visible; '
-              'or {"captcha": true} if a CAPTCHA or bot check is showing.')
+              'chose>"}; or {"missing": "<why>"} if it is not visible; or {"captcha": true} if a CAPTCHA or bot '
+              'check is showing.')
     r = llm.chat("vision", _image_message(png, prompt), max_tokens=LOOK_TOKENS)
     got = parse_json(r.text)
     if not isinstance(got, dict):
@@ -116,12 +135,36 @@ def locate(llm, png: bytes, target: str) -> dict:
     if "x" not in got or "y" not in got:
         return {"missing": str(got.get("missing") or "not found")[:200]}
     try:
-        x, y = int(round(float(got["x"]))), int(round(float(got["y"])))
+        ax, ay = float(got["x"]), float(got["y"])
     except (TypeError, ValueError):
         return {"missing": f"bad coordinates {got!r}"[:200]}
-    if not (0 <= x < w and 0 <= y < h):
-        return {"missing": f"the position ({x}, {y}) is outside the {w}x{h} screen"}
-    return {"x": x, "y": y, "label": str(got.get("label") or "")[:120]}
+    if not (math.isfinite(ax) and math.isfinite(ay)):
+        return {"missing": f"bad coordinates {got!r}"[:200]}
+    if not conv.in_range(ax, ay, w, h):
+        return {"missing": f"the position ({ax:g}, {ay:g}) is outside {conv.range_text(w, h)}"}
+    x, y = conv.to_pixels(ax, ay, w, h)
+    return {"x": x, "y": y, "label": str(got.get("label") or "")[:120], "coords": conv.name, "answer": [ax, ay]}
+
+
+def _label_words(text: str) -> list[str]:
+    return re.sub(r"[^\w\s]", "", str(text or "").lower()).split()
+
+
+def labels_agree(said: str, seen: str) -> bool:
+    """Whether the label the vision role read and the label of the element at the point name the same thing.
+
+    Lower case, whitespace collapsed, punctuation dropped; they agree when either contains the other, or when at
+    least half of the words of the shorter one occur in the longer. A label that is empty after this agrees (no
+    check can be made). One function, so a better rule can replace it."""
+    a, b = _label_words(said), _label_words(seen)
+    if not a or not b:
+        return True
+    ja, jb = " ".join(a), " ".join(b)
+    if ja in jb or jb in ja:
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    longer = set(long_)
+    return sum(1 for word in short if word in longer) * 2 >= len(short)
 
 
 @dataclass
@@ -132,6 +175,10 @@ class VisionTools:
     approve: Callable[[str], bool]
     shots_dir: Path | None = None
     actions: list[dict] | None = None
+    coords: str | None = None           # the position convention; None = the setting (`coords_for(llm)`)
+
+    def __post_init__(self) -> None:
+        self.coords = vision_coords.convention(self.coords or coords_for(self.llm)).name
 
     def _save(self, png: bytes) -> str | None:
         if self.shots_dir is None:
@@ -166,7 +213,7 @@ class VisionTools:
             return {"error": "Scout never solves CAPTCHAs or bot checks: use hand_to_human."}
         scr = self.screen()
         before = scr.shot()
-        where = locate(self.llm, before, target)
+        where = locate(self.llm, before, target, self.coords)
         if where.get("captcha"):
             return {"error": "a CAPTCHA or bot check is on screen: Scout never solves it. Use hand_to_human.",
                     "screenshot": self._save(before)}
@@ -175,6 +222,9 @@ class VisionTools:
                     "screenshot": self._save(before)}
         x, y, label = where["x"], where["y"], where["label"]
         el = scr.at(x, y) or {}
+        miss = self._label_miss(label, el, x, y, "clicked")
+        if miss:
+            return {**miss, "screenshot": self._save(before)}
         if el.get("password"):
             return {"error": "that is a password field: Scout never enters passwords. Use hand_to_human."}
         if CAPTCHA_WORDS.search(label) or el.get("captcha"):
@@ -207,9 +257,27 @@ class VisionTools:
         return bool(COOKIE_WORDS.search(target + " " + label)
                     and re.search(r"\b(accept|allow|agree|ok|got it|continue)\b", label or target, re.I))
 
+    @staticmethod
+    def _label_miss(label: str, el: dict, x: int, y: int, verb: str) -> dict | None:
+        """Q9: the label the vision role read against the element the screen finds at the point; None = no miss."""
+        seen = str(el.get("label") or "").strip()
+        if not label.strip() or not seen or labels_agree(label, seen):
+            return None
+        error = (f"the vision model chose {label!r}, but the element at pixel ({x}, {y}) is {seen!r}: nothing was "
+                 f"{verb}. Describe the target differently, or look first.")
+        if el.get("password"):          # say what the gates would have said, so the planner hands off
+            error += " That element is a password field: Scout never enters passwords. Use hand_to_human."
+        if el.get("captcha"):
+            error += " That element is a CAPTCHA or bot check: Scout never solves it. Use hand_to_human."
+        return {"error": error, "mismatch": {"label": label, "element": seen, "x": x, "y": y}}
+
     def _password_on_screen(self, png: bytes, x: int, y: int) -> bool:
-        """A screen that cannot see inside the page (the desktop): ask the vision role about the field."""
-        answer = look(self.llm, png, f"Is the input field at pixel ({x}, {y}) a password, PIN or secret-code field "
+        """A screen that cannot see inside the page (the desktop): ask the vision role about the field, naming the
+        point in the convention the model answers in."""
+        conv = vision_coords.convention(self.coords)
+        w, h = png_size(png)
+        where = conv.phrase(*conv.from_pixels(x, y, w, h))
+        answer = look(self.llm, png, f"Is the input field {where} a password, PIN or secret-code field "
                                      "(masked characters, or labelled password, PIN or passcode)? Reply yes or no.")
         return answer.strip().lower().startswith("yes")
 
@@ -222,12 +290,15 @@ class VisionTools:
         scr = self.screen()
         before = scr.shot()
         if target:
-            where = locate(self.llm, before, target)
+            where = locate(self.llm, before, target, self.coords)
             if where.get("captcha"):
                 return {"error": "a CAPTCHA or bot check is on screen: Scout never solves it. Use hand_to_human."}
             if "missing" in where:
                 return {"error": f"could not find {target!r} on screen: {where['missing']}"}
             el = scr.at(where["x"], where["y"])
+            miss = self._label_miss(where.get("label", ""), el or {}, where["x"], where["y"], "typed")
+            if miss:
+                return miss
             if (el or {}).get("password") or PASSWORD_WORDS.search(where.get("label", "")) or (
                     el is None and self._password_on_screen(before, where["x"], where["y"])):
                 return {"error": "that is a password field: Scout never enters passwords. Use hand_to_human."}
