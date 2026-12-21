@@ -77,16 +77,19 @@ class LLM:
         temperature: float = 0.0,
         max_tokens: int = 1024,
         think: bool | None = None,
+        max_retries: int | None = None,
         **extra: Any,
     ) -> ChatResult:
         """think=False asks the server to skip the model's reasoning (Qwen-style chat_template_kwargs), for
-        calls that need a quick judgement rather than deliberation; a server that rejects it gets a plain call."""
+        calls that need a quick judgement rather than deliberation; a server that rejects it gets a plain call.
+        max_retries overrides the client's own retry for this call: a caller that retries itself (the planner
+        turn, Scout._model_turn) passes 0, so a timed-out request is not repeated twice over (rule 15)."""
         if think is not None:
             body = dict(extra.pop("extra_body", None) or {})
             body["chat_template_kwargs"] = {**body.get("chat_template_kwargs", {}), "enable_thinking": think}
             try:
                 return self.chat(role, messages, tools=tools, tool_choice=tool_choice, temperature=temperature,
-                                 max_tokens=max_tokens, extra_body=body, **extra)
+                                 max_tokens=max_tokens, max_retries=max_retries, extra_body=body, **extra)
             except openai.BadRequestError:
                 pass
         kwargs: dict[str, Any] = dict(
@@ -101,7 +104,8 @@ class LLM:
             if tool_choice is not None:
                 kwargs["tool_choice"] = tool_choice
         t0 = time.perf_counter()
-        resp = self.client.chat.completions.create(**kwargs)
+        client = self.client if max_retries is None else self.client.with_options(max_retries=max_retries)
+        resp = client.chat.completions.create(**kwargs)
         latency = time.perf_counter() - t0
         usage = getattr(resp, "usage", None)
         return ChatResult(

@@ -568,6 +568,10 @@ python -m scout resume <id> --no-tor                # a flag equal to the record
 current `SCOUT_APPROVALS` (`deny` over `ask` over `auto`), and prints a note when the setting is the stricter one.
 So tightening `SCOUT_APPROVALS` reaches tasks that were already started, and loosening it does not: start a new
 task for that.
+A record made before Version 2 stored these values has none: `--tor`/`--no-tor` and `--approvals` on `resume` then
+set them, but only when the run starts, so a run that is refused or skipped fixes nothing. Such a task with no Tor
+choice is always skipped by `resume --unattended`: run it once by hand. Calling `Scout` directly without a policy
+follows the same rule: the stricter of the record's mode and `SCOUT_APPROVALS`.
 
 **Startup check.** Before the first step, `run` and `resume` (also `--unattended`) ask the model server for its
 model list. It must answer and list `STRATA_MODEL` (with `STRATA_MODEL=auto` it only has to answer; with
@@ -579,7 +583,7 @@ before the record is made as well.
 
 **Unattended runs** (`resume --unattended`, used by schedules) first decide what needs no model: a task that is
 finished, waits for a person, is already running, or whose last run was on another host is skipped with exit
-status 0, and the approval mode is not written for a run that did not start (a campaign notes the reason in its
+status 0, and nothing taken from a flag or the setting (the approval mode, the Tor choice) is written for a run that did not start (a campaign notes the reason in its
 record, except while another run of it is live: that run owns the record). Only then is the model server asked.
 
 **Pause reasons.** A task that stops short of finishing records why in `pause_reason`; `show` prints it:

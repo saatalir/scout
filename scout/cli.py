@@ -32,6 +32,8 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from dataclasses import dataclass, field
+from typing import Any, Callable
 
 from .browser import load_browser_config
 from .config import ROOT
@@ -63,33 +65,52 @@ def startup_check() -> str | None:
     return model_server_problem()
 
 
-def _resume_flags(rec: TaskRecord, a) -> tuple[list[str], list[str]]:
+@dataclass(frozen=True)
+class FixedPerTask:
+    """A value fixed once per task and stored in its record, which `resume` also accepts as a flag (Q1). To fix
+    another value per task, add an entry to FIXED_PER_TASK (the record field and the argparse dest share a name)."""
+    field: str
+    flag: Callable[[Any], str]        # the flag as written, e.g. "--no-tor"
+    shown: Callable[[Any], str]       # the value as named in a message, e.g. "Tor off"
+    missing: str                      # what an older record without the value lacks
+    why: str                          # why it cannot change on resume
+
+
+FIXED_PER_TASK: tuple[FixedPerTask, ...] = (
+    FixedPerTask("tor", lambda v: "--tor" if v else "--no-tor", lambda v: f"Tor {'on' if v else 'off'}",
+                 "Tor choice", "The Tor choice is made once per task"),
+    FixedPerTask("approvals", lambda v: f"--approvals {v}", lambda v: f"approvals {v}",
+                 "stored approval mode", "The approval mode is fixed per task"),
+)
+
+
+@dataclass
+class ResumeFlags:
+    errors: list[str] = field(default_factory=list)     # conflicts: the run exits before anything happens
+    notes: list[str] = field(default_factory=list)      # flags equal to the record, printed at once
+    takes: dict[str, Any] = field(default_factory=dict)  # values for a record that has none, applied when the run starts
+    take_notes: list[str] = field(default_factory=list)  # ... and their notes, printed then
+
+
+def _resume_flags(rec: TaskRecord, a) -> ResumeFlags:
     """Q1: --tor/--no-tor and --approvals on resume. A value equal to the record is ignored with a note; a
-    different one is an error naming the record's value (the Tor choice and the approver are fixed per task).
-    A record that never got a value (made before it was stored) takes the flag. Returns (errors, notes)."""
-    errors, notes = [], []
-    onoff = {True: "on", False: "off"}
-    if a.tor is not None:
-        flag = "--tor" if a.tor else "--no-tor"
-        if rec.tor is None:
-            rec.tor = a.tor
-            notes.append(f"note: this task had no Tor choice; {flag} sets it to {onoff[a.tor]}.")
-        elif rec.tor == a.tor:
-            notes.append(f"note: {flag} ignored: task {rec.id} already has Tor {onoff[rec.tor]}.")
+    different one is an error naming the record's value (these are fixed per task). A record that never got a
+    value (made before it was stored) takes the flag, but only when the run starts: this changes nothing on the
+    record, so a run that is refused or skipped afterwards fixes nothing for the task."""
+    out = ResumeFlags()
+    for f in FIXED_PER_TASK:
+        given, stored = getattr(a, f.field, None), getattr(rec, f.field, None)
+        if given is None:
+            continue
+        if stored is None:
+            out.takes[f.field] = given
+            out.take_notes.append(f"note: this task had no {f.missing}; {f.flag(given)} sets it: {f.shown(given)}.")
+        elif stored == given:
+            out.notes.append(f"note: {f.flag(given)} ignored: task {rec.id} already has {f.shown(stored)}.")
         else:
-            errors.append(f"error: {flag} conflicts with task {rec.id}: its record has Tor {onoff[rec.tor]}. "
-                          "The Tor choice is made once per task; start a new task to change it.")
-    if a.approvals is not None:
-        if rec.approvals is None:
-            rec.approvals = a.approvals
-            notes.append(f"note: this task had no stored approval mode; --approvals sets it to {a.approvals}.")
-        elif rec.approvals == a.approvals:
-            notes.append(f"note: --approvals {a.approvals} ignored: task {rec.id} already has approvals "
-                         f"{rec.approvals}.")
-        else:
-            errors.append(f"error: --approvals {a.approvals} conflicts with task {rec.id}: its record has approvals "
-                          f"{rec.approvals}. The approval mode is fixed per task; start a new task to change it.")
-    return errors, notes
+            out.errors.append(f"error: {f.flag(given)} conflicts with task {rec.id}: its record has "
+                              f"{f.shown(stored)}. {f.why}; start a new task to change it.")
+    return out
 
 
 def _approve(summary: str) -> bool:
@@ -350,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
         if campaign_given:
             campaign.configure(rec.state, minutes=session, until=a.until, max_sessions=a.max_sessions)
 
-    rec = None
+    rec, flags = None, None
     if a.cmd == "resume":
         try:
             rec = TaskRecord.load(a.task_id)
@@ -358,12 +379,12 @@ def main(argv: list[str] | None = None) -> int:
             from .task import tasks_dir
             print(f"error: no task {a.task_id!r} in {tasks_dir()}", file=sys.stderr)
             return 2
-        errors, notes = _resume_flags(rec, a)
-        if errors:                                    # before anything else happens: nothing is written
-            for e in errors:
+        flags = _resume_flags(rec, a)
+        if flags.errors:                              # before anything else happens: nothing is written
+            for e in flags.errors:
                 print(e, file=sys.stderr)
             return 2
-        for n in notes:
+        for n in flags.notes:
             print(n)
         kind, detail = liveness.classify(rec)
         if kind in (liveness.LIVE, liveness.UNKNOWN):   # Q3: never two runs of one task
@@ -389,7 +410,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             # Q1: the mode in the record is fixed; a run uses the stricter of it and the current setting, so
             # tightening SCOUT_APPROVALS reaches tasks already started and loosening it does not.
-            task_mode = rec.approvals or current
+            task_mode = rec.approvals or flags.takes.get("approvals") or current
             mode = stricter(task_mode, current)
             if mode != task_mode:
                 print(f"note: SCOUT_APPROVALS={current} is stricter than this task's approval mode ({task_mode}): "
@@ -432,8 +453,13 @@ def main(argv: list[str] | None = None) -> int:
                 why = campaign.preflight(rec)
                 if why:
                     return _skip(rec, why, minutes)
-        # The run starts: only now is the approval mode written. It is taken from the setting when the record has
-        # none, so a run that was skipped must not have fixed it for the task.
+        # The run starts: only now are the values fixed per task written. A record without them takes the flags
+        # (or, for the approval mode, the setting), so a run that was skipped must not have fixed them for the task.
+        if flags is not None:
+            for name, value in flags.takes.items():
+                setattr(rec, name, value)
+            for n in flags.take_notes:
+                print(n)
         rec.approvals = task_mode
         rec.save()
         print(f"Task {rec.id} (Tor {'on' if rec.tor else 'off'}, rigor {rec.state.get('rigor', 'quick')})")

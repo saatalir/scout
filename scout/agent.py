@@ -20,7 +20,7 @@ from typing import Any, Callable
 import httpx
 
 from . import playbooks
-from .approvals import ApprovalPolicy
+from .approvals import ApprovalPolicy, stricter
 from .library import Item, find_existing, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
@@ -257,6 +257,15 @@ def _timed_out(e: BaseException) -> bool:
     return isinstance(e, (openai.APITimeoutError, httpx.TimeoutException, TimeoutError))
 
 
+def _policy_for(record: TaskRecord) -> ApprovalPolicy:
+    """The approval policy when the caller gives none: the stricter of the record's mode and the current
+    SCOUT_APPROVALS, as the command line does (Q1), so no caller approves more than the task allows."""
+    current = ApprovalPolicy.from_env()
+    if not getattr(record, "approvals", None):
+        return current
+    return ApprovalPolicy.from_env(stricter(record.approvals, current.mode))
+
+
 def _outage(e: BaseException) -> bool:
     """What the outage policy retries: transient errors other than a timeout. A timed-out turn has its own
     schedule in Scout._model_turn; were the policy to retry it too, the two would multiply."""
@@ -323,7 +332,7 @@ class Scout:
         self._browser: BrowserRunner | None = None
         self._vision: VisionTools | None = None
         self._desktop: Desktop | None = None
-        self.approvals = approvals or ApprovalPolicy.from_env()       # ask (default) | auto | deny
+        self.approvals = approvals or _policy_for(record)              # ask (default) | auto | deny
         self.rigor = evidence.normalize_rigor(self.rec.state.get("rigor"))   # quick (default) | standard | thorough
         if self.rigor == "quick":             # G4: quick keeps the exact tool schemas the gates G1-G3 measured
             self.tools = [_without_purpose(t) for t in self.tools]
@@ -808,7 +817,8 @@ class Scout:
             try:
                 r = self.model_policy.call(
                     self.llm.chat, "planner", self.rec.messages, tools=tools if tools is not None else self.tools,
-                    max_tokens=budget, **({"tool_choice": tool_choice} if tool_choice else {}), classify=_outage,
+                    max_tokens=budget, max_retries=0, **({"tool_choice": tool_choice} if tool_choice else {}),
+                    classify=_outage,
                     on_retry=lambda n, e, w: self.notify(f"model unreachable ({type(e).__name__}); retry {n} in {w:.0f}s"))
             except Exception as e:  # noqa: BLE001
                 trace.event(self.rec.dir, "model_error", seconds=round(time.perf_counter() - t0, 2),
@@ -1096,6 +1106,8 @@ class Scout:
                         + ". Start with run_playbook, giving the params from the objective. If it stops, continue "
                           "by hand from where it stopped.")})
         self._repair_transcript()
+        rec.pending_approval = None      # an approval an earlier run died at is asked again, not still "pending";
+                                         # cleared before a campaign can end in _begin_session (and save)
         if self.session_minutes and self._begin_session():
             return rec
         if rec.status == "needs_human" and rec.state.get("handed_over"):
@@ -1107,7 +1119,6 @@ class Scout:
                         + " If it still needs the person, hand over again.")
             self.notify("resumed after the hand-off to a person")
         rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
-        rec.pending_approval = None      # an approval an earlier run died at is asked again, not still "pending"
         rec.save()
         idle = 0
         try:

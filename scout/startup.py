@@ -18,8 +18,9 @@ CHECK_SECONDS = 20.0       # a server that does not list its models within this 
 
 
 def _without_keys(text: str, settings: Settings) -> str:
-    """The text with every configured key removed ("none" is the placeholder for a server that wants no key)."""
-    for key in {settings.strata_api_key, settings.litellm_api_key}:
+    """The text with every configured key removed ("none" is the placeholder for a server that wants no key). The
+    longest key goes first, so a key that begins another cannot leave the rest of the longer one in view."""
+    for key in sorted({settings.strata_api_key, settings.litellm_api_key} - {None, ""}, key=len, reverse=True):
         if key and key.lower() != "none" and len(key) >= 4:
             text = text.replace(key, "[key removed]")
     return text

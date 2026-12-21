@@ -784,3 +784,195 @@ def test_a_browser_task_writes_temporary_files_only_in_its_folder(monkeypatch):
     assert temp_dirs and all(task_dir in d.resolve().parents for d in temp_dirs)
     assert saved and all(p.parent.resolve() == (rec.dir / "scratch").resolve() for p in saved)
     assert not any((rec.dir / "scratch").iterdir())             # the temporary profile is removed with the browser
+
+
+# -- Third round (R1-R6): the review of the first-round fixes ---------------------------------------------
+
+import asyncio  # noqa: E402
+
+
+def timing_out_llm(requests: list):
+    """A real LLM whose HTTP transport times out every request and counts them."""
+    from openai import OpenAI
+    from scout.llm import LLM
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request.url.path)
+        raise httpx.ReadTimeout("slow model", request=request)
+    llm = LLM(settings())
+    llm.client = OpenAI(base_url="http://model.invalid/v1", api_key="k", timeout=1, max_retries=1,
+                        http_client=httpx.Client(transport=httpx.MockTransport(handler)))
+    return llm
+
+
+def test_the_client_retries_once_unless_the_caller_retries_itself():
+    requests = []
+    llm = timing_out_llm(requests)
+    with pytest.raises(openai.APITimeoutError):
+        llm.chat("planner", [{"role": "user", "content": "hi"}])
+    assert len(requests) == 2                                   # the client's own retry, for roles nobody else retries
+    requests.clear()
+    with pytest.raises(openai.APITimeoutError):
+        llm.chat("planner", [{"role": "user", "content": "hi"}], max_retries=0)
+    assert len(requests) == 1
+
+
+def test_a_timed_out_turn_sends_one_request_per_attempt(monkeypatch):
+    """R1: through a real LLM, the 30/60/120 s schedule sends 4 requests, not 8."""
+    monkeypatch.setattr(openai._base_client.SyncAPIClient, "_sleep_for_retry", lambda *a, **kw: None, raising=False)
+    requests, sleeps = [], []
+    policy = RetryPolicy(attempts=2, base=0, cap=0, max_elapsed=600, sleep=sleeps.append)
+    rec = TaskRecord.create("Find papers on hydrogen.", tor=False)
+    rec = Scout(rec, llm=timing_out_llm(requests), client_factory=mock_client, model_policy=policy).run()
+    assert (rec.status, rec.pause_reason) == ("waiting", "model-timeout")
+    assert sleeps == [30, 60, 120] and len(requests) == 4
+
+
+def test_a_key_that_begins_another_leaves_nothing_of_the_longer_one():
+    """R4: the longer key is removed first."""
+    s = settings(strata_api_key="sk-abcd", litellm_api_key="sk-abcd-EFGH-tail")
+    assert startup._without_keys("got sk-abcd-EFGH-tail and sk-abcd", s) == "got [key removed] and [key removed]"
+
+
+def test_the_startup_check_closes_its_client(monkeypatch):
+    """R3: the client the check makes itself is closed after an answer and after an error."""
+    import json as _json
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    class Models(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = _json.dumps({"object": "list", "data": [{"id": "the-model", "object": "model"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+    server = HTTPServer(("127.0.0.1", 0), Models)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    closed = []
+    close = openai.OpenAI.close
+    monkeypatch.setattr(openai.OpenAI, "close", lambda self: closed.append(1) or close(self))
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/v1"
+        assert startup.model_server_problem(settings(strata_base_url=url), timeout=5) is None
+        dead = f"http://127.0.0.1:{closed_port()}/v1"
+        assert startup.model_server_problem(settings(strata_base_url=dead), timeout=5) is not None
+    finally:
+        server.shutdown()
+    assert len(closed) == 2
+
+
+class ClosingLog:
+    closed: list[str] = []
+
+    def __init__(self, path):
+        self.path = path
+
+    def __call__(self, rec, step):
+        pass
+
+    def close(self):
+        ClosingLog.closed.append(str(self.path))
+
+
+def test_the_log_is_closed_when_a_run_ends_early(stub_scout, monkeypatch, tmp_path, capsys):
+    """R3: a busy lock (attended) and a failed preflight (unattended) end the run after the log was opened."""
+    from scout import campaign
+    import scout.steplog
+    ClosingLog.closed = []
+    monkeypatch.setattr(scout.steplog, "StepLog", ClosingLog)
+    busy = campaign_task()
+    assert campaign.acquire_lock(busy.dir)
+    try:
+        assert scout.cli.main(["resume", busy.id, "--log", str(tmp_path / "a.log")]) == 1
+    finally:
+        campaign.release_lock(busy.dir)
+    monkeypatch.setattr(campaign, "preflight", lambda rec, **kw: "the browser host did not answer")
+    assert scout.cli.main(["resume", campaign_task().id, "--unattended", "--log", str(tmp_path / "b.log")]) == 0
+    assert ClosingLog.closed == [str(tmp_path / "a.log"), str(tmp_path / "b.log")]
+    assert stub_scout.made == []
+
+
+@pytest.mark.parametrize("fits", [True, False])
+def test_a_local_browser_gets_its_temp_folder_only_where_it_fits(monkeypatch, tmp_path, fits):
+    """R3: start_local uses browser_tmpdir_fits; the browser is never really started."""
+    from scout.browser import hosts
+    from scout.browser.config import Host, Profile
+    seen = {}
+
+    async def launch(*args, env=None, **kw):
+        seen["env"] = env
+        raise RuntimeError("not started in this test")
+    monkeypatch.setattr(hosts, "local_binary", lambda *a: "chromium")
+    monkeypatch.setattr(hosts.asyncio, "create_subprocess_exec", launch)
+    monkeypatch.setattr(hosts, "browser_tmpdir_fits", lambda d: fits)
+    monkeypatch.delenv("TMPDIR", raising=False)
+    profile = Profile("local-test", Host("local", "local"), browser="chromium", stop_on_exit=True)
+    with pytest.raises(RuntimeError):
+        asyncio.run(hosts.start_local(profile, temp_root=tmp_path / "scratch"))
+    tmpdir = seen["env"].get("TMPDIR")
+    assert (tmpdir is not None and tmpdir.startswith(str(tmp_path / "scratch"))) if fits else tmpdir is None
+
+
+def test_unattended_runs_use_the_stricter_mode_too(stub_scout, monkeypatch, capsys):
+    rec = stored("paused", None)
+    rec.approvals = "auto"
+    rec.save()
+    monkeypatch.setenv("SCOUT_APPROVALS", "deny")
+    assert scout.cli.main(["resume", rec.id, "--unattended"]) == 0
+    assert stub_scout.made[0]["approvals"].mode == "deny" and "is stricter" in capsys.readouterr().out
+    assert TaskRecord.load(rec.id).approvals == "auto"
+
+
+def test_a_skipped_unattended_campaign_takes_no_value_from_a_flag(stub_scout, capsys):
+    """R2: the flags are taken only when the run starts; a skip note fixes nothing for the task."""
+    rec = campaign_task("needs_human", "handoff")
+    rec.approvals = None
+    rec.save()
+    assert scout.cli.main(["resume", rec.id, "--unattended", "--approvals", "auto"]) == 0
+    after = TaskRecord.load(rec.id)
+    assert after.approvals is None and "waits for a person" in after.state["campaign"]["skipped"][-1]["reason"]
+    assert "sets it" not in capsys.readouterr().out and stub_scout.made == []
+
+
+def test_an_unattended_task_without_a_tor_choice_stays_skipped(stub_scout, capsys):
+    rec = stored("paused", None)
+    rec.tor = None
+    rec.save()
+    assert scout.cli.main(["resume", rec.id, "--unattended", "--tor"]) == 0
+    assert TaskRecord.load(rec.id).tor is None and stub_scout.made == []
+    assert "Tor choice was never made" in capsys.readouterr().out
+    assert scout.cli.main(["resume", rec.id, "--tor"]) == 0           # by hand, the flag sets it when the run starts
+    assert TaskRecord.load(rec.id).tor is True and "sets it: Tor on" in capsys.readouterr().out
+
+
+def test_an_approval_left_pending_is_cleared_when_the_campaign_ends_at_session_start():
+    """R5: a campaign that ends inside _begin_session still clears pending_approval."""
+    from scout import campaign
+    rec = TaskRecord.create("Find papers on hydrogen.", tor=False)
+    campaign.configure(rec.state, minutes=30, max_sessions=1)
+    campaign.start_session(rec.state, files=[], steps=0, minutes=30)
+    campaign.end_session(rec.state, files=[], steps=0, ended_by="time", notes="done one")
+    rec.status, rec.pause_reason, rec.pending_approval = "paused", "approval", "Submit the form"
+    rec.save()
+    s, _ = agent([FINISH], rec=TaskRecord.load(rec.id), session_minutes=30)
+    out = s.run()
+    assert out.state["campaign"].get("ended")
+    assert TaskRecord.load(rec.id).pending_approval is None
+
+
+def test_a_direct_caller_is_bounded_by_the_record(monkeypatch):
+    """R6: Scout(record) without a policy uses the stricter of the record and SCOUT_APPROVALS."""
+    monkeypatch.setenv("SCOUT_APPROVALS", "auto")
+    rec = TaskRecord.create("q", tor=False)
+    rec.approvals = "deny"
+    assert Scout(rec, llm=Fake([]), client_factory=mock_client).approvals.mode == "deny"
+    rec.approvals = None
+    assert Scout(rec, llm=Fake([]), client_factory=mock_client).approvals.mode == "auto"
+    monkeypatch.setenv("SCOUT_APPROVALS", "ask")
+    rec.approvals = "auto"
+    assert Scout(rec, llm=Fake([]), client_factory=mock_client).approvals.mode == "ask"
