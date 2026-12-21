@@ -112,6 +112,8 @@ class Signature:
     heads: tuple[bytes, ...]
     trailer: bytes | None = None
     trailer_window: int = 0
+    content_types: tuple[str, ...] = ()     # the Content-Types that claim this kind
+    extensions: tuple[str, ...] = ()        # the name endings that claim it; the first is used to name a saved file
 
     def starts(self, data: bytes) -> bool:
         return data.startswith(self.heads)
@@ -123,29 +125,31 @@ class Signature:
                 f"{self.trailer_window} bytes")
 
 
+# One entry per file type Scout recognises by its first bytes: a new type is one entry here, nothing else.
+_OOXML = "application/vnd.openxmlformats-officedocument."
+_ODF = "application/vnd.oasis.opendocument."
 SIGNATURES: dict[str, Signature] = {
-    "pdf": Signature("PDF", (b"%PDF-",), trailer=b"%%EOF", trailer_window=1024),
-    "zip": Signature("ZIP archive", (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")),
-    "gzip": Signature("gzip file", (b"\x1f\x8b",)),
+    "pdf": Signature("PDF", (b"%PDF-",), trailer=b"%%EOF", trailer_window=1024,
+                     content_types=("application/pdf", "application/x-pdf"), extensions=(".pdf",)),
+    "zip": Signature("ZIP archive", (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"),
+                     content_types=("application/zip", "application/x-zip-compressed", "application/epub+zip",
+                                    _OOXML + "wordprocessingml.document", _OOXML + "spreadsheetml.sheet",
+                                    _OOXML + "presentationml.presentation", _ODF + "text", _ODF + "spreadsheet",
+                                    _ODF + "presentation"),
+                     extensions=(".zip", ".epub", ".docx", ".xlsx", ".pptx", ".odt", ".ods", ".odp")),
+    "gzip": Signature("gzip file", (b"\x1f\x8b",), content_types=("application/gzip", "application/x-gzip"),
+                      extensions=(".gz", ".tgz")),
 }
 
-# What the HTTP answer or the name says the body is. `application/octet-stream` claims nothing.
-CONTENT_TYPE_KINDS = {
-    "application/pdf": "pdf", "application/x-pdf": "pdf",
-    "application/zip": "zip", "application/x-zip-compressed": "zip", "application/epub+zip": "zip",
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "zip",
-    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "zip",
-    "application/vnd.openxmlformats-officedocument.presentationml.presentation": "zip",
-    "application/vnd.oasis.opendocument.text": "zip", "application/vnd.oasis.opendocument.spreadsheet": "zip",
-    "application/vnd.oasis.opendocument.presentation": "zip",
-    "application/gzip": "gzip", "application/x-gzip": "gzip",
-}
-EXTENSION_KINDS = {
-    ".pdf": "pdf",
-    ".zip": "zip", ".epub": "zip", ".docx": "zip", ".xlsx": "zip", ".pptx": "zip", ".odt": "zip",
-    ".ods": "zip", ".odp": "zip",
-    ".gz": "gzip", ".tgz": "gzip",
-}
+
+def content_type_kind(content_type: str) -> str | None:
+    """The kind a Content-Type claims (from SIGNATURES); `application/octet-stream` claims nothing."""
+    return next((k for k, sig in SIGNATURES.items() if content_type in sig.content_types), None)
+
+
+def extension_kind(ext: str) -> str | None:
+    """The kind a name ending claims (from SIGNATURES)."""
+    return next((k for k, sig in SIGNATURES.items() if ext.lower() in sig.extensions), None)
 
 
 @dataclass
@@ -164,7 +168,7 @@ def _claim_expected(ctx: ClaimContext) -> list[tuple[str, str]]:
 
 
 def _claim_content_type(ctx: ClaimContext) -> list[tuple[str, str]]:
-    k = CONTENT_TYPE_KINDS.get(ctx.content_type)
+    k = content_type_kind(ctx.content_type)
     return [(k, f"the Content-Type ({ctx.content_type})")] if k else []
 
 
@@ -173,7 +177,7 @@ def _claim_extension(ctx: ClaimContext) -> list[tuple[str, str]]:
     for name in ctx.names:
         path = unquote(urlparse(name).path if "://" in name or name.startswith("desktop:") else name)
         m = re.search(r"(\.[A-Za-z0-9]{1,5})$", path.strip().rstrip("/"))
-        k = EXTENSION_KINDS.get(m.group(1).lower()) if m else None
+        k = extension_kind(m.group(1)) if m else None
         if k:
             out.append((k, f"the name {Path(path).name!r}"))
     return out
@@ -225,7 +229,12 @@ def sniff_kind(head: bytes, ctype: str) -> str:
     return "binary"
 
 
-EXT = {"pdf": ".pdf", "zip": ".zip", "gzip": ".gz", "csv": ".csv", "json": ".json", "html": ".html", "text": ".txt"}
+EXT = {"csv": ".csv", "json": ".json", "html": ".html", "text": ".txt"}     # kinds without a signature
+
+
+def _ext(kind: str) -> str | None:
+    sig = SIGNATURES.get(kind)
+    return sig.extensions[0] if sig and sig.extensions else EXT.get(kind)
 
 
 def _words(s: str) -> list[str]:
@@ -292,6 +301,9 @@ def download_file(client: httpx.Client, url: str, dest_dir: Path, *, filename: s
                 buf.write(chunk)
                 if buf.tell() > max_bytes:
                     return refused(f"too large: over {max_bytes} bytes", got=buf.tell())
+        except httpx.DecodingError as e:
+            return refused(f"the body could not be decoded as its Content-Encoding "
+                           f"({r.headers.get('content-encoding')!r}): {type(e).__name__}", got=r.num_bytes_downloaded)
         except (httpx.RemoteProtocolError, httpx.ReadError) as e:
             got = r.num_bytes_downloaded
             of = f" of the {declared} its Content-Length announced" if declared is not None else ""
@@ -395,8 +407,8 @@ def safe_name(name: str | None, kind: str) -> str:
     has_ext = re.search(r"\.[A-Za-z0-9]{1,5}$", name) is not None
     if kind in ("csv", "text", "json") and has_ext:
         pass                                   # text sniffing is weak: notes.txt stays notes.txt
-    elif kind in EXT and not name.lower().endswith(EXT[kind]):
-        name += EXT[kind]
+    elif _ext(kind) and not name.lower().endswith(_ext(kind)):
+        name += _ext(kind)
     return name[:120]
 
 
@@ -409,6 +421,7 @@ def verify_bytes(data: bytes, url: str, ctype: str, name: str, dest_dir: Path, *
     contains the expected title. Writes the file (the caller deletes it when it is not verified)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     problems: list[str] = []
+    expected_kind = (expected_kind or "").strip().lower() or None
     kind = kind or sniff_kind(data[:4096], ctype)
     final_url = url
     if len(data) > MAX_BYTES:

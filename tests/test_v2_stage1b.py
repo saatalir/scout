@@ -63,6 +63,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "/octet": (200, ERROR_TEXT, {"Content-Type": "application/octet-stream"}),
             "/zip-as-text.zip": (200, ERROR_TEXT, {"Content-Type": "application/zip"}),
             "/part": (206, FILE[:100], {"Content-Range": "bytes 0-99/1024"}),
+            "/bad-gzip.pdf": (200, ERROR_TEXT, {"Content-Type": "application/pdf", "Content-Encoding": "gzip"}),
         }
         if p in routes:
             status, body, headers = routes[p]
@@ -207,11 +208,18 @@ def test_every_way_a_file_arrives_passes_the_claim_checks(tmp_path):
 
 def test_a_new_file_type_is_one_entry(monkeypatch, tmp_path):
     monkeypatch.setitem(web.SIGNATURES, "png", web.Signature("PNG image", (b"\x89PNG\r\n\x1a\n",),
-                                                             trailer=b"IEND", trailer_window=12))
-    monkeypatch.setitem(web.EXTENSION_KINDS, ".png", "png")
+                                                             trailer=b"IEND", trailer_window=12,
+                                                             content_types=("image/png",), extensions=(".png",)))
     assert not web.verify_bytes(ERROR_TEXT, "https://x.example/a.png", "", "a.png", tmp_path).verified
     cut = web.verify_bytes(b"\x89PNG\r\n\x1a\n" + b"\0" * 300, "https://x.example/a.png", "", "a.png", tmp_path)
     assert cut.kind == "png" and any("cut off or not a PNG image" in p for p in cut.problems)
+    assert not web.verify_bytes(ERROR_TEXT, "https://x.example/a", "image/png", "a", tmp_path).verified
+    assert web.safe_name("chart", "png").endswith(".png")                # a saved file takes the type's ending
+
+
+def test_an_expected_kind_in_capitals_is_the_same_kind(tmp_path):
+    assert web.verify_bytes(PDF, "https://x.example/a.pdf", "application/pdf", "a.pdf", tmp_path,
+                            expected_kind="PDF").verified
 
 
 # ranged requests: the primitive F1 builds on
@@ -441,7 +449,7 @@ def test_unrepairable_items_are_refused_with_their_reason():
     assert reasons["42"] == "not text (int)"
     assert reasons['{"title": "no text f'].startswith("an object without a text field (question, subtask")
     assert reasons[""] == "empty"
-    assert reasons["LOHC"] == "too short to be a question (fewer than 3 words)"
+    assert reasons["LOHC"] == "too short to be a question (fewer than 2 words)"
     assert reasons["word word word word "].startswith("over 1,000 characters")
     assert sum("exact duplicate" in r for r in n.repaired) == 2      # case and whitespace ignored
 
@@ -459,7 +467,7 @@ def test_fewer_than_two_valid_questions_fan_out_nothing_and_say_why():
                    [call("finish", report="[not done] could not split")]])
     rec = Scout(TaskRecord.create("Survey hydrogen storage.", tor=False), llm=llm, client_factory=mock).run()
     step = rec.steps[0]
-    assert not step.ok and "at least two" in step.summary and "fewer than 3 words" in step.summary
+    assert not step.ok and "at least two" in step.summary and "fewer than 2 words" in step.summary
     assert "not text (int)" in step.summary
     assert TaskRecord.list_ids() == [rec.id]                          # no part was started
 
@@ -738,3 +746,47 @@ def test_a_new_gate_is_one_entry(monkeypatch):
     assert h["unlock"] == "A person confirms it."
     with pytest.raises(ValueError):
         hints.record(rec, tool="x", gate="no-such-gate", refused="y")
+
+
+def test_a_two_word_topic_is_a_question_and_an_empty_field_is_skipped():
+    n = subtasks.normalise(["salt caverns", {"question": "", "query": "How do salt caverns store hydrogen?"}])
+    assert n.questions == ["salt caverns", "How do salt caverns store hydrogen?"] and not n.refused
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Published 9 May 2011 by Pearson Education.", set()),
+    ("Updated 12 January 2020. Revised 3 times.", set()),
+    ("Reprinted 9 times in the United States.", set()),
+    ("Eighth Edition. Published 9 May 2008", {8}),
+    ("Ninth Edition\n10 9 8 7 6 5 4 3 2 1", {9}),                 # the printer's key is on the next line
+    ("ISBN 978-0-321-55823-7\nEdition statement", set()),
+    ("See Figure 9E and Table 2e for details.", set()),
+    ("Reaction transfers 2e to NAD+.", set()),
+    ("9e tirage", set()),
+    ("Campbell Biology 9e", {9}),
+    ("Campbell Biology, 9/e, Pearson", {9}),
+    ("9th edition", {9}),
+    ("edition 9", {9}),
+])
+def test_edition_words_in_ordinary_text(text, expected):
+    assert filecheck.editions_in(text) == expected
+
+
+def test_a_body_that_cannot_be_decoded_is_refused(server, tmp_path):
+    d = fetch(server, "/bad-gzip.pdf", tmp_path)
+    assert not d.verified and d.path is None and any("could not be decoded" in p for p in d.problems)
+
+
+def test_a_part_retrying_the_model_shows_life_and_stops_when_given_up():
+    """Q7: each outage retry and each timeout retry of a model turn counts as progress, so the stall timeout does
+    not cut a part that is waiting on the model by the retry schedule; a part given up stops at its next retry."""
+    import threading
+    from scout.subtasks import PartStopped
+    beats, stop = [], threading.Event()
+    s = Scout(TaskRecord.create("q", tor=False), llm=FakeLLM([]), client_factory=mock, stop=stop,
+              on_progress=lambda: beats.append(1))
+    s._on_outage_retry(1, RuntimeError("down"), 5.0)
+    assert beats == [1]
+    stop.set()
+    with pytest.raises(PartStopped):
+        s._on_outage_retry(2, RuntimeError("down"), 5.0)

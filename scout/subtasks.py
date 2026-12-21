@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 TEXT_FIELDS = ("question", "subtask", "task", "query", "objective", "description", "text")
 CONTAINER_FIELDS = ("subtasks", "questions", "parts", "items", "tasks")   # a payload wrapped in one object
-MIN_WORDS = 3                   # fewer words is not a question
+MIN_WORDS = 2                   # a single word is not a question ("salt caverns" is a topic, with the parent's context)
 MAX_CHARS = 1000                # longer is not one self-contained question
 MAX_PARTS = 6                   # more valid questions: the first MAX_PARTS run, the rest are refused
 MIN_PARTS = 2                   # fewer: nothing fans out
@@ -90,9 +90,12 @@ PAYLOAD_REPAIRS: tuple[Callable[[Any], tuple[Any, str | None]], ...] = (
 
 def text_from_object(item: Any) -> tuple[Any, str | None]:
     if isinstance(item, dict):
-        for k in TEXT_FIELDS:
-            if isinstance(item.get(k), str):
+        found = [k for k in TEXT_FIELDS if isinstance(item.get(k), str)]
+        for k in found:                       # the first field with text; an empty one only when all are empty
+            if item[k].strip():
                 return item[k], f"took the {k!r} field of an object"
+        if found:
+            return item[found[0]], f"took the {found[0]!r} field of an object"
     return item, None
 
 

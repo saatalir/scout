@@ -29,12 +29,22 @@ TEXT_CHARS = 40000             # of a plain-text file
 MAX_CLAIMS = 30
 CLAIMS_TOKENS = 2048           # one short answer; never below 512 (AGENTS.md §3 rule 2)
 
-# Words that make a report worth asking about: it says something was saved, downloaded, filed or is in the library,
-# or names an edition. A report with none of them (a summary of findings) needs no extractor call.
+# When the task saved nothing, a report is still asked about if it has any of these words (accents folded): it may
+# claim a save that did not happen. A task that saved anything is always asked about. The record line every report
+# ends with (items saved, how many with a file) shows a count of 0 in any case.
 SAVE_CLAIM_WORDS = re.compile(
-    r"sav(e|ed|ing)\b|download|\bfiled?\b|\bfiles\b|stored|attached|librar|\bpdf\b|\bepub\b|edition|\bed\.|"
-    r"αποθηκ|κατέβ|βιβλιοθ|έκδοσ|gespeichert|heruntergeladen|bibliothek|auflage|enregistr|téléchargé|"
-    r"bibliothèque|édition|guardad|descargad|biblioteca|edición", re.I)
+    r"sav(e|ed|ing)\b|download|\bfil(e|ed|es|ing)\b|stor(e|ed|ing)\b|attach|librar|inbox|archiv|obtain|retriev|"
+    r"collect|fetch|\bkept\b|\bkeep\b|\bcop(y|ies)\b|\b(pdf|epub|csv|zip|docx?|xlsx?|json|txt)\b|edition|\bedn\b|"
+    r"\bed\.|\b\d{1,2}/?e\b|\b\d{1,2}(st|nd|rd|th)\b|"
+    r"αποθηκ|κατεβ|βιβλιοθ|εκδοσ|εκδ\.|speicher|herunterge|herunterlad|bibliothek|auflage|abgelegt|"
+    r"enregistr|telecharg|bibliotheque|edition|guardad|guardar|descarg|biblioteca|edicion", re.I)
+
+
+def _fold(text: str) -> str:
+    """Lower case without accents ("Κατεβάστηκε" → "κατεβαστηκε", "téléchargé" → "telecharge")."""
+    import unicodedata
+    return "".join(c for c in unicodedata.normalize("NFD", text or "") if not unicodedata.combining(c)).lower()
+
 
 PROMPT = """List what this REPORT says was saved, downloaded, filed or attached (to the library or as files), and
 what it says was already in the library. Only list what the report says; do not judge it.
@@ -57,21 +67,31 @@ REPORT:
 ORDINAL_WORDS = {w: i for i, w in enumerate(
     "first second third fourth fifth sixth seventh eighth ninth tenth eleventh twelfth thirteenth fourteenth "
     "fifteenth sixteenth seventeenth eighteenth nineteenth twentieth".split(), 1)}
-EDITION_WORD = r"(?:edition|edn\.?|ed\.|ed\b|auflage|édition|edición|έκδοση|έκδ\.)"
-_ORD = r"(?<![\w.])(\d{1,2})(?:st|nd|rd|th|η|ª|a|e|\.)?"
+# Whole words only, and never across a line break: a copyright page puts the edition on one line and a printer's
+# key ("10 9 8 7 6 5 4 3 2 1") or an ISBN on the next. "Published 9 May" is not "ed 9".
+EDITION_WORD = r"\b(?:edition|edn\.?|ed\.|ed\b|auflage|édition|edición|έκδοση|έκδ\.)"
+_ORD = r"(?<![\w.\-/])(\d{1,2})(?:st|nd|rd|th|η|ª|a|e|\.)?"
+_H = r"[ \t]*"                                                             # horizontal space only
 EDITION_PATTERNS = (
-    re.compile(_ORD + r"\s*" + EDITION_WORD, re.I),                       # 9th edition, 9th ed., 9. Auflage, 9η έκδοση
-    re.compile(EDITION_WORD + r"\s*(?:no\.?\s*)?(\d{1,2})\b", re.I),       # edition 9, ed. 9
-    re.compile(r"(?<![\w.])(\d{1,2})/?e\b(?![-+.\d])", re.I),                # 9e, 9/e
-    re.compile(r"\b(" + "|".join(ORDINAL_WORDS) + r")\s+" + EDITION_WORD, re.I),   # ninth edition
+    re.compile(_ORD + _H + EDITION_WORD, re.I),                            # 9th edition, 9th ed., 9. Auflage, 9η έκδοση
+    re.compile(EDITION_WORD + _H + r"(?:no\.?" + _H + r")?(\d{1,2})\b(?![-.,]?\d)", re.I),   # edition 9, ed. 9
+    re.compile(r"(?<![\w.\-/])(\d{1,2})/e\b"),                              # 9/e
+    # 9e (lower case) only at the end of a line or before punctuation, as in a title ("Campbell Biology 9e"):
+    # never "Figure 9E", "Table 2e for details", "2e to NAD+" or "9e tirage" (a printing)
+    re.compile(r"(?<![\w.\-/])(\d{1,2})e(?=[ \t]*(?:$|[,;:)\]]))", re.M),
+    re.compile(r"\b(" + "|".join(ORDINAL_WORDS) + r")" + _H + EDITION_WORD, re.I),   # ninth edition
 )
+NOT_EDITION_BEFORE = re.compile(r"\b(fig(ure)?|tab(le)?|chap(ter)?|sec(tion)?|eq(uation)?|p(p|age)?)\.?[ \t]*$", re.I)
 
 
 def editions_in(text: str) -> set[int]:
     """Every edition number a text names, however it is written ("9th", "ninth", "9e", "9/e", "edition 9")."""
     found: set[int] = set()
+    text = text or ""
     for pattern in EDITION_PATTERNS:
-        for m in pattern.finditer(text or ""):
+        for m in pattern.finditer(text):
+            if NOT_EDITION_BEFORE.search(text[max(0, m.start() - 12):m.start()]):
+                continue                     # "Figure 9e", "Table 2 edition"
             g = m.group(1).lower()
             n = ORDINAL_WORDS.get(g) or (int(g) if g.isdigit() else 0)
             if 0 < n <= 99:
@@ -86,7 +106,8 @@ def edition_number(words: str) -> int | None:
         bare = re.fullmatch(r"\s*" + _ORD + r"\s*", words or "")       # "9th" alone, from an "edition" field
         word = (words or "").strip().lower()
         if bare:
-            return int(bare.group(1))
+            n = int(bare.group(1))
+            return n if 0 < n <= 99 else None
         return ORDINAL_WORDS.get(word)
     return min(found) if len(found) == 1 else None
 
@@ -311,7 +332,7 @@ def check_report_files(llm: Any, report: str, files: list[str], *, ask: bool = T
     (ask=False, or a report that mentions nothing saved, skips the model; a failed call is recorded as error)."""
     items = inventory(files)
     out = SavedCheck(flags=record_flags(items))
-    if not ask or not report.strip() or not SAVE_CLAIM_WORDS.search(report):
+    if not ask or not report.strip() or (not files and not SAVE_CLAIM_WORDS.search(_fold(report))):
         return out
     out.asked = True
     try:

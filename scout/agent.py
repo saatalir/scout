@@ -527,11 +527,13 @@ class Scout:
         md, created = save_item(item, task_id=self.save_task_id, body=a.get("notes") or "", file=file)
         if created:
             self.rec.files.append(str(md))
+            self.rec.save()          # at once: a part given up (Q7) right after this still has the item in its record
             return {"saved": True, "item": md.name}
         meta = read_front_matter(md)
         if file is not None and not dup_file and meta.get("sha256") == self.downloads[dp].sha256:
             if str(md) not in self.rec.files:
                 self.rec.files.append(str(md))
+                self.rec.save()
             return {"saved": True, "file_attached": True, "item": md.name,
                     "note": "This item was already saved without a file; the verified file is now attached to it."}
         return {"saved": False, "already_in_library": True, "item": md.name, "has_file": bool(meta.get("file")),
@@ -723,6 +725,8 @@ class Scout:
               tool: str | None = None) -> None:
         """Q8: the one place a gate denial becomes a hint in the record (scout/hints.py). Called by every gate:
         here in the agent, and through _denied_by_tool by the browser's and the vision tools' own gates."""
+        if url is None and self._desktop is None:          # the site, when the caller did not name it: the browser's
+            url = self.rec.state.get("browser_url")       # page (the desktop has no URL to name)
         with self._files_lock:
             hints.record(self.rec, tool=tool or self._tool_now or "?", gate=gate, refused=refused, url=url, why=why)
         self.notify(f"denied by a gate ({gate}): {refused[:120]}")
@@ -847,13 +851,15 @@ class Scout:
         return {"part": part.n, "question": part.question, "status": r.status, "saved": len(r.files),
                 "summary": r.report[:1500], "steps": len(r.steps), "task_id": r.id}
 
-    def _give_up(self, part: Part) -> dict:
+    def _give_up(self, part: Part) -> dict | None:
         """Q7: a part that showed no progress for sub_stall_seconds. Its thread cannot be killed: it is stopped (it
         checks before its next model turn or tool call) and its record frozen, so nothing it does later is written.
         The parent then writes the part's record (failed, or partial with the items it saved; the report says it
         stalled), removes its run.json, and keeps its items."""
         idle = part.idle()
         with part.lock:
+            if part.done:                     # it finished just now: merged as usual
+                return None
             part.stop.set()
             child = part.child
             if child is not None:
@@ -863,6 +869,10 @@ class Scout:
         if child is None:
             return {**out, "summary": f"stalled for {idle:.0f} s before it started a record"}
         rec = TaskRecord.load(child.id)
+        if rec.status != "running":          # its run ended (saved) as it was given up: keep its own ending
+            self._merge(rec)
+            return {**out, "status": rec.status, "saved": len(rec.files), "steps": len(rec.steps),
+                    "summary": rec.report[:1500], "task_id": rec.id}
         last = rec.steps[-1] if rec.steps else None
         last_text = f"{last.tool}: {last.summary[:200]}" if last else None
         rec.status, rec.pause_reason = ("partial" if rec.files else "failed"), None
@@ -893,7 +903,8 @@ class Scout:
                 p.result = {"part": p.n, "question": p.question, "status": "failed", "saved": 0, "steps": 0,
                             "summary": f"{type(e).__name__}: {e}"[:500]}
             finally:
-                p.done = True
+                with p.lock:
+                    p.done = True
                 changed.set()
 
         while queue or active:
@@ -910,7 +921,8 @@ class Scout:
                     results[p.n] = self._merge_part(p)
                     active.remove(p)
                 elif p.idle() > self.sub_stall_seconds:
-                    results[p.n] = self._give_up(p)
+                    given = self._give_up(p)
+                    results[p.n] = given if given is not None else self._merge_part(p)
                     active.remove(p)
         return [results[p.n] for p in parts]
 
@@ -971,7 +983,7 @@ class Scout:
                     self.llm.chat, "planner", self.rec.messages, tools=tools if tools is not None else self.tools,
                     max_tokens=budget, max_retries=0, **({"tool_choice": tool_choice} if tool_choice else {}),
                     classify=_outage,
-                    on_retry=lambda n, e, w: self.notify(f"model unreachable ({type(e).__name__}); retry {n} in {w:.0f}s"))
+                    on_retry=self._on_outage_retry)
             except Exception as e:  # noqa: BLE001
                 trace.event(self.rec.dir, "model_error", seconds=round(time.perf_counter() - t0, 2),
                             error=f"{type(e).__name__}: {str(e)[:300]}")
@@ -981,6 +993,7 @@ class Scout:
                     wait = MODEL_TIMEOUT_BACKOFF * 2 ** (timeouts - 1)
                     self.notify(f"model turn timed out ({type(e).__name__}); retry {timeouts} of "
                                 f"{allowed} in {wait:.0f}s")
+                    self._progress()        # Q7: a model call that ended (timed out) is a sign of life
                     self.model_policy.sleep(wait)
                     continue
                 if is_transient(e):
@@ -1005,6 +1018,12 @@ class Scout:
             return r
 
     # -- Q7: a sub-agent's stop flag and progress -----------------------------------------------------
+    def _on_outage_retry(self, n: int, e: BaseException, wait: float) -> None:
+        """Before each outage retry of a model turn: a given-up part stops here; otherwise a sign of life (Q7)."""
+        self._check_stop()
+        self._progress()
+        self.notify(f"model unreachable ({type(e).__name__}); retry {n} in {wait:.0f}s")
+
     def _check_stop(self) -> None:
         if self.stop is not None and self.stop.is_set():
             raise PartStopped(f"part {self.rec.id} was given up by its parent")
@@ -1067,6 +1086,7 @@ class Scout:
             rec.report = f"{why} (No report: {type(e).__name__}.)"
         st = rec.state
         unchecked = self.verify and not st.get("verified") and not rec.report.startswith(why)
+        t_check = time.monotonic()
         if unchecked and self.rigor != "quick" and (rec.files or st.get("evidence")):
             # RG2/RG5 on a budget-ended report too: no step is left to fix claims, so unsupported ones are named.
             st["verified"] = True
@@ -1082,8 +1102,9 @@ class Scout:
             # Q6 at every rigor level: claims about what was saved that the record, the library or the files
             # contradict are named, since no step is left to fix them.
             st["verified"] = True
-            saved = self._check_saved(rec.report)
-            st.setdefault("verification", {})["saved_claims"] = saved.for_record()
+            saved = self._check_saved(rec.report, time.monotonic() - t_check)     # one time limit for both checks
+            if saved.asked or saved.failed:
+                st.setdefault("verification", {})["saved_claims"] = saved.for_record()
             if saved.failed:
                 rec.report += ("\n\n_Not matching the task record, the library or the files (no budget left to "
                                "fix):_\n" + "\n".join(f"- {f}" for f in saved.failed[:8]))
@@ -1453,8 +1474,11 @@ class Scout:
                               "finish again with the corrected report.")})
                         st["finish_only_next"] = True
                         if self.rigor != "quick" and v is not None:  # the findings table still goes with the corrected report
-                            st["verification_note"] = (f"{v.note()} _{len(unsupported)} unsupported claim(s) were sent "
-                                                       "back; the corrected wording was not checked again._")
+                            sent = [f"{n} {what}" for n, what in ((len(unsupported), "unsupported claim(s)"),
+                                                                  (len(saved.failed), "statement(s) about saved files"))
+                                    if n]
+                            st["verification_note"] = (f"{v.note()} _{' and '.join(sent)} were sent back; the corrected "
+                                                       "wording was not checked again._")
                         self.notify(f"verification: {len(unsupported) + len(saved.failed)} claims sent back")
                         continue
                     if v is not None:
@@ -1505,6 +1529,8 @@ class Scout:
                     result, ok = {"error": f"{e}; try a lighter step or another source"}, False
                 except Exception as e:  # noqa: BLE001 - a failing tool is reported to the model
                     result, ok = {"error": f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"}, False
+                finally:
+                    self._tool_now = None       # a timed-out tool still running must not name the next one
                 step = rec.log(name, args, ok, _short(result, 500), time.perf_counter() - t0, call_id=c.id)
             self._progress()
             trace.event(rec.dir, "tool", n=step.n, name=name, ok=ok, seconds=step.seconds, summary=step.summary[:300])
