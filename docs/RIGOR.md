@@ -173,8 +173,8 @@ deduplication by URL and hash.
 per-user launchd agent on macOS (a cron line on Linux) that runs `python -m scout resume <id> --session 2h`;
 `schedule --list` and `schedule --remove <id>` manage them. Installing a schedule is always the user's own
 command: Scout never schedules itself. An unattended session keeps every gate: the Tor choice is fixed in the
-task record when the campaign starts; approvals follow `SCOUT_APPROVALS` (`ask` with no terminal denies, as
-today); a needed hand-off pauses the campaign as `needs_human` and later sessions wait for it. Each session
+task record when the campaign starts; approvals follow `SCOUT_APPROVALS`, or the task's own mode when that is
+stricter (`ask` with no terminal denies, as today); a needed hand-off pauses the campaign as `needs_human` and later sessions wait for it. Each session
 first checks that Strata and the browser host answer; if not, it skips and tries next time (R6). The Mac must be
 awake (launchd runs a missed job at the next wake).
 

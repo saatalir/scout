@@ -20,12 +20,12 @@ from typing import Any, Callable
 import httpx
 
 from . import playbooks
-from .approvals import ApprovalPolicy
+from .approvals import ApprovalPolicy, stricter
 from .library import Item, find_existing, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
 from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_with_time_limit
-from . import campaign, evidence, sufficiency, trace
+from . import campaign, evidence, liveness, sufficiency, trace
 from .task import TaskRecord
 from .tools import academic, web
 
@@ -213,6 +213,8 @@ TOOL_SECONDS = 240                 # one tool call may not block the loop longer
 STUCK_WINDOW = 10                  # steps without new library items before a reflection
 FAIL_STREAK = 3                    # consecutive failed steps before a reflection
 MODEL_OUTAGE_MINUTES = 10          # keep retrying an unreachable model this long, then pause as "waiting"
+MODEL_TIMEOUT_RETRIES = 3          # Q2: a model turn that timed out is retried in place this many times ...
+MODEL_TIMEOUT_BACKOFF = 30         # ... waiting 30 s, then 60 s, then 120 s, before the task pauses (model-timeout)
 SUB_PARALLEL = 2                   # Strata answers about two requests at once (measured)
 SUB_STEPS, SUB_MINUTES = 15, 15    # budget per research sub-agent
 SUB_RESERVE_SHARE, SUB_RESERVE_MIN = 0.15, 180   # parent time kept back from sub-agents for its own wrap-up (s)
@@ -247,6 +249,27 @@ SESSION_NOTES_TOOL = _tool(
 
 class ModelUnavailable(RuntimeError):
     """The model did not answer after patient retries; the task is paused, not failed."""
+
+
+def _timed_out(e: BaseException) -> bool:
+    """A model call that hit its time limit (slow, not unreachable)."""
+    import openai
+    return isinstance(e, (openai.APITimeoutError, httpx.TimeoutException, TimeoutError))
+
+
+def _policy_for(record: TaskRecord) -> ApprovalPolicy:
+    """The approval policy when the caller gives none: the stricter of the record's mode and the current
+    SCOUT_APPROVALS, as the command line does (Q1), so no caller approves more than the task allows."""
+    current = ApprovalPolicy.from_env()
+    if not getattr(record, "approvals", None):
+        return current
+    return ApprovalPolicy.from_env(stricter(record.approvals, current.mode))
+
+
+def _outage(e: BaseException) -> bool:
+    """What the outage policy retries: transient errors other than a timeout. A timed-out turn has its own
+    schedule in Scout._model_turn; were the policy to retry it too, the two would multiply."""
+    return is_transient(e) and not _timed_out(e)
 
 
 def _signature(name: str, args: dict) -> str:
@@ -309,7 +332,7 @@ class Scout:
         self._browser: BrowserRunner | None = None
         self._vision: VisionTools | None = None
         self._desktop: Desktop | None = None
-        self.approvals = approvals or ApprovalPolicy.from_env()       # ask (default) | auto | deny
+        self.approvals = approvals or _policy_for(record)              # ask (default) | auto | deny
         self.rigor = evidence.normalize_rigor(self.rec.state.get("rigor"))   # quick (default) | standard | thorough
         if self.rigor == "quick":             # G4: quick keeps the exact tool schemas the gates G1-G3 measured
             self.tools = [_without_purpose(t) for t in self.tools]
@@ -394,7 +417,9 @@ class Scout:
     def _web_search(self, a: dict) -> Any:
         from .tools.search import web_search
         fn = self.web_search_fn or web_search
-        out = asyncio.run(fn(a["query"], want=max(1, min(int(a.get("max_results") or 8), 10)), tor=self.rec.tor))
+        scratch = {"scratch_dir": self.rec.scratch} if fn is web_search else {}    # Q4: a temp profile's files
+        out = asyncio.run(fn(a["query"], want=max(1, min(int(a.get("max_results") or 8), 10)), tor=self.rec.tor,
+                             **scratch))
         res = {"results": [{"title": r.title, "url": r.url, "snippet": r.snippet[:300]} for r in out.results],
                "tor": out.tor}
         if out.needs_human:
@@ -499,6 +524,7 @@ class Scout:
             self._browser = BrowserRunner(profile, setup=self.browser_setup)
             self._browser.downloads_dir = self.rec.downloads
             self._browser.screens_dir = self.rec.dir / "screenshots"
+            self._browser.scratch_dir = self.rec.scratch       # Q4: temporary files stay in the task folder
         return self._browser
 
     def _browser_call(self, name: str, a: dict) -> Any:
@@ -729,7 +755,8 @@ class Scout:
                         task_minutes=minutes, tool_seconds=self.tool_seconds, model_policy=self.model_policy,
                         tools=sub_tools, save_task_id=self.save_task_id, verify=False)
             try:
-                child = sub.run()
+                with liveness.running(child.dir):      # Q3: a sub-agent is live for as long as this process runs it
+                    child = sub.run()
             except Exception as e:  # noqa: BLE001
                 child.status, child.report = "failed", f"{type(e).__name__}: {e}"
                 child.save()
@@ -775,22 +802,35 @@ class Scout:
 
     # -- model -------------------------------------------------------------------------------
     def _model_turn(self, tools: list[dict] | None = None, tool_choice: Any = None, *, final: bool = False) -> Any:
-        """One planner turn. Outages are retried patiently (R6); a turn cut off by the length limit is retried
-        with a bigger budget, since this model reasons before it answers. A final turn (the closing report or the
-        session notes) is a long answer: it starts with the bigger budget. A research turn cut off after the
-        deadline has passed is not retried: the loop goes straight to the closing report (each retry is another
-        full turn, 1-2 minutes, past the time box)."""
+        """One planner turn. Outages are retried patiently by the policy (R6). A turn that timed out (a slow
+        model, Q2) is not the policy's to retry: it is retried here, in place, MODEL_TIMEOUT_RETRIES more times
+        with growing waits, and then the task pauses (model-timeout). A turn cut off by the length limit is
+        retried with a bigger budget, since this model reasons before it answers. A final turn (the closing
+        report or the session notes) is a long answer: it starts with the bigger budget. After the deadline has
+        passed, a research turn that was cut off goes straight to the closing report and one that timed out
+        pauses the task; a final turn that timed out is retried once (each retry is another full turn past the
+        time box)."""
         budget = 4096 if final else 2048
-        for _ in range(3):
+        cuts = timeouts = 0
+        while True:
             t0 = time.perf_counter()
             try:
                 r = self.model_policy.call(
                     self.llm.chat, "planner", self.rec.messages, tools=tools if tools is not None else self.tools,
-                    max_tokens=budget, **({"tool_choice": tool_choice} if tool_choice else {}),
+                    max_tokens=budget, max_retries=0, **({"tool_choice": tool_choice} if tool_choice else {}),
+                    classify=_outage,
                     on_retry=lambda n, e, w: self.notify(f"model unreachable ({type(e).__name__}); retry {n} in {w:.0f}s"))
             except Exception as e:  # noqa: BLE001
                 trace.event(self.rec.dir, "model_error", seconds=round(time.perf_counter() - t0, 2),
                             error=f"{type(e).__name__}: {str(e)[:300]}")
+                allowed = MODEL_TIMEOUT_RETRIES if not self.deadline.expired else (1 if final else 0)
+                if _timed_out(e) and timeouts < allowed:
+                    timeouts += 1
+                    wait = MODEL_TIMEOUT_BACKOFF * 2 ** (timeouts - 1)
+                    self.notify(f"model turn timed out ({type(e).__name__}); retry {timeouts} of "
+                                f"{allowed} in {wait:.0f}s")
+                    self.model_policy.sleep(wait)
+                    continue
                 if is_transient(e):
                     raise ModelUnavailable(f"{type(e).__name__}: {e}") from e
                 raise
@@ -803,11 +843,13 @@ class Scout:
                 if not final and self.deadline.expired:
                     self.notify("model answer cut off after the time budget ended; closing instead of retrying")
                     return r
+                cuts += 1
+                if cuts >= 3:
+                    return r
                 budget = min(budget * 2, 8192)
                 self.notify(f"model answer cut off; retrying with max_tokens={budget}")
                 continue
             return r
-        return r
 
     # -- resilience bookkeeping ---------------------------------------------------------------------
     def _nudge(self, text: str) -> None:
@@ -846,8 +888,9 @@ class Scout:
                         "with an honest report.")
             self.notify("wrap-up requested")
 
-    def _final_report(self, why: str) -> None:
-        """Budget exhausted: ask once for an honest report (R7), with only the finish tool available."""
+    def _final_report(self, why: str, pause_reason: str | None = None) -> None:
+        """Budget exhausted: ask once for an honest report (R7), with only the finish tool available.
+        pause_reason (Q2): step-cap or wall; None when a campaign ended by its own rules."""
         rec = self.rec
         self._nudge(f"{why} No more tools. Call finish now with an honest report: the checklist of the objective's "
                     "parts ([done]/[partial]/[not done]) and what was tried for what is not done.")
@@ -877,6 +920,7 @@ class Scout:
         rec.report += self._record_line()
         found = rec.files or (self.rigor != "quick" and st.get("evidence"))
         rec.status = "partial" if found else "failed"
+        rec.pause_reason = pause_reason
 
     def _check_report(self, report: str) -> Any:
         """VF at rigor quick (claims against the saved library items); RG2 at standard/thorough (every supporting
@@ -1016,7 +1060,7 @@ class Scout:
             self.notify(f"campaign over: {ended}")
             self._final_report(f"Campaign ended: {ended}.")
             return
-        rec.status = "paused"
+        rec.status, rec.pause_reason = "paused", "session-end"
         minutes = int(self.session_minutes)
         rec.report = (campaign.digest(s, notes) + f"\n\n_Paused. The next session continues from these notes: "
                       f"`python -m scout resume {rec.id} --session {minutes}m`._")
@@ -1062,6 +1106,8 @@ class Scout:
                         + ". Start with run_playbook, giving the params from the objective. If it stops, continue "
                           "by hand from where it stopped.")})
         self._repair_transcript()
+        rec.pending_approval = None      # an approval an earlier run died at is asked again, not still "pending";
+                                         # cleared before a campaign can end in _begin_session (and save)
         if self.session_minutes and self._begin_session():
             return rec
         if rec.status == "needs_human" and rec.state.get("handed_over"):
@@ -1072,7 +1118,7 @@ class Scout:
                            "in the browser profile) and read the page." if h.get("url") else ".")
                         + " If it still needs the person, hand over again.")
             self.notify("resumed after the hand-off to a person")
-        rec.status = "running"
+        rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
         rec.save()
         idle = 0
         try:
@@ -1082,13 +1128,14 @@ class Scout:
                         if self.session_minutes:
                             self._end_session(f"the session's {self.max_steps} steps are used")
                         else:
-                            self._final_report(f"Stopped after {self.max_steps} steps.")
+                            self._final_report(f"Stopped after {self.max_steps} steps.", "step-cap")
                         break
                     if self.deadline.expired:
                         if self.session_minutes:
                             self._end_session(f"the session's {self.deadline.seconds / 60:.0f} minutes are used")
                         else:
-                            self._final_report(f"Stopped: the {self.deadline.seconds / 60:.0f}-minute time budget is used up.")
+                            self._final_report(f"Stopped: the {self.deadline.seconds / 60:.0f}-minute time budget is used up.",
+                                               "wall")
                         break
                     if rec.state.pop("finish_only_next", False):
                         # after verification feedback: rewrite the report, no new research (enforced, not asked)
@@ -1112,12 +1159,19 @@ class Scout:
                     rec.save()
         except ModelUnavailable as e:
             self._close_session("model unavailable")
-            rec.status = "waiting"
+            rec.status, rec.pause_reason = "waiting", "model-timeout"
             rec.report = (f"Paused: the model did not answer for {MODEL_OUTAGE_MINUTES} minutes ({e}). "
                           f"Run `python -m scout resume {rec.id}` when it is back.")
             self.notify(rec.report)
+        except KeyboardInterrupt:
+            if rec.pending_approval:                  # stopped at the approval gate: resume asks again
+                rec.status, rec.pause_reason = "paused", "approval"
+                rec.report = (f"Paused at the approval gate ({rec.pending_approval}). "
+                              f"Run `python -m scout resume {rec.id}` to continue.")
+                rec.save()
+            raise
         finally:
-            trace.event(rec.dir, "end", status=rec.status, steps=len(rec.steps), files=len(rec.files))
+            trace.event(rec.dir, "end", status=rec.status, pause_reason=rec.pause_reason, steps=len(rec.steps), files=len(rec.files))
             if self._browser is not None and rec.status == "done" and self._browser.actions:
                 try:                                   # B5: a trace of what worked, for promotion into playbooks
                     playbooks.write_trace(rec.dir / "trace.yaml", self._browser.actions, rec.objective)
@@ -1212,7 +1266,7 @@ class Scout:
                 reason = str(args.get("reason", "")).strip()
                 live = self._browser.live_view if self._browser is not None else None
                 st["handed_over"] = {"reason": reason, "url": st.get("browser_url"), "live_view": live}
-                rec.status = "needs_human"
+                rec.status, rec.pause_reason = "needs_human", "handoff"
                 self._close_session("needs_human")
                 rec.report = reason + (f"\n\nTake over in the live view: {live}" if live else
                                        "\n\nTake over in the browser window on this machine." if self._browser is not None

@@ -27,6 +27,17 @@ from dotenv import load_dotenv
 from .config import ROOT
 
 MODES = ("ask", "auto", "deny")
+STRICTNESS = {"auto": 0, "ask": 1, "deny": 2}      # auto: Scout approves; ask: a person does; deny: no one
+
+
+def stricter(a: str, b: str) -> str:
+    """The stricter of two approval modes (deny over ask over auto). A resumed task uses the stricter of the mode
+    in its record and the user's current SCOUT_APPROVALS: tightening the setting reaches tasks already started,
+    loosening it does not."""
+    for mode in (a, b):
+        if mode not in STRICTNESS:
+            raise ValueError(f"SCOUT_APPROVALS must be one of {MODES}, got {mode!r}")
+    return a if STRICTNESS[a] >= STRICTNESS[b] else b
 PAYMENT = re.compile(r"\b(pay|payment|purchase|buy|checkout|check out|place order|order now|transfer|donate|"
                      r"billing|card|subscribe and pay)\b", re.I)
 

@@ -10,9 +10,15 @@
     python -m scout resume <task id> --session 2h          # the next session, from compacted notes (RG9)
     python -m scout schedule <task id> --daily 09:00 --session 2h   # a session every day (RG10)
     python -m scout schedule --list | --remove <task id>
+    python -m scout status [<task id>]       # live, finished, died on launch, died mid-step, unknown (Q3)
+    python -m scout status --live            # exit 0 when a run is live on this host (use it, not pgrep)
+    python -m scout status <task id> --fix   # a stale `running` record becomes `paused`
 
 Tor (SCOUT_TOR): "ask" asks once at the start of the task; "on"/"off" decide;
---tor/--no-tor override. --where overrides SCOUT_WHERE for this task. Approval
+--tor/--no-tor override. The Tor choice and the approval mode are stored in the record: on `resume`,
+--tor/--no-tor/--approvals equal to the record are ignored with a note, a different value exits with status 2.
+A resumed run uses the stricter of the record's approval mode and the current SCOUT_APPROVALS.
+Before the first step, run and resume check that the model server answers and lists STRATA_MODEL (Q1). --where overrides SCOUT_WHERE for this task. Approval
 gates ask on the terminal; without a terminal every approval is denied.
 
 A schedule is only ever installed by the user's own `schedule` command; Scout never
@@ -26,6 +32,8 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from dataclasses import dataclass, field
+from typing import Any, Callable
 
 from .browser import load_browser_config
 from .config import ROOT
@@ -50,6 +58,61 @@ def decide_tor(flag: bool | None) -> bool:
     return _yes("Use Tor for this task (searches and downloads)? [y/N] ")
 
 
+def startup_check() -> str | None:
+    """Q1: the model server answers and lists the configured model (scout.startup). None when fine. Tests replace
+    this function; the eval runner builds Scout directly and does not go through it."""
+    from .startup import model_server_problem
+    return model_server_problem()
+
+
+@dataclass(frozen=True)
+class FixedPerTask:
+    """A value fixed once per task and stored in its record, which `resume` also accepts as a flag (Q1). To fix
+    another value per task, add an entry to FIXED_PER_TASK (the record field and the argparse dest share a name)."""
+    field: str
+    flag: Callable[[Any], str]        # the flag as written, e.g. "--no-tor"
+    shown: Callable[[Any], str]       # the value as named in a message, e.g. "Tor off"
+    missing: str                      # what an older record without the value lacks
+    why: str                          # why it cannot change on resume
+
+
+FIXED_PER_TASK: tuple[FixedPerTask, ...] = (
+    FixedPerTask("tor", lambda v: "--tor" if v else "--no-tor", lambda v: f"Tor {'on' if v else 'off'}",
+                 "Tor choice", "The Tor choice is made once per task"),
+    FixedPerTask("approvals", lambda v: f"--approvals {v}", lambda v: f"approvals {v}",
+                 "stored approval mode", "The approval mode is fixed per task"),
+)
+
+
+@dataclass
+class ResumeFlags:
+    errors: list[str] = field(default_factory=list)     # conflicts: the run exits before anything happens
+    notes: list[str] = field(default_factory=list)      # flags equal to the record, printed at once
+    takes: dict[str, Any] = field(default_factory=dict)  # values for a record that has none, applied when the run starts
+    take_notes: list[str] = field(default_factory=list)  # ... and their notes, printed then
+
+
+def _resume_flags(rec: TaskRecord, a) -> ResumeFlags:
+    """Q1: --tor/--no-tor and --approvals on resume. A value equal to the record is ignored with a note; a
+    different one is an error naming the record's value (these are fixed per task). A record that never got a
+    value (made before it was stored) takes the flag, but only when the run starts: this changes nothing on the
+    record, so a run that is refused or skipped afterwards fixes nothing for the task."""
+    out = ResumeFlags()
+    for f in FIXED_PER_TASK:
+        given, stored = getattr(a, f.field, None), getattr(rec, f.field, None)
+        if given is None:
+            continue
+        if stored is None:
+            out.takes[f.field] = given
+            out.take_notes.append(f"note: this task had no {f.missing}; {f.flag(given)} sets it: {f.shown(given)}.")
+        elif stored == given:
+            out.notes.append(f"note: {f.flag(given)} ignored: task {rec.id} already has {f.shown(stored)}.")
+        else:
+            out.errors.append(f"error: {f.flag(given)} conflicts with task {rec.id}: its record has "
+                              f"{f.shown(stored)}. {f.why}; start a new task to change it.")
+    return out
+
+
 def _approve(summary: str) -> bool:
     print(f"\n  APPROVAL NEEDED: {summary}")
     ok = _yes("  Approve? [y/N] ")
@@ -58,7 +121,8 @@ def _approve(summary: str) -> bool:
 
 
 def _print_result(rec: TaskRecord) -> None:
-    print(f"\nTask {rec.id}: {rec.status} after {len(rec.steps)} steps. Tor: {'on' if rec.tor else 'off'}.")
+    why = f" (pause reason: {rec.pause_reason})" if rec.pause_reason else ""
+    print(f"\nTask {rec.id}: {rec.status}{why} after {len(rec.steps)} steps. Tor: {'on' if rec.tor else 'off'}.")
     if rec.files:
         print(f"Saved to {library_dir()}:")
         for f in rec.files:
@@ -72,6 +136,72 @@ def _campaign_args(p: argparse.ArgumentParser) -> None:
                    help="run as a campaign session of this length (2h, 90m, 1h30m): it ends paused with progress notes")
     p.add_argument("--until", metavar="YYYY-MM-DD", help="campaign: no session after this date")
     p.add_argument("--max-sessions", type=int, metavar="N", help="campaign: end after N sessions")
+
+
+def _status(a) -> int:
+    """Q3: is a task's run live? `status <id>`, `status` (every task that is running or has a run.json),
+    `status --live` (exit 0 when a run is live on this host), `status <id> --fix` (a stale `running` record)."""
+    import time
+    from . import liveness, trace
+    if a.fix and not a.task_id:
+        print("error: --fix needs a task id", file=sys.stderr)
+        return 2
+    try:
+        ids = [a.task_id] if a.task_id else TaskRecord.list_ids()
+        recs = [TaskRecord.load(i) for i in ids]
+    except FileNotFoundError:
+        print(f"error: no task {a.task_id!r}", file=sys.stderr)
+        return 2
+    rows = []
+    for r in recs:
+        if a.task_id or r.status == "running" or (r.dir / liveness.FILE).exists():
+            rows.append((r, *liveness.classify(r)))
+    if a.live:
+        live = [r.id for r, kind, _ in rows if kind == liveness.LIVE]
+        for tid in live:
+            print(tid)
+        return 0 if live else 1
+    if a.fix:
+        r, kind, detail = rows[0]
+        if kind in (liveness.LIVE, liveness.UNKNOWN):
+            print(f"error: not fixed: task {r.id} is {kind} ({detail})", file=sys.stderr)
+            return 1
+        if r.status != "running":
+            liveness.remove(r.dir, force=True)            # a stale run.json, if any
+            print(f"{r.id}  nothing to fix: {detail}")
+            return 0
+        reason = "approval" if r.pending_approval else None
+        why = f"status --fix: the record said running but the run {kind} ({detail})"
+        r.status, r.pause_reason = "paused", reason
+        r.state.setdefault("status_fixes", []).append({"at": round(time.time(), 3), "was": "running",
+                                                       "now": "paused", "why": why})
+        r.save()
+        trace.event(r.dir, "fix", was="running", now="paused", pause_reason=reason, why=why)
+        liveness.remove(r.dir, force=True)
+        print(f"{r.id}  fixed: running -> paused ({kind}). Continue with `python -m scout resume {r.id}`.")
+        return 0
+    for r, kind, detail in rows:
+        print(f"{r.id}  {kind}  ({detail})")
+    if not rows:
+        print("No task is running.")
+    return 0
+
+
+def _is_campaign(rec: TaskRecord, session: int | None) -> bool:
+    return bool(session or rec.state.get("campaign", {}).get("session_minutes"))
+
+
+def _skip(rec: TaskRecord, why: str, session: int | None) -> int:
+    """An unattended run that does not start: it is tried again next time. A campaign keeps the reason in its
+    record (docs/RIGOR.md), with the settings given on the command line; a plain task's record is not touched."""
+    from . import campaign
+    if _is_campaign(rec, session):
+        campaign.skip(rec.state, why)
+        rec.save()
+        print(f"Task {rec.id}: session skipped: {why}")
+    else:
+        print(f"Task {rec.id}: skipped: {why}")
+    return 0
 
 
 def _schedule(a) -> int:
@@ -118,6 +248,7 @@ def main(argv: list[str] | None = None) -> int:
     where_help = "where the browsers run (default: SCOUT_WHERE, else vm)"
     rigor_help = ("how thoroughly to research: quick (concrete lookups), standard (sources kept, confidence shown), "
                   "thorough (corroboration and sufficiency checked before finishing); default: SCOUT_RIGOR, else quick")
+    log_help = "append one line per step to FILE, flushed as it is written (task.json stays the record)"
     run = sub.add_parser("run", help="run a new task")
     run.add_argument("objective")
     g = run.add_mutually_exclusive_group()
@@ -128,11 +259,19 @@ def main(argv: list[str] | None = None) -> int:
                      help="who approves irreversible actions (default: SCOUT_APPROVALS, else ask)")
     run.add_argument("--where", choices=["vm", "local"], default=None, help=where_help)
     run.add_argument("--rigor", choices=["quick", "standard", "thorough"], default=None, help=rigor_help)
+    run.add_argument("--log", metavar="FILE", help=log_help)
     _campaign_args(run)
     res = sub.add_parser("resume", help="continue a paused or unfinished task")
     res.add_argument("task_id")
     res.add_argument("--max-steps", type=int, default=40)
+    rg = res.add_mutually_exclusive_group()
+    rg.add_argument("--tor", dest="tor", action="store_true", default=None,
+                    help="must match the task's record (the Tor choice is made once per task)")
+    rg.add_argument("--no-tor", dest="tor", action="store_false")
+    res.add_argument("--approvals", choices=["ask", "auto", "deny"],
+                     help="must match the task's record (the approval mode is fixed when the task starts)")
     res.add_argument("--where", choices=["vm", "local"], default=None, help=where_help)
+    res.add_argument("--log", metavar="FILE", help=log_help)
     res.add_argument("--rigor", choices=["quick", "standard", "thorough"], default=None,
                      help="change the task's rigor level (default: keep the one it started with)")
     _campaign_args(res)
@@ -146,6 +285,10 @@ def main(argv: list[str] | None = None) -> int:
     sch.add_argument("--max-sessions", type=int, metavar="N")
     sch.add_argument("--list", action="store_true")
     sch.add_argument("--remove", action="store_true")
+    st = sub.add_parser("status", help="is a task's run live, finished or dead? (Q3)")
+    st.add_argument("task_id", nargs="?")
+    st.add_argument("--live", action="store_true", help="exit 0 when a run is live on this host (prints the ids)")
+    st.add_argument("--fix", action="store_true", help="correct a stale `running` record so it can be resumed")
     show = sub.add_parser("show", help="print a task record")
     show.add_argument("task_id")
     sub.add_parser("list", help="list tasks")
@@ -169,10 +312,19 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "schedule":
         return _schedule(a)
 
+    if a.cmd == "status":
+        return _status(a)
+
     if a.cmd == "list":
+        from . import liveness
         for tid in TaskRecord.list_ids():
             r = TaskRecord.load(tid)
-            print(f"{tid}  {r.status:<11}  {len(r.steps):>3} steps  {r.objective[:60]}")
+            mark = ""
+            if r.status == "running":                    # Q3: a record that says running with no live process
+                kind, _ = liveness.classify(r)
+                mark = "" if kind == liveness.LIVE else f"  [{kind}: no live process]" if kind != liveness.UNKNOWN \
+                    else "  [other host: cannot check]"
+            print(f"{tid}  {r.status:<11}  {len(r.steps):>3} steps  {r.objective[:60]}{mark}")
         return 0
     if a.cmd == "show":
         r = TaskRecord.load(a.task_id)
@@ -199,51 +351,139 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    if a.cmd == "run":
-        rec = TaskRecord.create(a.objective, tor=decide_tor(a.tor))
-    else:
-        rec = TaskRecord.load(a.task_id)
-    if rigor:
-        rec.state["rigor"] = rigor
-        rec.save()
-    from . import campaign
+    from . import campaign, liveness
+    from .approvals import ApprovalPolicy, stricter
+    unattended = getattr(a, "unattended", False)
+    # Campaign settings are checked before a record is made or changed: a bad value leaves nothing behind.
     try:
-        minutes = campaign.parse_duration(a.session) if a.session else None
-        if minutes or a.until or a.max_sessions is not None:
-            campaign.configure(rec.state, minutes=minutes, until=a.until, max_sessions=a.max_sessions)
-            rec.save()
+        session = campaign.parse_duration(a.session) if a.session else None
+        campaign_given = bool(session or a.until or a.max_sessions is not None)
+        if campaign_given:
+            campaign.configure({}, minutes=session, until=a.until, max_sessions=a.max_sessions)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    # a campaign task keeps its session length: a plain `resume` runs its next session
-    minutes = minutes or rec.state.get("campaign", {}).get("session_minutes")
-    if minutes:
-        if getattr(a, "unattended", False):
-            why = campaign.blocked_reason(rec) or (None if campaign.acquire_lock(rec.dir) else
-                                                   "another session of this task is running")
-            if why is None:
+    def given_settings(rec: TaskRecord) -> None:
+        """--rigor and the campaign values, as given on the command line: set on the record in memory, and kept
+        by whatever is saved next (also a campaign's skip note, as before Version 2)."""
+        if rigor:
+            rec.state["rigor"] = rigor
+        if campaign_given:
+            campaign.configure(rec.state, minutes=session, until=a.until, max_sessions=a.max_sessions)
+
+    rec, flags, stricter_note = None, None, None
+    if a.cmd == "resume":
+        try:
+            rec = TaskRecord.load(a.task_id)
+        except FileNotFoundError:
+            from .task import tasks_dir
+            print(f"error: no task {a.task_id!r} in {tasks_dir()}", file=sys.stderr)
+            return 2
+        flags = _resume_flags(rec, a)
+        if flags.errors:                              # before anything else happens: nothing is written
+            for e in flags.errors:
+                print(e, file=sys.stderr)
+            return 2
+        for n in flags.notes:
+            print(n)
+        kind, detail = liveness.classify(rec)
+        if kind in (liveness.LIVE, liveness.UNKNOWN):   # Q3: never two runs of one task
+            why = (f"it is already running ({detail})" if kind == liveness.LIVE else
+                   f"its last run cannot be checked from here: {detail}. If that run has ended, remove "
+                   f"{rec.dir / liveness.FILE} and resume again")
+            if unattended:
+                print(f"Task {rec.id}: skipped: {why}")
+                return 0
+            print(f"error: task {rec.id}: {why}", file=sys.stderr)
+            return 1
+        given_settings(rec)
+        if unattended:
+            # Q2 and rule 18: unattended, a task goes on after a model-timeout pause and never after a hand-off.
+            # Decided before the model server is asked and before anything is written for this run.
+            why = campaign.blocked_reason(rec)
+            if why:
+                return _skip(rec, why, session)
+    try:
+        current = ApprovalPolicy.from_env(None).mode             # the user's SCOUT_APPROVALS now
+        if rec is None:
+            task_mode = mode = a.approvals or current            # a new task: --approvals, else the setting
+        else:
+            # Q1: the mode in the record is fixed; a run uses the stricter of it and the current setting, so
+            # tightening SCOUT_APPROVALS reaches tasks already started and loosening it does not.
+            task_mode = rec.approvals or flags.takes.get("approvals") or current
+            mode = stricter(task_mode, current)
+            if mode != task_mode:                                # printed when the run starts, after the flags' notes
+                stricter_note = (f"note: SCOUT_APPROVALS={current} is stricter than this task's approval mode "
+                                 f"({task_mode}): this run uses {mode}.")
+        policy = ApprovalPolicy.from_env(mode)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    # Q1: the model server must answer before the first step; for `run` before the record exists.
+    problem = startup_check()
+    if problem:
+        if rec is not None and unattended and _is_campaign(rec, session):
+            campaign.skip(rec.state, f"startup check failed: {problem}")     # the record says why it was skipped
+            rec.save()
+        print(f"error: startup check failed: {problem}", file=sys.stderr)
+        return 1
+    steplog = None
+    if a.log:                                         # Q4: opened before the record is made, so a bad path leaves none
+        from .steplog import StepLog
+        try:
+            steplog = StepLog(a.log)
+        except OSError as e:
+            print(f"error: cannot open the log file {a.log}: {e}", file=sys.stderr)
+            return 2
+    locked = False
+    try:
+        if rec is None:
+            rec = TaskRecord.create(a.objective, tor=decide_tor(a.tor))
+            given_settings(rec)
+        # a campaign task keeps its session length: a plain `resume` runs its next session
+        minutes = session or rec.state.get("campaign", {}).get("session_minutes")
+        if minutes:
+            if not campaign.acquire_lock(rec.dir):
+                if unattended:
+                    return _skip(rec, "another session of this task is running", minutes)
+                print(f"error: another session of task {rec.id} is running", file=sys.stderr)
+                return 1
+            locked = True
+            if unattended:
                 why = campaign.preflight(rec)
                 if why:
-                    campaign.release_lock(rec.dir)
-            if why:
-                campaign.skip(rec.state, why)
-                rec.save()
-                print(f"Task {rec.id}: session skipped: {why}")
-                return 0
-        elif not campaign.acquire_lock(rec.dir):
-            print(f"error: another session of task {rec.id} is running", file=sys.stderr)
-            return 1
-    print(f"Task {rec.id} (Tor {'on' if rec.tor else 'off'}, rigor {rec.state.get('rigor', 'quick')})")
-    from .approvals import ApprovalPolicy
-    policy = ApprovalPolicy.from_env(getattr(a, "approvals", None))
-    if policy.mode != "ask":
-        print(f"Approvals: {policy.mode}" + (" (no human in the loop)" if policy.mode == "auto" else " (dry run)"))
-    try:
-        rec = Scout(rec, ask_approval=_approve, notify=lambda m: print("  " + m), max_steps=a.max_steps,
-                    approvals=policy, session_minutes=minutes).run()
+                    return _skip(rec, why, minutes)
+        # The run starts: only now are the values fixed per task written. A record without them takes the flags
+        # (or, for the approval mode, the setting), so a run that was skipped must not have fixed them for the task.
+        if flags is not None:
+            for name, value in flags.takes.items():
+                setattr(rec, name, value)
+            for n in flags.take_notes:
+                print(n)
+        if rec.tor is None:                   # an older record with no Tor choice and no flag: ask now (rule 3)
+            rec.tor = decide_tor(None)
+        if stricter_note:
+            print(stricter_note)
+        rec.approvals = task_mode
+        rec.save()
+        print(f"Task {rec.id} (Tor {'on' if rec.tor else 'off'}, rigor {rec.state.get('rigor', 'quick')})")
+        if policy.mode != "ask":
+            print(f"Approvals: {policy.mode}" + (" (no human in the loop)" if policy.mode == "auto" else " (dry run)"))
+        if steplog is not None:
+            rec.on_step = steplog                         # Q4: one flushed line per step
+        try:
+            with liveness.running(rec.dir, steps=len(rec.steps)):    # Q3: run.json while this process runs the task
+                rec = Scout(rec, ask_approval=_approve, notify=lambda m: print("  " + m), max_steps=a.max_steps,
+                            approvals=policy, session_minutes=minutes).run()
+        except KeyboardInterrupt:
+            print(f"\nInterrupted. Task {rec.id}: see `python -m scout status {rec.id}`; continue with "
+                  f"`python -m scout resume {rec.id}`.", file=sys.stderr)
+            return 130
     finally:
-        if minutes:
+        if locked:
             campaign.release_lock(rec.dir)
+        if steplog is not None:
+            steplog.close()
     _print_result(rec)
     return 0 if rec.status in ("done", "paused") else 1
 

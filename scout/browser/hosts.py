@@ -144,7 +144,24 @@ def browser_args(profile: Profile, port: int, data_dir: Path) -> list[str]:
     return args + list(profile.flags)
 
 
-async def start_local(profile: Profile, chromium_path: str | None = None) -> Endpoint:
+SOCKET_PATH_LIMIT = 108       # sockaddr_un.sun_path on Linux
+SOCKET_PATH_TAIL = 64         # "/.org.chromium.Chromium.XXXXXX/SingletonSocket" is 46 bytes; other builds differ a little
+
+
+def browser_tmpdir_fits(data_dir: Path) -> bool:
+    """Q4: may the browser's own temp files (TMPDIR) go inside this profile folder? A Chromium browser makes its
+    singleton socket at <TMPDIR>/<its folder>/SingletonSocket and, except on macOS (whose builds allow long
+    paths), aborts at start when that path does not fit a Unix socket address. A task folder is usually too deep
+    for that on Linux: the browser's own temp files then stay in the system temp folder."""
+    if sys.platform == "darwin":
+        return True
+    return len(os.fsencode(str(data_dir))) + SOCKET_PATH_TAIL < SOCKET_PATH_LIMIT
+
+
+async def start_local(profile: Profile, chromium_path: str | None = None, temp_root: Path | None = None) -> Endpoint:
+    """temp_root (Q4): where a temporary profile (stop_on_exit) keeps its data, its log and, where the path allows
+    (browser_tmpdir_fits), the browser's own temp files: the task's scratch folder. Without it, the system temp
+    folder (a browser started outside a task)."""
     # Reuse a browser already listening on the profile's port: that is how an
     # existing local session is attached to.
     if profile.port:
@@ -156,9 +173,14 @@ async def start_local(profile: Profile, chromium_path: str | None = None) -> End
 
     port = profile.port or free_port()
     temp = profile.stop_on_exit
-    data_dir = Path(tempfile.mkdtemp(prefix=f"scout-{profile.name}-")) if temp else LOCAL_PROFILES / profile.name
+    if temp and temp_root is not None:
+        Path(temp_root).mkdir(parents=True, exist_ok=True)
+    data_dir = (Path(tempfile.mkdtemp(prefix=f"scout-{profile.name}-", dir=temp_root)) if temp
+                else LOCAL_PROFILES / profile.name)
     data_dir.mkdir(parents=True, exist_ok=True)
     env = dict(os.environ, TZ=profile.timezone)
+    if temp and temp_root is not None and browser_tmpdir_fits(data_dir):
+        env["TMPDIR"] = str(data_dir)          # the browser's own temp files go with its profile, removed on stop
     # Browser output goes to a file: an unread pipe fills up and stalls the browser.
     log_path = data_dir.parent / f"{data_dir.name}.log"
     log = open(log_path, "ab")
@@ -253,9 +275,10 @@ async def start_ssh(profile: Profile) -> Endpoint:
     return ep
 
 
-async def start_profile(profile: Profile, chromium_path: str | None = None) -> Endpoint:
+async def start_profile(profile: Profile, chromium_path: str | None = None,
+                        temp_root: Path | None = None) -> Endpoint:
     if profile.host.kind == "local":
-        return await start_local(profile, chromium_path)
+        return await start_local(profile, chromium_path, temp_root=temp_root)
     return await start_ssh(profile)
 
 

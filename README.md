@@ -47,6 +47,10 @@ python -m evals.run --repeats 3             # the model eval gate
 
 python -m scout run "Find 5 papers since 2023 on hydrogen blending in gas pipelines and download 2 PDFs"
 python -m scout list                        # tasks; `show <id>` / `resume <id>`
+# run and resume first check that the model server answers and lists STRATA_MODEL (else: the cause and the fix);
+# resume keeps the task's Tor choice and approval mode (--tor/--no-tor/--approvals must match the record)
+python -m scout status [<id>]               # live, finished, died on launch, died mid-step; --live exits 0 if a run is live
+python -m scout run --log run.log "…"       # one flushed line per step (tail -f run.log); temp files stay in tasks/<id>/scratch/
 python -m evals.phase_tasks                 # the fixed task eval set (Phase 1 gate)
 ```
 
@@ -59,7 +63,7 @@ scout/agent.py          the orchestrator: planner loop over the tools, approval 
 scout/task.py           the task record (saved after every step; pause and resume)
 scout/library.py        hand-off to the knowledge library: output contract, deduplication
 scout/net.py            HTTP for tools, honouring Tor (SSH tunnel to the VM's Tor)
-scout/cli.py            python -m scout run | resume | show | list
+scout/cli.py            python -m scout run | resume | show | list | status
 scout/browser/          profiles and hosts (config.py), SSH helper + tunnel (hosts.py), CDP sessions (session.py)
 scout/tools/search.py   browser search: DuckDuckGo → Brave Search → Google; Tor on/off (resolve_tor, web_search)
 scout/tools/scrub.py    removes location and session data from captured result pages
