@@ -195,6 +195,9 @@ def test_check_names_the_variable_that_could_not_be_read(monkeypatch):
     monkeypatch.setenv("SCOUT_REQUEST_TIMEOUT", "30")
     monkeypatch.setenv("SCOUT_ROUTER", "sideways")
     assert "Fix SCOUT_ROUTER in .env" in startup.model_server_problem()
+    monkeypatch.setenv("SCOUT_ROUTER", "direct")
+    monkeypatch.setenv("SCOUT_VISION_COORDS", "sideways")
+    assert "Fix SCOUT_VISION_COORDS in .env" in startup.model_server_problem()
 
 
 def test_check_dead_url_names_the_variable():

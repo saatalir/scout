@@ -17,6 +17,11 @@ from .config import Settings, load_settings
 CHECK_SECONDS = 20.0       # a server that does not list its models within this is not ready for a task
 
 
+# Settings whose errors name them (scout/config.py); a float() error names nothing and is the request timeout.
+# A new checked setting is one entry here.
+SETTING_VARIABLES = ("SCOUT_ROUTER", "SCOUT_VISION_COORDS")
+
+
 def _without_keys(text: str, settings: Settings) -> str:
     """The text with every configured key removed ("none" is the placeholder for a server that wants no key). The
     longest key goes first, so a key that begins another cannot leave the rest of the longer one in view."""
@@ -34,8 +39,8 @@ def model_server_problem(settings: Settings | None = None, *, timeout: float = C
     only answer when STRATA_MODEL=auto."""
     try:
         settings = settings or load_settings()
-    except ValueError as e:                                 # a bad SCOUT_ROUTER, or a timeout that is not a number
-        var = "SCOUT_ROUTER" if "SCOUT_ROUTER" in str(e) else "SCOUT_REQUEST_TIMEOUT (a number of seconds)"
+    except ValueError as e:                                 # a bad value in .env: name the variable it came from
+        var = next((v for v in SETTING_VARIABLES if v in str(e)), "SCOUT_REQUEST_TIMEOUT (a number of seconds)")
         return f"the settings could not be read: {e}. Fix {var} in .env."
     from openai import OpenAI
     url = f"{settings.base_url}/models"

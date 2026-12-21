@@ -12,7 +12,7 @@ of each package is in [ROADMAP §3](ROADMAP.md#phase-3--desktop-vision).
 | Tool | What it does |
 | --- | --- |
 | `vision_look` | Screenshot → the vision role answers a question about it ("what are the x-axis labels?") |
-| `vision_click` | The planner **describes** the target ("the blue Export button under the chart"); the vision role finds it on a screenshot (pixel coordinates); Scout clicks there |
+| `vision_click` | The planner **describes** the target ("the blue Export button under the chart"); the vision role finds it on a screenshot (a 0–1000 grid by default, converted to pixels in code; `SCOUT_VISION_COORDS`, V2 Q9); Scout clicks there |
 | `vision_type` | Click a described field, then type |
 | `vision_key` | One key from a fixed list (enter, tab, escape, arrows…) |
 | `vision_scroll` | Scroll up or down |
@@ -20,6 +20,23 @@ of each package is in [ROADMAP §3](ROADMAP.md#phase-3--desktop-vision).
 **Check after each action:** a new screenshot is taken and compared with the one before. If nothing changed, the
 result says so ("it may have missed"), so the planner tries another description instead of assuming success.
 Screenshots are kept in the task folder (`screenshots/vision-N.png`).
+
+**The element check (V2 Q9):** in the browser, one of the names of the element at the converted point (its labels,
+as the page model reads them; never a value typed into a field) must agree with the label the vision role read
+(`labels_agree`: punctuation splits words; two labels that differ by opposite actions never agree: accept/reject,
+submit/cancel, save/delete, next/previous, sign in/sign out, or a negation in one only such as "Do not consent" /
+"Consent" (`OPPOSITE_GROUPS`, `OPPOSITE_PHRASES`, `NEGATIONS`); otherwise they agree when the words of one occur in order in the other, or
+when half the words of the shorter occur in the longer). If they disagree, nothing is clicked or typed and the result
+names both labels and the point. The password and CAPTCHA refusals come first, so such an element is refused as such
+and its text is never repeated; the cookie and approval gates come after, so they only judge the point that is
+clicked; every gate reads every name of the element (a button named "Continue" for screen readers that shows
+"Accept all cookies" is refused), and an approval shows what the element really reads. Typing never presses a
+button: `vision_type` clicks the point first, so in the browser it types only where the element at the point is a
+field (`editable`), and on a screen that cannot tell (the desktop) a cookie accept is refused and a submit is
+approved first. The element check is a heuristic to catch a wrong point; the gates do not depend on it: they read
+every name of the element (in the cookie gate, together), and an approval lists the element's names that differ
+from the model's label, also after a summary the planner wrote. The desktop's password
+question names the point in the same convention as the answer.
 
 **Gates, in code, on every screen:**
 

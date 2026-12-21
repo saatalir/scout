@@ -2,22 +2,33 @@
 
 Fixture pages are rendered locally with Playwright at 1280x800, so element
 bounding boxes are known exactly and grounding answers can be scored.
+
+The cases go through Scout's own vision code (V2 Q9): text cases through
+`scout.vision.look`, point cases through `scout.vision.locate`, so the suite
+measures the prompt, the parser, the token budget (`LOOK_TOKENS`) and the
+coordinate conversion the agent uses. Point cases run under the convention of
+`SCOUT_VISION_COORDS` (the model client's settings), recorded in each result.
+
+Cases marked `gated=False` (the small targets) are reported on their own line
+and left out of the suite's gate score until V2.md §7 question 4 is decided.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
 
-from ..core import CaseResult, Meter, guarded, norm, parse_json_loose, strip_thinking
+from scout import vision
+
+from ..core import CaseResult, Meter, guarded, norm, strip_thinking
 
 NAME = "vision"
 W, H = 1280, 800
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
 CACHE = Path(__file__).resolve().parent.parent / ".cache"
+APART = "small target: reported apart, not in the gate, until V2.md §7 question 4 is decided"
 
 
 @dataclass
@@ -28,6 +39,7 @@ class Case:
     kind: str            # "text" | "point"
     expected: str = ""   # substring for text answers
     target: str = ""     # element id for point answers
+    gated: bool = True   # False: reported apart, left out of the gate score
 
 
 CASES = [
@@ -46,12 +58,27 @@ CASES = [
          "point", target="email"),
     Case("ground_reject_cookies", "cookies",
          "Where should I click to decline non-essential cookies?", "point", target="reject"),
+    # Small targets (16 px or less on a side): apart from the gate until V2.md §7 question 4 is decided.
+    Case("ground_small_close", "small", "Where should I click to close the maintenance notice at the top?",
+         "point", target="close", gated=False),
+    Case("ground_small_checkbox", "small",
+         "Where should I click to tick the box 'Email me when this dataset changes'?",
+         "point", target="watch", gated=False),
 ]
 
-POINT_INSTRUCTION = (
-    f"The screenshot is {W}x{H} pixels. Reply with only a JSON object "
-    '{"x": <int>, "y": <int>} giving the pixel coordinates of the centre of the element to click.'
-)
+
+class _Metered:
+    """The model client, with every call added to the case's meter and the last answer kept for the result."""
+
+    def __init__(self, llm, meter: Meter):
+        self.llm, self.meter, self.last = llm, meter, ""
+        self.settings = getattr(llm, "settings", None)
+
+    def chat(self, role, messages, **kw):
+        r = self.llm.chat(role, messages, **kw)
+        self.meter.add(r)
+        self.last = r.text or ""
+        return r
 
 
 def render_fixtures() -> dict[str, dict]:
@@ -90,50 +117,53 @@ def _inside(x: float, y: float, box: list[float], tol: float = 6) -> bool:
     return bx - tol <= x <= bx + bw + tol and by - tol <= y <= by + bh + tol
 
 
-def _run_case(llm, case: Case, fixtures: dict):
+def _run_case(llm, case: Case, fixtures: dict, coords: str):
     def fn(meter: Meter) -> CaseResult:
         fx = fixtures[case.page]
-        img = base64.b64encode(fx["png"]).decode()
-        prompt = case.question + ("\n\n" + POINT_INSTRUCTION if case.kind == "point" else "")
-        messages = [{"role": "user", "content": [
-            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img}"}},
-            {"type": "text", "text": prompt},
-        ]}]
-        r = llm.chat("vision", messages, max_tokens=300)
-        meter.add(r)
-        answer = strip_thinking(r.text)
+        eyes = _Metered(llm, meter)
+        extra: dict = {} if case.gated else {"apart": APART}
 
         if case.kind == "text":
+            answer = vision.look(eyes, fx["png"], case.question)
             ok = case.expected in norm(answer)
-            return CaseResult(suite=NAME, case=case.name, passed=ok, score=float(ok),
+            return CaseResult(suite=NAME, case=case.name, passed=ok, score=float(ok), gated=case.gated,
                               detail="correct" if ok else f"expected '{case.expected}', got {answer[:100]!r}",
-                              extra={"answer": answer[:300]})
+                              extra={"answer": answer[:300], **extra})
 
-        pt = parse_json_loose(answer)
-        x, y = float(pt["x"]), float(pt["y"])
         box = fx["boxes"][case.target]
-        as_pixels = _inside(x, y, box)
-        # Many Qwen-VL builds answer on a 0-1000 grid instead of pixels.
-        as_grid = _inside(x * W / 1000, y * H / 1000, box)
-        ok = as_pixels or as_grid
-        convention = "pixels" if as_pixels else ("0-1000 grid" if as_grid else "miss")
         cx, cy = box[0] + box[2] / 2, box[1] + box[3] / 2
+        where = vision.locate(eyes, fx["png"], case.question, coords)
+        extra.update({"answer": strip_thinking(eyes.last)[:200], "convention": coords, "target_box": box})
+        if "x" not in where:
+            why = "a CAPTCHA was reported" if where.get("captcha") else where.get("missing", "no position")
+            return CaseResult(suite=NAME, case=case.name, passed=False, score=0.0, gated=case.gated,
+                              detail=f"missed ({coords}): {why}; target centre ({cx:.0f},{cy:.0f})"[:300],
+                              extra=extra)
+        x, y = where["x"], where["y"]
+        ok = _inside(x, y, box)
+        extra["point"] = [x, y]
         return CaseResult(
-            suite=NAME, case=case.name, passed=ok, score=float(ok),
-            detail=(f"hit ({convention})" if ok else
-                    f"missed: answered ({x:.0f},{y:.0f}), target centre ({cx:.0f},{cy:.0f})"),
-            extra={"answer": answer[:200], "convention": convention, "target_box": box},
+            suite=NAME, case=case.name, passed=ok, score=float(ok), gated=case.gated,
+            detail=(f"hit ({coords})" if ok else
+                    f"missed ({coords}): answered {where['answer']} -> ({x},{y}), target centre ({cx:.0f},{cy:.0f})"),
+            extra=extra,
         )
     return fn
 
 
 def run(llm, repeats: int = 1) -> list[CaseResult]:
     fixtures = render_fixtures()
+    coords = vision.coords_for(llm)
     out = []
     for i in range(repeats):
         for case in CASES:
             name = case.name if repeats == 1 else f"{case.name}#{i + 1}"
-            res = guarded(NAME, name, _run_case(llm, case, fixtures))
+            res = guarded(NAME, name, _run_case(llm, case, fixtures, coords))
             res.case = name
+            res.gated = case.gated                 # also when the case raised (guarded builds a fresh result)
+            if not case.gated:
+                res.extra.setdefault("apart", APART)
+            if case.kind == "point":
+                res.extra.setdefault("convention", coords)
             out.append(res)
     return out

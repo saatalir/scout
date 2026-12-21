@@ -165,8 +165,11 @@ cp .env.example .env
 | `SCOUT_TOR` | `ask` | `ask` / `on` / `off`; see §7. |
 | `SCOUT_SCRUB_PLACES` | `Springfield,Ohio` | Place names to remove from captured search pages (§8 step 6). |
 | `SCOUT_SCRUB_REGIONS` | `US` | ISO country codes to remove from captured pages. |
+| `SCOUT_VISION_COORDS` | `grid` | How the vision role gives a position on a screenshot: `grid` or `pixels` (below). |
 
 `config/browsers.yaml` reads these with `${VAR:-default}`, so the committed config holds no machine details. `.env` is in `.gitignore`; never commit it.
+
+**Vision coordinates (`SCOUT_VISION_COORDS`).** When a vision tool clicks or types, the vision role says where the target is. With `grid` (the default) Scout asks for the centre on a 0–1000 grid on both axes ((0, 0) top left, (1000, 1000) bottom right), does not state the screenshot's size, and converts the answer to pixels itself (`px = round(x · (width − 1) / 1000)`, the same for y). With `pixels` Scout states the size and reads the answer as pixels. A value outside the range is a miss and nothing is clicked. Many vision models (Qwen-VL builds among them) are trained on the grid and answer on it even when asked for pixels, which is why `grid` is the default. Switch to `pixels` only for a model that answers in pixels: run `python -m evals.run --suites vision --repeats 3` with each value and keep the one whose point cases pass. In the browser, when the element under the converted point and the model's answer both carry a label, they must agree (one of the element's names; opposite words such as accept/reject never agree), or the action is a miss (`scout/vision.py`, `labels_agree`). Any other value is refused when Scout starts.
 
 ### 4.3 Scout's SSH key
 

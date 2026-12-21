@@ -23,6 +23,7 @@ class CaseResult:
     detail: str = ""
     error: str | None = None
     extra: dict[str, Any] = field(default_factory=dict)
+    gated: bool = True          # False: reported on its own line, left out of the suite's gate score
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)

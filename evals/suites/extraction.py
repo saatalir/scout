@@ -102,7 +102,7 @@ def _run_case(llm, case: Case):
                                           "Reply with a single JSON object and nothing else."},
             {"role": "user", "content": f"{case.instruction}\n\nPAGE:\n{case.page}"},
         ]
-        r = llm.chat("extractor", messages, max_tokens=500)
+        r = llm.chat("extractor", messages, max_tokens=512)
         meter.add(r)
         data = parse_json_loose(strip_thinking(r.text))
         if not isinstance(data, dict):

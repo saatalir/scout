@@ -523,12 +523,31 @@ AT_POINT_JS = r"""
   const hit = el.closest('a[href], button, input, select, textarea, [role=button], [role=link], [contenteditable]') || el;
   const t = hit.tagName.toLowerCase();
   const type = t === 'input' ? (hit.type || 'text') : null;
-  const label = ((hit.getAttribute('aria-label') || hit.innerText || hit.value || hit.title || hit.placeholder || '')
-                 + '').replace(/\s+/g, ' ').trim().slice(0, 100);
+  // Every name the element goes by, as the page model reads them (scout/browser/page.py): never a value typed into
+  // a field (a password above all), only a button's own value.
+  const text = (s) => ((s || '') + '').replace(/\s+/g, ' ').trim().slice(0, 100);
+  const names = [hit.getAttribute('aria-label')];
+  const by = hit.getAttribute('aria-labelledby');
+  if (by) names.push(by.split(/\s+/).map(id => document.getElementById(id)).filter(Boolean).map(n => n.innerText).join(' '));
+  const control = ['input', 'select', 'textarea'].includes(t);
+  if (control || hit.isContentEditable) {                                 // a field: never its content
+    if (control && hit.id) { const l = document.querySelector(`label[for="${CSS.escape(hit.id)}"]`); if (l) names.push(l.innerText); }
+    const wrap = control && hit.closest('label'); if (wrap) names.push(wrap.innerText);
+    if (t === 'input' && ['submit', 'button', 'reset'].includes(type)) names.push(hit.value);
+    if (t === 'input' && type === 'image') names.push(hit.alt);
+    names.push(hit.placeholder, hit.title);
+  } else {
+    names.push(hit.innerText, hit.title, hit.alt, ...[...hit.querySelectorAll('img[alt]')].map(i => i.alt));
+  }
+  const labels = [...new Set(names.map(text).filter(Boolean))];
+  const label = labels[0] || '';
   const form = hit.form || hit.closest('form');
   const submit = (t === 'button' && form && (!hit.getAttribute('type') || hit.type === 'submit')) ||
                  (t === 'input' && ['submit', 'image'].includes(type));
-  return {tag: t, type, label, password: type === 'password', submit_like: !!submit,
+  const editable = t === 'textarea' || t === 'select' || !!hit.isContentEditable ||
+                   (t === 'input' && !['submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'file', 'range',
+                                       'color'].includes(type));
+  return {tag: t, type, label, labels, editable, password: type === 'password', submit_like: !!submit,
           in_form: !!form && (t === 'input' && !['checkbox', 'radio', 'button'].includes(type))};
 }
 """

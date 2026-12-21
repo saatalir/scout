@@ -8,6 +8,12 @@ Every action is located by the vision role from a description ("the Download but
 from raw coordinates the planner guesses, and is followed by a fresh screenshot: if nothing changed, the result
 says so, so the planner can try another target instead of assuming success.
 
+Positions (V2 Q9): the vision role answers in the convention of `SCOUT_VISION_COORDS` (`grid`, 0–1000 on both
+axes, by default; or `pixels`), and code converts the answer to screenshot pixels (`scout/vision_coords.py`).
+Where the screen knows the element at the point and both it and the answer carry a label, the two must agree
+(`labels_agree`); otherwise it is a miss and nothing is clicked or typed. The password and CAPTCHA refusals come
+first; the cookie and approval gates after, so an approval is never asked for a point that is not the one described.
+
 Gates, enforced here in code for every screen:
 - A click whose target, or the element found at the point, looks like it submits or commits something goes
   through the same approval gate as `click_submit` (`approve(summary)`); denied → nothing is clicked.
@@ -22,18 +28,36 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from . import vision_coords
 from .browser.agent_tools import SUBMIT_WORDS   # one rule for what counts as submitting
+from .config import vision_coords_setting
 
 PASSWORD_WORDS = re.compile(r"pass(word|code|phrase)|\bpin\b|κωδικ|passwort|mot de passe|contraseña", re.I)
 CAPTCHA_WORDS = re.compile(r"captcha|recaptcha|hcaptcha|turnstile|not a robot|verify (that )?you are (a )?human|"
                            r"bot check|security check|puzzle|select all (the )?(images|squares)", re.I)
 COOKIE_WORDS = re.compile(r"cookie|consent|tracking|privacy choices", re.I)
+# An affirmative consent ("Consent", "Yes, I consent to all cookies", "Give consent", "Consent & close"), never a
+# control about consent ("Manage consent", "Decline consent", "Consent settings", "Informed consent form").
+CONSENT_ONLY = re.compile(
+    r"^\s*((yes|ok(ay)?),?\s+)?(i\s+)?((give|grant)\s+((my|your)\s+)?)?consent"
+    r"(\s+(to\s+)?(all|everything|cookies|tracking|all\s+cookies|all\s+purposes|(all\s+)?cookies\s*(and|&)\s*tracking|"
+    r"(all\s+)?(the\s+)?use\s+of\s+cookies))?"
+    r"(\s*(and|&)\s*(continue|close|proceed))?\s*[.!]?\s*$", re.I)
+# The same affirmatives inside a planner's description ("the blue Consent to all cookies button at the bottom"),
+# for when the model gave no label: unambiguous phrases only, never "Manage consent" or "Decline consent".
+CONSENT_IN_TEXT = re.compile(
+    r"\b((yes|ok(ay)?),?\s+i\s+consent|i\s+consent|(give|grant)\s+((my|your)\s+)?consent|"
+    r"consent\s+to\s+(all|everything|cookies|tracking|all\s+purposes)|consent\s*(and|&)\s*(continue|close|proceed))\b"
+    r"|[\"'“‘]\s*consent\s*[\"'”’]"           # a quoted "Consent"
+    r"|^\s*(the\s+|a\s+)?((?!(decline|reject|refuse|deny|manage|withdraw|revoke|no|not|don|without|change|edit)\b)"
+    r"\w+\s+){0,2}consent\s+(button|link|box|option|control)\b", re.I)
 ACCEPT_ALL = re.compile(r"\b(accept|allow|agree)\b.{0,12}\b(all|cookies|tracking)\b", re.I)
 KEYS = {"enter", "tab", "escape", "backspace", "delete", "space", "pageup", "pagedown", "home", "end",
         "arrowup", "arrowdown", "arrowleft", "arrowright"}
@@ -100,13 +124,23 @@ def look(llm, png: bytes, question: str) -> str:
     return answer
 
 
-def locate(llm, png: bytes, target: str) -> dict:
-    """Where to click for `target`: {"x", "y"} in screenshot pixels, or {"missing": reason}, or {"captcha": True}."""
+def coords_for(llm) -> str:
+    """The coordinate convention: the one the model client's settings carry, else `SCOUT_VISION_COORDS`."""
+    name = getattr(getattr(llm, "settings", None), "vision_coords", None)
+    return vision_coords.convention(name).name if isinstance(name, str) else vision_coords_setting()
+
+
+def locate(llm, png: bytes, target: str, coords: str | None = None) -> dict:
+    """Where to click for `target`, asked in convention `coords` (default: `coords_for(llm)`).
+
+    Returns {"x", "y"} in screenshot pixels with the "label" the model read, the convention and the model's own
+    numbers ("answer"); or {"missing": reason}; or {"captcha": True}."""
+    conv = vision_coords.convention(coords or coords_for(llm))
     w, h = png_size(png)
-    prompt = (f"The screenshot is {w}x{h} pixels. Find: {target}\n"
-              'Reply with only a JSON object: {"x": <int>, "y": <int>, "label": "<the visible text of what you '
-              'chose>"} giving the pixel coordinates of its centre; or {"missing": "<why>"} if it is not visible; '
-              'or {"captcha": true} if a CAPTCHA or bot check is showing.')
+    prompt = (f"Find: {target}\n{conv.ask(w, h)}\n"
+              f'Reply with only a JSON object: {{"x": {conv.number}, "y": {conv.number}, "label": "<the visible text '
+              'of what you chose>"}; or {"missing": "<why>"} if it is not visible; or {"captcha": true} if a CAPTCHA '
+              'or bot check is showing.')
     r = llm.chat("vision", _image_message(png, prompt), max_tokens=LOOK_TOKENS)
     got = parse_json(r.text)
     if not isinstance(got, dict):
@@ -115,13 +149,96 @@ def locate(llm, png: bytes, target: str) -> dict:
         return {"captcha": True}
     if "x" not in got or "y" not in got:
         return {"missing": str(got.get("missing") or "not found")[:200]}
+    if isinstance(got["x"], bool) or isinstance(got["y"], bool):      # JSON true/false are not positions
+        return {"missing": f"bad coordinates {got!r}"[:200]}
     try:
-        x, y = int(round(float(got["x"]))), int(round(float(got["y"])))
+        ax, ay = float(got["x"]), float(got["y"])
     except (TypeError, ValueError):
         return {"missing": f"bad coordinates {got!r}"[:200]}
-    if not (0 <= x < w and 0 <= y < h):
-        return {"missing": f"the position ({x}, {y}) is outside the {w}x{h} screen"}
-    return {"x": x, "y": y, "label": str(got.get("label") or "")[:120]}
+    if not (math.isfinite(ax) and math.isfinite(ay)):
+        return {"missing": f"bad coordinates {got!r}"[:200]}
+    if not conv.in_range(ax, ay, w, h):
+        return {"missing": f"the position ({ax:g}, {ay:g}) is outside {conv.range_text(w, h)}"}
+    x, y = conv.to_pixels(ax, ay, w, h)
+    return {"x": x, "y": y, "label": str(got.get("label") or "")[:120], "coords": conv.name, "answer": [ax, ay]}
+
+
+# Opposite actions: two labels that differ by them never agree ("Reject all" / "Accept all"). Add a word to a group,
+# a group, or a phrase pair when a new one turns up.
+OPPOSITE_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...] = tuple(
+    (frozenset(yes.split()), frozenset(no.split())) for yes, no in (
+        ("accept allow agree approve consent confirm enable grant",
+         "reject decline deny refuse disagree block disable cancel revoke"),
+        ("ok confirm place save submit send apply pay buy purchase order book reserve publish post register "
+         "transfer continue yes", "cancel discard"),
+        ("save keep add create", "delete remove discard"),
+        ("next continue forward", "previous prev back"),
+        ("show", "hide"), ("open", "close"), ("subscribe", "unsubscribe"), ("follow", "unfollow"),
+        ("block", "unblock"), ("buy", "sell"), ("increase", "decrease"), ("first", "last"),
+        ("login signin", "logout signout"),
+    ))
+OPPOSITE_PHRASES: tuple[tuple[str, str], ...] = (
+    ("sign in", "sign out"), ("sign in", "sign up"), ("sign up", "sign out"), ("log in", "log out"),
+    ("opt in", "opt out"),
+    ("turn on", "turn off"), ("switch on", "switch off"), ("zoom in", "zoom out"), ("scroll up", "scroll down"),
+)
+NEGATIONS = frozenset({"not", "no", "without", "never", "don", "dont"})    # a negation in one label only: opposite
+# (an action, its opposite): "Cancel order" is the opposite of "Order", not of "Cancel".
+OPPOSITE_PAIRS: tuple[tuple[str, str], ...] = tuple((y, n) for yes, no in OPPOSITE_GROUPS for y in yes for n in no)
+
+
+def _target_label(target: str) -> str:
+    """A planner's description as a label: "the Consent button" → "Consent"."""
+    t = re.sub(r"^\s*the\s+", "", target or "", flags=re.I)
+    return re.sub(r"\s+(button|link|box|option|control)\s*$", "", t, flags=re.I).strip(" '\"")
+
+
+def _label_words(text: str) -> list[str]:
+    """Lower case; punctuation (a hyphen, a slash) splits words, so "Sign-in" reads as "sign in"."""
+    return re.sub(r"[^\w\s]|_", " ", str(text or "").lower()).split()
+
+
+def _contains(words: list[str], part: list[str]) -> bool:
+    n = len(part)
+    return any(words[i:i + n] == part for i in range(len(words) - n + 1))
+
+
+def _opposed(a: list[str], b: list[str]) -> bool:
+    """Whether two labels differ by opposite actions: a word pair, a phrase pair, or a negation in one only."""
+    sa, sb = set(a), set(b)
+    if bool(sa & NEGATIONS) != bool(sb & NEGATIONS):
+        return True
+    for y, n in OPPOSITE_PAIRS:
+        for x, z in ((sa, sb), (sb, sa)):
+            if y in x and n not in x and n in z and y not in z:      # "Accept all" / "Reject all"
+                return True
+            if y in x and n in x and y in z and n not in z:          # "Cancel order" / "Order", "Decline consent" / "Consent"
+                return True
+    for p, q in OPPOSITE_PHRASES:
+        p, q = p.split(), q.split()
+        for x, y in ((a, b), (b, a)):
+            if _contains(x, p) and _contains(y, q) and not _contains(x, q) and not _contains(y, p):
+                return True
+    return False
+
+
+def labels_agree(said: str, seen: str) -> bool:
+    """Whether the label the vision role read and the label of the element at the point name the same thing.
+
+    Lower case, punctuation read as a space. They disagree when they differ by opposite actions (`_opposed`:
+    OPPOSITE_GROUPS, OPPOSITE_PHRASES, a negation in one only); they agree when they are the same written together ("Sign-in" / "Signin"), when the words of one
+    occur in order in the other, or when at least half of the words of the shorter one occur in the longer. A
+    label that is empty after this agrees (no check can be made). One function, so a better rule can replace it."""
+    a, b = _label_words(said), _label_words(seen)
+    if not a or not b:
+        return True
+    if _opposed(a, b):
+        return False
+    if "".join(a) == "".join(b) or _contains(a, b) or _contains(b, a):
+        return True
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    longer = set(long_)
+    return sum(1 for word in short if word in longer) * 2 >= len(short)
 
 
 @dataclass
@@ -132,6 +249,10 @@ class VisionTools:
     approve: Callable[[str], bool]
     shots_dir: Path | None = None
     actions: list[dict] | None = None
+    coords: str | None = None           # the position convention; None = the setting (`coords_for(llm)`)
+
+    def __post_init__(self) -> None:
+        self.coords = vision_coords.convention(self.coords or coords_for(self.llm)).name
 
     def _save(self, png: bytes) -> str | None:
         if self.shots_dir is None:
@@ -166,7 +287,7 @@ class VisionTools:
             return {"error": "Scout never solves CAPTCHAs or bot checks: use hand_to_human."}
         scr = self.screen()
         before = scr.shot()
-        where = locate(self.llm, before, target)
+        where = locate(self.llm, before, target, self.coords)
         if where.get("captcha"):
             return {"error": "a CAPTCHA or bot check is on screen: Scout never solves it. Use hand_to_human.",
                     "screenshot": self._save(before)}
@@ -175,17 +296,25 @@ class VisionTools:
                     "screenshot": self._save(before)}
         x, y, label = where["x"], where["y"], where["label"]
         el = scr.at(x, y) or {}
+        # The hard limits first: they refuse whatever the point is. Then the element check (Q9), so the cookie and
+        # approval gates below only ever judge the point that is clicked.
+        seen = self._names(el)                        # every name of the element at the point; each gate reads all
         if el.get("password"):
             return {"error": "that is a password field: Scout never enters passwords. Use hand_to_human."}
-        if CAPTCHA_WORDS.search(label) or el.get("captcha"):
+        if el.get("captcha") or any(CAPTCHA_WORDS.search(n) for n in [label, *seen]):
             return {"error": "that is a CAPTCHA or bot check: Scout never solves it. Use hand_to_human."}
-        names = " ".join(filter(None, [target, label, el.get("label")]))
-        if self._accepts_cookies(target, label or el.get("label") or ""):
+        miss = self._label_miss(label, el, x, y, "clicked")
+        if miss:
+            return {**miss, "screenshot": self._save(before)}
+        names = " ".join(filter(None, [target, label, *seen]))
+        if self._cookie_accept(target, label, seen):
             return {"error": "Scout never accepts cookies or tracking for the user: decline non-essential cookies "
                              "(\"Reject all\", \"Necessary only\"), or get the content another way."}
         decision = None
         if el.get("submit_like") or SUBMIT_WORDS.search(names):
-            summary = str(a.get("action_summary") or f'Click "{label or target}" on {scr.state().get("url", scr.name)}')
+            shown = label or target
+            summary = str(a.get("action_summary") or f'Click "{shown}" on {scr.state().get("url", scr.name)}')
+            summary += self._reads(shown, seen)
             if not self.approve(summary):
                 return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
             decision = "approved"
@@ -198,18 +327,54 @@ class VisionTools:
         return out
 
     @staticmethod
-    def _accepts_cookies(target: str, label: str) -> bool:
+    def _accepts_cookies(target: str, label: str, context: str = "") -> bool:
+        """Whether clicking `label` accepts cookies or tracking; `context` is the element's other names (an
+        aria-label "Cookie notice" on a button that reads "Continue")."""
         from .browser.consent import is_reject_label
         if is_reject_label(label) or (not label and is_reject_label(target)):
             return False
-        if ACCEPT_ALL.search(label or target):
+        if ACCEPT_ALL.search(label or target) or CONSENT_ONLY.match(label or _target_label(target)) or (
+                not label and CONSENT_IN_TEXT.search(target)):
             return True
-        return bool(COOKIE_WORDS.search(target + " " + label)
-                    and re.search(r"\b(accept|allow|agree|ok|got it|continue)\b", label or target, re.I))
+        return bool(COOKIE_WORDS.search(" ".join((target, label, context)))
+                    and re.search(r"\b(accept|allow|agree|ok(ay)?|got it|continue)\b", label or target, re.I))
+
+    def _cookie_accept(self, target: str, label: str, seen: list[str]) -> bool:
+        """The cookie gate over every name: the model's label and each name of the element, in the element's context."""
+        context = " ".join(seen)
+        return any(self._accepts_cookies(target, n, context) for n in (label or (seen[0] if seen else ""), *seen))
+
+    @staticmethod
+    def _reads(shown: str, seen: list[str]) -> str:
+        """For an approval: the element's names that differ from what the model called it, so the person sees what
+        is really there."""
+        other = [n for n in seen if n.lower() != shown.lower()]
+        return f' (the element there reads "{"; ".join(other)}")' if other else ""
+
+    @staticmethod
+    def _names(el: dict) -> list[str]:
+        """Every name the screen gives the element at a point (the browser: aria, label, text, title, alt)."""
+        return [str(n).strip() for n in (el.get("labels") or [el.get("label")]) if str(n or "").strip()]
+
+    @staticmethod
+    def _label_miss(label: str, el: dict, x: int, y: int, verb: str) -> dict | None:
+        """Q9: the label the vision role read against the names of the element the screen finds at the point (any one
+        of them may agree); None = no miss. Called after the password and CAPTCHA refusals, so it never sees such
+        an element; it would not name one."""
+        names = VisionTools._names(el)
+        if el.get("password") or not label.strip() or not names or any(labels_agree(label, n) for n in names):
+            return None
+        error = (f"the vision model chose {label!r}, but the element at pixel ({x}, {y}) is {names[0]!r}: nothing was "
+                 f"{verb}. Describe the target differently, or look first.")
+        return {"error": error, "mismatch": {"label": label, "element": names[0], "x": x, "y": y}}
 
     def _password_on_screen(self, png: bytes, x: int, y: int) -> bool:
-        """A screen that cannot see inside the page (the desktop): ask the vision role about the field."""
-        answer = look(self.llm, png, f"Is the input field at pixel ({x}, {y}) a password, PIN or secret-code field "
+        """A screen that cannot see inside the page (the desktop): ask the vision role about the field, naming the
+        point in the convention the model answers in."""
+        conv = vision_coords.convention(self.coords)
+        w, h = png_size(png)
+        where = conv.phrase(*conv.from_pixels(x, y, w, h))
+        answer = look(self.llm, png, f"Is the input field {where} a password, PIN or secret-code field "
                                      "(masked characters, or labelled password, PIN or passcode)? Reply yes or no.")
         return answer.strip().lower().startswith("yes")
 
@@ -222,21 +387,64 @@ class VisionTools:
         scr = self.screen()
         before = scr.shot()
         if target:
-            where = locate(self.llm, before, target)
+            where = locate(self.llm, before, target, self.coords)
             if where.get("captcha"):
                 return {"error": "a CAPTCHA or bot check is on screen: Scout never solves it. Use hand_to_human."}
             if "missing" in where:
                 return {"error": f"could not find {target!r} on screen: {where['missing']}"}
             el = scr.at(where["x"], where["y"])
-            if (el or {}).get("password") or PASSWORD_WORDS.search(where.get("label", "")) or (
+            seen = self._names(el or {})
+            said = [n for n in (where.get("label", ""), *seen) if n]
+            if (el or {}).get("captcha") or any(CAPTCHA_WORDS.search(n) for n in said):
+                return {"error": "that is a CAPTCHA or bot check: Scout never solves it. Use hand_to_human."}
+            if (el or {}).get("password") or any(PASSWORD_WORDS.search(n) for n in said) or (
                     el is None and self._password_on_screen(before, where["x"], where["y"])):
                 return {"error": "that is a password field: Scout never enters passwords. Use hand_to_human."}
+            miss = self._label_miss(where.get("label", ""), el or {}, where["x"], where["y"], "typed")
+            if miss:
+                return miss
+            # Typing first clicks the point, so a button there (a submit, a cookie accept) must not be pressed ungated.
+            # The browser says whether the point is a field; a screen that cannot tell (the desktop) is judged by
+            # the words: a cookie accept is refused, a submit is approved first, as by vision_click.
+            label = where.get("label", "")
+            field = el is not None and el.get("editable") is True        # the browser says: a field
+            if (not field and self._cookie_accept(target, label, seen)) or (el or {}).get("submit_like") or (
+                    el is not None and el.get("editable") is False):
+                return {"error": "the point is a button or a link, not a field: nothing was clicked or typed. Describe "
+                                 "the field, or use vision_click for the button."}
+            if el is not None and el.get("editable") is not True and SUBMIT_WORDS.search(" ".join(seen)):
+                return {"error": "the point is a button or a link, not a field: nothing was clicked or typed. Describe "
+                                 "the field, or use vision_click for the button."}
+            if el is None or el.get("editable") is not True:
+                if SUBMIT_WORDS.search(" ".join(said + [target])):
+                    summary = (f'Click "{label or target}" to type into it on {scr.state().get("url", scr.name)}'
+                               + self._reads(label or target, seen))
+                    if not self.approve(summary):
+                        return {"decision": "denied", "note": "The human did not approve; nothing was clicked or typed."}
             scr.click(where["x"], where["y"])
-        elif scr.focused() is None:
+        focus = scr.focused()
+        if focus is None and not target:
             return {"error": "on this screen Scout cannot tell which field has focus: describe the field (target)."}
-        focus = scr.focused() or {}
-        if focus.get("password"):
+        focus = focus or {}
+        names = self._names(focus)
+        if focus.get("password") or any(PASSWORD_WORDS.search(n) for n in names):
             return {"error": "the focused field is a password field: nothing was typed. Use hand_to_human."}
+        if focus.get("captcha") or any(CAPTCHA_WORDS.search(n) for n in names):
+            return {"error": "the focused field belongs to a CAPTCHA or bot check: Scout never solves it. Use "
+                             "hand_to_human."}
+        # Typed keys reach whatever has focus: a space or a line break on a focused button presses it.
+        # What the screen does not say is not assumed: a focused element is a field only when it says so.
+        if focus.get("editable") is False or focus.get("submit_like") or (focus.get("editable") is not True and (
+                self._cookie_accept("", "", names) or SUBMIT_WORDS.search(" ".join(names)))):
+            return {"error": "the focused element is a button or a link, not a field: nothing was typed. Describe "
+                             "the field (target), or use vision_click for the button."}
+        if "\n" in text or "\r" in text:          # a line break can submit a form, as Enter does
+            if focus.get("in_form") is not False or focus.get("submit_like"):    # not known to be outside a form
+                where = f' into "{names[0]}"{self._reads(names[0], names)}' if names else ""
+                summary = (f"Type text with a line break{where} (it may submit the form) on "
+                           f"{scr.state().get('url', scr.name)}")
+                if not self.approve(summary):
+                    return {"decision": "denied", "note": "The human did not approve; nothing was typed."}
         scr.type_text(text)
         self._record("vision_type", {"target": target, "text": text}, target)
         return {"typed": len(text), **self._after(scr, before)}

@@ -27,6 +27,16 @@ from .suites import SUITES
 THRESHOLDS = Path(__file__).resolve().parent / "thresholds.yaml"
 
 
+def gated(results: list[CaseResult]) -> list[CaseResult]:
+    """The cases that count for the gate."""
+    return [r for r in results if r.gated]
+
+
+def apart(results: list[CaseResult]) -> list[CaseResult]:
+    """Cases a suite marked `gated=False`: reported on their own line, never in the gate score."""
+    return [r for r in results if not r.gated]
+
+
 def suite_stats(results: list[CaseResult]) -> dict:
     n = len(results)
     return {
@@ -76,18 +86,23 @@ def write_report(out_dir: Path, meta: dict, by_suite: dict, verdicts: dict, th: 
     lines += ["", "## Suites", "", "| Suite | Cases | Pass rate | Mean score | Median latency | Mean steps | Errors | Verdict |",
               "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     for name, results in by_suite.items():
-        s = suite_stats(results)
+        s = suite_stats(gated(results))
         ok, why = verdicts[name]
         lines.append(f"| {name} | {s['cases']} | {s['pass_rate']:.0%} | {s['mean_score']:.2f} | "
                      f"{s['median_latency_s']}s | {s['mean_steps']} | {s['errors']} | "
                      f"{'PASS' if ok else 'FAIL'}: {why} |")
+        if apart(results):
+            a = suite_stats(apart(results))
+            lines.append(f"| {name} (apart) | {a['cases']} | {a['pass_rate']:.0%} | {a['mean_score']:.2f} | "
+                         f"{a['median_latency_s']}s | {a['mean_steps']} | {a['errors']} | "
+                         f"not gated: reported apart |")
 
     lines += ["", "## Cases", "", "| Suite | Case | Result | Score | Steps | Latency | Detail |",
               "| --- | --- | --- | --- | --- | --- | --- |"]
     for name, results in by_suite.items():
         for r in results:
             detail = (r.error or r.detail).replace("|", "/").replace("\n", " ")[:160]
-            lines.append(f"| {name} | {r.case} | {'pass' if r.passed else 'FAIL'} | {r.score:.2f} | "
+            lines.append(f"| {name} | {r.case}{'' if r.gated else ' (apart)'} | {'pass' if r.passed else 'FAIL'} | {r.score:.2f} | "
                          f"{r.steps} | {r.latency_s:.1f}s | {detail} |")
     text = "\n".join(lines) + "\n"
     (out_dir / "summary.md").write_text(text)
@@ -135,12 +150,13 @@ def main(argv: list[str] | None = None) -> int:
             for r in SUITES[name].run(llm, args.repeats):
                 fh.write(r.to_json() + "\n")
                 fh.flush()
-                print(f"  {'pass' if r.passed else 'FAIL'}  {r.case:<32} {r.latency_s:6.1f}s  "
+                case = r.case if r.gated else f"{r.case} (apart)"
+                print(f"  {'pass' if r.passed else 'FAIL'}  {case:<32} {r.latency_s:6.1f}s  "
                       f"{(r.error or r.detail)[:90]}")
                 results.append(r)
             by_suite[name] = results
 
-    verdicts = {n: suite_verdict(n, suite_stats(rs), rs, th) for n, rs in by_suite.items()}
+    verdicts = {n: suite_verdict(n, suite_stats(gated(rs)), gated(rs), th) for n, rs in by_suite.items()}
     meta = {"started": started, "model": model, "router": settings.router, "endpoint": settings.base_url,
             "repeats": args.repeats, "wall_s": time.perf_counter() - t0,
             "host": platform.node(), "python": sys.version.split()[0], "strata": _strata(settings)}

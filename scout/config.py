@@ -8,6 +8,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from .vision_coords import CONVENTIONS as VISION_CONVENTIONS, DEFAULT as VISION_COORDS_DEFAULT
+
 ROLES = ("planner", "browser", "vision", "extractor")
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,6 +24,7 @@ class Settings:
     litellm_base_url: str
     litellm_api_key: str
     request_timeout: float
+    vision_coords: str = VISION_COORDS_DEFAULT  # how the vision role gives positions (scout/vision_coords.py)
 
     @property
     def base_url(self) -> str:
@@ -30,6 +33,16 @@ class Settings:
     @property
     def api_key(self) -> str:
         return self.litellm_api_key if self.router == "litellm" else self.strata_api_key
+
+
+def vision_coords_setting(value: str | None = None) -> str:
+    """`SCOUT_VISION_COORDS` (or `value`): a name from `scout.vision_coords.CONVENTIONS`; empty = the default."""
+    raw = os.getenv("SCOUT_VISION_COORDS", "") if value is None else value
+    name = raw.strip().lower() or VISION_COORDS_DEFAULT
+    if name not in VISION_CONVENTIONS:
+        allowed = " or ".join(repr(n) for n in VISION_CONVENTIONS)
+        raise ValueError(f"SCOUT_VISION_COORDS must be {allowed}, got {raw!r}")
+    return name
 
 
 def load_settings(env_file: str | os.PathLike | None = None) -> Settings:
@@ -45,4 +58,5 @@ def load_settings(env_file: str | os.PathLike | None = None) -> Settings:
         litellm_base_url=os.getenv("LITELLM_BASE_URL", "http://127.0.0.1:4000/v1").rstrip("/"),
         litellm_api_key=os.getenv("LITELLM_API_KEY", "sk-scout-local"),
         request_timeout=float(os.getenv("SCOUT_REQUEST_TIMEOUT", "300")),
+        vision_coords=vision_coords_setting(),
     )
