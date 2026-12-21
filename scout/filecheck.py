@@ -43,7 +43,8 @@ SAVE_CLAIM_WORDS = re.compile(
 def _fold(text: str) -> str:
     """Lower case without accents ("Κατεβάστηκε" → "κατεβαστηκε", "téléchargé" → "telecharge")."""
     import unicodedata
-    return "".join(c for c in unicodedata.normalize("NFD", text or "") if not unicodedata.combining(c)).lower()
+    folded = "".join(c for c in unicodedata.normalize("NFD", text or "") if not unicodedata.combining(c)).lower()
+    return re.sub(r"[^\S\n]+", " ", folded)       # every horizontal space (a no-break space too) is one space
 
 
 PROMPT = """List what this REPORT says was saved, downloaded, filed or attached (to the library or as files), and
@@ -71,19 +72,28 @@ ORDINAL_WORDS = {w: i for i, w in enumerate(
 # Whole words only, and never across a line break: a copyright page puts the edition on one line and a printer's
 # key ("10 9 8 7 6 5 4 3 2 1") or an ISBN on the next. "Published 9 May" is not "ed 9"; "3 editions" is no edition.
 EDITION_WORD = r"\b(?:edition\b|edn\b\.?|ed\.|ed\b|auflage\b|aufl\.|edicion\b|εκδοση\b|εκδ\.)"
-_ORD = r"(?<![\w.\-/])(\d{1,2})(?:st|nd|rd|th|ieme|eme|η|\.?ª|\.?º|a|e|\.)?"
+# After the word, a bare "ed" is too common ("capitolo 9 ed appendice" is Italian "and"): "edition 9", "ed. 9" only.
+EDITION_WORD_FIRST = r"\b(?:edition\b|edn\b\.?|ed\.|auflage\b|aufl\.|edicion\b|εκδοση\b|εκδ\.)"
+_ORD = r"(?<![\w.\-/])(\d{1,2})(?:st|nd|rd|th|ieme|eme|ere|re|η|\.?ª|\.?º|a|e|\.)?"
 _H = r"[ \t]*"                                                             # horizontal space only
+_ORD_SFX = r"(?<![\w.\-/])(\d{1,2})(?:st|nd|rd|th|ieme|eme|ere|re|η|\.?ª|\.?º|e)"
 EDITION_PATTERNS = (
-    re.compile(_ORD + _H + EDITION_WORD),                                  # 9th edition, 9th ed., 9. auflage, 9η εκδοση
+    re.compile(_ORD + _H + EDITION_WORD_FIRST),                            # 9th edition, 9th ed., 9. auflage, 9η εκδοση
+    re.compile(_ORD_SFX + _H + r"\bed\b"),                                  # 9th ed (a bare "ed" needs the suffix)
     # edition 9, ed. 9; never the start of a printer's key on the same line ("Edition 9 8 7 6 5")
-    re.compile(EDITION_WORD + _H + r"(?:no\.?" + _H + r")?(\d{1,2})\b(?![-.,]?\d)(?!(?:[ \t]+\d{1,2}\b){2,})"),
-    re.compile(r"(?<![\w.\-/])(\d{1,2})/e\b"),                              # 9/e
-    # 9e only at the end of a line or before punctuation, as in a title ("Campbell Biology 9e", "9e."): never
-    # "Table 2e for details", "2e to NAD+" or "9e tirage" (a printing); "Figure 9E" is ruled out below
-    re.compile(r"(?<![\w.\-/])(\d{1,2})e(?=[ \t]*(?:$|[,;:.()\[\]]))", re.M),
+    re.compile(EDITION_WORD_FIRST + _H + r"(?:no\.?" + _H + r")?(\d{1,2})\b(?![-.,\u2013]?\d)"
+               r"(?!(?:[ \t]+\d{1,4}\b){2,})"),
+    # 9/e and 9e only after a word on the same line (a title: "Campbell Biology 9e", "Biology, 9/e") and at the
+    # end of the line or before punctuation: never a list or contents line ("1E. Atomic Structure"), "Table 2e for
+    # details", "2e to NAD+", "decays as 1/E with" or "9e tirage" (a printing); "Figure 9E" is ruled out below
+    re.compile(r"(?m)(?<=[a-z\u00c0-\u024f\u0370-\u03ff][ \t,])[ \t]*(\d{1,2})/?e(?=[ \t]*(?:$|[,;:.()\[\]]))"),
     re.compile(r"\b(" + "|".join(ORDINAL_WORDS) + r")" + _H + EDITION_WORD),       # ninth edition
 )
-NOT_EDITION_BEFORE = re.compile(r"\b(fig(ure)?|tab(le)?|chap(ter)?|sec(tion)?|eq(uation)?|p(p|age)?)\.?[ \t]*$")
+# Words after which a number is a label, not an edition ("Figures 9E.", "Box 9E", "Suite 4E"); one entry per word.
+NOT_EDITION_BEFORE = re.compile(
+    r"\b(fig(ure)?s?|tab(le)?s?|chap(ter)?s?|sec(tion)?s?|eq(uation)?s?|p(p|ages?)?|box(es)?|panels?|appendix|"
+    r"appendices|parts?|cases?|suite|room|apt|floor|problems?|exercises?|examples?|units?|lessons?|modules?|"
+    r"steps?|no|nr|vol(ume)?s?)\.?[ \t]*$")
 
 
 def editions_in(text: str) -> set[int]:
@@ -105,8 +115,10 @@ def edition_number(words: str) -> int | None:
     """The edition a claim names, or None when its words name no number."""
     found = editions_in(words)
     if not found:
-        bare = re.fullmatch(r"\s*" + _ORD + r"\s*", words or "")       # "9th" alone, from an "edition" field
-        word = (words or "").strip().lower()
+        folded = _fold(words or "")                             # "9TH", "9ème" read as the text side reads them
+        bare = (re.fullmatch(r"\s*" + _ORD + r"\s*", folded)     # "9th" alone, from an "edition" field
+                or re.fullmatch(r"\s*(\d{1,2})/e\s*", folded))        # "9/e"
+        word = folded.strip()
         if bare:
             n = int(bare.group(1))
             return n if 0 < n <= 99 else None
@@ -259,7 +271,8 @@ def check_edition(claim: dict, h: Holding | None) -> str | None:
         return f"the edition ({words}) is not confirmed by the file: no text could be read from it"
     wanted = edition_number(words)
     if wanted is None:                                     # a named edition ("international edition"): its words
-        if re.sub(r"\W+", " ", words.lower()).strip() in re.sub(r"\W+", " ", text.lower()):
+        said = re.sub(r"\W+", " ", _fold(words)).strip()
+        if said and re.search(r"\b" + re.escape(said) + r"\b", re.sub(r"\W+", " ", _fold(text))):
             return None
         return f"the edition ({words}) is not confirmed by the file: its text does not name it"
     named = editions_in(text)

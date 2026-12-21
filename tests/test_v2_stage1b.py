@@ -817,6 +817,10 @@ def test_a_real_pdf_keeps_its_lines_for_the_edition_check(tmp_path):
     ("Campbell Biology 9/E", {9}), ("9Η ΕΚΔΟΣΗ", {9}), ("9η έκδοση", {9}), ("9ª EDICION", {9}),
     ("9.ª edición", {9}), ("9e éd.", {9}), ("9ème édition", {9}), ("9. Auflage", {9}), ("Ninth Edition", {9}),
     ("9 Edna Street", set()), ("Published in 3 editions", set()), ("Edition 9 8 7 6 5 4 3 2 1", set()),
+    ("1E. Atomic Structure", set()), ("Appendix 2E", set()), ("Box 9E.", set()), ("See Figures 9E.", set()),
+    ("Suite 4E, New York", set()), ("decays as 1/E with energy", set()), ("capitolo 9 ed appendice", set()),
+    ("J. Smith, ed. 9\u201312", set()), ("Edition 10 9 2021 2022", set()), ("1re édition", {1}),
+    ("1ère édition", {1}), ("Campbell Biology 9th\u00a0Edition", {9}),
 ])
 def test_edition_forms_on_title_pages(text, expected):
     assert filecheck.editions_in(text) == expected
@@ -836,3 +840,35 @@ def test_a_bot_check_hint_takes_no_site_from_the_browser(tmp_path):
     s._denied_by_tool("password", "browser_type into a password field")
     sites = [h.get("site") for h in rec.denial_hints]
     assert sites == [None, "example.org"]
+
+
+@pytest.mark.parametrize("words, n", [("9TH", 9), ("2ND", 2), ("9ème", 9), ("9Η", 9), ("Ninth", 9), ("0", None)])
+def test_a_claimed_edition_is_read_like_the_file(words, n):
+    assert filecheck.edition_number(words) == n
+
+
+def test_a_claimed_edition_is_not_found_inside_another_number(tmp_path):
+    md = library_item(tmp_path, "Campbell Biology", "10.1/bio", pdf_text="Eighth Edition. History of 19th century biology")
+    h = filecheck.inventory([md])[0]
+    assert "8th edition, not the 9th" in filecheck.check_edition({"edition": "9TH"}, h)
+    named = library_item(tmp_path, "Raven Biology", "10.1/raven", pdf_text="EDITION INTERNATIONALE")
+    assert filecheck.check_edition({"edition": "édition internationale"}, filecheck.inventory([named])[0]) is None
+
+
+def test_two_lines_are_not_one_edition(tmp_path):
+    pdf = lines_pdf(tmp_path / "may.pdf", "Eighth Edition", "9 May 2011")
+    assert filecheck.editions_in(filecheck.file_text(pdf)) == {8}
+
+
+def test_on_the_desktop_an_approval_never_takes_the_browsers_site(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setenv("SCOUT_APPROVALS", "auto")
+    monkeypatch.setenv("SCOUT_AUTO_APPROVE_DOMAINS", "allowed.example.org")
+    rec = TaskRecord.create("q", tor=False)
+    s = Scout(rec, llm=FakeLLM([]), client_factory=mock)
+    s._browser = SimpleNamespace(view=SimpleNamespace(url="https://allowed.example.org/article"))
+    assert s._gate("Submit the form") is True                       # the browser's page is allowlisted
+    s._desktop = object()                                            # the desktop is the screen now
+    assert s._gate("Submit the form") is False                       # no site: the allowlist cannot approve it
+    s._denied_by_tool("approval-domain", "Submit the form")
+    assert rec.denial_hints[-1].get("site") is None

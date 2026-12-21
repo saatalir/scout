@@ -252,7 +252,7 @@ def pdf_text(path: Path, pages: int = 2, *, keep_lines: bool = False) -> str:
         body = "\n".join((reader.pages[i].extract_text() or "") for i in range(min(pages, len(reader.pages))))
         text = f"{title}\n{body}"
         if keep_lines:
-            return "\n".join(l for l in (re.sub(r"[ \t\f\v]+", " ", line).strip() for line in text.splitlines()) if l)
+            return "\n".join(l for l in (re.sub(r"\s+", " ", line).strip() for line in text.splitlines()) if l)
         return re.sub(r"\s+", " ", text).strip()
     except Exception:  # noqa: BLE001
         return ""

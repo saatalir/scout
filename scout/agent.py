@@ -714,7 +714,9 @@ class Scout:
 
     def _gate(self, summary: str) -> bool:
         """The approval gate for click_submit: decided here and logged as its own step, before the click."""
-        url = self._browser.view.url if self._browser and self._browser.view else None
+        # The site is the browser's page only while the browser is the screen: on the desktop there is no URL, so
+        # SCOUT_AUTO_APPROVE_DOMAINS can never approve a desktop action on the strength of an old browser page.
+        url = (self._browser.view.url if self._desktop is None and self._browser and self._browser.view else None)
         out = self._approval({"action_summary": summary}, url=url)
         self.rec.log("request_approval", {"action_summary": summary, "url": url}, True,
                      f"{out['decision']} ({out['by']})")
