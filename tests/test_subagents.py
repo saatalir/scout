@@ -70,11 +70,11 @@ def save(title, doi):
 
 def test_parts_run_in_parallel_and_items_belong_to_the_parent():
     router = Router({
-        "Survey hydrogen": [[call("research_subtasks", subtasks=["salt caverns", "LOHC", "ammonia"])],
+        "Survey hydrogen": [[call("research_subtasks", subtasks=["salt cavern storage sites", "LOHC hydrogen carrier options", "ammonia as hydrogen carrier"])],
                             [call("finish", report="[done] 3 parts")]],
-        "salt caverns\n": [save("Salt cavern storage", "10.1/salt"), [call("finish", report="saved 10.1/salt")]],
-        "LOHC\n": [save("LOHC review", "10.1/lohc"), [call("finish", report="saved 10.1/lohc")]],
-        "ammonia\n": [save("Ammonia carriers", "10.1/nh3"), [call("finish", report="saved 10.1/nh3")]],
+        "salt cavern storage sites\n": [save("Salt cavern storage", "10.1/salt"), [call("finish", report="saved 10.1/salt")]],
+        "LOHC hydrogen carrier options\n": [save("LOHC review", "10.1/lohc"), [call("finish", report="saved 10.1/lohc")]],
+        "ammonia as hydrogen carrier\n": [save("Ammonia carriers", "10.1/nh3"), [call("finish", report="saved 10.1/nh3")]],
     })
     rec = scout(router)
     assert rec.status == "done"
@@ -87,24 +87,24 @@ def test_parts_run_in_parallel_and_items_belong_to_the_parent():
 
 def test_sub_agents_cannot_delegate_or_hand_off():
     router = Router({
-        "Survey hydrogen": [[call("research_subtasks", subtasks=["salt caverns", "LOHC"])],
+        "Survey hydrogen": [[call("research_subtasks", subtasks=["salt cavern storage sites", "LOHC hydrogen carrier options"])],
                             [call("finish", report="[done]")]],
-        "salt caverns\n": [[call("finish", report="nothing found")]],
-        "LOHC\n": [[call("finish", report="nothing found")]],
+        "salt cavern storage sites\n": [[call("finish", report="nothing found")]],
+        "LOHC hydrogen carrier options\n": [[call("finish", report="nothing found")]],
     })
     scout(router)
-    for key in ("salt caverns\n", "LOHC\n"):
+    for key in ("salt cavern storage sites\n", "LOHC hydrogen carrier options\n"):
         assert not {"research_subtasks", "request_approval", "hand_to_human"} & set(router.tools_seen[key])
     assert "research_subtasks" in router.tools_seen["Survey hydrogen"]
 
 
 def test_a_part_that_gets_nowhere_is_retried_once():
     router = Router({
-        "Survey hydrogen": [[call("research_subtasks", subtasks=["salt caverns", "LOHC"])],
+        "Survey hydrogen": [[call("research_subtasks", subtasks=["salt cavern storage sites", "LOHC hydrogen carrier options"])],
                             [call("finish", report="[done]")]],
-        "salt caverns\n": [save("Salt cavern storage", "10.1/salt"), [call("finish", report="ok")]],
+        "salt cavern storage sites\n": [save("Salt cavern storage", "10.1/salt"), [call("finish", report="ok")]],
         # first attempt: three text replies -> failed with nothing saved; the retry's objective carries a note
-        "LOHC\n": ["thinking", "still thinking", "giving up"],
+        "LOHC hydrogen carrier options\n": ["thinking", "still thinking", "giving up"],
         "A first attempt failed": [save("LOHC review", "10.1/lohc"), [call("finish", report="ok on retry")]],
     })
     rec = scout(router)
@@ -150,12 +150,12 @@ def test_sub_agent_time_is_capped_by_the_parents_deadline():
 
 def test_no_sub_agents_when_the_time_is_nearly_used_up():
     router = Router({
-        "Survey hydrogen": [[call("research_subtasks", subtasks=["salt caverns", "LOHC"])],
+        "Survey hydrogen": [[call("research_subtasks", subtasks=["salt cavern storage sites", "LOHC hydrogen carrier options"])],
                             [call("finish", report="[done]")]],
-        "salt caverns\n": [[call("finish", report="should not run")]],
+        "salt cavern storage sites\n": [[call("finish", report="should not run")]],
     })
     rec = TaskRecord.create("Survey hydrogen storage.", tor=False)
     rec = Scout(rec, llm=router, client_factory=client, task_minutes=4,       # 4 min < reserve + minimum
                 model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None)).run()
     assert rec.steps[0].ok is False and "too little time" in rec.steps[0].summary
-    assert "salt caverns\n" not in router.tools_seen
+    assert "salt cavern storage sites\n" not in router.tools_seen

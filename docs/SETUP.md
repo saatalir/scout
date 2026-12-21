@@ -634,6 +634,17 @@ edition. A claim that fails is sent back once to fix the report (`state.verifica
 keeps the result); when the task ends on its budget, it is named in the report. Items of the task whose file is
 missing or changed are flagged without the model. If the check itself fails, the task still finishes.
 
+**Sub-tasks.** Before `research_subtasks` fans out, its list is normalised: a JSON-encoded string, one string of
+numbered or bulleted lines, objects with a text field (`question`, `subtask`, `task`, `query`, `objective`,
+`description`, `text`) and a list nested one level are repaired; numbering, bullets, extra whitespace and exact
+duplicates are removed. An item that is not text, empty, under 3 words or over 1,000 characters is refused with its
+reason; past 6 questions the rest are refused; with fewer than 2, nothing runs. The tool result (so the record)
+says what was repaired and refused. A part with no progress (no model turn finished, no step logged) for 10 minutes
+is given up: the parent stops waiting, goes on with the other parts, keeps the items it saved, and marks it
+`stalled` in its result; the part's own record ends `failed` (or `partial` if it saved items) with a report that
+says it stalled, its `run.json` is removed, and whatever its thread does later is not written. This does not
+replace a part's time budget (15 minutes) or the model-timeout retries.
+
 **Downloads are checked against what they claim.** Every file, whether it came by HTTP, from the browser or from
 the desktop, is refused when the expected kind, the `Content-Type` or a name (the URL, the `Content-Disposition`
 filename, the filename asked for) says PDF, ZIP (also `.docx`, `.xlsx`, `.epub` and the other ZIP-based formats) or

@@ -404,3 +404,140 @@ def test_a_new_claim_kind_is_one_function_and_one_entry(monkeypatch):
     md = save_item(Item(title="Campbell Biology", doi="10.1/bio"), task_id="t")[0]
     [c] = filecheck.judge([{"title": "Campbell Biology", "id": "10.1/bio"}], filecheck.inventory([str(md)]))
     assert c["problems"] == ["the year is wrong"]
+
+
+# -- Q7: sub-task payloads and the stall timeout -----------------------------------------------------------------
+
+import json as _json                                              # noqa: E402
+import time as _time                                              # noqa: E402
+from types import SimpleNamespace                                 # noqa: E402
+
+from scout import liveness, subtasks                              # noqa: E402
+
+Q1, Q2, Q3 = ("How do salt caverns store hydrogen?", "What limits LOHC carriers today?",
+              "Is ammonia cracking efficient at scale?")
+
+
+@pytest.mark.parametrize("payload, note", [
+    (_json.dumps([Q1, Q2]), "JSON-encoded string"),
+    (f"1. {Q1}\n2) {Q2}\n- {Q3}", "numbered or bulleted lines"),
+    ([{"question": Q1}, {"query": Q2}, {"description": Q3}], "took the 'question' field"),
+    ([[Q1, Q2], Q3], "nested one level"),
+    ({"subtasks": [Q1, Q2]}, "wrapped in an object under 'subtasks'"),
+    (_json.dumps({"questions": [{"task": Q1}, {"text": Q2}]}), "JSON-encoded string"),
+    ([f"  1.  {Q1}  ", f"• {Q2}"], "removed leading numbering or a bullet"),
+])
+def test_malformed_payloads_are_repaired(payload, note):
+    n = subtasks.normalise(payload)
+    assert n.questions[:2] == [Q1, Q2] and not n.refused
+    assert any(note in r for r in n.repaired), n.repaired
+
+
+def test_unrepairable_items_are_refused_with_their_reason():
+    n = subtasks.normalise([Q1, 42, {"title": "no text field here"}, "", "LOHC", "word " * 300, Q2,
+                            Q1.upper(), f"  {Q2}  "])
+    assert n.questions == [Q1, Q2]
+    reasons = {r["item"][:20]: r["reason"] for r in n.refused}
+    assert reasons["42"] == "not text (int)"
+    assert reasons['{"title": "no text f'].startswith("an object without a text field (question, subtask")
+    assert reasons[""] == "empty"
+    assert reasons["LOHC"] == "too short to be a question (fewer than 3 words)"
+    assert reasons["word word word word "].startswith("over 1,000 characters")
+    assert sum("exact duplicate" in r for r in n.repaired) == 2      # case and whitespace ignored
+
+
+def test_over_six_questions_keep_the_first_six():
+    qs = [f"What is storage option number {i} worth?" for i in range(1, 9)]
+    n = subtasks.normalise(qs)
+    assert n.questions == qs[:6]
+    assert [r["reason"] for r in n.refused] == ["over the limit of 6"] * 2
+
+
+def test_fewer_than_two_valid_questions_fan_out_nothing_and_say_why():
+    from test_phase1 import FakeLLM
+    llm = FakeLLM([[call("research_subtasks", subtasks=[Q1, "LOHC", 7])],
+                   [call("finish", report="[not done] could not split")]])
+    rec = Scout(TaskRecord.create("Survey hydrogen storage.", tor=False), llm=llm, client_factory=mock).run()
+    step = rec.steps[0]
+    assert not step.ok and "at least two" in step.summary and "fewer than 3 words" in step.summary
+    assert "not text (int)" in step.summary
+    assert TaskRecord.list_ids() == [rec.id]                          # no part was started
+
+
+def _turn(turn):
+    msg = (SimpleNamespace(content="", tool_calls=turn) if isinstance(turn, list)
+           else SimpleNamespace(content=turn, tool_calls=None))
+    return SimpleNamespace(message=msg, text=msg.content or "", tool_calls=list(msg.tool_calls or []),
+                           raw=SimpleNamespace(choices=[SimpleNamespace(finish_reason="stop")]))
+
+
+class Parts:
+    """Parent and parts by how their objective starts. A script entry "HANG" blocks until released."""
+
+    def __init__(self, scripts):
+        self.scripts = {k: list(v) for k, v in scripts.items()}
+        self.release = threading.Event()
+        self.started: list[str] = []
+
+    def chat(self, role, messages, **kw):
+        if role == "extractor":
+            return _turn('{"claims": [], "items": []}')
+        objective = messages[1]["content"]
+        key = next(k for k in self.scripts if objective.startswith(k))
+        if key not in self.started:
+            self.started.append(key)
+        turn = self.scripts[key].pop(0) if self.scripts[key] else "…"
+        if turn == "HANG":
+            self.release.wait(30)
+            turn = [call("finish", report="woke up late")]
+        return _turn(turn)
+
+
+def test_a_stalled_part_is_given_up_while_the_others_finish(monkeypatch):
+    def save(title, doi):
+        return [call("save_to_library", title=title, kind="paper", doi=doi, source="crossref")]
+    llm = Parts({
+        "Survey": [[call("research_subtasks", subtasks=[Q1, Q2, Q3])],
+                   [call("finish", report="[partial] one part stalled")]],
+        Q1: [save("Salt cavern storage", "10.1/salt"), "HANG"],
+        Q2: [save("LOHC review", "10.1/lohc"), [call("finish", report="saved 10.1/lohc")]],
+        Q3: [[call("finish", report="nothing found")]],
+    })
+    parent = TaskRecord.create("Survey hydrogen storage.", tor=False)
+    t0 = _time.monotonic()
+    rec = Scout(parent, llm=llm, client_factory=mock, sub_stall_seconds=0.5,
+                model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None)).run()
+    assert _time.monotonic() - t0 < 10
+    assert rec.status == "done" and set(llm.started[1:]) == {Q1, Q2, Q3}   # the third part started too
+    result = _json.loads(next(m["content"] for m in rec.messages if m["role"] == "tool"))
+    by_q = {p["question"]: p for p in result["parts"]}
+    stalled = by_q[Q1]
+    assert stalled["status"] == "stalled" and stalled["saved"] == 1 and stalled["steps"] == 1
+    assert stalled["last_step"].startswith("save_to_library")
+    assert by_q[Q2]["status"] == "done" and by_q[Q3]["status"] == "done"
+    assert "stalled" in result["note"] and "stalled" in rec.steps[0].summary
+    assert len(rec.files) == 2                                        # the stalled part's item is kept
+    child = TaskRecord.load(stalled["task_id"])
+    assert child.status == "partial" and child.report.startswith("Stalled") and child.state["stalled"]["steps"] == 1
+    assert not (child.dir / liveness.FILE).exists()
+    # the abandoned thread wakes up later: it writes nothing, to its record or to the parent's
+    before = TaskRecord.load(parent.id)
+    llm.release.set()
+    for t in threading.enumerate():
+        if t.name.startswith("scout-sub-"):
+            t.join(5)
+    after = TaskRecord.load(stalled["task_id"])
+    assert after.status == "partial" and after.report == child.report and len(after.steps) == 1
+    assert TaskRecord.load(parent.id).files == before.files and not (child.dir / liveness.FILE).exists()
+
+
+def test_a_part_that_hangs_on_its_first_turn_fails_as_stalled():
+    llm = Parts({"Survey": [[call("research_subtasks", subtasks=[Q1, Q2])], [call("finish", report="[partial]")]],
+                 Q1: ["HANG"], Q2: [[call("finish", report="nothing found")]]})
+    rec = Scout(TaskRecord.create("Survey hydrogen storage.", tor=False), llm=llm, client_factory=mock,
+                sub_stall_seconds=0.3, model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None)).run()
+    llm.release.set()
+    result = _json.loads(next(m["content"] for m in rec.messages if m["role"] == "tool"))
+    stalled = result["parts"][0]
+    assert stalled["status"] == "stalled" and stalled["saved"] == 0 and stalled["last_step"] is None
+    assert TaskRecord.load(stalled["task_id"]).status == "failed"

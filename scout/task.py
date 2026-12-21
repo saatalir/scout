@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import threading
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -116,12 +117,25 @@ class TaskRecord:
                 pass
         return step
 
+    def _lock(self) -> threading.Lock:
+        # Not a field (never saved). dict.setdefault is atomic, so two threads get the same lock.
+        return self.__dict__.setdefault("_save_lock", threading.Lock())
+
     def save(self) -> None:
-        self.updated = time.time()
-        self.dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.dir / "task.json.tmp"
-        tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=1))
-        tmp.replace(self.dir / "task.json")       # atomic: a crash never leaves half a record
+        with self._lock():                        # Q7: one writer at a time for this record object
+            if self.__dict__.get("_frozen"):
+                return                            # given up by its parent (a stalled part): it writes nothing more
+            self.updated = time.time()
+            self.dir.mkdir(parents=True, exist_ok=True)
+            tmp = self.dir / "task.json.tmp"
+            tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=1))
+            tmp.replace(self.dir / "task.json")   # atomic: a crash never leaves half a record
+
+    def freeze(self) -> None:
+        """Q7: this record object writes nothing more. Waits for a save in progress, so the file on disk is whole
+        and final for this object; whoever froze it may then load the record and write it from another object."""
+        with self._lock():
+            self.__dict__["_frozen"] = True
 
     @classmethod
     def load(cls, task_id: str) -> "TaskRecord":

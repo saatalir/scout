@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -25,7 +26,8 @@ from .library import Item, find_existing, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
 from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_with_time_limit
-from . import campaign, evidence, liveness, sufficiency, trace
+from . import campaign, evidence, liveness, subtasks, sufficiency, trace
+from .subtasks import Part, PartStopped
 from .task import TaskRecord
 from .tools import academic, web
 
@@ -306,7 +308,8 @@ class Scout:
                  save_task_id: str | None = None, verify: bool = True,
                  browser_profile: str | None = None, browser_setup: Callable[..., Any] | None = None,
                  approvals: "ApprovalPolicy | None" = None, desktop_profile: str | None = None,
-                 session_minutes: float | None = None):
+                 session_minutes: float | None = None, sub_stall_seconds: float = subtasks.SUB_STALL_SECONDS,
+                 stop: threading.Event | None = None, on_progress: Callable[[], None] | None = None):
         if record.tor is None:
             raise ValueError("record.tor must be decided (ask the user) before the task runs")
         self.rec = record
@@ -349,6 +352,10 @@ class Scout:
         if session_minutes:
             self.deadline = Deadline(session_minutes * 60)
         self.step_base = 0
+        # Q7: a sub-agent's controls. `stop` is set when the parent gives the part up: checked before every model
+        # turn and tool call. `on_progress` is called when a model turn finishes or a step is logged.
+        self.sub_stall_seconds = sub_stall_seconds
+        self.stop, self.on_progress = stop, on_progress
         st = self.rec.state
         st.setdefault("calls", {})              # signature -> times called
         st.setdefault("fail_streak", 0)
@@ -744,8 +751,12 @@ class Scout:
             return self._playbook(a)
         raise ValueError(f"unknown tool {name!r}; tools: {', '.join(TOOL_NAMES)}")
 
-    def _run_sub(self, n: int, question: str) -> dict:
-        """One research sub-agent: own record and budget, same model, Tor choice and library task id."""
+    def _run_sub(self, part: Part) -> Any:
+        """One research sub-agent, in its own thread: own record and budget, same model, Tor choice and library task
+        id. Returns its record (or a dict for a part not started); the parent thread merges it (_merge_part). Q7:
+        a record (and its run.json) is made only while the part is not stopped, under the part's lock; a part the
+        parent gave up raises PartStopped at its next model turn or tool call, and its record writes nothing more."""
+        n, question = part.n, part.question
         objective = (f"{question}\n\nThis is one part of a larger task: \"{self.rec.objective}\". Save every "
                      "relevant item to the library with full metadata. Finish with a short summary that lists what you "
                      "saved (identifiers) and anything you could not do.")
@@ -759,28 +770,118 @@ class Scout:
                     return {"part": n, "question": question, "status": "skipped", "saved": 0, "steps": 0,
                             "summary": "not started: the task's (or session's) time is nearly used up"}
                 break
-            child = TaskRecord.create(objective + attempt_note, tor=self.rec.tor)
-            child.state["parent"] = self.rec.id
-            child.state["rigor"] = self.rigor
-            sub = Scout(child, llm=self.llm, notify=lambda m: self.notify(f"  [sub {n}] {m}"),
+            with part.lock:
+                if part.stop.is_set():
+                    break
+                child = TaskRecord.create(objective + attempt_note, tor=self.rec.tor)
+                child.state["parent"] = self.rec.id
+                child.state["rigor"] = self.rigor
+                part.child = child
+                liveness.write(child.dir)          # Q3: a sub-agent is live for as long as this process runs it
+            part.touch()
+            sub = Scout(child, llm=self.llm,
+                        notify=lambda m: None if part.stop.is_set() else self.notify(f"  [sub {n}] {m}"),
                         max_steps=SUB_STEPS, client_factory=self.client_factory, web_search_fn=self.web_search_fn,
                         task_minutes=minutes, tool_seconds=self.tool_seconds, model_policy=self.model_policy,
-                        tools=sub_tools, save_task_id=self.save_task_id, verify=False)
+                        tools=sub_tools, save_task_id=self.save_task_id, verify=False,
+                        stop=part.stop, on_progress=part.touch)
             try:
-                with liveness.running(child.dir):      # Q3: a sub-agent is live for as long as this process runs it
-                    child = sub.run()
+                child = sub.run()
+            except PartStopped:
+                return None                         # given up: the parent wrote this part's record
             except Exception as e:  # noqa: BLE001
                 child.status, child.report = "failed", f"{type(e).__name__}: {e}"
                 child.save()
+            finally:
+                liveness.remove(child.dir)
             if child.status != "failed" or child.files or attempt == 2:
                 break
             attempt_note = f"\n\nA first attempt failed: {child.report[:300]}. Use a different approach."
+        return child
+
+    def _merge(self, child: TaskRecord) -> None:
         with self._files_lock:
             self.rec.files.extend(f for f in child.files if f not in self.rec.files)
             evidence.merge(self.rec.state, child.state.get("evidence", []))
             sufficiency.merge_searches(self.rec.state, child.state)
-        return {"part": n, "question": question, "status": child.status, "saved": len(child.files),
-                "summary": child.report[:1500], "steps": len(child.steps), "task_id": child.id}
+
+    def _merge_part(self, part: Part) -> dict:
+        r = part.result
+        if isinstance(r, dict):
+            return r
+        if r is None:
+            return {"part": part.n, "question": part.question, "status": "failed", "saved": 0, "steps": 0,
+                    "summary": "the part ended without a record"}
+        self._merge(r)
+        return {"part": part.n, "question": part.question, "status": r.status, "saved": len(r.files),
+                "summary": r.report[:1500], "steps": len(r.steps), "task_id": r.id}
+
+    def _give_up(self, part: Part) -> dict:
+        """Q7: a part that showed no progress for sub_stall_seconds. Its thread cannot be killed: it is stopped (it
+        checks before its next model turn or tool call) and its record frozen, so nothing it does later is written.
+        The parent then writes the part's record (failed, or partial with the items it saved; the report says it
+        stalled), removes its run.json, and keeps its items."""
+        idle = part.idle()
+        with part.lock:
+            part.stop.set()
+            child = part.child
+            if child is not None:
+                child.freeze()
+                liveness.remove(child.dir)
+        out = {"part": part.n, "question": part.question, "status": "stalled", "saved": 0, "steps": 0}
+        if child is None:
+            return {**out, "summary": f"stalled for {idle:.0f} s before it started a record"}
+        rec = TaskRecord.load(child.id)
+        last = rec.steps[-1] if rec.steps else None
+        last_text = f"{last.tool}: {last.summary[:200]}" if last else None
+        rec.status, rec.pause_reason = ("partial" if rec.files else "failed"), None
+        rec.report = (f"Stalled: no model turn finished and no step was logged for {idle:.0f} s, so the parent task "
+                      f"stopped waiting for this part. It had done {len(rec.steps)} step(s)"
+                      + (f" (the last: {last_text})" if last else "") + f" and saved {len(rec.files)} item(s), "
+                      "which are kept.")
+        rec.state["stalled"] = {"seconds": round(idle, 1), "steps": len(rec.steps), "saved": len(rec.files),
+                                "at": time.time()}
+        rec.save()
+        trace.event(rec.dir, "end", status=rec.status, stalled=True, steps=len(rec.steps), files=len(rec.files))
+        self._merge(rec)
+        self.notify(f"  [sub {part.n}] stalled for {idle:.0f} s: given up ({len(rec.files)} item(s) kept)")
+        return {**out, "saved": len(rec.files), "steps": len(rec.steps), "last_step": last_text,
+                "summary": rec.report, "task_id": rec.id}
+
+    def _fan_out(self, parts: list[Part]) -> list[dict]:
+        """Run the parts, SUB_PARALLEL at a time, each in a daemon thread (a stalled one must not hold up the
+        process's exit). A part given up frees its place for the next one."""
+        changed = threading.Event()
+        queue, active, results = list(parts), [], {}
+        poll = max(0.01, min(1.0, self.sub_stall_seconds / 4))
+
+        def work(p: Part) -> None:
+            try:
+                p.result = self._run_sub(p)
+            except BaseException as e:  # noqa: BLE001 - a part never takes the parent down
+                p.result = {"part": p.n, "question": p.question, "status": "failed", "saved": 0, "steps": 0,
+                            "summary": f"{type(e).__name__}: {e}"[:500]}
+            finally:
+                p.done = True
+                changed.set()
+
+        while queue or active:
+            while queue and len(active) < SUB_PARALLEL:
+                p = queue.pop(0)
+                p.touch()
+                p.thread = threading.Thread(target=work, args=(p,), name=f"scout-sub-{p.n}", daemon=True)
+                p.thread.start()
+                active.append(p)
+            changed.wait(poll)
+            changed.clear()
+            for p in list(active):
+                if p.done:
+                    results[p.n] = self._merge_part(p)
+                    active.remove(p)
+                elif p.idle() > self.sub_stall_seconds:
+                    results[p.n] = self._give_up(p)
+                    active.remove(p)
+        return [results[p.n] for p in parts]
 
     def _sub_minutes(self) -> float | None:
         """A sub-agent's time: SUB_MINUTES, but never past the parent's own deadline (a campaign session or the task
@@ -794,21 +895,28 @@ class Scout:
         return min(SUB_MINUTES, left / 60)
 
     def _subtasks(self, a: dict) -> Any:
-        from concurrent.futures import ThreadPoolExecutor
-        questions = [q.strip() for q in a.get("subtasks") or [] if isinstance(q, str) and q.strip()][:6]
-        if len(questions) < 2:
-            return {"error": "research_subtasks needs at least two independent questions"}
+        # Q7: the payload is normalised first; what was repaired or refused goes back to the model (and the record)
+        norm = subtasks.normalise(a.get("subtasks"))
+        payload = norm.for_model()
+        if len(norm.questions) < subtasks.MIN_PARTS:
+            return {"error": f"research_subtasks needs at least two independent questions; {len(norm.questions)} "
+                             "valid one(s) after checking the list", **payload}
         if self._sub_minutes() is None:
             return {"error": "too little time is left for sub-agents; work on the most important part directly, "
-                             "or save what you have and finish"}
-        self.notify(f"research_subtasks: {len(questions)} parts, {SUB_PARALLEL} at a time")
-        with ThreadPoolExecutor(max_workers=SUB_PARALLEL, thread_name_prefix="scout-sub") as ex:
-            results = list(ex.map(lambda nq: self._run_sub(nq[0] + 1, nq[1]), enumerate(questions)))
+                             "or save what you have and finish", **payload}
+        self.notify(f"research_subtasks: {len(norm.questions)} parts, {SUB_PARALLEL} at a time")
+        results = self._fan_out([Part(i + 1, q) for i, q in enumerate(norm.questions)])
         self.rec.save()
-        out = {"parts": results, "saved_total": sum(r["saved"] for r in results)}
+        out = {"parts": results, "saved_total": sum(r["saved"] for r in results), **payload}
+        notes = []
         if any(r["status"] == "skipped" for r in results):
-            out["note"] = "some parts were not started: time ran out; say so in the report or the session notes"
-        if all(r["status"] in ("failed", "skipped") for r in results):
+            notes.append("some parts were not started: time ran out; say so in the report or the session notes")
+        if any(r["status"] == "stalled" for r in results):
+            notes.append("some parts stalled (no progress) and were given up; what they saved is kept; say so in "
+                         "the report")
+        if notes:
+            out["note"] = "; ".join(notes)
+        if all(r["status"] in ("failed", "skipped", "stalled") for r in results) and not out["saved_total"]:
             out["error"] = "every part failed; see the summaries"
         return out
 
@@ -825,6 +933,7 @@ class Scout:
         budget = 4096 if final else 2048
         cuts = timeouts = 0
         while True:
+            self._check_stop()
             t0 = time.perf_counter()
             try:
                 r = self.model_policy.call(
@@ -851,6 +960,7 @@ class Scout:
                         completion_tokens=getattr(r, "completion_tokens", None), messages=len(self.rec.messages),
                         tools=[c.function.name for c in r.tool_calls], text_chars=len(r.text or ""),
                         offered=len(tools if tools is not None else self.tools))
+            self._progress()
             if not r.tool_calls and not (r.text or "").strip() and _finish_reason(r) == "length":
                 if not final and self.deadline.expired:
                     self.notify("model answer cut off after the time budget ended; closing instead of retrying")
@@ -862,6 +972,15 @@ class Scout:
                 self.notify(f"model answer cut off; retrying with max_tokens={budget}")
                 continue
             return r
+
+    # -- Q7: a sub-agent's stop flag and progress -----------------------------------------------------
+    def _check_stop(self) -> None:
+        if self.stop is not None and self.stop.is_set():
+            raise PartStopped(f"part {self.rec.id} was given up by its parent")
+
+    def _progress(self) -> None:
+        if self.on_progress is not None:
+            self.on_progress()
 
     # -- resilience bookkeeping ---------------------------------------------------------------------
     def _nudge(self, text: str) -> None:
@@ -1230,6 +1349,7 @@ class Scout:
         """Run one turn's tool calls. Returns True when the task ended (finish or hand-off)."""
         rec, st = self.rec, self.rec.state
         for c in calls:
+            self._check_stop()
             name = c.function.name
             try:
                 args = json.loads(c.function.arguments or "{}")
@@ -1352,6 +1472,7 @@ class Scout:
                 except Exception as e:  # noqa: BLE001 - a failing tool is reported to the model
                     result, ok = {"error": f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"}, False
                 step = rec.log(name, args, ok, _short(result, 500), time.perf_counter() - t0, call_id=c.id)
+            self._progress()
             trace.event(rec.dir, "tool", n=step.n, name=name, ok=ok, seconds=step.seconds, summary=step.summary[:300])
             self.notify(f"[{step.n}] {name} {'ok' if ok else 'FAILED'} ({step.seconds:.1f}s)")
             rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": _short(result)})
