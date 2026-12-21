@@ -64,7 +64,11 @@ Second-round findings (each checked against the code at `6a4ae4b`; all fixed in 
 - **Third review:** Gemini Neon reviewed `6a4ae4b..093de63` (572 passed) and found R1–R6 and the wording fixed, with no high or medium findings. Its small findings were fixed by the orchestrator in `b66e35e`: the "is stricter" note is printed only when the run starts, after the notes of flags taken then (low); the AGENTS.md §5 row names the flag on `run` and `resume` (improvement); tests close their clients and server (improvement). It also found an older bug: an attended `resume` of a record with no Tor choice and no flag saved the approval mode and then failed to start. Now the Tor question is asked first (rule 3), before anything is written. 574 tests pass on the branch and on the merge.
 - **Merged** into `v2` with a merge commit, `fa4c0d7`, and pushed. The State of Q1–Q4 in V2.md is Merged.
 
-## Stage 1, group 2: Q5–Q8 (integrity and hints) — builder running (branch `t3/v2-stage1-q5-q8-download-report-checks`, from `07e8b00`)
+## Stage 1, group 2: Q5–Q8 (integrity and hints) — built; review running; not merged (branch `t3/v2-stage1-q5-q8-download-report-checks`, from `07e8b00`)
+
+- **Builder:** Claude Opus, one commit per package: `b9fe1cc` Q5 (download gate, `fetch_range`), `14bfb03` Q6 (`scout/filecheck.py`), `b240e67` Q7 (`scout/subtasks.py`, stall timeout), `feafbbb` Q8 (`scout/hints.py`). 644 tests pass there (574 + 70). Deviations it reported: Q6 skips its model call when the report names nothing saved (a word list), and may run up to 60 s past `_check_report`'s limit; no ZIP trailer check. It changed inputs of three existing test files (questions of 3 words or more for Q7; one test now reads planner calls only); their checks are unchanged.
+- **Orchestrator's own note:** the brief's "fewer than 3 words" refusal rejects ordinary two-word sub-topics ("salt caverns"); to be relaxed to fewer than 2 words with the review fixes.
+- **Review** of `07e8b00..feafbbb` by Gemini Neon is running.
 
 Starts from `v2` after group 1's merge, with 574 tests passing there. One builder, then one review, as for group 1.
 
