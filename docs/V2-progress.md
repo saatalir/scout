@@ -10,11 +10,11 @@ Last updated: 2026-12-21.
 
 The user said to continue on 2026-12-21, and asked that everything be built modular and extensible so cases can be added later: the briefs now ask for one table or registry per varying part and an AGENTS.md §5 row per extension point. The approval question below was not answered; the build goes on with the stricter rule that is on the branch (the safer of the two), and R6 follows it. It can still be changed.
 
-Order now: the orchestrator fixes R1–R6 on the group 1 branch; a third review; merge group 1. The Q9 builder runs meanwhile on its own branch from `v2` (brief: [V2-brief-q9.md](V2-brief-q9.md)). Then the group 2 builder from the new `v2`.
+Order now: R1–R6 are fixed on the group 1 branch (`093de63`, 572 tests pass); a third Gemini Neon review of `6a4ae4b..093de63` is running (its branch: a detached worktree at `093de63`); then merge group 1. The Q9 builder runs meanwhile on its own branch from `v2` (brief: [V2-brief-q9.md](V2-brief-q9.md)). Then the group 2 builder from the new `v2`.
 
 **Open question for the user (approval mode on resume).** Q1 makes `resume` compare `--approvals` with the record, so the record now stores the mode a task started with. The builder made the record the only source on resume. Then a task started under `auto` keeps approving its own actions after the user tightens `SCOUT_APPROVALS`, and AGENTS.md rule 18 says a scheduled session follows `SCOUT_APPROVALS`. The fix commit (`6a4ae4b`) therefore uses, on each resumed run, the stricter of the record's mode and the current `SCOUT_APPROVALS` (deny over ask over auto) and prints a note. The catch: a task started with `run --approvals auto` while `SCOUT_APPROVALS=ask` goes back to `ask` on resume, as in Version 1; to resume it under `auto` the setting must allow `auto` too. The other choice is that the record alone decides. The user has not answered; on 2026-12-21 the build continued with the stricter rule.
 
-## Stage 1, group 1: Q1–Q4 (run control) — built, reviewed twice, second-round fixes open, not merged
+## Stage 1, group 1: Q1–Q4 (run control) — built, reviewed twice, second-round fixes in `093de63`, third review running, not merged
 
 | Package | Built (on the builder's branch) | Reviewed | Merged into `v2` |
 | --- | --- | --- | --- |
@@ -49,7 +49,7 @@ Findings and what was decided (each checked against the code):
 | O2 | Orchestrator, Q1: `resume` takes the approval mode from the record alone, so a task started under `auto` keeps `auto` after `SCOUT_APPROVALS` was tightened; rule 18 says a scheduled session follows `SCOUT_APPROVALS` | **Decided:** the record keeps the mode fixed at the start (the Q1 row), and a run uses the stricter of the record and the current `SCOUT_APPROVALS` (deny over ask over auto), with a note. A flag on `resume` still cannot change the record. For the user to confirm. |
 | O4 | Orchestrator, Q4: a temporary local profile gets `TMPDIR` inside the task folder; on Linux Chromium aborts when its socket path under `TMPDIR` is over 108 bytes (read from Chromium's source, not run on Linux) | **Real on Linux.** `TMPDIR` is set only where the path fits; SETUP.md says so. |
 
-Second-round findings (each checked against the code at `6a4ae4b`; none is fixed yet):
+Second-round findings (each checked against the code at `6a4ae4b`; all fixed in `093de63` as planned, R6 with the stricter rule):
 
 | Id | Finding | Decision |
 | --- | --- | --- |
