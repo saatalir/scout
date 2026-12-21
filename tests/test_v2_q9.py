@@ -562,9 +562,15 @@ def test_a_line_break_that_may_submit_is_approved_first():
     out = tools(Eyes(), scr, coords="pixels", approve=lambda s: asked.append(s) or False).call(
         "vision_type", {"target": "", "text": "Alice\n"})
     assert out["decision"] == "denied" and asked and not scr.typed
+    asked = []
     scr = FakeScreen(element=None, focused={"label": "Notes", "editable": True, "in_form": False})
-    tools(Eyes(), scr, coords="pixels").call("vision_type", {"target": "", "text": "line one\nline two"})
-    assert scr.typed == ["line one\nline two"]                           # a text area: a line break is text
+    tools(Eyes(), scr, coords="pixels", approve=lambda s: asked.append(s) or False).call(
+        "vision_type", {"target": "", "text": "line one\nline two"})
+    assert scr.typed == ["line one\nline two"] and not asked             # a text area: a line break is text
+    scr = FakeScreen(element=None, focused={"label": "Name"})               # a screen that does not say
+    out = tools(Eyes(), scr, coords="pixels", approve=lambda s: asked.append(s) or False).call(
+        "vision_type", {"target": "", "text": "Alice\n"})
+    assert out["decision"] == "denied" and 'into "Name"' in asked[-1] and not scr.typed
 
 
 def test_consent_controls_that_do_not_accept_are_not_refused():
@@ -577,10 +583,10 @@ def test_consent_controls_that_do_not_accept_are_not_refused():
     out = tools(Eyes(where={"x": 10, "y": 10, "label": "Consent"}), scr, coords="pixels").call(
         "vision_click", {"target": "the Consent button"})
     assert "never accepts cookies" in out["error"] and not scr.clicks
-    scr = FakeScreen(element={"label": "Consent ID", "editable": True})
-    tools(Eyes(where={"x": 10, "y": 10, "label": "Consent ID"}), scr, coords="pixels").call(
-        "vision_type", {"target": "the Consent ID field", "text": "42"})
-    assert scr.typed == ["42"]
+    scr = FakeScreen(element={"label": "Accept cookies", "editable": True}, focused={"editable": True})
+    tools(Eyes(where={"x": 10, "y": 10, "label": "Accept cookies"}), scr, coords="pixels").call(
+        "vision_type", {"target": "the Accept cookies field", "text": "42"})
+    assert scr.typed == ["42"]                                  # a field the browser reports: not the cookie gate's
 
 
 def test_a_planner_summary_still_shows_what_the_element_reads():
@@ -590,3 +596,33 @@ def test_a_planner_summary_still_shows_what_the_element_reads():
           approve=lambda s: asked.append(s) or False).call(
         "vision_click", {"target": "the Continue button", "action_summary": "Continue to the next page"})
     assert asked[0].startswith("Continue to the next page") and "Place order" in asked[0]
+
+
+@pytest.mark.parametrize("name", ["Consent to all cookies", "Yes, I consent", "Yes, I consent to all", "Give consent",
+                                  "Consent & close", "Consent to tracking", "I consent to the use of cookies"])
+def test_affirmative_consent_is_a_cookie_accept(name):
+    scr = FakeScreen(element={"label": name})
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": name}), scr, coords="pixels").call(
+        "vision_click", {"target": f"the {name} button"})
+    assert "never accepts cookies" in out["error"] and not scr.clicks
+
+
+def test_with_no_label_the_target_is_judged():
+    scr = FakeScreen(element=None)
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": ""}), scr, coords="pixels").call(
+        "vision_click", {"target": "the Consent button"})
+    assert "never accepts cookies" in out["error"] and not scr.clicks
+
+
+def test_a_focused_element_that_does_not_say_it_is_a_field_is_judged_by_its_names():
+    scr = FakeScreen(element=None, focused={"label": "Place order"})
+    out = tools(Eyes(), scr, coords="pixels").call("vision_type", {"target": "", "text": " "})
+    assert "not a field" in out["error"] and not scr.typed
+
+
+def test_vision_type_approval_lists_the_element_names():
+    asked = []
+    scr = FakeScreen(element={"label": "Continue", "labels": ["Continue", "Place order"]})
+    tools(Eyes(where={"x": 10, "y": 10, "label": "Continue"}), scr, coords="pixels",
+          approve=lambda s: asked.append(s) or False).call("vision_type", {"target": "the box", "text": "x"})
+    assert asked and "Place order" in asked[0] and not scr.typed

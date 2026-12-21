@@ -43,7 +43,12 @@ PASSWORD_WORDS = re.compile(r"pass(word|code|phrase)|\bpin\b|κωδικ|passwort
 CAPTCHA_WORDS = re.compile(r"captcha|recaptcha|hcaptcha|turnstile|not a robot|verify (that )?you are (a )?human|"
                            r"bot check|security check|puzzle|select all (the )?(images|squares)", re.I)
 COOKIE_WORDS = re.compile(r"cookie|consent|tracking|privacy choices", re.I)
-CONSENT_ONLY = re.compile(r"^\s*(i\s+|yes,?\s+)?consent(\s+(to\s+)?all)?(\s+and\s+continue)?\s*[.!]?\s*$", re.I)   # "Consent"
+# An affirmative consent ("Consent", "Yes, I consent to all cookies", "Give consent", "Consent & close"), never a
+# control about consent ("Manage consent", "Decline consent", "Consent settings", "Informed consent form").
+CONSENT_ONLY = re.compile(
+    r"^\s*(yes,?\s+)?(i\s+)?((give|grant)\s+)?consent"
+    r"(\s+(to\s+)?(all|cookies|tracking|all\s+cookies|all\s+purposes|(all\s+)?(the\s+)?use\s+of\s+cookies))?"
+    r"(\s*(and|&)\s*(continue|close|proceed))?\s*[.!]?\s*$", re.I)
 ACCEPT_ALL = re.compile(r"\b(accept|allow|agree)\b.{0,12}\b(all|cookies|tracking)\b", re.I)
 KEYS = {"enter", "tab", "escape", "backspace", "delete", "space", "pageup", "pagedown", "home", "end",
         "arrowup", "arrowdown", "arrowleft", "arrowright"}
@@ -171,6 +176,12 @@ OPPOSITE_PHRASES: tuple[tuple[str, str], ...] = (
 NEGATIONS = frozenset({"not", "no", "without", "never", "don", "dont"})    # a negation in one label only: opposite
 # (an action, its opposite): "Cancel order" is the opposite of "Order", not of "Cancel".
 OPPOSITE_PAIRS: tuple[tuple[str, str], ...] = tuple((y, n) for yes, no in OPPOSITE_GROUPS for y in yes for n in no)
+
+
+def _target_label(target: str) -> str:
+    """A planner's description as a label: "the Consent button" → "Consent"."""
+    t = re.sub(r"^\s*the\s+", "", target or "", flags=re.I)
+    return re.sub(r"\s+(button|link|box|option|control)\s*$", "", t, flags=re.I).strip(" '\"")
 
 
 def _label_words(text: str) -> list[str]:
@@ -313,7 +324,7 @@ class VisionTools:
         from .browser.consent import is_reject_label
         if is_reject_label(label) or (not label and is_reject_label(target)):
             return False
-        if ACCEPT_ALL.search(label or target) or CONSENT_ONLY.match(label or ""):
+        if ACCEPT_ALL.search(label or target) or CONSENT_ONLY.match(label or _target_label(target)):
             return True
         return bool(COOKIE_WORDS.search(" ".join((target, label, context)))
                     and re.search(r"\b(accept|allow|agree|ok|got it|continue)\b", label or target, re.I))
@@ -398,9 +409,10 @@ class VisionTools:
                     if not self.approve(summary):
                         return {"decision": "denied", "note": "The human did not approve; nothing was clicked or typed."}
             scr.click(where["x"], where["y"])
-        elif scr.focused() is None:
+        focus = scr.focused()
+        if focus is None and not target:
             return {"error": "on this screen Scout cannot tell which field has focus: describe the field (target)."}
-        focus = scr.focused() or {}
+        focus = focus or {}
         names = self._names(focus)
         if focus.get("password") or any(PASSWORD_WORDS.search(n) for n in names):
             return {"error": "the focused field is a password field: nothing was typed. Use hand_to_human."}
@@ -408,13 +420,16 @@ class VisionTools:
             return {"error": "the focused field belongs to a CAPTCHA or bot check: Scout never solves it. Use "
                              "hand_to_human."}
         # Typed keys reach whatever has focus: a space or a line break on a focused button presses it.
-        if focus.get("editable") is False or focus.get("submit_like") or (
-                focus.get("editable") is not True and self._cookie_accept("", "", names)):
+        # What the screen does not say is not assumed: a focused element is a field only when it says so.
+        if focus.get("editable") is False or focus.get("submit_like") or (focus.get("editable") is not True and (
+                self._cookie_accept("", "", names) or SUBMIT_WORDS.search(" ".join(names)))):
             return {"error": "the focused element is a button or a link, not a field: nothing was typed. Describe "
                              "the field (target), or use vision_click for the button."}
         if "\n" in text or "\r" in text:          # a line break can submit a form, as Enter does
-            if not focus or focus.get("in_form") or focus.get("submit_like"):
-                summary = f"Type text with a line break (it may submit the form) on {scr.state().get('url', scr.name)}"
+            if focus.get("in_form") is not False or focus.get("submit_like"):    # not known to be outside a form
+                where = f' into "{names[0]}"' if names else ""
+                summary = (f"Type text with a line break{where} (it may submit the form) on "
+                           f"{scr.state().get('url', scr.name)}")
                 if not self.approve(summary):
                     return {"decision": "denied", "note": "The human did not approve; nothing was typed."}
         scr.type_text(text)
