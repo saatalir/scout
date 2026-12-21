@@ -527,22 +527,25 @@ AT_POINT_JS = r"""
   const names = [hit.getAttribute('aria-label')];
   const by = hit.getAttribute('aria-labelledby');
   if (by) names.push(by.split(/\s+/).map(id => document.getElementById(id)).filter(Boolean).map(n => n.innerText).join(' '));
-  if (['input', 'select', 'textarea'].includes(t) || hit.isContentEditable) {     // a field: never its content
-    if (hit.id) { const l = document.querySelector(`label[for="${CSS.escape(hit.id)}"]`); if (l) names.push(l.innerText); }
-    const wrap = hit.closest('label'); if (wrap) names.push(wrap.innerText);
+  const control = ['input', 'select', 'textarea'].includes(t);
+  if (control || hit.isContentEditable) {                                 // a field: never its content
+    if (control && hit.id) { const l = document.querySelector(`label[for="${CSS.escape(hit.id)}"]`); if (l) names.push(l.innerText); }
+    const wrap = control && hit.closest('label'); if (wrap) names.push(wrap.innerText);
     if (t === 'input' && ['submit', 'button', 'reset'].includes(type)) names.push(hit.value);
     if (t === 'input' && type === 'image') names.push(hit.alt);
     names.push(hit.placeholder, hit.title);
   } else {
-    const img = hit.querySelector('img[alt]');
-    names.push(hit.innerText, hit.title, hit.alt, img && img.alt);
+    names.push(hit.innerText, hit.title, hit.alt, ...[...hit.querySelectorAll('img[alt]')].map(i => i.alt));
   }
   const labels = [...new Set(names.map(text).filter(Boolean))];
   const label = labels[0] || '';
   const form = hit.form || hit.closest('form');
   const submit = (t === 'button' && form && (!hit.getAttribute('type') || hit.type === 'submit')) ||
                  (t === 'input' && ['submit', 'image'].includes(type));
-  return {tag: t, type, label, labels, password: type === 'password', submit_like: !!submit,
+  const editable = t === 'textarea' || t === 'select' || !!hit.isContentEditable ||
+                   (t === 'input' && !['submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'file', 'range',
+                                       'color'].includes(type));
+  return {tag: t, type, label, labels, editable, password: type === 'password', submit_like: !!submit,
           in_form: !!form && (t === 'input' && !['checkbox', 'radio', 'button'].includes(type))};
 }
 """

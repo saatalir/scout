@@ -31,7 +31,11 @@ names both labels and the point. The password and CAPTCHA refusals come first, s
 and its text is never repeated; the cookie and approval gates come after, so they only judge the point that is
 clicked; every gate reads every name of the element (a button named "Continue" for screen readers that shows
 "Accept all cookies" is refused), and an approval shows what the element really reads. Typing never presses a
-button: a submit or cookie button at the point is refused by `vision_type`. The desktop's password
+button: `vision_type` clicks the point first, so in the browser it types only where the element at the point is a
+field (`editable`), and on a screen that cannot tell (the desktop) a cookie accept is refused and a submit is
+approved first. The element check is a heuristic to catch a wrong point; the gates do not depend on it: they read
+every name of the element (in the cookie gate, together), and an approval lists the element's names that differ
+from the model's label, also after a summary the planner wrote. The desktop's password
 question names the point in the same convention as the answer.
 
 **Gates, in code, on every screen:**

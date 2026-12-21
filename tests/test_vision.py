@@ -45,7 +45,9 @@ LABELS = """<!doctype html><html><head><title>Sign in</title></head><body><main>
 <input id=email value="someone@example.org" placeholder="you@example.org" style="position:absolute;left:20px;top:20px;width:200px">
 <input id=pw type=password value="S3cr3tPass!" style="position:absolute;left:20px;top:80px;width:200px">
 <div id=ed contenteditable=true style="position:absolute;left:300px;top:20px;width:200px;height:30px">typed by me</div>
-<button id=img style="position:absolute;left:300px;top:80px;width:60px;height:40px"><img alt="Accept all cookies" width=20 height=20></button>
+<button id=img style="position:absolute;left:300px;top:80px;width:60px;height:40px"><img alt="" width=10 height=10><img alt="Accept all cookies" width=20 height=20></button>
+<label style="position:absolute;left:300px;top:140px">Bio <div id=bio contenteditable=true style="display:inline-block;width:150px;height:30px">secret typed text</div></label>
+<input id=pic type=image alt="Place order" style="position:absolute;left:300px;top:200px;width:60px;height:40px">
 <input id=go type=submit value="Sign in" style="position:absolute;left:20px;top:140px;width:120px;height:40px">
 </form></main></body></html>"""
 
@@ -272,4 +274,8 @@ def test_the_screen_names_an_element_by_its_labels_never_by_a_typed_value(runner
     assert pw["password"] and "S3cr3tPass" not in json.dumps(pw)              # no name at all, never the value
     assert "typed by me" not in json.dumps(scr.at(**centre(runner, "#ed")))     # an editable area: not its content
     assert "Accept all cookies" in scr.at(**centre(runner, "#img"))["labels"]   # a picture button: its alt text
+    assert "secret typed text" not in json.dumps(scr.at(**centre(runner, "#bio")))
+    pic = scr.at(**centre(runner, "#pic"))
+    assert "Place order" in pic["labels"] and pic["editable"] is False
+    assert email["editable"] is True and scr.at(**centre(runner, "#go"))["editable"] is False
     assert scr.at(**centre(runner, "#go"))["label"] == "Sign in"

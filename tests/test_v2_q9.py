@@ -183,6 +183,12 @@ def test_an_out_of_range_answer_clicks_nothing():
     ("Sign in", "Sign up", False),
     ("Cookies off", "Disable cookies on this site", True),        # "on" and "off" alone are not opposites
     ("Fill out form", "Fill in form", True),
+    ("Decline consent", "Consent", False),                        # one label holds both words of a pair
+    ("Cancel submit", "Submit", False),
+    ("Sign up", "Sign out", False),
+    ("Continue to payment", "Back to payment", False),
+    ("Disable cookies", "Accept cookies", False),
+    ("Grant access", "Revoke access", False),
     ("…", "Delete", True),                                        # nothing left to compare: no check
 ])
 def test_labels_agree(said, seen, agree):
@@ -471,6 +477,11 @@ def test_every_gate_reads_every_name_of_the_element():
     out = tools(Eyes(where={"x": 10, "y": 10, "label": "Continue"}), scr, coords="pixels",
                 approve=lambda s: asked.append(s) or False).call("vision_click", {"target": "the Continue button"})
     assert out["decision"] == "denied" and not scr.clicks
+    assert "Place order" in asked[0]                         # the person is shown what the button really says
+    scr = FakeScreen(element={"label": "Cookie notice", "labels": ["Cookie notice", "Continue"]})
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": "Continue"}), scr, coords="pixels").call(
+        "vision_click", {"target": "the Continue button"})
+    assert "never accepts cookies" in out["error"] and not scr.clicks       # the cookie context is another name
     scr = FakeScreen(element={"label": "Go", "labels": ["Go", "Verify you are human"]})
     out = tools(Eyes(where={"x": 10, "y": 10, "label": "Go"}), scr, coords="pixels").call(
         "vision_click", {"target": "Go"})
@@ -482,12 +493,13 @@ def test_the_person_is_shown_what_the_element_really_reads():
     scr = FakeScreen(element={"label": "Submit application", "submit_like": True})
     tools(Eyes(where={"x": 10, "y": 10, "label": "Submit"}), scr, coords="pixels",
           approve=lambda s: asked.append(s) or True).call("vision_click", {"target": "the submit button"})
-    assert asked and 'Click "Submit" (the element there reads "Submit application")' in asked[0]
+    assert asked and asked[0].startswith('Click "Submit" on ')
+    assert asked[0].endswith('(the element there reads "Submit application")')
 
 
 def test_typing_never_presses_a_button_at_the_point():
     for element in ({"label": "Send", "submit_like": True}, {"label": "Accept all cookies"},
-                    {"label": "PIN code"}):
+                    {"label": "PIN code"}, {"label": "Place order", "editable": False}):
         scr = FakeScreen(element=element)
         out = tools(Eyes(where={"x": 10, "y": 10, "label": ""}), scr, coords="pixels").call(
             "vision_type", {"target": "the box", "text": "x"})
@@ -511,3 +523,23 @@ def test_the_reply_placeholder_comes_from_the_convention(monkeypatch):
     out = vision.locate(eyes, png(), "Next", "fraction")
     assert (out["x"], out["y"]) == (round(0.5 * (W - 1)), round(0.5 * (H - 1)))
     assert '"x": <float>' in eyes.prompts[-1] and "<int>" not in eyes.prompts[-1]
+
+
+def test_on_a_screen_that_cannot_tell_typing_at_a_button_is_gated():
+    asked = []
+    scr = FakeScreen(element=None)
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": "Place order"}, answer="no"), scr, coords="pixels",
+                approve=lambda s: asked.append(s) or False).call("vision_type", {"target": "the box", "text": "x"})
+    assert out["decision"] == "denied" and "Place order" in asked[0] and not scr.clicks and not scr.typed
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": "Accept all cookies"}, answer="no"), scr, coords="pixels").call(
+        "vision_type", {"target": "the box", "text": "x"})
+    assert "not a field" in out["error"] and not scr.clicks
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": "Search"}, answer="no"), scr, coords="pixels").call(
+        "vision_type", {"target": "the search box", "text": "gas"})
+    assert scr.typed == ["gas"]                                          # an ordinary field is typed into
+
+
+def test_the_focused_field_is_checked_by_its_names():
+    scr = FakeScreen(element=None, focused={"label": "PIN code"})
+    out = tools(Eyes(), scr, coords="pixels").call("vision_type", {"target": "", "text": "1234"})
+    assert "password field" in out["error"] and not scr.typed

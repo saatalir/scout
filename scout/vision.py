@@ -152,16 +152,19 @@ def locate(llm, png: bytes, target: str, coords: str | None = None) -> dict:
 # a group, or a phrase pair when a new one turns up.
 OPPOSITE_GROUPS: tuple[tuple[frozenset[str], frozenset[str]], ...] = tuple(
     (frozenset(yes.split()), frozenset(no.split())) for yes, no in (
-        ("accept allow agree approve consent", "reject decline deny refuse disagree block"),
-        ("ok confirm place save submit send apply pay buy continue yes", "cancel discard"),
-        ("save keep add create", "delete remove"),
-        ("next", "previous prev back"),
-        ("enable", "disable"), ("show", "hide"), ("open", "close"), ("subscribe", "unsubscribe"),
-        ("follow", "unfollow"), ("buy", "sell"), ("increase", "decrease"), ("first", "last"),
+        ("accept allow agree approve consent confirm enable grant",
+         "reject decline deny refuse disagree block disable cancel revoke"),
+        ("ok confirm place save submit send apply pay buy purchase order book reserve publish post register "
+         "transfer continue yes", "cancel discard"),
+        ("save keep add create", "delete remove discard"),
+        ("next continue forward", "previous prev back"),
+        ("show", "hide"), ("open", "close"), ("subscribe", "unsubscribe"), ("follow", "unfollow"),
+        ("block", "unblock"), ("buy", "sell"), ("increase", "decrease"), ("first", "last"),
         ("login signin", "logout signout"),
     ))
 OPPOSITE_PHRASES: tuple[tuple[str, str], ...] = (
-    ("sign in", "sign out"), ("sign in", "sign up"), ("log in", "log out"), ("opt in", "opt out"),
+    ("sign in", "sign out"), ("sign in", "sign up"), ("sign up", "sign out"), ("log in", "log out"),
+    ("opt in", "opt out"),
     ("turn on", "turn off"), ("switch on", "switch off"), ("zoom in", "zoom out"), ("scroll up", "scroll down"),
 )
 NEGATIONS = frozenset({"not", "no", "without", "never", "don", "dont"})    # a negation in one label only: opposite
@@ -183,8 +186,8 @@ def _opposed(a: list[str], b: list[str]) -> bool:
     sa, sb = set(a), set(b)
     if bool(sa & NEGATIONS) != bool(sb & NEGATIONS):
         return True
-    if any(len(pair & sa - sb) == 1 and len(pair & sb - sa) == 1 and (pair & sa) != (pair & sb)
-           for pair in OPPOSITES):
+    # Both words of a pair occur, and not in the same way on both sides: "Decline consent" / "Consent" too.
+    if any(pair <= (sa | sb) and (pair & sa) != (pair & sb) for pair in OPPOSITES):
         return True
     for p, q in OPPOSITE_PHRASES:
         p, q = p.split(), q.split()
@@ -279,16 +282,15 @@ class VisionTools:
         if miss:
             return {**miss, "screenshot": self._save(before)}
         names = " ".join(filter(None, [target, label, *seen]))
-        if self._accepts_cookies(target, label or (seen[0] if seen else "")) or any(
-                self._accepts_cookies(target, n) for n in seen):
+        if self._cookie_accept(target, label, seen):
             return {"error": "Scout never accepts cookies or tracking for the user: decline non-essential cookies "
                              "(\"Reject all\", \"Necessary only\"), or get the content another way."}
         decision = None
         if el.get("submit_like") or SUBMIT_WORDS.search(names):
-            what = f'"{label or target}"'
-            if seen and seen[0].lower() != (label or target).lower():     # the person sees what is really there
-                what += f' (the element there reads "{seen[0]}")'
-            summary = str(a.get("action_summary") or f'Click {what} on {scr.state().get("url", scr.name)}')
+            shown = label or target
+            other = [n for n in seen if n.lower() != shown.lower()]
+            note = f' (the element there reads "{"; ".join(other)}")' if other else ""   # what is really there
+            summary = str(a.get("action_summary") or f'Click "{shown}" on {scr.state().get("url", scr.name)}') + note
             if not self.approve(summary):
                 return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
             decision = "approved"
@@ -301,14 +303,21 @@ class VisionTools:
         return out
 
     @staticmethod
-    def _accepts_cookies(target: str, label: str) -> bool:
+    def _accepts_cookies(target: str, label: str, context: str = "") -> bool:
+        """Whether clicking `label` accepts cookies or tracking; `context` is the element's other names (an
+        aria-label "Cookie notice" on a button that reads "Continue")."""
         from .browser.consent import is_reject_label
         if is_reject_label(label) or (not label and is_reject_label(target)):
             return False
         if ACCEPT_ALL.search(label or target):
             return True
-        return bool(COOKIE_WORDS.search(target + " " + label)
-                    and re.search(r"\b(accept|allow|agree|ok|got it|continue)\b", label or target, re.I))
+        return bool(COOKIE_WORDS.search(" ".join((target, label, context)))
+                    and re.search(r"\b(accept|allow|agree|consent|ok|got it|continue)\b", label or target, re.I))
+
+    def _cookie_accept(self, target: str, label: str, seen: list[str]) -> bool:
+        """The cookie gate over every name: the model's label and each name of the element, in the element's context."""
+        context = " ".join(seen)
+        return any(self._accepts_cookies(target, n, context) for n in (label or (seen[0] if seen else ""), *seen))
 
     @staticmethod
     def _names(el: dict) -> list[str]:
@@ -362,16 +371,29 @@ class VisionTools:
             miss = self._label_miss(where.get("label", ""), el or {}, where["x"], where["y"], "typed")
             if miss:
                 return miss
-            # Typing first clicks the point: a button there (a submit, a cookie accept) would be pressed ungated.
-            if (el or {}).get("submit_like") or any(self._accepts_cookies(target, n) for n in seen):
-                return {"error": "the point is a button, not a field: nothing was clicked or typed. Describe the "
-                                 "field, or use vision_click for the button."}
+            # Typing first clicks the point, so a button there (a submit, a cookie accept) must not be pressed ungated.
+            # The browser says whether the point is a field; a screen that cannot tell (the desktop) is judged by
+            # the words: a cookie accept is refused, a submit is approved first, as by vision_click.
+            label = where.get("label", "")
+            if self._cookie_accept(target, label, seen) or (el or {}).get("submit_like") or (
+                    el is not None and el.get("editable") is False):
+                return {"error": "the point is a button or a link, not a field: nothing was clicked or typed. Describe "
+                                 "the field, or use vision_click for the button."}
+            if el is None or "editable" not in el:
+                if SUBMIT_WORDS.search(" ".join(said + [target])):
+                    summary = f'Click "{label or target}" to type into it on {scr.state().get("url", scr.name)}'
+                    if not self.approve(summary):
+                        return {"decision": "denied", "note": "The human did not approve; nothing was clicked or typed."}
             scr.click(where["x"], where["y"])
         elif scr.focused() is None:
             return {"error": "on this screen Scout cannot tell which field has focus: describe the field (target)."}
         focus = scr.focused() or {}
-        if focus.get("password"):
+        names = self._names(focus)
+        if focus.get("password") or any(PASSWORD_WORDS.search(n) for n in names):
             return {"error": "the focused field is a password field: nothing was typed. Use hand_to_human."}
+        if focus.get("captcha") or any(CAPTCHA_WORDS.search(n) for n in names):
+            return {"error": "the focused field belongs to a CAPTCHA or bot check: Scout never solves it. Use "
+                             "hand_to_human."}
         scr.type_text(text)
         self._record("vision_type", {"target": target, "text": text}, target)
         return {"typed": len(text), **self._after(scr, before)}
