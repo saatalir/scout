@@ -10,7 +10,7 @@ Last updated: 2026-12-21.
 
 The user said to continue on 2026-12-21, and asked that everything be built modular and extensible so cases can be added later: the briefs now ask for one table or registry per varying part and an AGENTS.md §5 row per extension point. The approval question below was not answered; the build goes on with the stricter rule that is on the branch (the safer of the two), and R6 follows it. It can still be changed.
 
-Group 1 (Q1–Q4) is merged into `v2` (`fa4c0d7`, 574 tests pass) and pushed. The Q9 builder is running on its own branch from `v2` (brief: [V2-brief-q9.md](V2-brief-q9.md)). The group 2 (Q5–Q8) builder starts from `v2` after this file is pushed.
+Group 1 (Q1–Q4) is merged into `v2` (`fa4c0d7`, 574 tests pass) and pushed. The Q9 builder is running on its own branch from `v2` (brief: [V2-brief-q9.md](V2-brief-q9.md)). The group 2 (Q5–Q8) builder is running on `t3/v2-stage1-q5-q8-download-report-checks`, from `v2` at `07e8b00`.
 
 **Open question for the user (approval mode on resume).** Q1 makes `resume` compare `--approvals` with the record, so the record now stores the mode a task started with. The builder made the record the only source on resume. Then a task started under `auto` keeps approving its own actions after the user tightens `SCOUT_APPROVALS`, and AGENTS.md rule 18 says a scheduled session follows `SCOUT_APPROVALS`. The fix commit (`6a4ae4b`) therefore uses, on each resumed run, the stricter of the record's mode and the current `SCOUT_APPROVALS` (deny over ask over auto) and prints a note. The catch: a task started with `run --approvals auto` while `SCOUT_APPROVALS=ask` goes back to `ask` on resume, as in Version 1; to resume it under `auto` the setting must allow `auto` too. The other choice is that the record alone decides. The user has not answered; on 2026-12-21 the build continued with the stricter rule.
 
@@ -64,7 +64,7 @@ Second-round findings (each checked against the code at `6a4ae4b`; all fixed in 
 - **Third review:** Gemini Neon reviewed `6a4ae4b..093de63` (572 passed) and found R1–R6 and the wording fixed, with no high or medium findings. Its small findings were fixed by the orchestrator in `b66e35e`: the "is stricter" note is printed only when the run starts, after the notes of flags taken then (low); the AGENTS.md §5 row names the flag on `run` and `resume` (improvement); tests close their clients and server (improvement). It also found an older bug: an attended `resume` of a record with no Tor choice and no flag saved the approval mode and then failed to start. Now the Tor question is asked first (rule 3), before anything is written. 574 tests pass on the branch and on the merge.
 - **Merged** into `v2` with a merge commit, `fa4c0d7`, and pushed. The State of Q1–Q4 in V2.md is Merged.
 
-## Stage 1, group 2: Q5–Q8 (integrity and hints) — builder starting
+## Stage 1, group 2: Q5–Q8 (integrity and hints) — builder running (branch `t3/v2-stage1-q5-q8-download-report-checks`, from `07e8b00`)
 
 Starts from `v2` after group 1's merge, with 574 tests passing there. One builder, then one review, as for group 1.
 
@@ -72,7 +72,7 @@ The builder brief is written and kept in [V2-brief-q5-q8.md](V2-brief-q5-q8.md),
 
 In short: Q5 puts the body checks into `verify_bytes` and the HTTP checks into `download_file`, with one small ranged-request primitive for F1 and no chunk loop; Q6 lets one extractor call list what a report says was saved while code decides from the record, the library and the file's own text; Q7 repairs or refuses sub-task payloads in one function and reports a part with no progress for 600 s as `stalled`; Q8 records each gate denial as a hint (what, why, what would unlock it) and shows the hints to a resumed run and to a new task that carries them.
 
-## Stage 1, Q9 (vision coordinates) — not started
+## Stage 1, Q9 (vision coordinates) — builder running (branch `t3/v2-q9-vision-coords`, from `7abb66e`)
 
 Added to the plan on 2026-12-17 from the baseline: the vision role fails its gate on qwen4-35b because a located point comes back with x on a 0–1000 grid and y in pixels (the row in [V2.md](V2.md) has the fix). It touches `scout/vision.py`, the eval suites and their tests only, so it gets its own builder and branch from `v2`, beside either group, and its own review. Its last check is on the engine: the vision suite over 3 repeats. Brief: [V2-brief-q9.md](V2-brief-q9.md). Started 2026-12-21; the engine check is left to the user (the orchestrator runs nothing against the model server).
 

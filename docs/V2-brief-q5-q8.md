@@ -16,7 +16,7 @@ You are the builder for one group of work packages in Online Scout, a local-firs
 
 **Start here**
 
-1. Your working directory should be a git worktree of the repository, started from the `v2` branch at commit {{V2_HEAD}}. Check with `git log --oneline -1` and that `docs/V2.md` exists and shows Q1–Q4 as Built. If not, stop and report that; do not try to fix the checkout yourself.
+1. Your working directory should be a git worktree of the repository, started from the `v2` branch at commit {{V2_HEAD}}. Check with `git log --oneline -1` and that `docs/V2.md` exists and shows Q1–Q4 as Merged. If not, stop and report that; do not try to fix the checkout yourself.
 2. Read `AGENTS.md` fully. Then read `docs/V2.md` §3 and the Stage 1 table in §4. The Q5–Q8 rows are your specification and their Acceptance column is what your tests must show.
 3. Read the code you will touch before changing it: `scout/tools/web.py` (`download_file`, `verify_bytes`, `sniff_kind`, `pdf_text`), `scout/verify.py` (`verify_report`, `corroborate_report`, `gather_sources`), `scout/library.py`, `scout/agent.py` (`_download`, `_register`, `_save`, `_check_report`, the finish branch of `_handle_calls`, `_final_report`, `_run_sub`, `_subtasks`, `_gate`, `_approval`, `_desktop_call`, `_web_search`, `run`), `scout/approvals.py`, the gates in `scout/browser/agent_tools.py` and `scout/vision.py`, `scout/campaign.py` (`compacted`), `scout/resilience.py` (`run_with_time_limit`, `Deadline`), and their tests (`tests/test_phase1.py` has `FakeLLM` and `mock_client`; `tests/test_verify.py`; `tests/test_subagents.py`; `tests/test_v2_stage1.py` holds the Q1–Q4 tests).
 
