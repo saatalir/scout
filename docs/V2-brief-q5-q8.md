@@ -79,6 +79,13 @@ Q8, denial hints.
 - `scout show` prints the hints.
 - Tests: a denied approval, a refused password field and a refused CAPTCHA each appear in the record; a resumed run and a new task carrying the hints both have them in the messages the model receives.
 
+**Built to be extended.** The user wants to add cases later without rewriting logic. For each package, keep the parts that vary in one named table or registry, one entry per case, and the logic that reads them in one small function:
+- Q5: the file signatures (kind → how its first bytes and, where it has one, its trailer are checked), and the claim sources (expected kind, Content-Type, extension). A new file type is one entry.
+- Q6: the edition words and ordinals in one normaliser; each kind of claim (saved, file, edition) checked by its own function listed in one place, so a new claim kind is one function and one entry.
+- Q7: the accepted text fields, the limits (3 words, 1,000 characters, 6 questions) and the stall timeout as named constants or constructor arguments; each repair a small function in one ordered list.
+- Q8: one function records a denial, called by every gate; the gates and what unlocks each in one table keyed by gate. A new gate is one entry and one call.
+Do not build a plugin system or anything beyond this. Add a row to AGENTS.md §5 ("Making common changes") for each of these extension points.
+
 **Tests and docs**: offline tests for each Acceptance column, in a new `tests/test_v2_stage1b.py` unless an existing file is clearly the right home. Keep the docs current: the map and invariants text in `AGENTS.md` where a map entry changes, behaviour changes in `docs/SETUP.md` and `README.md`, and set the State of Q5–Q8 in `docs/V2.md` to **Built** with a short note. Do not edit any other part of `docs/V2.md`.
 
 **Commits**: one per package, in the style of the existing history (look at `git log --oneline -15`). Run the full suite before each.

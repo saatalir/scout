@@ -4,13 +4,15 @@ The orchestrator keeps this file current on `v2` and pushes it whenever it chang
 
 **If the build is stopped and started again:** read this file, then `git log v2`, then the builder's branch named below, and carry on from the next step. A package that already has commits is not started again unless the commits are unusable; if they are, say so here.
 
-Last updated: 2026-12-17.
+Last updated: 2026-12-21.
 
-## State: paused on the user's word (2026-12-16)
+## State: running again (2026-12-21)
 
-The user paused the build. Nothing new is started: no builder, no reviewer, not the Q5–Q8 builder. The second review of the group 1 fixes, which was already running, has finished: it found two defects and missing tests that need real work (R1–R6 below), so **group 1 is not merged**. Nothing of Stage 1 is on `v2` yet; `v2` holds only this file and the brief on top of `5bc40d0`. **Wait for the user's word before continuing.**
+The user said to continue on 2026-12-21, and asked that everything be built modular and extensible so cases can be added later: the briefs now ask for one table or registry per varying part and an AGENTS.md §5 row per extension point. The approval question below was not answered; the build goes on with the stricter rule that is on the branch (the safer of the two), and R6 follows it. It can still be changed.
 
-**Open question for the user (approval mode on resume).** Q1 makes `resume` compare `--approvals` with the record, so the record now stores the mode a task started with. The builder made the record the only source on resume. Then a task started under `auto` keeps approving its own actions after the user tightens `SCOUT_APPROVALS`, and AGENTS.md rule 18 says a scheduled session follows `SCOUT_APPROVALS`. The fix commit (`6a4ae4b`) therefore uses, on each resumed run, the stricter of the record's mode and the current `SCOUT_APPROVALS` (deny over ask over auto) and prints a note. The catch: a task started with `run --approvals auto` while `SCOUT_APPROVALS=ask` goes back to `ask` on resume, as in Version 1; to resume it under `auto` the setting must allow `auto` too. The other choice is that the record alone decides. The user has not answered yet; the stricter rule is what is on the branch.
+Order now: the orchestrator fixes R1–R6 on the group 1 branch; a third review; merge group 1. The Q9 builder runs meanwhile on its own branch from `v2` (brief: [V2-brief-q9.md](V2-brief-q9.md)). Then the group 2 builder from the new `v2`.
+
+**Open question for the user (approval mode on resume).** Q1 makes `resume` compare `--approvals` with the record, so the record now stores the mode a task started with. The builder made the record the only source on resume. Then a task started under `auto` keeps approving its own actions after the user tightens `SCOUT_APPROVALS`, and AGENTS.md rule 18 says a scheduled session follows `SCOUT_APPROVALS`. The fix commit (`6a4ae4b`) therefore uses, on each resumed run, the stricter of the record's mode and the current `SCOUT_APPROVALS` (deny over ask over auto) and prints a note. The catch: a task started with `run --approvals auto` while `SCOUT_APPROVALS=ask` goes back to `ask` on resume, as in Version 1; to resume it under `auto` the setting must allow `auto` too. The other choice is that the record alone decides. The user has not answered; on 2026-12-21 the build continued with the stricter rule.
 
 ## Stage 1, group 1: Q1–Q4 (run control) — built, reviewed twice, second-round fixes open, not merged
 
@@ -71,7 +73,7 @@ In short: Q5 puts the body checks into `verify_bytes` and the HTTP checks into `
 
 ## Stage 1, Q9 (vision coordinates) — not started
 
-Added to the plan on 2026-12-17 from the baseline: the vision role fails its gate on qwen4-35b because a located point comes back with x on a 0–1000 grid and y in pixels (the row in [V2.md](V2.md) has the fix). It touches `scout/vision.py`, the eval suites and their tests only, so it gets its own builder and branch from `v2`, beside either group, and its own review. Its last check is on the engine: the vision suite over 3 repeats. It starts on the user's word, like everything else while the build is paused.
+Added to the plan on 2026-12-17 from the baseline: the vision role fails its gate on qwen4-35b because a located point comes back with x on a 0–1000 grid and y in pixels (the row in [V2.md](V2.md) has the fix). It touches `scout/vision.py`, the eval suites and their tests only, so it gets its own builder and branch from `v2`, beside either group, and its own review. Its last check is on the engine: the vision suite over 3 repeats. Brief: [V2-brief-q9.md](V2-brief-q9.md). Started 2026-12-21; the engine check is left to the user (the orchestrator runs nothing against the model server).
 
 ## Stage 2 and later
 
