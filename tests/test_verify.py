@@ -77,7 +77,8 @@ def test_unsupported_claim_goes_back_once_then_corrected_report_is_accepted():
     tool_msgs = [m["content"] for m in rec.messages if m["role"] == "tool"]
     assert any("not supported by the sources" in t and "90%" in t and "Do not start new searches" in t
                for t in tool_msgs)
-    assert len(_.extractor_prompts) == 1                                         # checked once, not every finish
+    verify_prompts = [p for p in _.extractor_prompts if p.startswith("You check a research report")]
+    assert len(verify_prompts) == 1                                              # checked once, not every finish
     assert rec.state["verification"]["unsupported"] == ["Salt caverns hold 90% of Europe's hydrogen"]
     assert [s.tool for s in rec.steps] == ["save_to_library", "finish"]          # the check is not an agent step
     assert "finish_only_next" not in rec.state

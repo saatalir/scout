@@ -628,6 +628,48 @@ temporary local browser profile (with its log) and the file a browser download
 is copied through. The download of a remote browser is saved on the VM (`/tmp/scout-downloads`) before Scout
 copies it back.
 
+**The report is checked against the files.** When a task finishes, what its report says was saved, downloaded,
+filed or already in the library is checked in code, at every rigor level: the model only lists those claims (one
+short call); each must match an item of the task or of the library (by identifier, then title), a claimed file
+must be on disk with the hash recorded when it was saved, and a named edition must be found in the file's own
+text (its first pages). The agent's notes, the catalogue fields and the report never count as evidence for an
+edition. A claim that fails is sent back once to fix the report (`state.verification.saved_claims` in the record
+keeps the result); when the task ends on its budget, it is named in the report. Items of the task whose file is
+missing or changed are flagged without the model. If the check itself fails, the task still finishes. A task
+that saved nothing is asked about only when its report has a word of saving, filing or editions (in five
+languages, accents ignored); the record line at the end of every report shows the count of items saved in any case.
+
+**Denial hints.** Every refusal by a safety gate is kept in the record (`denial_hints`): an approval denied (by
+the person, by `SCOUT_APPROVALS=deny`, by the payment rule, by `SCOUT_AUTO_APPROVE_DOMAINS`), a password field, a
+CAPTCHA or a bot check on every search engine, a cookie banner Scout would not accept, the desktop while Tor is on,
+and `save_to_library` refusing an unverified download. Each hint says when, the step, the tool, what was refused
+(the action, never a typed value), the site, why, and what would unlock it: only something the person does or sets
+(approve it when asked, a setting such as `SCOUT_APPROVALS`, `SCOUT_AUTO_APPROVE_DOMAINS`,
+`SCOUT_AUTO_APPROVE_PAYMENTS`, the Tor choice, or a hand-off for a sign-in or a CAPTCHA). When the task runs again,
+the model is told them once, before its first turn, with the instruction not to retry them as they are; a
+campaign's next session gets them in its compacted transcript. `python -m scout show <id>` prints them.
+
+**Sub-tasks.** Before `research_subtasks` fans out, its list is normalised: a JSON-encoded string, one string of
+numbered or bulleted lines, objects with a text field (`question`, `subtask`, `task`, `query`, `objective`,
+`description`, `text`) and a list nested one level are repaired; numbering, bullets, extra whitespace and exact
+duplicates are removed. An item that is not text, empty, a single word or over 1,000 characters is refused with its
+reason; past 6 questions the rest are refused; with fewer than 2, nothing runs. The tool result (so the record)
+says what was repaired and refused. A part with no progress (no model turn finished, no step logged) for 10 minutes
+is given up (a model call that ends and is retried by the outage or model-timeout schedule counts as progress,
+and a part given up stops at its next retry): the parent stops waiting, goes on with the other parts, keeps the items it saved, and marks it
+`stalled` in its result; the part's own record ends `failed` (or `partial` if it saved items) with a report that
+says it stalled, its `run.json` is removed, and whatever its thread does later is not written. This does not
+replace a part's time budget (15 minutes) or the model-timeout retries.
+
+**Downloads are checked against what they claim.** Every file, whether it came by HTTP, from the browser or from
+the desktop, is refused when the expected kind, the `Content-Type` or a name (the URL, the `Content-Disposition`
+filename, the filename asked for) says PDF, ZIP (also `.docx`, `.xlsx`, `.epub` and the other ZIP-based formats) or
+gzip, and the bytes are something else: an HTML or text error page, JSON, an unknown binary.
+`application/octet-stream` claims nothing. A PDF must start with `%PDF-` and end with `%%EOF` (within its last
+1024 bytes), or it is refused as cut off before it is opened. Over HTTP, the bytes received must equal the
+`Content-Length` when the server sends one (both numbers are in the refusal), and a `206` partial answer to a request
+for the whole file is refused. A body cut off short is tried once more, then reported; no unverified file is kept.
+
 The browser's own temp files (`TMPDIR`) go into that profile folder only where the path allows. A Chromium browser
 makes a socket under `TMPDIR` and, on Linux, aborts at start when the socket's path is longer than a Unix socket
 address (108 bytes); a task folder is usually deeper than that. So on Linux the browser's own temp files stay in

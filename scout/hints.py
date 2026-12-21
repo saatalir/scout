@@ -1,0 +1,146 @@
+"""Q8: denial hints. Every refusal by a safety gate in code is kept in the task record as a hint (what was refused,
+why, what would unlock it), so a resumed task, the next session of a campaign, or a new task that completes this
+one (package N5, `scout complete`) starts knowing what not to retry.
+
+A gate denial is a refusal made in code: an approval denied (by the person, by deny mode, by the payment rule, by
+the domain limit), a password field refused, a CAPTCHA or bot check refused, a cookie banner Scout would not accept,
+the desktop refused while Tor is on, `save_to_library` refusing an unverified download. A tool-usage correction
+(`browser_click` pointing to `click_submit`) is not one.
+
+"What would unlock it" names only what the person can do or set: approve it when asked, one of the user's settings,
+or a hand-off to a person. It never suggests a way around a gate. The gates and their texts are one table, GATES;
+a new gate is one entry there and one `record(...)` call where it refuses.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+from typing import Any
+
+
+@dataclass(frozen=True)
+class Gate:
+    why: str                 # why the gate refuses (a refusal may add its own detail)
+    unlock: str              # what the person can do or set; never a way around the gate
+
+
+GATES: dict[str, Gate] = {
+    "approval-person": Gate(
+        "the person did not approve it (or no person was there to ask)",
+        "The person approves it when Scout asks: run the task attended, with SCOUT_APPROVALS=ask."),
+    "approval-deny-mode": Gate(
+        "approvals are off: SCOUT_APPROVALS=deny (a dry run; nothing irreversible happens)",
+        "The user sets SCOUT_APPROVALS=ask (and approves it when asked) or auto. A resumed task keeps the stricter "
+        "of its own mode and the setting, so this needs a new task."),
+    "approval-payment": Gate(
+        "a payment-like action is never approved automatically",
+        "The user sets SCOUT_AUTO_APPROVE_PAYMENTS=yes, or runs with SCOUT_APPROVALS=ask and approves it when asked."),
+    "approval-domain": Gate(
+        "automatic approval is limited to the sites in SCOUT_AUTO_APPROVE_DOMAINS",
+        "The user adds the site to SCOUT_AUTO_APPROVE_DOMAINS, or runs with SCOUT_APPROVALS=ask and approves it "
+        "when asked."),
+    "password": Gate(
+        "Scout never enters passwords",
+        "A person signs in (hand_to_human); the sign-in is kept in the browser profile for the next run."),
+    "captcha": Gate(
+        "Scout never solves CAPTCHAs or bot checks",
+        "A person solves it (hand_to_human), in the live view or the browser window."),
+    "bot-check": Gate(
+        "every search engine showed a bot check, and Scout never gets past one",
+        "A person solves the check in the browser (hand_to_human)."),
+    "cookie": Gate(
+        "Scout never accepts cookies or tracking for the user, and the banner offered no reject choice",
+        "A person decides on the banner themselves (hand_to_human)."),
+    "desktop-tor": Gate(
+        "the desktop has no Tor route and this task's Tor choice is on",
+        "The user chooses Tor off for a new task (the Tor choice is fixed per task)."),
+    "unverified-download": Gate(
+        "nothing reaches the library unverified",
+        "A person gets the right file and checks it; Scout saves only a download that passes verification."),
+}
+
+
+def _site(url: str | None) -> str | None:
+    if not url:
+        return None
+    from .independence import registrable_domain
+    try:
+        return registrable_domain(url) or None
+    except Exception:  # noqa: BLE001 - a site we cannot name stays unknown
+        return None
+
+
+def _key(h: dict) -> tuple:
+    return (h.get("tool"), h.get("gate"), h.get("refused"), h.get("site"), h.get("why"))
+
+
+def record(rec: Any, *, tool: str, gate: str, refused: str, url: str | None = None, why: str | None = None,
+           step: int | None = None) -> dict:
+    """Keep one hint in the record (`rec.denial_hints`); an identical hint is kept once (its `times` counts it).
+    `refused` is the action summary: never a value that was typed."""
+    if gate not in GATES:
+        raise ValueError(f"unknown gate {gate!r}; add it to scout.hints.GATES")
+    g = GATES[gate]
+    hint = {"at": round(time.time(), 3), "step": step if step is not None else len(rec.steps) + 1, "tool": tool,
+            "gate": gate, "refused": str(refused)[:300], "site": _site(url),
+            "why": (f"{g.why}: {why}" if why else g.why)[:400], "unlock": g.unlock}
+    hints = rec.denial_hints
+    for h in hints:
+        if _key(h) == _key(hint):
+            h["times"] = h.get("times", 1) + 1
+            return h
+    hints.append(hint)
+    return hint
+
+
+def render(hints: list[dict], *, from_task: str | None = None) -> str:
+    """The hints as text for a model: what was refused, why, what would unlock it, and not to retry them."""
+    if not hints:
+        return ""
+    where = f"In task {from_task}" if from_task else "Earlier in this task"
+    lines = [f"[Scout] {where}, Scout's safety gates refused these actions. Do not retry them as they are: they "
+             "will be refused again, and there is no way around a gate. Only the person can unlock them, as said "
+             "below: if the objective needs one, say so in your report, or hand_to_human when a person can act now."]
+    for h in hints:
+        site = f" on {h['site']}" if h.get("site") else ""
+        src = f" (from task {h['from_task']})" if h.get("from_task") and not from_task else ""
+        times = f", {h['times']} times" if h.get("times", 1) > 1 else ""
+        lines.append(f"- {h.get('tool')}{site}: refused \"{h.get('refused')}\"{times}{src}. Why: {h.get('why')}. "
+                     f"What would unlock it: {h.get('unlock')}")
+    return "\n".join(lines)
+
+
+def merge(source: Any, target: Any) -> list[dict]:
+    """Copy one record's hints into another, each marked with the task it came from; identical hints once."""
+    added = []
+    for h in getattr(source, "denial_hints", None) or []:
+        c = {**h, "from_task": h.get("from_task") or source.id}
+        if all(_key(x) != _key(c) for x in target.denial_hints):
+            target.denial_hints.append(c)
+            added.append(c)
+    return added
+
+
+def carry(source: Any, target: Any) -> list[dict]:
+    """For a new task that continues another (package N5, `scout complete`): the source's hints, each marked with
+    the task it came from, and the target record names its source in `state["hints_from"]`. The new task's first
+    turn then sees them (Scout shows a record's hints once per run, before the first turn). Save the target after."""
+    added = merge(source, target)
+    target.state.setdefault("hints_from", [])
+    if source.id not in target.state["hints_from"]:
+        target.state["hints_from"].append(source.id)
+    return added
+
+
+def for_show(hints: list[dict]) -> list[str]:
+    """`scout show`: one line per hint."""
+    out = []
+    for h in hints:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(h.get("at", 0)))
+        site = f" {h['site']}" if h.get("site") else ""
+        src = f" [from {h['from_task']}]" if h.get("from_task") else ""
+        times = f" x{h['times']}" if h.get("times", 1) > 1 else ""
+        out.append(f"  {when} step {h.get('step')} {h.get('tool')} [{h.get('gate')}]{site}: {h.get('refused')}"
+                   f"{times}{src}\n    why: {h.get('why')}\n    unlock: {h.get('unlock')}")
+    return out

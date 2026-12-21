@@ -550,10 +550,10 @@ def test_a_sub_agent_is_live_while_its_parent_runs_it():
             return super().chat(role, messages, **kw)
 
     router = Watching({
-        "Survey hydrogen": [[call("research_subtasks", subtasks=["salt caverns", "LOHC"])],
+        "Survey hydrogen": [[call("research_subtasks", subtasks=["salt cavern storage sites", "LOHC hydrogen carrier options"])],
                             [call("finish", report="[done] 2 parts")]],
-        "salt caverns\n": [save("Salt cavern storage", "10.1/salt"), [call("finish", report="saved 10.1/salt")]],
-        "LOHC\n": [save("LOHC carriers", "10.1/lohc"), [call("finish", report="saved 10.1/lohc")]],
+        "salt cavern storage sites\n": [save("Salt cavern storage", "10.1/salt"), [call("finish", report="saved 10.1/salt")]],
+        "LOHC hydrogen carrier options\n": [save("LOHC carriers", "10.1/lohc"), [call("finish", report="saved 10.1/lohc")]],
     })
     parent = TaskRecord.create("Survey hydrogen storage: salt caverns, LOHC.", tor=False)
     Scout(parent, llm=router, client_factory=client,

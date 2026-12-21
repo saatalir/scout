@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -25,7 +26,8 @@ from .library import Item, find_existing, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
 from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_with_time_limit
-from . import campaign, evidence, liveness, sufficiency, trace
+from . import campaign, evidence, hints, liveness, subtasks, sufficiency, trace
+from .subtasks import Part, PartStopped
 from .task import TaskRecord
 from .tools import academic, web
 
@@ -215,6 +217,9 @@ FAIL_STREAK = 3                    # consecutive failed steps before a reflectio
 MODEL_OUTAGE_MINUTES = 10          # keep retrying an unreachable model this long, then pause as "waiting"
 MODEL_TIMEOUT_RETRIES = 3          # Q2: a model turn that timed out is retried in place this many times ...
 MODEL_TIMEOUT_BACKOFF = 30         # ... waiting 30 s, then 60 s, then 120 s, before the task pauses (model-timeout)
+REPORT_CHECK_SECONDS = {"quick": 300, "standard": 900, "thorough": 900}   # _check_report's time limit; the
+                                   # Q6 saved-items check runs in what is left of it (at least SAVED_CHECK_MIN)
+SAVED_CHECK_MIN = 60
 SUB_PARALLEL = 2                   # Strata answers about two requests at once (measured)
 SUB_STEPS, SUB_MINUTES = 15, 15    # budget per research sub-agent
 SUB_RESERVE_SHARE, SUB_RESERVE_MIN = 0.15, 180   # parent time kept back from sub-agents for its own wrap-up (s)
@@ -303,7 +308,8 @@ class Scout:
                  save_task_id: str | None = None, verify: bool = True,
                  browser_profile: str | None = None, browser_setup: Callable[..., Any] | None = None,
                  approvals: "ApprovalPolicy | None" = None, desktop_profile: str | None = None,
-                 session_minutes: float | None = None):
+                 session_minutes: float | None = None, sub_stall_seconds: float = subtasks.SUB_STALL_SECONDS,
+                 stop: threading.Event | None = None, on_progress: Callable[[], None] | None = None):
         if record.tor is None:
             raise ValueError("record.tor must be decided (ask the user) before the task runs")
         self.rec = record
@@ -346,6 +352,12 @@ class Scout:
         if session_minutes:
             self.deadline = Deadline(session_minutes * 60)
         self.step_base = 0
+        # Q7: a sub-agent's controls. `stop` is set when the parent gives the part up: checked before every model
+        # turn and tool call. `on_progress` is called when a model turn finishes or a step is logged.
+        self.sub_stall_seconds = sub_stall_seconds
+        self.stop, self.on_progress = stop, on_progress
+        self._tool_now: str | None = None        # Q8: the tool being run, for the denial hints its gates record
+        self._hints_shown = False                # Q8: the record's hints are shown once per run
         st = self.rec.state
         st.setdefault("calls", {})              # signature -> times called
         st.setdefault("fail_streak", 0)
@@ -423,14 +435,24 @@ class Scout:
         res = {"results": [{"title": r.title, "url": r.url, "snippet": r.snippet[:300]} for r in out.results],
                "tor": out.tor}
         if out.needs_human:
+            self._deny("bot-check", f'search "{a["query"]}"', tool="web_search")
             res["needs_human"] = f"Every search engine showed a bot check. A person can solve it " + (f"at {out.live_view}." if out.live_view else "in the browser window on this machine.")
         return res
 
     def _try_download(self, client: httpx.Client, url: str, a: dict) -> web.Download:
         # One retry of the whole download covers a connection lost mid-body (the transport retries the rest).
-        return RetryPolicy(attempts=2, base=2, max_elapsed=60).call(
-            web.download_file, client, url, self.rec.downloads, filename=a.get("filename"),
-            expected_title=a.get("expected_title"), expected_kind=a.get("expected_kind"))
+        # Q5: a body cut off short of its Content-Length comes back refused (cut_off); it is raised as CutOff so
+        # the same policy tries it once more, and its refusal is what is reported if that fails too.
+        def attempt() -> web.Download:
+            d = web.download_file(client, url, self.rec.downloads, filename=a.get("filename"),
+                                  expected_title=a.get("expected_title"), expected_kind=a.get("expected_kind"))
+            if d.cut_off:
+                raise web.CutOff(d)
+            return d
+        try:
+            return RetryPolicy(attempts=2, base=2, max_elapsed=60).call(attempt)
+        except web.CutOff as e:
+            return e.download
 
     def _download(self, client: httpx.Client, a: dict) -> Any:
         existing = find_existing(url=a["url"])
@@ -492,6 +514,8 @@ class Scout:
             if d is None:
                 return {"error": f"unknown download_path {dp!r}: pass the path download_file returned"}
             if not d.verified:
+                self._deny("unverified-download", f'save "{a.get("title", "")}" with the file {Path(dp).name}',
+                           url=d.url, why="; ".join(d.problems)[:200], tool="save_to_library")
                 return {"error": "that download failed verification; it cannot be saved as a file",
                         "problems": d.problems}
             file = Path(dp)
@@ -503,11 +527,13 @@ class Scout:
         md, created = save_item(item, task_id=self.save_task_id, body=a.get("notes") or "", file=file)
         if created:
             self.rec.files.append(str(md))
+            self.rec.save()          # at once: a part given up (Q7) right after this still has the item in its record
             return {"saved": True, "item": md.name}
         meta = read_front_matter(md)
         if file is not None and not dup_file and meta.get("sha256") == self.downloads[dp].sha256:
             if str(md) not in self.rec.files:
                 self.rec.files.append(str(md))
+                self.rec.save()
             return {"saved": True, "file_attached": True, "item": md.name,
                     "note": "This item was already saved without a file; the verified file is now attached to it."}
         return {"saved": False, "already_in_library": True, "item": md.name, "has_file": bool(meta.get("file")),
@@ -525,6 +551,7 @@ class Scout:
             self._browser.downloads_dir = self.rec.downloads
             self._browser.screens_dir = self.rec.dir / "screenshots"
             self._browser.scratch_dir = self.rec.scratch       # Q4: temporary files stay in the task folder
+            self._browser.on_denial = self._denied_by_tool     # Q8: its gates record denial hints
         return self._browser
 
     def _browser_call(self, name: str, a: dict) -> Any:
@@ -576,7 +603,7 @@ class Scout:
     def vision(self) -> VisionTools:
         if self._vision is None:
             self._vision = VisionTools(llm=self.llm, screen=self._screen, approve=self._gate,
-                                       shots_dir=self.rec.dir / "screenshots")
+                                       shots_dir=self.rec.dir / "screenshots", on_denial=self._denied_by_tool)
         return self._vision
 
     def _screen(self):
@@ -606,7 +633,7 @@ class Scout:
                         continue
                     kind = web.sniff_kind(data[:4096], "")
                     got = web.verify_bytes(data, f"desktop:{d.name}/{f['name']}", "", web.safe_name(f["name"], kind),
-                                           self.rec.downloads, kind=kind, expected_kind="any")
+                                           self.rec.downloads, kind=kind, expected_kind="any", names=[f["name"]])
                     files.append({"file": f["name"], **self._register(got)})
             finally:
                 self._close_desktop()
@@ -614,6 +641,8 @@ class Scout:
                     "note": "Back on the browser. Pass a verified file's path to save_to_library." if files else
                             "Back on the browser. The desktop downloaded no files."}
         if self.rec.tor:
+            self._deny("desktop-tor", f"open {a.get('url') or 'a page'} in the desktop", url=a.get("url"),
+                       tool="desktop_open")
             return {"error": "The desktop has no Tor route, and this task's Tor choice is on: Scout does not open it "
                              "(it would leave without Tor). Use the browser (the vision tools work there too) or "
                              "hand_to_human."}
@@ -685,12 +714,37 @@ class Scout:
 
     def _gate(self, summary: str) -> bool:
         """The approval gate for click_submit: decided here and logged as its own step, before the click."""
-        url = self._browser.view.url if self._browser and self._browser.view else None
+        # The site is the browser's page only while the browser is the screen: on the desktop there is no URL, so
+        # SCOUT_AUTO_APPROVE_DOMAINS can never approve a desktop action on the strength of an old browser page.
+        url = (self._browser.view.url if self._desktop is None and self._browser and self._browser.view else None)
         out = self._approval({"action_summary": summary}, url=url)
         self.rec.log("request_approval", {"action_summary": summary, "url": url}, True,
                      f"{out['decision']} ({out['by']})")
         self.notify(f"approval for {summary!r}: {out['decision']} ({out['by']})")
         return out["decision"] == "approved"
+
+    def _deny(self, gate: str, refused: str, *, url: str | None = None, why: str | None = None,
+              tool: str | None = None) -> None:
+        """Q8: the one place a gate denial becomes a hint in the record (scout/hints.py). Called by every gate:
+        here in the agent, and through _denied_by_tool by the browser's and the vision tools' own gates."""
+        with self._files_lock:
+            hints.record(self.rec, tool=tool or self._tool_now or "?", gate=gate, refused=refused, url=url, why=why)
+        self.notify(f"denied by a gate ({gate}): {refused[:120]}")
+
+    def _denied_by_tool(self, gate: str, refused: str, url: str | None = None) -> None:
+        """A gate of the browser or vision tools: with no URL of its own, the site is the browser's page (the
+        desktop has no URL to name)."""
+        if url is None and self._desktop is None:
+            url = self.rec.state.get("browser_url")
+        self._deny(gate, refused, url=url)
+
+    def _show_hints(self) -> None:
+        """Q8: once per run, before the first turn, the model is told what the gates refused and what would unlock
+        it (a resumed task, or a new task that carries another task's hints)."""
+        if self._hints_shown or not self.rec.denial_hints:
+            return
+        self._hints_shown = True
+        self._nudge(hints.render(self.rec.denial_hints))
 
     def _approval(self, a: dict, url: str | None = None) -> Any:
         """Who approves depends on SCOUT_APPROVALS: the human (ask), Scout itself within limits (auto), or no one (deny)."""
@@ -701,6 +755,9 @@ class Scout:
         self.rec.pending_approval = None
         self.rec.state.setdefault("approvals", []).append({"action": summary, "url": url,
                                                            "approved": d.approved, "by": d.how})
+        if not d.approved:
+            self._deny(d.gate or "approval-person", summary, url=url,
+                       why=None if d.how == "human" else d.how.removeprefix("denied: "))
         return {"decision": "approved" if d.approved else "denied", "by": d.how}
 
     def call(self, client: httpx.Client, name: str, a: dict) -> Any:
@@ -732,8 +789,12 @@ class Scout:
             return self._playbook(a)
         raise ValueError(f"unknown tool {name!r}; tools: {', '.join(TOOL_NAMES)}")
 
-    def _run_sub(self, n: int, question: str) -> dict:
-        """One research sub-agent: own record and budget, same model, Tor choice and library task id."""
+    def _run_sub(self, part: Part) -> Any:
+        """One research sub-agent, in its own thread: own record and budget, same model, Tor choice and library task
+        id. Returns its record (or a dict for a part not started); the parent thread merges it (_merge_part). Q7:
+        a record (and its run.json) is made only while the part is not stopped, under the part's lock; a part the
+        parent gave up raises PartStopped at its next model turn or tool call, and its record writes nothing more."""
+        n, question = part.n, part.question
         objective = (f"{question}\n\nThis is one part of a larger task: \"{self.rec.objective}\". Save every "
                      "relevant item to the library with full metadata. Finish with a short summary that lists what you "
                      "saved (identifiers) and anything you could not do.")
@@ -747,28 +808,127 @@ class Scout:
                     return {"part": n, "question": question, "status": "skipped", "saved": 0, "steps": 0,
                             "summary": "not started: the task's (or session's) time is nearly used up"}
                 break
-            child = TaskRecord.create(objective + attempt_note, tor=self.rec.tor)
-            child.state["parent"] = self.rec.id
-            child.state["rigor"] = self.rigor
-            sub = Scout(child, llm=self.llm, notify=lambda m: self.notify(f"  [sub {n}] {m}"),
+            with part.lock:
+                if part.stop.is_set():
+                    break
+                child = TaskRecord.create(objective + attempt_note, tor=self.rec.tor)
+                child.state["parent"] = self.rec.id
+                child.state["rigor"] = self.rigor
+                part.child = child
+                liveness.write(child.dir)          # Q3: a sub-agent is live for as long as this process runs it
+            part.touch()
+            sub = Scout(child, llm=self.llm,
+                        notify=lambda m: None if part.stop.is_set() else self.notify(f"  [sub {n}] {m}"),
                         max_steps=SUB_STEPS, client_factory=self.client_factory, web_search_fn=self.web_search_fn,
                         task_minutes=minutes, tool_seconds=self.tool_seconds, model_policy=self.model_policy,
-                        tools=sub_tools, save_task_id=self.save_task_id, verify=False)
+                        tools=sub_tools, save_task_id=self.save_task_id, verify=False,
+                        stop=part.stop, on_progress=part.touch)
             try:
-                with liveness.running(child.dir):      # Q3: a sub-agent is live for as long as this process runs it
-                    child = sub.run()
+                child = sub.run()
+            except PartStopped:
+                return None                         # given up: the parent wrote this part's record
             except Exception as e:  # noqa: BLE001
                 child.status, child.report = "failed", f"{type(e).__name__}: {e}"
                 child.save()
+            finally:
+                liveness.remove(child.dir)
             if child.status != "failed" or child.files or attempt == 2:
                 break
             attempt_note = f"\n\nA first attempt failed: {child.report[:300]}. Use a different approach."
+        return child
+
+    def _merge(self, child: TaskRecord) -> None:
         with self._files_lock:
             self.rec.files.extend(f for f in child.files if f not in self.rec.files)
             evidence.merge(self.rec.state, child.state.get("evidence", []))
             sufficiency.merge_searches(self.rec.state, child.state)
-        return {"part": n, "question": question, "status": child.status, "saved": len(child.files),
-                "summary": child.report[:1500], "steps": len(child.steps), "task_id": child.id}
+            hints.merge(child, self.rec)                 # Q8: a part's gate denials are the task's too
+
+    def _merge_part(self, part: Part) -> dict:
+        r = part.result
+        if isinstance(r, dict):
+            return r
+        if r is None:
+            return {"part": part.n, "question": part.question, "status": "failed", "saved": 0, "steps": 0,
+                    "summary": "the part ended without a record"}
+        self._merge(r)
+        return {"part": part.n, "question": part.question, "status": r.status, "saved": len(r.files),
+                "summary": r.report[:1500], "steps": len(r.steps), "task_id": r.id}
+
+    def _give_up(self, part: Part) -> dict | None:
+        """Q7: a part that showed no progress for sub_stall_seconds. Its thread cannot be killed: it is stopped (it
+        checks before its next model turn or tool call) and its record frozen, so nothing it does later is written.
+        The parent then writes the part's record (failed, or partial with the items it saved; the report says it
+        stalled), removes its run.json, and keeps its items."""
+        idle = part.idle()
+        with part.lock:
+            if part.done:                     # it finished just now: merged as usual
+                return None
+            part.stop.set()
+            child = part.child
+            if child is not None:
+                child.freeze()
+                liveness.remove(child.dir)
+        out = {"part": part.n, "question": part.question, "status": "stalled", "saved": 0, "steps": 0}
+        if child is None:
+            return {**out, "summary": f"stalled for {idle:.0f} s before it started a record"}
+        rec = TaskRecord.load(child.id)
+        if rec.status != "running":          # its run ended (saved) as it was given up: keep its own ending
+            self._merge(rec)
+            return {**out, "status": rec.status, "saved": len(rec.files), "steps": len(rec.steps),
+                    "summary": rec.report[:1500], "task_id": rec.id}
+        last = rec.steps[-1] if rec.steps else None
+        last_text = f"{last.tool}: {last.summary[:200]}" if last else None
+        rec.status, rec.pause_reason = ("partial" if rec.files else "failed"), None
+        rec.report = (f"Stalled: no model turn finished and no step was logged for {idle:.0f} s, so the parent task "
+                      f"stopped waiting for this part. It had done {len(rec.steps)} step(s)"
+                      + (f" (the last: {last_text})" if last else "") + f" and saved {len(rec.files)} item(s), "
+                      "which are kept.")
+        rec.state["stalled"] = {"seconds": round(idle, 1), "steps": len(rec.steps), "saved": len(rec.files),
+                                "at": time.time()}
+        rec.save()
+        trace.event(rec.dir, "end", status=rec.status, stalled=True, steps=len(rec.steps), files=len(rec.files))
+        self._merge(rec)
+        self.notify(f"  [sub {part.n}] stalled for {idle:.0f} s: given up ({len(rec.files)} item(s) kept)")
+        return {**out, "saved": len(rec.files), "steps": len(rec.steps), "last_step": last_text,
+                "summary": rec.report, "task_id": rec.id}
+
+    def _fan_out(self, parts: list[Part]) -> list[dict]:
+        """Run the parts, SUB_PARALLEL at a time, each in a daemon thread (a stalled one must not hold up the
+        process's exit). A part given up frees its place for the next one."""
+        changed = threading.Event()
+        queue, active, results = list(parts), [], {}
+        poll = max(0.01, min(1.0, self.sub_stall_seconds / 4))
+
+        def work(p: Part) -> None:
+            try:
+                p.result = self._run_sub(p)
+            except BaseException as e:  # noqa: BLE001 - a part never takes the parent down
+                p.result = {"part": p.n, "question": p.question, "status": "failed", "saved": 0, "steps": 0,
+                            "summary": f"{type(e).__name__}: {e}"[:500]}
+            finally:
+                with p.lock:
+                    p.done = True
+                changed.set()
+
+        while queue or active:
+            while queue and len(active) < SUB_PARALLEL:
+                p = queue.pop(0)
+                p.touch()
+                p.thread = threading.Thread(target=work, args=(p,), name=f"scout-sub-{p.n}", daemon=True)
+                p.thread.start()
+                active.append(p)
+            changed.wait(poll)
+            changed.clear()
+            for p in list(active):
+                if p.done:
+                    results[p.n] = self._merge_part(p)
+                    active.remove(p)
+                elif p.idle() > self.sub_stall_seconds:
+                    given = self._give_up(p)
+                    results[p.n] = given if given is not None else self._merge_part(p)
+                    active.remove(p)
+        return [results[p.n] for p in parts]
 
     def _sub_minutes(self) -> float | None:
         """A sub-agent's time: SUB_MINUTES, but never past the parent's own deadline (a campaign session or the task
@@ -782,21 +942,28 @@ class Scout:
         return min(SUB_MINUTES, left / 60)
 
     def _subtasks(self, a: dict) -> Any:
-        from concurrent.futures import ThreadPoolExecutor
-        questions = [q.strip() for q in a.get("subtasks") or [] if isinstance(q, str) and q.strip()][:6]
-        if len(questions) < 2:
-            return {"error": "research_subtasks needs at least two independent questions"}
+        # Q7: the payload is normalised first; what was repaired or refused goes back to the model (and the record)
+        norm = subtasks.normalise(a.get("subtasks"))
+        payload = norm.for_model()
+        if len(norm.questions) < subtasks.MIN_PARTS:
+            return {"error": f"research_subtasks needs at least two independent questions; {len(norm.questions)} "
+                             "valid one(s) after checking the list", **payload}
         if self._sub_minutes() is None:
             return {"error": "too little time is left for sub-agents; work on the most important part directly, "
-                             "or save what you have and finish"}
-        self.notify(f"research_subtasks: {len(questions)} parts, {SUB_PARALLEL} at a time")
-        with ThreadPoolExecutor(max_workers=SUB_PARALLEL, thread_name_prefix="scout-sub") as ex:
-            results = list(ex.map(lambda nq: self._run_sub(nq[0] + 1, nq[1]), enumerate(questions)))
+                             "or save what you have and finish", **payload}
+        self.notify(f"research_subtasks: {len(norm.questions)} parts, {SUB_PARALLEL} at a time")
+        results = self._fan_out([Part(i + 1, q) for i, q in enumerate(norm.questions)])
         self.rec.save()
-        out = {"parts": results, "saved_total": sum(r["saved"] for r in results)}
+        out = {"parts": results, "saved_total": sum(r["saved"] for r in results), **payload}
+        notes = []
         if any(r["status"] == "skipped" for r in results):
-            out["note"] = "some parts were not started: time ran out; say so in the report or the session notes"
-        if all(r["status"] in ("failed", "skipped") for r in results):
+            notes.append("some parts were not started: time ran out; say so in the report or the session notes")
+        if any(r["status"] == "stalled" for r in results):
+            notes.append("some parts stalled (no progress) and were given up; what they saved is kept; say so in "
+                         "the report")
+        if notes:
+            out["note"] = "; ".join(notes)
+        if all(r["status"] in ("failed", "skipped", "stalled") for r in results) and not out["saved_total"]:
             out["error"] = "every part failed; see the summaries"
         return out
 
@@ -813,23 +980,27 @@ class Scout:
         budget = 4096 if final else 2048
         cuts = timeouts = 0
         while True:
+            self._check_stop()
             t0 = time.perf_counter()
             try:
                 r = self.model_policy.call(
                     self.llm.chat, "planner", self.rec.messages, tools=tools if tools is not None else self.tools,
                     max_tokens=budget, max_retries=0, **({"tool_choice": tool_choice} if tool_choice else {}),
                     classify=_outage,
-                    on_retry=lambda n, e, w: self.notify(f"model unreachable ({type(e).__name__}); retry {n} in {w:.0f}s"))
+                    on_retry=self._on_outage_retry)
             except Exception as e:  # noqa: BLE001
                 trace.event(self.rec.dir, "model_error", seconds=round(time.perf_counter() - t0, 2),
                             error=f"{type(e).__name__}: {str(e)[:300]}")
                 allowed = MODEL_TIMEOUT_RETRIES if not self.deadline.expired else (1 if final else 0)
                 if _timed_out(e) and timeouts < allowed:
+                    self._check_stop()      # a part given up while its turn hung: no retry, no sign of life
                     timeouts += 1
                     wait = MODEL_TIMEOUT_BACKOFF * 2 ** (timeouts - 1)
                     self.notify(f"model turn timed out ({type(e).__name__}); retry {timeouts} of "
                                 f"{allowed} in {wait:.0f}s")
+                    self._progress()        # Q7: a model call that ended (timed out) is a sign of life
                     self.model_policy.sleep(wait)
+                    self._check_stop()
                     continue
                 if is_transient(e):
                     raise ModelUnavailable(f"{type(e).__name__}: {e}") from e
@@ -839,6 +1010,7 @@ class Scout:
                         completion_tokens=getattr(r, "completion_tokens", None), messages=len(self.rec.messages),
                         tools=[c.function.name for c in r.tool_calls], text_chars=len(r.text or ""),
                         offered=len(tools if tools is not None else self.tools))
+            self._progress()
             if not r.tool_calls and not (r.text or "").strip() and _finish_reason(r) == "length":
                 if not final and self.deadline.expired:
                     self.notify("model answer cut off after the time budget ended; closing instead of retrying")
@@ -850,6 +1022,21 @@ class Scout:
                 self.notify(f"model answer cut off; retrying with max_tokens={budget}")
                 continue
             return r
+
+    # -- Q7: a sub-agent's stop flag and progress -----------------------------------------------------
+    def _on_outage_retry(self, n: int, e: BaseException, wait: float) -> None:
+        """Before each outage retry of a model turn: a given-up part stops here; otherwise a sign of life (Q7)."""
+        self._check_stop()
+        self._progress()
+        self.notify(f"model unreachable ({type(e).__name__}); retry {n} in {wait:.0f}s")
+
+    def _check_stop(self) -> None:
+        if self.stop is not None and self.stop.is_set():
+            raise PartStopped(f"part {self.rec.id} was given up by its parent")
+
+    def _progress(self) -> None:
+        if self.on_progress is not None:
+            self.on_progress()
 
     # -- resilience bookkeeping ---------------------------------------------------------------------
     def _nudge(self, text: str) -> None:
@@ -904,8 +1091,9 @@ class Scout:
         except Exception as e:  # noqa: BLE001
             rec.report = f"{why} (No report: {type(e).__name__}.)"
         st = rec.state
-        if (self.rigor != "quick" and self.verify and not st.get("verified")
-                and (rec.files or st.get("evidence")) and not rec.report.startswith(why)):
+        unchecked = self.verify and not st.get("verified") and not rec.report.startswith(why)
+        t_check = time.monotonic()
+        if unchecked and self.rigor != "quick" and (rec.files or st.get("evidence")):
             # RG2/RG5 on a budget-ended report too: no step is left to fix claims, so unsupported ones are named.
             st["verified"] = True
             self.notify("verifying the report against stored sources")
@@ -916,6 +1104,16 @@ class Scout:
                          + "\n".join(f"- {c.get('claim', '')}" for c in v.unsupported[:8]))
             st["verification_note"] = note
             rec.report = f"{rec.report}\n\n{self._findings_section()}{note}"
+        if unchecked:
+            # Q6 at every rigor level: claims about what was saved that the record, the library or the files
+            # contradict are named, since no step is left to fix them.
+            st["verified"] = True
+            saved = self._check_saved(rec.report, time.monotonic() - t_check)     # one time limit for both checks
+            if saved.asked or saved.failed:
+                st.setdefault("verification", {})["saved_claims"] = saved.for_record()
+            if saved.failed:
+                rec.report += ("\n\n_Not matching the task record, the library or the files (no budget left to "
+                               "fix):_\n" + "\n".join(f"- {f}" for f in saved.failed[:8]))
         rec.report += self._rules_line()
         rec.report += self._record_line()
         found = rec.files or (self.rigor != "quick" and st.get("evidence"))
@@ -933,14 +1131,31 @@ class Scout:
             return Corroboration(claims=cached["claims"], sources=cached["sources"], unchecked=cached.get("unchecked", 0))
         try:
             if self.rigor == "quick":
-                return run_with_time_limit(verify_report, 300, self.llm, report, self.rec.files)
-            c = run_with_time_limit(corroborate_report, 900, self.llm, report, self.rec.files,
+                return run_with_time_limit(verify_report, REPORT_CHECK_SECONDS["quick"], self.llm, report,
+                                           self.rec.files)
+            c = run_with_time_limit(corroborate_report, REPORT_CHECK_SECONDS[self.rigor], self.llm, report, self.rec.files,
                                     list(self.rec.state.get("evidence", [])))
         except Exception as e:  # noqa: BLE001 - verification never blocks finishing
             return (Verification if self.rigor == "quick" else Corroboration)(error=type(e).__name__)
         self.rec.state["corroboration"] = {"claims": c.claims, "sources": c.sources, "unchecked": c.unchecked,
                                            "error": c.error, "report_sha": digest}
         return c
+
+    def _check_saved(self, report: str, used: float = 0.0) -> Any:
+        """Q6: what the report says was saved, downloaded or filed, checked in code against the record, the library
+        and the files (scout/filecheck.py). Runs in what is left of _check_report's time limit after `used`
+        seconds. Never blocks finishing: a failure is recorded as not checked; the record's own flags (a file
+        missing or changed) are kept even then."""
+        from . import filecheck
+        seconds = max(SAVED_CHECK_MIN, REPORT_CHECK_SECONDS[self.rigor] - used)
+        try:
+            return run_with_time_limit(filecheck.check_report_files, seconds, self.llm, report, list(self.rec.files))
+        except Exception as e:  # noqa: BLE001
+            try:
+                flags = filecheck.record_flags(filecheck.inventory(list(self.rec.files)))
+            except Exception:  # noqa: BLE001
+                flags = []
+            return filecheck.SavedCheck(flags=flags, error=type(e).__name__, asked=True)
 
     def _rules_line(self) -> str:
         """At rigor thorough, which thoroughness rules the finished task met (computed, not claimed)."""
@@ -1010,6 +1225,7 @@ class Scout:
             campaign.archive_transcript(rec, n - 1)
             rec.messages = [rec.messages[0], rec.messages[1],
                             {"role": "user", "content": campaign.compacted(rec, titles=self._titles(), session_n=n)}]
+            self._hints_shown = bool(rec.denial_hints)     # Q8: compacted() carries them
             self.notify(f"session {n}: transcript compacted (earlier sessions archived in sessions/)")
         for k, v in (("calls", {}), ("fail_streak", 0), ("steps_since_progress", 0), ("finish_challenged", False),
                      ("wrapup_sent", False), ("verified", False), ("sufficiency_refusals", 0)):
@@ -1118,6 +1334,7 @@ class Scout:
                            "in the browser profile) and read the page." if h.get("url") else ".")
                         + " If it still needs the person, hand over again.")
             self.notify("resumed after the hand-off to a person")
+        self._show_hints()                                       # Q8: what the gates refused, once per run
         rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
         rec.save()
         idle = 0
@@ -1192,6 +1409,7 @@ class Scout:
         """Run one turn's tool calls. Returns True when the task ended (finish or hand-off)."""
         rec, st = self.rec, self.rec.state
         for c in calls:
+            self._check_stop()
             name = c.function.name
             try:
                 args = json.loads(c.function.arguments or "{}")
@@ -1228,30 +1446,52 @@ class Scout:
                         self.notify(f"thoroughness: {len(misses)} rule(s) not met, sent back")
                         continue
                 has_sources = bool(rec.files) or (self.rigor != "quick" and bool(st.get("evidence")))
-                if self.verify and has_sources and not st["verified"]:
-                    st["verified"] = True                    # check claims against stored sources, once
-                    self.notify("verifying the report against stored sources")
-                    v = self._check_report(report)
-                    # A check by Scout, not an action of the agent: recorded in the task state, not as a step,
-                    # so it does not use the agent's step budget.
-                    st["verification"] = {"ok": v.ok, "note": v.note(), "checked": v.checked,
-                                          "partial": len(v.partial), "error": v.error,
-                                          "unsupported": [c.get("claim", "")[:200] for c in v.unsupported]}
+                if self.verify and not st["verified"]:
+                    st["verified"] = True                    # check the report once
+                    t0 = time.monotonic()
+                    v = None
+                    if has_sources:                          # claims against stored sources
+                        self.notify("verifying the report against stored sources")
+                        v = self._check_report(report)
+                        # A check by Scout, not an action of the agent: recorded in the task state, not as a step,
+                        # so it does not use the agent's step budget.
+                        st["verification"] = {"ok": v.ok, "note": v.note(), "checked": v.checked,
+                                              "partial": len(v.partial), "error": v.error,
+                                              "unsupported": [c.get("claim", "")[:200] for c in v.unsupported]}
+                    # Q6: what the report says was saved, against the record, the library and the files
+                    saved = self._check_saved(report, time.monotonic() - t0)
+                    if saved.asked or saved.failed:
+                        st.setdefault("verification", {})["saved_claims"] = saved.for_record()
                     rec.save()
-                    if v.unsupported and self._used() < self.max_steps - 1:
-                        listing = "\n".join(f"- {c.get('claim', '')}" for c in v.unsupported[:8])
+                    unsupported = v.unsupported if v is not None else []
+                    if (unsupported or saved.failed) and self._used() < self.max_steps - 1:
+                        parts = []
+                        if unsupported:
+                            listing = "\n".join(f"- {c.get('claim', '')}" for c in unsupported[:8])
+                            parts.append("Verification: these claims in your report are not supported by the sources "
+                                         "you saved:\n" + listing)
+                        if saved.failed:
+                            parts.append("Verification: these statements about what was saved or downloaded do not "
+                                         "match the task record, the library or the files themselves:\n"
+                                         + "\n".join(f"- {f}" for f in saved.failed[:8]))
                         rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": (
-                            "Verification: these claims in your report are not supported by the sources you saved:\n"
-                            + listing + "\nFix the report, not the research: remove these claims or reword them to "
+                            "\n".join(parts) + "\nFix the report, not the research: remove these claims or reword them to "
                               "say only what the saved sources say. Do not start new searches for them. Then call "
                               "finish again with the corrected report.")})
                         st["finish_only_next"] = True
-                        if self.rigor != "quick":            # the findings table still goes with the corrected report
-                            st["verification_note"] = (f"{v.note()} _{len(v.unsupported)} unsupported claim(s) were sent "
-                                                       "back; the corrected wording was not checked again._")
-                        self.notify(f"verification: {len(v.unsupported)} unsupported claims sent back")
+                        if self.rigor != "quick" and v is not None:  # the findings table still goes with the corrected report
+                            sent = [f"{n} {what}" for n, what in ((len(unsupported), "unsupported claim(s)"),
+                                                                  (len(saved.failed), "statement(s) about saved files"))
+                                    if n]
+                            st["verification_note"] = (f"{v.note()} _{' and '.join(sent)} were sent back; the corrected "
+                                                       "wording was not checked again._")
+                        self.notify(f"verification: {len(unsupported) + len(saved.failed)} claims sent back")
                         continue
-                    st["verification_note"] = v.note()
+                    if v is not None:
+                        st["verification_note"] = v.note()
+                    if saved.failed:                         # no step left to send them back: named instead
+                        report += ("\n\n_Not matching the task record, the library or the files (no step left to "
+                                   "fix):_\n" + "\n".join(f"- {f}" for f in saved.failed[:8]))
                 if st.get("verification_note"):
                     report = f"{report}\n\n{self._findings_section()}{st['verification_note']}"
                 report += self._rules_line()
@@ -1286,6 +1526,7 @@ class Scout:
                 step = rec.log(name, args, ok, _short(result, 500), call_id=c.id)
             else:
                 t0 = time.perf_counter()
+                self._tool_now = name
                 try:
                     limit = None if name == "research_subtasks" else self.tool_seconds   # it has its own budgets
                     result = run_with_time_limit(self.call, limit, client, name, args)
@@ -1294,7 +1535,10 @@ class Scout:
                     result, ok = {"error": f"{e}; try a lighter step or another source"}, False
                 except Exception as e:  # noqa: BLE001 - a failing tool is reported to the model
                     result, ok = {"error": f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"}, False
+                finally:
+                    self._tool_now = None       # a timed-out tool still running must not name the next one
                 step = rec.log(name, args, ok, _short(result, 500), time.perf_counter() - t0, call_id=c.id)
+            self._progress()
             trace.event(rec.dir, "tool", n=step.n, name=name, ok=ok, seconds=step.seconds, summary=step.summary[:300])
             self.notify(f"[{step.n}] {name} {'ok' if ok else 'FAILED'} ({step.seconds:.1f}s)")
             rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": _short(result)})
