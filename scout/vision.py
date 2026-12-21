@@ -46,9 +46,18 @@ COOKIE_WORDS = re.compile(r"cookie|consent|tracking|privacy choices", re.I)
 # An affirmative consent ("Consent", "Yes, I consent to all cookies", "Give consent", "Consent & close"), never a
 # control about consent ("Manage consent", "Decline consent", "Consent settings", "Informed consent form").
 CONSENT_ONLY = re.compile(
-    r"^\s*(yes,?\s+)?(i\s+)?((give|grant)\s+)?consent"
-    r"(\s+(to\s+)?(all|cookies|tracking|all\s+cookies|all\s+purposes|(all\s+)?(the\s+)?use\s+of\s+cookies))?"
+    r"^\s*((yes|ok(ay)?),?\s+)?(i\s+)?((give|grant)\s+((my|your)\s+)?)?consent"
+    r"(\s+(to\s+)?(all|everything|cookies|tracking|all\s+cookies|all\s+purposes|(all\s+)?cookies\s*(and|&)\s*tracking|"
+    r"(all\s+)?(the\s+)?use\s+of\s+cookies))?"
     r"(\s*(and|&)\s*(continue|close|proceed))?\s*[.!]?\s*$", re.I)
+# The same affirmatives inside a planner's description ("the blue Consent to all cookies button at the bottom"),
+# for when the model gave no label: unambiguous phrases only, never "Manage consent" or "Decline consent".
+CONSENT_IN_TEXT = re.compile(
+    r"\b((yes|ok(ay)?),?\s+i\s+consent|i\s+consent|(give|grant)\s+((my|your)\s+)?consent|"
+    r"consent\s+to\s+(all|everything|cookies|tracking|all\s+purposes)|consent\s*(and|&)\s*(continue|close|proceed))\b"
+    r"|[\"'“‘]\s*consent\s*[\"'”’]"           # a quoted "Consent"
+    r"|^\s*(the\s+|a\s+)?((?!(decline|reject|refuse|deny|manage|withdraw|revoke|no|not|don|without|change|edit)\b)"
+    r"\w+\s+){0,2}consent\s+(button|link|box|option|control)\b", re.I)
 ACCEPT_ALL = re.compile(r"\b(accept|allow|agree)\b.{0,12}\b(all|cookies|tracking)\b", re.I)
 KEYS = {"enter", "tab", "escape", "backspace", "delete", "space", "pageup", "pagedown", "home", "end",
         "arrowup", "arrowdown", "arrowleft", "arrowright"}
@@ -324,10 +333,11 @@ class VisionTools:
         from .browser.consent import is_reject_label
         if is_reject_label(label) or (not label and is_reject_label(target)):
             return False
-        if ACCEPT_ALL.search(label or target) or CONSENT_ONLY.match(label or _target_label(target)):
+        if ACCEPT_ALL.search(label or target) or CONSENT_ONLY.match(label or _target_label(target)) or (
+                not label and CONSENT_IN_TEXT.search(target)):
             return True
         return bool(COOKIE_WORDS.search(" ".join((target, label, context)))
-                    and re.search(r"\b(accept|allow|agree|ok|got it|continue)\b", label or target, re.I))
+                    and re.search(r"\b(accept|allow|agree|ok(ay)?|got it|continue)\b", label or target, re.I))
 
     def _cookie_accept(self, target: str, label: str, seen: list[str]) -> bool:
         """The cookie gate over every name: the model's label and each name of the element, in the element's context."""
@@ -402,7 +412,10 @@ class VisionTools:
                     el is not None and el.get("editable") is False):
                 return {"error": "the point is a button or a link, not a field: nothing was clicked or typed. Describe "
                                  "the field, or use vision_click for the button."}
-            if el is None or "editable" not in el:
+            if el is not None and el.get("editable") is not True and SUBMIT_WORDS.search(" ".join(seen)):
+                return {"error": "the point is a button or a link, not a field: nothing was clicked or typed. Describe "
+                                 "the field, or use vision_click for the button."}
+            if el is None or el.get("editable") is not True:
                 if SUBMIT_WORDS.search(" ".join(said + [target])):
                     summary = (f'Click "{label or target}" to type into it on {scr.state().get("url", scr.name)}'
                                + self._reads(label or target, seen))
@@ -427,7 +440,7 @@ class VisionTools:
                              "the field (target), or use vision_click for the button."}
         if "\n" in text or "\r" in text:          # a line break can submit a form, as Enter does
             if focus.get("in_form") is not False or focus.get("submit_like"):    # not known to be outside a form
-                where = f' into "{names[0]}"' if names else ""
+                where = f' into "{names[0]}"{self._reads(names[0], names)}' if names else ""
                 summary = (f"Type text with a line break{where} (it may submit the form) on "
                            f"{scr.state().get('url', scr.name)}")
                 if not self.approve(summary):

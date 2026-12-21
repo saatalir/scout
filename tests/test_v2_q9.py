@@ -583,7 +583,8 @@ def test_consent_controls_that_do_not_accept_are_not_refused():
     out = tools(Eyes(where={"x": 10, "y": 10, "label": "Consent"}), scr, coords="pixels").call(
         "vision_click", {"target": "the Consent button"})
     assert "never accepts cookies" in out["error"] and not scr.clicks
-    scr = FakeScreen(element={"label": "Accept cookies", "editable": True}, focused={"editable": True})
+    scr = FakeScreen(element={"label": "Accept cookies", "editable": True},
+                     focused={"label": "Accept cookies", "editable": True})
     tools(Eyes(where={"x": 10, "y": 10, "label": "Accept cookies"}), scr, coords="pixels").call(
         "vision_type", {"target": "the Accept cookies field", "text": "42"})
     assert scr.typed == ["42"]                                  # a field the browser reports: not the cookie gate's
@@ -622,7 +623,40 @@ def test_a_focused_element_that_does_not_say_it_is_a_field_is_judged_by_its_name
 
 def test_vision_type_approval_lists_the_element_names():
     asked = []
-    scr = FakeScreen(element={"label": "Continue", "labels": ["Continue", "Place order"]})
-    tools(Eyes(where={"x": 10, "y": 10, "label": "Continue"}), scr, coords="pixels",
-          approve=lambda s: asked.append(s) or False).call("vision_type", {"target": "the box", "text": "x"})
-    assert asked and "Place order" in asked[0] and not scr.typed
+    scr = FakeScreen(element={"label": "Box", "labels": ["Box", "Reference"]})      # not known to be a field
+    tools(Eyes(where={"x": 10, "y": 10, "label": "Box"}), scr, coords="pixels",
+          approve=lambda s: asked.append(s) or False).call("vision_type", {"target": "the order box", "text": "x"})
+    assert asked and "Reference" in asked[0] and not scr.typed and not scr.clicks
+
+
+@pytest.mark.parametrize("target", ["the blue Consent button", "the Consent button at the bottom",
+                                    "the green Give consent button", "the blue Consent to all cookies button",
+                                    "the Consent & close button on the right"])
+def test_a_described_consent_target_with_no_label_is_refused(target):
+    scr = FakeScreen(element=None)
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": ""}), scr, coords="pixels").call("vision_click", {"target": target})
+    assert "never accepts cookies" in out["error"] and not scr.clicks
+
+
+@pytest.mark.parametrize("name", ["Give my consent", "Consent to cookies and tracking", "Consent to everything",
+                                  "Okay, I consent"])
+def test_more_affirmative_consent_wordings(name):
+    scr = FakeScreen(element={"label": name})
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": name}), scr, coords="pixels").call(
+        "vision_click", {"target": f"the {name} button"})
+    assert "never accepts cookies" in out["error"] and not scr.clicks
+
+
+def test_controls_about_consent_described_with_no_label_are_clicked():
+    for target in ("the Manage consent link", "the Decline consent button", "the Consent settings button"):
+        scr = FakeScreen(element=None)
+        out = tools(Eyes(where={"x": 10, "y": 10, "label": ""}), scr, coords="pixels").call(
+            "vision_click", {"target": target})
+        assert "error" not in out and scr.clicks, target
+
+
+def test_a_button_without_the_editable_flag_is_refused_before_any_click():
+    scr = FakeScreen(element={"label": "Order ID"}, focused={"label": "Order ID"})
+    out = tools(Eyes(where={"x": 10, "y": 10, "label": "Order ID"}), scr, coords="pixels").call(
+        "vision_type", {"target": "the Order ID box", "text": "42"})
+    assert "not a field" in out["error"] and not scr.clicks and not scr.typed
