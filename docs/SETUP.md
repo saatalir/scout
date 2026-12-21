@@ -570,7 +570,8 @@ So tightening `SCOUT_APPROVALS` reaches tasks that were already started, and loo
 task for that.
 A record made before Version 2 stored these values has none: `--tor`/`--no-tor` and `--approvals` on `resume` then
 set them, but only when the run starts, so a run that is refused or skipped fixes nothing. Such a task with no Tor
-choice is always skipped by `resume --unattended`: run it once by hand. Calling `Scout` directly without a policy
+choice is always skipped by `resume --unattended`: run it once by hand, and Scout asks the Tor question (or takes
+`--tor`/`--no-tor`) before anything is written. Calling `Scout` directly without a policy
 follows the same rule: the stricter of the record's mode and `SCOUT_APPROVALS`.
 
 **Startup check.** Before the first step, `run` and `resume` (also `--unattended`) ask the model server for its

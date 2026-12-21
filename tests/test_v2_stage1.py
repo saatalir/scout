@@ -800,6 +800,7 @@ def timing_out_llm(requests: list):
         requests.append(request.url.path)
         raise httpx.ReadTimeout("slow model", request=request)
     llm = LLM(settings())
+    llm.client.close()
     llm.client = OpenAI(base_url="http://model.invalid/v1", api_key="k", timeout=1, max_retries=1,
                         http_client=httpx.Client(transport=httpx.MockTransport(handler)))
     return llm
@@ -863,6 +864,7 @@ def test_the_startup_check_closes_its_client(monkeypatch):
         assert startup.model_server_problem(settings(strata_base_url=dead), timeout=5) is not None
     finally:
         server.shutdown()
+        server.server_close()
     assert len(closed) == 2
 
 
@@ -976,3 +978,33 @@ def test_a_direct_caller_is_bounded_by_the_record(monkeypatch):
     monkeypatch.setenv("SCOUT_APPROVALS", "ask")
     rec.approvals = "auto"
     assert Scout(rec, llm=Fake([]), client_factory=mock_client).approvals.mode == "ask"
+
+
+def test_the_stricter_note_comes_only_when_the_run_starts_and_after_the_flag(stub_scout, monkeypatch, capsys):
+    rec = paused_task(approvals=None)
+    monkeypatch.setenv("SCOUT_APPROVALS", "deny")
+    monkeypatch.setattr(scout.cli, "startup_check", lambda: "the model server did not answer")
+    assert scout.cli.main(["resume", rec.id, "--approvals", "auto"]) == 1
+    assert "is stricter" not in capsys.readouterr().out and TaskRecord.load(rec.id).approvals is None
+    monkeypatch.setattr(scout.cli, "startup_check", lambda: None)
+    assert scout.cli.main(["resume", rec.id, "--approvals", "auto"]) == 0
+    out = capsys.readouterr().out
+    assert out.index("sets it: approvals auto") < out.index("is stricter")
+    assert stub_scout.made[0]["approvals"].mode == "deny" and TaskRecord.load(rec.id).approvals == "auto"
+
+
+def test_an_older_record_without_a_tor_choice_asks_before_anything_is_written(stub_scout, monkeypatch):
+    rec = paused_task()
+    rec.tor = None
+    rec.save()
+    before = (rec.dir / "task.json").read_bytes()
+
+    def no_terminal(flag):
+        raise SystemExit("SCOUT_TOR=ask: pass --tor or --no-tor (no terminal to ask on).")
+    monkeypatch.setattr(scout.cli, "decide_tor", no_terminal)
+    with pytest.raises(SystemExit):
+        scout.cli.main(["resume", rec.id])
+    assert (rec.dir / "task.json").read_bytes() == before and stub_scout.made == []
+    monkeypatch.setattr(scout.cli, "decide_tor", lambda flag: True)
+    assert scout.cli.main(["resume", rec.id]) == 0
+    assert TaskRecord.load(rec.id).tor is True and stub_scout.made[0]["tor"] is True

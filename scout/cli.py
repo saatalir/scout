@@ -371,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
         if campaign_given:
             campaign.configure(rec.state, minutes=session, until=a.until, max_sessions=a.max_sessions)
 
-    rec, flags = None, None
+    rec, flags, stricter_note = None, None, None
     if a.cmd == "resume":
         try:
             rec = TaskRecord.load(a.task_id)
@@ -412,9 +412,9 @@ def main(argv: list[str] | None = None) -> int:
             # tightening SCOUT_APPROVALS reaches tasks already started and loosening it does not.
             task_mode = rec.approvals or flags.takes.get("approvals") or current
             mode = stricter(task_mode, current)
-            if mode != task_mode:
-                print(f"note: SCOUT_APPROVALS={current} is stricter than this task's approval mode ({task_mode}): "
-                      f"this run uses {mode}.")
+            if mode != task_mode:                                # printed when the run starts, after the flags' notes
+                stricter_note = (f"note: SCOUT_APPROVALS={current} is stricter than this task's approval mode "
+                                 f"({task_mode}): this run uses {mode}.")
         policy = ApprovalPolicy.from_env(mode)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
@@ -460,6 +460,10 @@ def main(argv: list[str] | None = None) -> int:
                 setattr(rec, name, value)
             for n in flags.take_notes:
                 print(n)
+        if rec.tor is None:                   # an older record with no Tor choice and no flag: ask now (rule 3)
+            rec.tor = decide_tor(None)
+        if stricter_note:
+            print(stricter_note)
         rec.approvals = task_mode
         rec.save()
         print(f"Task {rec.id} (Tor {'on' if rec.tor else 'off'}, rigor {rec.state.get('rigor', 'quick')})")
