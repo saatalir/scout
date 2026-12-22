@@ -24,8 +24,9 @@ button back to where it went down, so a stop does not drop a drag onto a control
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
-from typing import ClassVar
+from typing import Any, ClassVar
 
 from .. import vision_coords
 from . import commands as c
@@ -37,6 +38,16 @@ DRAG_HOLD_MS = 50             # a pause after the press, so the app sees a drag 
 
 class PlanError(ValueError):
     """A command that cannot be planned on this geometry (a point off the frame, no mapping for a pointer line)."""
+
+
+def finite(v: Any) -> bool:
+    """A real number: an int or a float, finite, never a boolean."""
+    return not isinstance(v, bool) and isinstance(v, (int, float)) and math.isfinite(v)
+
+
+def _numbers(what: str, *values: Any) -> None:
+    if not all(finite(v) for v in values):
+        raise PlanError(f"{what} takes finite numbers, got {values!r}")
 
 
 # ----------------------------------------------------------------------------------------------------- mapping
@@ -55,10 +66,13 @@ class Mapping:
         for v in (self.shot_w, self.shot_h):
             if isinstance(v, bool) or not isinstance(v, int) or v <= 0:
                 raise ValueError(f"a screenshot size is two positive integers, got {self.shot_w}x{self.shot_h}")
-        if len(self.region) != 4 or self.region[2] <= 0 or self.region[3] <= 0:
-            raise ValueError(f"a screen region is (x, y, w, h) with a positive size, got {self.region!r}")
-        if not self.scale > 0:
-            raise ValueError(f"a scale factor is positive, got {self.scale!r}")
+        region = self.region
+        if (not isinstance(region, (tuple, list)) or len(region) != 4 or not all(finite(v) for v in region)
+                or region[2] <= 0 or region[3] <= 0):
+            raise ValueError(f"a screen region is (x, y, w, h), finite numbers with a positive size, got {region!r}")
+        object.__setattr__(self, "region", tuple(region))
+        if not finite(self.scale) or self.scale <= 0:
+            raise ValueError(f"a scale factor is a finite positive number, got {self.scale!r}")
 
     @classmethod
     def identity(cls, w: int, h: int, scale: float = 1.0) -> "Mapping":
@@ -67,6 +81,7 @@ class Mapping:
 
     def to_screen(self, px: float, py: float) -> tuple[float, float]:
         """A screenshot pixel → the event position at its centre. Off the screenshot: PlanError."""
+        _numbers("a screenshot pixel", px, py)
         if not (0 <= px < self.shot_w and 0 <= py < self.shot_h):
             raise PlanError(f"({px}, {py}) is off the {self.shot_w}x{self.shot_h} screenshot")
         x, y, w, h = self.region
@@ -74,6 +89,7 @@ class Mapping:
 
     def to_shot(self, sx: float, sy: float) -> tuple[int, int] | None:
         """An event position → the screenshot pixel that shows it; None when it is not on the screenshot."""
+        _numbers("an event position", sx, sy)
         x, y, w, h = self.region
         lx, ly = sx - x, sy - y
         if not (0 <= lx < w and 0 <= ly < h):
@@ -81,9 +97,11 @@ class Mapping:
         return min(self.shot_w - 1, int(lx * self.shot_w / w)), min(self.shot_h - 1, int(ly * self.shot_h / h))
 
     def to_device(self, sx: float, sy: float) -> tuple[float, float]:
+        _numbers("an event position", sx, sy)
         return sx * self.scale, sy * self.scale
 
     def from_device(self, dx: float, dy: float) -> tuple[float, float]:
+        _numbers("a device position", dx, dy)
         return dx / self.scale, dy / self.scale
 
     def shot_pixels(self, point: c.Point) -> tuple[int, int]:
@@ -98,17 +116,28 @@ class Mapping:
         return self.to_screen(*self.shot_pixels(point))
 
     def shot_rect(self, rect: c.Rect) -> tuple[int, int, int, int]:
-        """A rectangle in its convention → screenshot pixels (x, y, w, h), clipped to the screenshot (C5)."""
+        """A rectangle in its convention → screenshot pixels (x, y, w, h), clipped to the screenshot (C5).
+
+        The convention's space spans the whole screenshot (its `bounds`, from `scout/vision_coords.py`: 0–1000 on
+        the grid, the pixels themselves): the grid's 0 0 1000 1000 is the whole frame. W or H ≤ 0: PlanError."""
         conv = vision_coords.convention(rect.coords)
-        x0, y0 = self.shot_pixels(c.Point(rect.x, rect.y, rect.coords))
-        fx = min(rect.x + rect.w, _edge(conv.name, self.shot_w))
-        fy = min(rect.y + rect.h, _edge(conv.name, self.shot_h))
-        x1, y1 = conv.to_pixels(fx, fy, self.shot_w, self.shot_h)
-        return x0, y0, max(1, min(self.shot_w, x1) - x0), max(1, min(self.shot_h, y1) - y0)
+        _numbers("a rectangle", rect.x, rect.y, rect.w, rect.h)
+        if rect.w <= 0 or rect.h <= 0:
+            raise PlanError(f"a rectangle's W and H are positive, got {rect.text()}")
+        if conv.bounds is None:
+            raise PlanError(f"the {conv.name!r} convention has no bounds for a rectangle (scout/vision_coords.py)")
+        if not conv.in_range(rect.x, rect.y, self.shot_w, self.shot_h):
+            raise PlanError(f"({rect.text()}) starts off {conv.range_text(self.shot_w, self.shot_h)}")
+        bw, bh = conv.bounds(self.shot_w, self.shot_h)
+        fx, fy = self.shot_w / bw, self.shot_h / bh
+        x0 = min(self.shot_w - 1, max(0, math.floor(rect.x * fx + _EPS)))
+        y0 = min(self.shot_h - 1, max(0, math.floor(rect.y * fy + _EPS)))
+        x1 = min(self.shot_w, math.ceil(min(rect.x + rect.w, bw) * fx - _EPS))
+        y1 = min(self.shot_h, math.ceil(min(rect.y + rect.h, bh) * fy - _EPS))
+        return x0, y0, max(1, x1 - x0), max(1, y1 - y0)
 
 
-def _edge(coords: str, size: int) -> float:
-    return vision_coords.GRID if coords == "grid" else size
+_EPS = 1e-9                   # float slack when a rectangle's edge falls exactly on a pixel boundary
 
 
 # ------------------------------------------------------------------------------------------------------ events
@@ -215,12 +244,15 @@ class ElementAct(Event):
 
 @dataclass(frozen=True)
 class Open(Event):
+    """Open an http(s) link, an app by name, or a known folder by its `commands.FOLDERS` key (the backend resolves
+    it; never a path)."""
     kind: ClassVar[str] = "open"
     posts_input: ClassVar[bool] = False
     target: str
+    what: str = "app"                           # one of commands.OPEN_KINDS
 
     def describe(self) -> str:
-        return f"open {c.quote(self.target)}"
+        return f"open {self.what} {c.quote(self.target)}"
 
 
 @dataclass(frozen=True)
@@ -251,7 +283,7 @@ def _press(keys: tuple[str, ...]) -> list[Event]:
 
 def _need(mapping: Mapping | None, cmd: c.Command) -> Mapping:
     if mapping is None:
-        raise PlanError(f"{cmd.text()}: a pointer line needs the screenshot's mapping")
+        raise PlanError(f"{cmd.shown()}: a pointer line needs the screenshot's mapping")
     return mapping
 
 
@@ -289,7 +321,7 @@ def plan(cmd: c.Command, mapping: Mapping | None) -> list[Event]:
     if isinstance(cmd, c.Wait):
         return [Wait(cmd.ms)]
     if isinstance(cmd, c.Open):
-        return [Open(cmd.target)]
+        return [Open(cmd.target, cmd.kind)]
     if isinstance(cmd, c.ElementPress):
         return [ElementAct("press", cmd.element_id, cmd.element)]
     if isinstance(cmd, c.ElementFocus):

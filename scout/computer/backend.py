@@ -7,7 +7,9 @@ Ported from Freefall's `clients/core/src/backend.rs` and the session's release r
 (C11), macOS (C12), Wayland (C13) are each one class; the fake (`scout/computer/fake.py`) is one for tests. Its
 public methods (capture a frame, list elements, post events, act on an element, open, held keys and buttons, release
 all) take a timeout and return a `Result`; they never raise past the seam. A backend implements the `_`-prefixed
-methods, and the base class turns anything they raise or return wrongly into a `Result` with the error.
+methods, and the base class turns anything they raise or return wrongly into a `Result` with the error: a timeout must
+be finite, an ok `Result`'s value is checked like a plain return, and `post` and `open` check what they are given
+(`event_problem`, `open_problem`) before a backend sees it.
 
 - `Element`: id, role, name, value, enabled, rectangle (screenshot pixels), password flag, focused. A password
   field's value is never read: `Element` drops it, whatever the backend passed.
@@ -15,9 +17,12 @@ methods, and the base class turns anything they raise or return wrongly into a `
   a backend answers code `changed` when it is not.
 
 **The executor** runs a turn's commands against a backend: it plans each command (`scout/computer/events.py`),
-posts the events, waits, acts on elements, opens, and tracks what it holds (`Held`). On any error, timeout or stop,
-and at the end of every turn, whatever it holds is let go: nothing stays held between turns. Refusals in code, at
-the moment of use:
+posts the events, waits, acts on elements, opens, and tracks what it holds (`Held`). On any error, timeout, stop or
+interrupt, and at the end of every turn, whatever it holds is let go: nothing stays held between turns. A post cut
+short by an interrupt counts what it may have pressed as held; `held` is forgotten only once letting go went through
+(the backend's release all, or the release events of what the executor holds and the backend reports), so a failure
+is reported (`release_error`), tried again at the end of the turn, and before the next turn runs anything. A failed
+move back is reported on its own (`back_error`). Refusals in code, at the moment of use:
 
 - `type` (or `type #N`) into a field the backend reports as a password field is refused, whatever the line says;
   for a plain `type` the focused element is checked, and when the elements cannot be read the typing is refused
@@ -39,6 +44,7 @@ from typing import Any, Callable, Iterable
 
 from . import commands as c
 from . import events as ev
+from . import keys as keytable
 
 OP_TIMEOUT = 10.0             # seconds for one backend call
 TURN_TIMEOUT = 60.0           # seconds for a whole turn (the waits included)
@@ -138,28 +144,35 @@ class Backend(ABC):
     def _act(self, element: Element, action: str, text: str | None, timeout: float) -> Result: ...
 
     @abstractmethod
-    def _open(self, target: str, timeout: float) -> None: ...
+    def _open(self, target: str, what: str, timeout: float) -> None: ...
+    # `what` is one of commands.OPEN_KINDS: "url" (an http(s) link, checked again here), "app" (an app name), or
+    # "folder" (a key of commands.FOLDERS, which the backend resolves to that folder on its desktop: never a path)
 
     @abstractmethod
     def _held(self, timeout: float) -> list[str]: ...
+    # what is down, by platform-neutral names: key names (scout/computer/keys.py) and mouse_left, mouse_right …
 
     @abstractmethod
     def _release_all(self, timeout: float) -> list[str]: ...
 
     # -- the seam
     def _call(self, what: str, timeout: float, fn: Callable[[], Any], check: Callable[[Any], bool]) -> Result:
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not timeout > 0:
-            return Result.fail(f"{self.name}: {what} needs a positive timeout, got {timeout!r}")
+        if not ev.finite(timeout) or timeout <= 0:
+            return Result.fail(f"{self.name}: {what} needs a finite positive timeout, got {timeout!r}")
         try:
             got = fn()
+            if isinstance(got, Result):
+                if not got.ok:
+                    if got.code in CODES and isinstance(got.error, str) and got.value is None:
+                        return got
+                    return Result.fail(str(got.error), got.code)
+                got = got.value                 # an ok Result's value is checked like a plain return
+            if not check(got):
+                return Result.fail(f"{self.name}: {what} returned {type(got).__name__}, not what the seam expects")
         except TimeoutError as e:
             return Result.fail(f"{self.name}: {what} timed out after {timeout:g} s ({e})", "timeout")
         except Exception as e:          # noqa: BLE001: the seam never lets an error through
             return Result.fail(f"{self.name}: {what} failed: {type(e).__name__}: {e}")
-        if isinstance(got, Result):
-            return got if got.ok or got.code in CODES else Result.fail(got.error or "failed")
-        if not check(got):
-            return Result.fail(f"{self.name}: {what} returned {type(got).__name__}, not what the seam expects")
         return Result(got)
 
     def capture(self, timeout: float = OP_TIMEOUT) -> Result:
@@ -170,23 +183,34 @@ class Backend(ABC):
                           lambda v: isinstance(v, list) and all(isinstance(e, Element) for e in v))
 
     def post(self, events: list[ev.Event], timeout: float = OP_TIMEOUT) -> Result:
-        bad = [e for e in events if not isinstance(e, ev.Event) or not e.posts_input]
-        if bad:
-            return Result.fail(f"{self.name}: post takes input events only, not {bad[0]!r}", "refused")
-        return self._call("post", timeout, lambda: self._post(list(events), timeout), lambda v: v is None)
+        try:
+            batch = list(events) if isinstance(events, (list, tuple)) else None
+            problem = "post takes a list of events" if batch is None else next(
+                (p for p in map(event_problem, batch) if p), None)
+        except Exception as e:          # noqa: BLE001: a malformed event is refused, never raised
+            problem = f"the events cannot be read: {type(e).__name__}"
+        if problem:
+            return Result.fail(f"{self.name}: {problem}", "refused")
+        return self._call("post", timeout, lambda: self._post(batch, timeout), lambda v: v is None)
 
     def act(self, element: Element, action: str, text: str | None = None, timeout: float = OP_TIMEOUT) -> Result:
-        if action not in ev.ELEMENT_ACTIONS:
+        if not isinstance(action, str) or action not in ev.ELEMENT_ACTIONS:
             return Result.fail(f"{self.name}: unknown element action {action!r}", "refused")
         if not isinstance(element, Element):
             return Result.fail(f"{self.name}: act needs an Element", "refused")
         if action == "type" and element.password:
             return Result.fail("typing into a password field is refused", "refused")
+        if (action == "type") != isinstance(text, str):
+            return Result.fail(f"{self.name}: {action} takes {'a text' if action == 'type' else 'no text'}",
+                               "refused")
         return self._call(f"{action} #{element.id}", timeout, lambda: self._act(element, action, text, timeout),
-                          lambda v: False)
+                          lambda v: v is None or isinstance(v, str))
 
-    def open(self, target: str, timeout: float = OP_TIMEOUT) -> Result:
-        return self._call("open", timeout, lambda: self._open(target, timeout), lambda v: v is None)
+    def open(self, target: str, what: str = "app", timeout: float = OP_TIMEOUT) -> Result:
+        problem = open_problem(target, what)
+        if problem:
+            return Result.fail(f"{self.name}: open refused: {problem}", "refused")
+        return self._call("open", timeout, lambda: self._open(target, what, timeout), lambda v: v is None)
 
     def held(self, timeout: float = OP_TIMEOUT) -> Result:
         return self._call("held", timeout, lambda: self._held(timeout),
@@ -197,11 +221,45 @@ class Backend(ABC):
                           lambda v: isinstance(v, list) and all(isinstance(k, str) for k in v))
 
 
+def event_problem(e: Any) -> str | None:
+    """Why `post` refuses an event, or None: an input event (`posts_input`) whose fields are what they must be."""
+    if not isinstance(e, ev.Event) or not e.posts_input:
+        return f"post takes input events only, not {type(e).__name__}"
+    if isinstance(e, ev.MouseMove) and not (ev.finite(e.x) and ev.finite(e.y)):
+        return "a pointer move takes finite numbers"
+    if isinstance(e, (ev.MouseDown, ev.MouseUp)) and e.button not in c.BUTTONS:
+        return f"a mouse button is one of {', '.join(c.BUTTONS)}"
+    if isinstance(e, (ev.KeyDown, ev.KeyUp)):
+        try:
+            if not isinstance(e.key, str) or keytable.lookup(e.key).name != e.key:
+                return "a key event takes a key's name from the key table"
+        except keytable.KeyNameError:
+            return "a key event takes a key's name from the key table"
+    if isinstance(e, ev.Text) and not isinstance(e.text, str):
+        return "a text event takes a string"
+    if isinstance(e, ev.Scroll) and not all(isinstance(v, int) and not isinstance(v, bool) for v in (e.dx, e.dy)):
+        return "a scroll takes whole wheel lines"
+    return None
+
+
+def open_problem(target: Any, what: Any) -> str | None:
+    """The seam checks an open again, whoever calls it: a link by the parser's URL rules, a folder by its FOLDERS
+    key, an app by the parser's name rules."""
+    if not isinstance(target, str) or not isinstance(what, str) or what not in c.OPEN_KINDS:
+        return f"open takes a target and one of {', '.join(c.OPEN_KINDS)}"
+    if what == "url":
+        return c.url_problem(target)
+    if what == "folder":
+        return None if target in c.FOLDERS else f"no known folder {target!r}; known: {', '.join(c.FOLDERS)}"
+    return c.app_problem(target) or (None if target.strip() and c.folder_for(target) is None
+                                     else "an app name is not empty and not a folder's name")
+
+
 # ------------------------------------------------------------------------------------------------ the results
 @dataclass
 class LineResult:
     line: int
-    raw: str
+    raw: str                                    # the command's `shown()` form: never typed text
     status: str                                 # one of STATUSES
     detail: str = ""
     events: list[str] = field(default_factory=list)      # the planned events, described (no typed text)
@@ -215,10 +273,23 @@ class TurnResult:
     lines: list[LineResult]
     released: list[str] = field(default_factory=list)    # what was let go at the end
     release_error: str | None = None                     # letting go failed: keys or buttons may still be down
+    back_error: str | None = None                        # moving a held button back failed: it went up elsewhere
 
     @property
     def ok(self) -> bool:
-        return all(r.status in ("done", "no-input", "planned") for r in self.lines) and not self.release_error
+        return (all(r.status in ("done", "no-input", "planned") for r in self.lines) and not self.release_error
+                and not self.back_error)
+
+    def text(self) -> str:
+        """Every line's result, and what letting go did; never typed text."""
+        out = [r.text() for r in self.lines]
+        if self.released:
+            out.append(f"let go of {', '.join(self.released)}")
+        if self.back_error:
+            out.append(f"moving the held button back failed: {self.back_error}")
+        if self.release_error:
+            out.append(f"letting go failed, keys or buttons may still be down: {self.release_error}")
+        return "\n".join(out)
 
     @property
     def stopped(self) -> bool:
@@ -227,12 +298,8 @@ class TurnResult:
 
 # ------------------------------------------------------------------------------------------------------- dry run
 def _shown(cmd: c.Command) -> str:
-    """The line for a dry run's output; typed text only by its length."""
-    if isinstance(cmd, c.Type):
-        return f"type ({len(cmd.typed)} chars)"
-    if isinstance(cmd, c.ElementType):
-        return f"type #{cmd.element_id} ({len(cmd.typed)} chars)"
-    return cmd.text()
+    """The line as results and a dry run show it; typed text only by its length."""
+    return cmd.shown()
 
 
 def dry_run(commands: Iterable[c.Command], mapping: ev.Mapping | None,
@@ -243,9 +310,9 @@ def dry_run(commands: Iterable[c.Command], mapping: ev.Mapping | None,
         try:
             planned = ev.plan(cmd, mapping)
         except ev.PlanError as e:
-            lines.append(LineResult(cmd.line, cmd.raw, "failed", str(e)))
+            lines.append(LineResult(cmd.line, _shown(cmd), "failed", str(e)))
         else:
-            lines.append(LineResult(cmd.line, cmd.raw, "planned", "", [e.describe() for e in planned]))
+            lines.append(LineResult(cmd.line, _shown(cmd), "planned", "", [e.describe() for e in planned]))
         if write is not None:
             r = lines[-1]
             write(f"line {r.line}: {_shown(cmd)} → " + (r.detail if r.status == "failed" else
@@ -294,6 +361,8 @@ class Executor:
         if self.stop.is_set():
             raise _Abort("stopped", "the run was stopped")
         seconds = ms / 1000
+        if self._remaining() <= 0:
+            raise _Abort("timeout", f"the turn's {self.turn_timeout:g} s ran out before a wait")
         if seconds > self._remaining():
             raise _Abort("timeout", f"a wait of {ms} ms is longer than what is left of the turn's "
                                     f"{self.turn_timeout:g} s")
@@ -314,7 +383,14 @@ class Executor:
     def _post(self, events: list[ev.Event]) -> None:
         if not events:
             return
-        r = self.backend.post(events, self._budget("posting input"))
+        budget = self._budget("posting input")
+        try:
+            r = self.backend.post(events, budget)
+        except BaseException:
+            # the seam turns every Exception into a Result; what reaches here is an interrupt (KeyboardInterrupt,
+            # SystemExit) part way through a post: count what it may have pressed as held, so letting go covers it
+            self.held.assume_down(events)
+            raise
         if not r.ok:
             self.held.assume_down(events)
             self._check(r)
@@ -374,39 +450,52 @@ class Executor:
             elif isinstance(e, ev.ElementAct):
                 self._element_act(e)
             elif isinstance(e, ev.Open):
-                self._check(self.backend.open(e.target, self._budget("opening")))
+                self._check(self.backend.open(e.target, e.what, self._budget("opening")))
             elif isinstance(e, ev.ReleaseAll):
-                _, error = self._let_go(back=False)
-                if error:
-                    raise _Abort("failed", f"release all did not go through: {error}")
+                done = self._let_go(back=False)
+                if done.error:
+                    raise _Abort("failed", f"release all did not go through: {done.error}")
         self._post(batch)
 
     # -- letting go
-    def _let_go(self, *, back: bool = True) -> tuple[list[str], str | None]:
+    def _let_go(self, *, back: bool = True) -> "LetGo":
         """Let go of everything: a held button first back where it went down (`back`), then the backend's release
-        all; if that fails, the release events themselves. Returns (what was let go, an error if any)."""
+        all; if that fails, the release events of whatever the executor holds and the backend says it holds.
+
+        `held` is cleared only once letting go went through (release all, or the release events posted), or once
+        the backend says nothing is held and the executor knows of nothing: when letting go fails, what may be
+        down stays in `held`, so the end of the turn (or the next turn) tries again, and the error is reported.
+        A failed move back is reported on its own (`back_error`): the button then goes up where the pointer is."""
         names = self.held.names()
-        errors: list[str] = []
+        back_error = None
         if back and self.held.buttons and self.held.pressed_at and self._backend_holds_a_button():
             r = self.backend.post([ev.MouseMove(*self.held.pressed_at)], RELEASE_TIMEOUT)
             if not r.ok:
-                errors.append(f"moving back before the release: {r.error}")
+                back_error = r.error or "failed"
         r = self.backend.release_all(RELEASE_TIMEOUT)
         if r.ok:
-            names = list(dict.fromkeys(names + list(r.value)))
-        else:
-            errors.append(f"release all: {r.error}")
-            ups = self.held.release_events()
-            if ups:
-                r2 = self.backend.post(ups, RELEASE_TIMEOUT)
-                if not r2.ok:
-                    errors.append(f"posting the releases: {r2.error}")
-                else:
-                    errors = []                                  # the explicit releases went out
-            elif not names:
-                errors = []                                      # nothing known to be held
-        self.held.clear()
-        return names, ("; ".join(errors) if errors else None)
+            self.held.clear()
+            return LetGo(list(dict.fromkeys(names + list(r.value))), None, back_error)
+        errors = [f"release all: {r.error}"]
+        reported = self.backend.held(RELEASE_TIMEOUT)
+        theirs = list(reported.value) if reported.ok else []
+        ups, unknown = _release_events(self.held, theirs)
+        if unknown:
+            errors.append(f"the backend holds {', '.join(unknown)}, which no release event names")
+        if ups:
+            r2 = self.backend.post(ups, RELEASE_TIMEOUT)
+            if r2.ok:
+                self.held.clear()                       # what has a release event went up; an unknown name is
+                released = list(dict.fromkeys(names + [n for n in theirs if n not in unknown]))   # still an error
+                return LetGo(released, "; ".join(errors[1:]) or None, back_error)
+            errors.append(f"posting the releases: {r2.error}")
+            return LetGo(names, "; ".join(errors), back_error)
+        if reported.ok and not theirs and not names:
+            self.held.clear()                           # the backend says nothing is down, and nothing is known
+            return LetGo([], None, back_error)
+        if not reported.ok:
+            errors.append(f"asking the backend what is held: {reported.error}")
+        return LetGo(names, "; ".join(errors), back_error)
 
     def _backend_holds_a_button(self) -> bool:
         """True unless the backend says no button is down (a backend cut short may have let go already)."""
@@ -422,13 +511,22 @@ class Executor:
     # -- a turn
     def run(self, commands: Iterable[c.Command], mapping: ev.Mapping | None, *, dry: bool = False,
             write: Callable[[str], Any] | None = None) -> TurnResult:
-        """Run commands (a turn's `Turn.runnable`) on the screenshot they were written for (`mapping`)."""
+        """Run commands (a turn's `Turn.runnable`) on the screenshot they were written for (`mapping`).
+
+        Something still held from an earlier turn (letting go failed then) is let go first; if that fails again,
+        nothing in this turn runs."""
         commands = list(commands)
         if dry:
             return dry_run(commands, mapping, write)
         self._deadline = self.clock() + self.turn_timeout
         results: list[LineResult] = []
-        failed = False
+        if not self.held.empty:
+            first = self._let_go()
+            if first.error:
+                results = [LineResult(x.line, _shown(x), "skipped", "keys or buttons from the last turn may still "
+                                      f"be down and letting go failed again: {first.error}") for x in commands]
+                return TurnResult(results, first.released, first.error, first.back_error)
+        failed = finished = False
         try:
             for i, cmd in enumerate(commands):
                 try:
@@ -437,21 +535,50 @@ class Executor:
                     events = ev.plan(cmd, mapping)
                     self._run_one(cmd, events)
                 except ev.PlanError as e:
-                    results.append(LineResult(cmd.line, cmd.raw, "failed", str(e)))
+                    results.append(LineResult(cmd.line, _shown(cmd), "failed", str(e)))
                 except _Abort as a:
-                    results.append(LineResult(cmd.line, cmd.raw, a.status, a.detail))
+                    results.append(LineResult(cmd.line, _shown(cmd), a.status, a.detail))
                 except Exception as e:          # noqa: BLE001: an error here still lets go (finally) and reports
-                    results.append(LineResult(cmd.line, cmd.raw, "failed", f"{type(e).__name__}: {e}"))
+                    results.append(LineResult(cmd.line, _shown(cmd), "failed", f"{type(e).__name__}: {e}"))
                 else:
-                    results.append(LineResult(cmd.line, cmd.raw, "done" if events else "no-input", "",
+                    results.append(LineResult(cmd.line, _shown(cmd), "done" if events else "no-input", "",
                                               [x.describe() for x in events]))
                     continue
                 failed = True
                 for rest in commands[i + 1:]:
-                    results.append(LineResult(rest.line, rest.raw, "skipped", "an earlier line did not run"))
+                    results.append(LineResult(rest.line, _shown(rest), "skipped", "an earlier line did not run"))
                 break
+            finished = True
         finally:
-            released, error = ([], None)
-            if failed or self._needs_let_go():
-                released, error = self._let_go()
-        return TurnResult(results, released, error)
+            done = LetGo([], None, None)
+            if failed or not finished or self._needs_let_go():      # not finished: an interrupt is on its way out
+                done = self._let_go()
+        return TurnResult(results, done.released, done.error, done.back_error)
+
+
+@dataclass(frozen=True)
+class LetGo:
+    released: list[str]                         # what was let go
+    error: str | None                           # letting go failed: something may still be down (kept in `held`)
+    back_error: str | None                      # the move back before the release failed
+
+
+def _release_events(held: ev.Held, reported: list[str]) -> tuple[list[ev.Event], list[str]]:
+    """The release events for what the executor holds and what the backend reports (`mouse_<button>` or a key
+    name), buttons first; and the reported names that no release event can name."""
+    buttons = list(held.buttons)
+    keys = list(reversed(held.keys))
+    unknown: list[str] = []
+    for name in reported:
+        if not isinstance(name, str):
+            unknown.append(repr(name))
+        elif name.startswith("mouse_") and name[6:] in c.BUTTONS:
+            buttons += [name[6:]] if name[6:] not in buttons else []
+        else:
+            try:
+                key = keytable.lookup(name).name
+            except keytable.KeyNameError:
+                unknown.append(name)
+            else:
+                keys += [key] if key not in keys else []
+    return [ev.MouseUp(b) for b in buttons] + [ev.KeyUp(k) for k in keys], unknown

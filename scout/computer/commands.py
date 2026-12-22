@@ -10,16 +10,19 @@ holds a malformed line runs nothing.
     drag X1 Y1 X2 Y2           scroll X Y DX DY                             type "text"
     press KEY[+KEY…]           hold KEY | release KEY | release all         wait MS (or 2s, 500ms)
     hold mouse [BUTTON]        release mouse [BUTTON]                       inspect X Y W H
-    open "app, folder or URL"  copy X Y W H                                 point "the Apply button"
+    open "app, folder or link" copy X Y W H                                 point "the Apply button"
     done ["summary"]           note "text"
     press #N | type #N "text" | focus #N      (element N of the element table the model was shown this turn)
 
 **Lines.** One command per line; `parse()` reads a whole turn. Blank lines, code fences and comment lines
-(`# …`, `// …`) are skipped and do not count. The model's habits are accepted: bullets, numbering, backticks,
-smart quotes, commas between numbers, `click(10, 20)`. Anything else that is not a command (an unknown verb,
-prose, a malformed line) is refused with a reason naming the line and what was expected, and then **nothing in the
-turn runs** (`Turn.runnable` is empty): a later line may depend on the broken one. Past `MAX_LINES` command lines,
-the rest are refused (`kind="limit"`) and the first `MAX_LINES` still parse and may run.
+(`# …`, `// …`) are skipped and do not count. The model's habits are accepted: bullets, numbering, backticks around
+the line, smart quotes as a string's outer quotes, commas between numbers, `click(10, 20)`. Only \\n ends a line: a
+control character or a separator (U+2028, U+2029, a vertical tab, a form feed, a raw \\r) anywhere on a line refuses
+it (`line_problem`; a tab between words is the one exception). Numbers and ids are ASCII digits only. Anything else
+that is not a command (an unknown verb, prose, a malformed line) is refused with a reason naming the line and what was
+expected, and then **nothing in the turn runs** (`Turn.runnable` is empty): a later line may depend on the broken
+one. Past `MAX_LINES` command lines, the rest are refused (`kind="limit"`) and the first `MAX_LINES` still parse and
+may run.
 
 **Verbs.** `VERBS` is one table, one entry per verb form: its name (one or two words, like `hold mouse`), when it
 applies (the element forms apply when the arguments start with `#`), its syntax (quoted in refusals), its parser and
@@ -32,11 +35,20 @@ screen positions only when planned (`scout/computer/events.py`), never here. A v
 boolean is never a coordinate (`Point`, the Q9 lesson). Scroll amounts (DX DY) are screenshot pixels in every
 convention (Freefall's rule: an amount to scroll, not a place); positive DY scrolls down.
 
-**Strings** are quoted ("…" or '…') with the escapes \\n, \\t, \\", \\' and \\\\ (any other backslash stays as
-written). A line break in typed text exists only as an explicit \\n; a raw control character is refused. Typed text
-with a line break is submit-like (`Type.submits`): Enter submits a form or sends a message, so C3 treats it so.
+**Strings** are quoted ("…", '…', or the smart “…” and ‘…’; inside, every character is kept as written) with
+the escapes \\n, \\t, \\", \\' and \\\\ (any other backslash stays as written). A line break in typed text exists
+only as an explicit \\n; a raw control character is refused. Typed text with a line break is submit-like
+(`Type.submits`): Enter submits a form or sends a message, so C3 treats it so.
 
-**Keys** come from the key table (`scout/computer/keys.py`): platform-neutral names, aliases, chords.
+**Keys** come from the key table (`scout/computer/keys.py`): platform-neutral names, aliases, chords. Spaces may
+stand only around a `+`; `press d e l` is refused, never read as `del`.
+
+**Open** takes one of three things (`OPEN_KINDS`), never a path: an http(s) link by Freefall's `open_links.py` rules
+(`url_problem`), an app name (letters, digits, spaces, dots, hyphens, underscores; no option-like word, no `..`:
+`app_problem`), or a known folder by name (`FOLDERS`, one table; the backend resolves it on its desktop).
+
+**Typed text** never leaves its command's field: `Command.shown()` gives a `type` line by its length, and that is
+what `raw`, a refusal (`shown_line`), a result and a dry run hold.
 """
 
 from __future__ import annotations
@@ -44,8 +56,12 @@ from __future__ import annotations
 import difflib
 import math
 import re
+import unicodedata
+import dataclasses
 from dataclasses import dataclass, field
 from typing import Any, Callable, ClassVar, Mapping
+
+from urllib.parse import unquote, urlsplit
 
 from .. import vision_coords
 from ..sitematch import host_of
@@ -63,8 +79,23 @@ MAX_NOTE_CHARS = 500          # note "…" and done "…"
 MIN_COPY = 8                  # copy X Y W H: W and H at least this, in the convention's units (smaller is a slip)
 MAX_ELEMENT_ID = 100_000      # #N
 BUTTONS = ("left", "right", "middle")
-OPEN_SCHEMES = ("http", "https")    # open "…" with a scheme: only these (file:, javascript:, ssh: … are refused)
+OPEN_SCHEMES = ("http", "https")    # open "…" with a scheme: only these (file:, javascript:, mailto: … are refused)
 ESCAPES = {"n": "\n", "t": "\t", '"': '"', "'": "'", "\\": "\\"}
+QUOTES = {'"': '"', "'": "'", "\u201c": "\u201d", "\u2018": "\u2019"}  # opening → closing: "…", '…', “…”, ‘…’
+LINE_SEPARATORS = ("\u2028", "\u2029", "\x0b", "\x0c", "\r", "\x85")   # never inside a line (only \n ends one)
+
+# `open` takes a known folder by its name, never a path: the backend resolves the name to the folder on its desktop
+# (C4, C11, C12). A new folder is one entry: its name and the other names models write for it.
+FOLDERS: dict[str, tuple[str, ...]] = {
+    "home": ("home folder",),
+    "desktop": (),
+    "documents": (),
+    "downloads": (),
+    "pictures": ("photos",),
+    "music": (),
+    "videos": ("movies",),
+}
+_FOLDER_NAMES = {n: name for name, aliases in FOLDERS.items() for n in (name, *aliases)}
 
 
 class Bad(ValueError):
@@ -125,8 +156,10 @@ def quote(text: str) -> str:
 # ------------------------------------------------------------------------------------------------- the commands
 @dataclass(frozen=True, kw_only=True)
 class Command:
-    """One parsed line. `line` is its line number in the text the model wrote (from 1), `raw` the line as cleaned."""
+    """One parsed line. `line` is its line number in the text the model wrote (from 1), `raw` the line as cleaned
+    (for a command that types text, its `shown()` form: typed text is never kept outside the command's field)."""
     verb: ClassVar[str] = ""
+    hides_text: ClassVar[bool] = False          # it types text: its line is recorded and shown as `shown()` only
     line: int = field(default=0, compare=False)
     raw: str = field(default="", compare=False)
 
@@ -143,6 +176,10 @@ class Command:
     def text(self) -> str:
         """The canonical line."""
         return self.verb
+
+    def shown(self) -> str:
+        """The line as it may be recorded or shown (a result, a dry run, a log): typed text only by its length."""
+        return self.text()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -198,7 +235,8 @@ class Scroll(Command):
 @dataclass(frozen=True, kw_only=True)
 class Type(Command):
     verb: ClassVar[str] = "type"
-    typed: str
+    hides_text: ClassVar[bool] = True
+    typed: str = field(repr=False)
 
     @property
     def submits(self) -> bool:
@@ -206,6 +244,9 @@ class Type(Command):
 
     def text(self) -> str:
         return f"type {quote(self.typed)}"
+
+    def shown(self) -> str:
+        return f"type ({len(self.typed)} chars)"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -286,11 +327,12 @@ class Inspect(Command):
 @dataclass(frozen=True, kw_only=True)
 class Open(Command):
     verb: ClassVar[str] = "open"
-    target: str                                 # an app or folder name, or an http(s) URL
+    target: str                                 # an http(s) URL, an app name, or a key of FOLDERS
+    kind: str = "app"                           # one of OPEN_KINDS: "url", "app", "folder"
 
     @property
     def url(self) -> bool:
-        return host_of(self.target) is not None
+        return self.kind == "url"
 
     def text(self) -> str:
         return f"open {quote(self.target)}"
@@ -364,7 +406,8 @@ class ElementPress(ElementCommand):
 @dataclass(frozen=True, kw_only=True)
 class ElementType(ElementCommand):
     verb: ClassVar[str] = "type #N"
-    typed: str
+    hides_text: ClassVar[bool] = True
+    typed: str = field(repr=False)
 
     @property
     def submits(self) -> bool:
@@ -372,6 +415,9 @@ class ElementType(ElementCommand):
 
     def text(self) -> str:
         return f"type #{self.element_id} {quote(self.typed)}"
+
+    def shown(self) -> str:
+        return f"type #{self.element_id} ({len(self.typed)} chars)"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -397,7 +443,7 @@ class Context:
         return vision_coords.convention(self.coords)
 
 
-_NUM = re.compile(r"[+-]?\d+(?:\.\d+)?")
+_NUM = re.compile(r"[+-]?[0-9]+(?:\.[0-9]+)?")       # ASCII digits only: never another script's digits
 _TOKEN_SPLIT = re.compile(r"[\s,]+")
 
 
@@ -438,17 +484,23 @@ def _rect(v: list[float], ctx: Context, minimum: float | None) -> Rect:
 
 
 def _quoted(rest: str, what: str) -> str:
-    """One quoted string and nothing after it; escapes read; raw control characters refused."""
+    """One quoted string and nothing after it; escapes read; raw control characters refused.
+
+    The outer quotes are "…" or '…', or matching smart quotes (“…”, ‘…’); the characters inside are kept as they
+    are (a curly quote or apostrophe in the text stays one)."""
     s = rest.strip()
     if s.startswith(":"):
         s = s[1:].strip()
-    if not s or s[0] not in "\"'":
+    if not s or s[0] not in QUOTES:
         raise Bad(f"{what} must be in quotes")
-    q, out, i = s[0], [], 1
+    q, out, i = QUOTES[s[0]], [], 1
     while i < len(s):
         ch = s[i]
         if ch == "\\" and i + 1 < len(s):
-            out.append(ESCAPES.get(s[i + 1], "\\" + s[i + 1]))
+            nxt = s[i + 1]
+            if not nxt.isprintable():
+                raise Bad(f"a control character in the {what}; write a line break as \\n and a tab as \\t")
+            out.append(ESCAPES.get(nxt, "\\" + nxt))
             i += 2
             continue
         if ch == q:
@@ -475,7 +527,7 @@ def _short(text: str, what: str, limit: int, *, empty_ok: bool = False) -> str:
 
 
 def _element(rest: str, ctx: Context, *, enabled: bool) -> tuple[int, Any, str]:
-    m = re.match(r"#(\d{1,6})(?!\d)(.*)$", rest.strip(), re.S)
+    m = re.match(r"#([0-9]{1,6})(?![0-9])(.*)$", rest.strip(), re.S)
     if not m:
         raise Bad("expected #N, an element id from the table")
     n, tail = int(m.group(1)), m.group(2)
@@ -512,19 +564,25 @@ def _p_click(rest: str, ctx: Context) -> dict:
     if len(toks) < 2:
         raise Bad("expected X Y")
     at = _point(_num(toks[0], "X"), _num(toks[1], "Y"), ctx)
-    button = "right" if ctx.word in ("rightclick", "right_click") else "left"
-    count = 1
+    implied = "right" if ctx.word in ("rightclick", "right_click") else None
+    button, count = None, None
     for t in toks[2:]:
         tl = t.lower()
         if tl in BUTTONS:
+            if button is not None:
+                raise Bad("a click names one button")
+            if implied is not None and tl != implied:
+                raise Bad(f"{ctx.word} is a {implied} click; it takes no other button")
             button = tl
-        elif re.fullmatch(r"x\d+", tl):
+        elif re.fullmatch(r"x[0-9]+", tl):
+            if count is not None:
+                raise Bad("a click has one count")
             count = int(tl[1:])
             if not 1 <= count <= MAX_CLICKS:
                 raise Bad(f"a click count is x1 to x{MAX_CLICKS}")
         else:
             raise Bad(f"unknown click option {t!r}; options are {', '.join(BUTTONS)} and x1 to x{MAX_CLICKS}")
-    return {"at": at, "button": button, "count": count}
+    return {"at": at, "button": button or implied or "left", "count": count or 1}
 
 
 def _p_drag(rest: str, ctx: Context) -> dict:
@@ -563,7 +621,7 @@ def _p_press(rest: str, ctx: Context) -> dict:
 
 
 def _one_key(rest: str) -> str:
-    toks = _tokens(rest)
+    toks = rest.split()                 # whitespace only: `hold ,` holds the comma key
     if len(toks) != 1 or ("+" in toks[0] and toks[0] != "+"):
         raise Bad("expected one key (hold and release take one key a line)")
     try:
@@ -599,7 +657,7 @@ def _p_release_mouse(rest: str, ctx: Context) -> dict:
     return {"button": _button(rest)}
 
 
-_WAIT = re.compile(r"(\d+(?:\.\d+)?)\s*(ms|s)?", re.I)
+_WAIT = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(ms|s)?", re.I)
 
 
 def _p_wait(rest: str, ctx: Context) -> dict:
@@ -620,25 +678,79 @@ def _p_copy(rest: str, ctx: Context) -> dict:
     return {"rect": _rect(_numbers(rest, 4, "copy X Y W H"), ctx, MIN_COPY)}
 
 
-def _open_problem(target: str) -> str | None:
-    """None for an app or folder name, or an http(s) URL with a host; else why `open` refuses it."""
-    scheme = re.match(r"([a-zA-Z][a-zA-Z0-9+.-]*):", target)
+OPEN_KINDS = ("url", "app", "folder")
+_SCHEME = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*:")
+_URL_BAD = re.compile(r'[\s\\"<>]|%(?![0-9a-fA-F]{2})')
+
+
+def url_problem(target: str) -> str | None:
+    """None for a plain http(s) link; else why `open` refuses it. Freefall's `open_links.link_error` rules (no space,
+    backslash, double quote, < or >; every % a valid escape; printable once unquoted; a host; no user name, no % in
+    the host, no port 0, no colon without a port), and Scout's own `sitematch.host_of`."""
+    scheme = _SCHEME.match(target)
     if not scheme:
-        return None
-    if scheme.group(1).lower() not in OPEN_SCHEMES:
-        return (f"open takes an app, a folder or an {' or '.join(OPEN_SCHEMES)} link, not a {scheme.group(1)}: "
-                "link")
-    if re.search(r"\s", target) or host_of(target) is None:
-        return "the link is not a plain http(s) address (it needs a host; no user name, backslash or space)"
+        return "a link starts with http:// or https://"
+    if scheme.group(0)[:-1].lower() not in OPEN_SCHEMES:
+        return (f"open takes an http or https link, an app name or a known folder, not a {scheme.group(0)} link")
+    if _URL_BAD.search(target) or not unquote(target).isprintable():
+        return ("the link is not a plain http(s) address (no spaces, backslashes, quotes, < or >; encode a space as "
+                "%20)")
+    try:
+        url = urlsplit(target)
+        port = url.port
+    except ValueError:
+        return "the link's address does not parse (check its host and port)"
+    if (not url.hostname or "@" in url.netloc or "%" in url.netloc or port == 0 or url.netloc.endswith(":")
+            or host_of(target) is None):
+        return "the link needs a plain host (no user name, no empty or zero port)"
     return None
+
+
+def folder_for(target: str) -> str | None:
+    """The FOLDERS key a target names (any case), or None."""
+    return _FOLDER_NAMES.get(" ".join(target.split()).lower())
+
+
+def app_problem(target: str) -> str | None:
+    """None for an app name: letters, digits, spaces, dots, hyphens and underscores, not starting with a hyphen or a
+    dot, no word starting with a hyphen, no `..`; anything else (a path, a flag, a UNC path, a drive) is refused
+    with the reason."""
+    if any(ch in "/\\" for ch in target):
+        return "open takes an app name or a known folder by name, never a path (no / or \\)"
+    if ":" in target:
+        return "open takes an app name, a known folder or an http(s) link; a name has no colon"
+    if any(word.startswith("-") for word in target.split()):
+        return "an app name never starts a word with a hyphen (no options)"
+    if target.startswith(".") or ".." in target:
+        return "an app name never starts with a dot or holds .."
+    bad = next((ch for ch in target if not (ch.isalpha() or ch in "0123456789 ._-")), None)
+    if bad is not None:
+        return (f"an app name holds only letters, digits, spaces, dots, hyphens and underscores, not {bad!r}; "
+                f"known folders are {', '.join(FOLDERS)}")
+    return None
+
+
+def open_target(target: str) -> tuple[str, str]:
+    """(kind, target) for `open`: an http(s) link as written, a known folder by its FOLDERS key, or an app name;
+    Bad with the reason for anything else."""
+    if _SCHEME.match(target):                   # an app name has no colon: anything with a scheme is a link
+        problem = url_problem(target)
+        if problem:
+            raise Bad(problem)
+        return "url", target
+    folder = folder_for(target)
+    if folder is not None:
+        return "folder", folder
+    problem = app_problem(target)
+    if problem:
+        raise Bad(problem)
+    return "app", target
 
 
 def _p_open(rest: str, ctx: Context) -> dict:
     target = _short(_quoted(rest, "app, folder or link"), "app, folder or link", MAX_OPEN_CHARS).strip()
-    problem = _open_problem(target)
-    if problem:
-        raise Bad(problem)
-    return {"target": target}
+    kind, target = open_target(target)
+    return {"target": target, "kind": kind}
 
 
 def _p_point(rest: str, ctx: Context) -> dict:
@@ -710,7 +822,7 @@ VERBS: tuple[Verb, ...] = (
     Verb("release", "release KEY or release all", _p_release, Release),
     Verb("wait", "wait MS (at most 10000) or wait 2s", _p_wait, Wait, ("sleep",)),
     Verb("inspect", "inspect X Y W H", _p_inspect, Inspect),
-    Verb("open", 'open "app, folder or https link"', _p_open, Open),
+    Verb("open", f'open "an http(s) link, an app name, or a folder ({", ".join(FOLDERS)})"', _p_open, Open),
     Verb("copy", "copy X Y W H", _p_copy, Copy),
     Verb("point", 'point "a short description of the target"', _p_point, PointAt),
     Verb("done", 'done "summary"', _p_done, Done, ("finish",)),
@@ -718,18 +830,38 @@ VERBS: tuple[Verb, ...] = (
 )
 
 # ---------------------------------------------------------------------------------------------------- the parser
-_PREFIX = re.compile(r"^\s*(?:[-*•>]+\s*|\d+[.)]\s+|`+)?")
-_SMART = str.maketrans({"“": '"', "”": '"', "„": '"', "‘": "'", "’": "'"})
+_PREFIX = re.compile(r"^(?:[-*•>]+\s*|[0-9]+[.)]\s+)?")
+_TICKS = re.compile(r"`+")
 _CALL = re.compile(r"^([A-Za-z_]+)\((.*)\)\s*;?$")
 _WORD = re.compile(r"[A-Za-z_]+")
 
 
 def clean(line: str) -> str:
-    """The line without the model's habits: bullets, numbering, backticks, smart quotes, `verb(a, b)`."""
-    s = line.translate(_SMART).strip()
-    s = _PREFIX.sub("", s, count=1)
-    s = s.rstrip("`").strip()
+    """The line without the model's habits: a bullet or a number, backticks around the line, `verb(a, b)`.
+
+    Trailing backticks are removed only as the closing half of leading ones, so `press` followed by a backtick
+    presses the backtick key.
+    Quotes are left as written: smart quotes are read as outer quotes by the string parser, and kept inside a
+    string."""
+    s = _PREFIX.sub("", line.strip(), count=1).strip()
+    ticks = _TICKS.match(s)
+    if ticks:
+        s = s[ticks.end():].rstrip()
+        n = min(len(ticks.group(0)), len(s) - len(s.rstrip("`")))
+        s = (s[:-n] if n else s).strip()
     return _CALL.sub(r"\1 \2", s)
+
+
+def line_problem(line: str) -> str | None:
+    """Why a line (without its trailing \\r) cannot be read at all: a non-printable character or a separator
+    (U+2028, U+2029, a vertical tab, a form feed, a raw \\r) anywhere in it. Only \\n ends a line, so nothing
+    else may split one or hide part of it; a tab between words is the one exception."""
+    for ch in line:
+        if ch in LINE_SEPARATORS or (ch != "\t" and not ch.isprintable()):
+            name = unicodedata.name(ch, f"U+{ord(ch):04X}")
+            return (f"the line holds a control character or separator ({name}); write one command per line, and "
+                    "a line break in typed text as \\n")
+    return None
 
 
 def _skipped(stripped: str) -> bool:
@@ -737,7 +869,7 @@ def _skipped(stripped: str) -> bool:
             or stripped == "#" or stripped.startswith("# "))
 
 
-_FIRST = re.compile(r"([A-Za-z_]+)(?=$|[\s(#\"':])(.*)$", re.S)
+_FIRST = re.compile(r"([A-Za-z_]+)(?=$|[\s(#\"'“‘:])(.*)$", re.S)
 _SECOND = re.compile(r"\s+([A-Za-z_]+)(?=$|\s)(.*)$", re.S)
 
 
@@ -771,10 +903,26 @@ def _all_verbs() -> list[str]:
     return seen
 
 
+_QUOTED_PART = re.compile(r"([\"'“‘]).*", re.S)
+
+
+def shown_line(s: str) -> str:
+    """A cleaned line as it may be recorded or shown when it did not parse: a `type` line's text hidden, and for a
+    line no verb matches, everything from its first quote on (it may be text the model meant to type)."""
+    found = _match(s)
+    if found is not None:
+        verb, args, word = found
+        if verb.produces.hides_text:
+            n = re.match(r"\s*(#[0-9]{1,6})(?![0-9])", args)
+            return f"{word}{' ' + n.group(1) if n else ''} (text hidden)"
+        return s
+    return _QUOTED_PART.sub(r"\1… (hidden)", s, count=1)
+
+
 @dataclass(frozen=True)
 class Refusal:
     line: int                                   # line number in the text the model wrote (from 1)
-    raw: str
+    raw: str                                    # the line as `shown_line` gives it: never typed text
     reason: str
     kind: str = "malformed"                     # "malformed": nothing in the turn runs; "limit": past MAX_LINES
 
@@ -804,7 +952,11 @@ class Turn:
 
 
 def parse_line(line: str, ctx: Context, *, number: int = 1) -> Command:
-    """One cleaned or raw line → a command; Bad with the reason (naming what was expected) otherwise."""
+    """One cleaned or raw line → a command; Bad with the reason (naming what was expected) otherwise. The command's
+    `raw` is its `shown()` form for a command that types text, else the cleaned line."""
+    problem = line_problem(line.removesuffix("\r"))
+    if problem:
+        raise Bad(problem)
     s = clean(line)
     found = _match(s)
     if found is None:
@@ -819,7 +971,8 @@ def parse_line(line: str, ctx: Context, *, number: int = 1) -> Command:
         fields = verb.parse(args, Context(ctx.coords, ctx.size, ctx.elements, word))
     except Bad as e:
         raise Bad(f"{e}; expected: {verb.syntax}") from None
-    return verb.produces(line=number, raw=s, **fields)
+    cmd = verb.produces(line=number, raw=s, **fields)
+    return dataclasses.replace(cmd, raw=cmd.shown()) if cmd.hides_text else cmd
 
 
 def parse(text: str, *, coords: str = vision_coords.DEFAULT, size: tuple[int, int] | None = None,
@@ -844,15 +997,15 @@ def parse(text: str, *, coords: str = vision_coords.DEFAULT, size: tuple[int, in
     for number, line in enumerate(text.split("\n"), 1):        # only \n ends a line: any other separator
         line = line.removesuffix("\r")                            # inside a line is a control character
         stripped = line.strip()
-        if _skipped(stripped):
+        if _skipped(stripped) and line_problem(line) is None:
             continue
         counted += 1
         if counted > MAX_LINES:
-            refused.append(Refusal(number, clean(line), f"more than {MAX_LINES} lines in one turn; this line and the "
-                                   f"ones after it did not run: write them next turn", kind="limit"))
+            refused.append(Refusal(number, shown_line(clean(line)), f"more than {MAX_LINES} lines in one turn; this "
+                                   "line and the ones after it did not run: write them next turn", kind="limit"))
             continue
         try:
             commands.append(parse_line(line, ctx, number=number))
         except Bad as e:
-            refused.append(Refusal(number, clean(line), str(e)))
+            refused.append(Refusal(number, shown_line(clean(line)), str(e)))
     return Turn(commands, refused)

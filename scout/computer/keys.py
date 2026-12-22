@@ -18,6 +18,7 @@ refused with the nearest known names.
 from __future__ import annotations
 
 import difflib
+import re
 import string
 from dataclasses import dataclass, field
 
@@ -116,24 +117,35 @@ def _unknown(name: str) -> KeyNameError:
 
 
 def lookup(name: str) -> Key:
-    """The key called `name` (any case, any alias); KeyNameError with the nearest names when there is none."""
+    """The key called `name` (any case, any alias); KeyNameError with the nearest names when there is none.
+
+    Case is folded for ASCII names only: a name with any other character must be exactly an entry of the table
+    (the symbols ⌘, ⌥, ↑ …), so no Unicode look-alike (the Kelvin sign for k, a full-width letter) is read as a
+    key."""
     text = str(name).strip()
     if not text:
         raise KeyNameError("a key name is missing")
-    key = _BY_NAME.get(text.lower())
+    key = _BY_NAME.get(text.lower()) if text.isascii() else _BY_NAME.get(text)
     if key is None:
         raise _unknown(text)
     return key
 
 
+_AROUND_PLUS = re.compile(r"\s*\+\s*")
+
+
 def parse_chord(text: str) -> tuple[Key, ...]:
     """`ctrl+shift+t`, `ctrl + t`, `cmd++` (cmd and "+"), `enter` → the keys in press order.
 
-    A chord is modifiers followed by at most one other key; no key twice."""
+    A chord is modifiers followed by at most one other key; no key twice. Spaces are allowed only around a `+`:
+    a space left inside a part is refused, so `d e l` or `f 4` are never glued into `del` or `f4`."""
     text = str(text).strip()
-    t = "".join(text.split())
+    t = _AROUND_PLUS.sub("+", text)
     if not t:
         raise KeyNameError("a key name is missing")
+    if any(ch.isspace() for ch in t):
+        raise KeyNameError(f"{text!r} has a space inside a key name; write a chord as ctrl+shift+t, one key per "
+                           "part")
     if t == "+":
         parts = ["+"]
     else:

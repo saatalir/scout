@@ -8,12 +8,13 @@ It can be scripted to:
 - fail (`fail("post")`), time out (`time_out("act")`) or raise (`raise_in("capture")`) on the next calls of one
   operation;
 - stop a post part way (`fail_after(n)`): n events go out, then it lets go itself and answers an error, as a real
-  backend whose input is cut short must;
+  backend whose input is cut short must; or be interrupted part way (`raise_after(n, exc)`): n events go out and
+  stay down, then `exc` (a KeyboardInterrupt, say) is raised;
 - change an element between reading the table and acting (`change(id, when="after-read" | "before-act", …)`);
 - report a password field (`Element(…, password=True)` or `change(id, password=True)`).
 
 Everything it was asked is in `calls`; everything posted in `posted` (release events included); every element action
-in `acted`; every open in `opened`; every release-all in `released`.
+in `acted`; every open in `opened` (`(what, target)`: "url", "app" or "folder"); every release-all in `released`.
 """
 
 from __future__ import annotations
@@ -38,6 +39,12 @@ def blank_png(width: int, height: int) -> bytes:
             + chunk(b"IDAT", zlib.compress(row * height, 9)) + chunk(b"IEND", b""))
 
 
+def _count(n: Any) -> int:
+    if isinstance(n, bool) or not isinstance(n, int) or n < 0:
+        raise ValueError(f"a count for the fake's script is a whole number ≥ 0, got {n!r}")
+    return n
+
+
 class FakeBackend(Backend):
     name = "fake"
 
@@ -60,6 +67,7 @@ class FakeBackend(Backend):
     def _queue(self, op: str, what: str, arg: Any, times: int, after: int) -> "FakeBackend":
         if op not in OPERATIONS:
             raise ValueError(f"unknown operation {op!r}; the fake scripts {', '.join(OPERATIONS)}")
+        _count(times), _count(after)
         self._script[op].extend([("pass", None)] * after + [(what, arg)] * times)
         return self
 
@@ -77,7 +85,11 @@ class FakeBackend(Backend):
 
     def fail_after(self, n: int, *, after: int = 0) -> "FakeBackend":
         """A post (the next one once `after` posts have gone through) sends `n` events, then lets go and fails."""
-        return self._queue("post", "cut", n, 1, after)
+        return self._queue("post", "cut", _count(n), 1, after)
+
+    def raise_after(self, n: int, exc: BaseException, *, after: int = 0) -> "FakeBackend":
+        """A post sends `n` events (they stay down), then raises `exc`: an interrupt part way through a post."""
+        return self._queue("post", "interrupt", (_count(n), exc), 1, after)
 
     def change(self, element_id: int, *, when: str = "after-read", **fields: Any) -> "FakeBackend":
         """Change element `element_id` right after the next table read, or just before the next action on it."""
@@ -106,17 +118,18 @@ class FakeBackend(Backend):
             raise arg
         if what == "timeout":
             return Result.timed_out(f"fake {op}", timeout)
-        if what == "cut":
-            return arg
+        if what in ("cut", "interrupt"):
+            return (what, arg)
         return Result.fail(f"fake {op}: {arg}")
 
     # -- the backend
     def _capture(self, timeout: float) -> Frame | Result:
-        return self._scripted("capture", timeout) or self.frame
+        scripted = self._scripted("capture", timeout)
+        return self.frame if scripted is None else scripted
 
     def _elements(self, timeout: float) -> list[Element] | Result:
         scripted = self._scripted("elements", timeout)
-        if scripted:
+        if scripted is not None:
             return scripted
         now = [dataclasses.replace(e) for e in self.table.values()]
         self._apply_changes("after-read")
@@ -126,10 +139,13 @@ class FakeBackend(Backend):
         scripted = self._scripted("post", timeout)
         if isinstance(scripted, Result):
             return scripted
-        cut = scripted if isinstance(scripted, int) else None
+        how, arg = scripted if isinstance(scripted, tuple) else (None, None)
+        cut = arg[0] if how == "interrupt" else arg
         for e in events[:cut] if cut is not None else events:
             self.posted.append(e)
             self.state.apply(e)
+        if how == "interrupt":
+            raise arg[1]
         if cut is not None and cut < len(events):
             self._let_go_self()
             return Result.fail("fake post: input cut short part way")
@@ -137,7 +153,7 @@ class FakeBackend(Backend):
 
     def _act(self, element: Element, action: str, text: str | None, timeout: float) -> Result:
         scripted = self._scripted("act", timeout)
-        if scripted:
+        if scripted is not None:
             return scripted
         self._apply_changes("before-act", element.id)
         now = self.table.get(element.id)
@@ -147,6 +163,8 @@ class FakeBackend(Backend):
             return Result.fail("the element changed", "changed")
         if action == "type" and now.password:
             return Result.fail("the fake refuses typing into a password field", "refused")
+        if action in ("press", "type") and not now.enabled:
+            return Result.fail(f"element #{element.id} is disabled", "refused")
         self.acted.append((action, element.id, text))
         if action == "focus" or action == "type":
             for i, e in self.table.items():
@@ -156,18 +174,20 @@ class FakeBackend(Backend):
                                                          value=(self.table[element.id].value or "") + text)
         return Result(f"ax-{action}")
 
-    def _open(self, target: str, timeout: float) -> Result | None:
+    def _open(self, target: str, what: str, timeout: float) -> Result | None:
         scripted = self._scripted("open", timeout)
-        if scripted:
+        if scripted is not None:
             return scripted
-        self.opened.append(target)
+        self.opened.append((what, target))
         return None
 
     def _held(self, timeout: float) -> list[str] | Result:
-        return self._scripted("held", timeout) or self.state.names()
+        scripted = self._scripted("held", timeout)
+        return self.state.names() if scripted is None else scripted
 
     def _release_all(self, timeout: float) -> list[str] | Result:
-        return self._scripted("release_all", timeout) or self._let_go_self()
+        scripted = self._scripted("release_all", timeout)
+        return self._let_go_self() if scripted is None else scripted
 
     def _let_go_self(self) -> list[str]:
         names = self.state.names()

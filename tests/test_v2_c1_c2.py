@@ -62,7 +62,12 @@ def refused(line: str, **kw) -> str:
     ("scroll 500 500 0 360", c.Scroll, lambda x: (x.dx, x.dy) == (0, 360)),
     ("scroll 500 500 -120 -5", c.Scroll, lambda x: (x.dx, x.dy) == (-120, -5)),
     ('type "hello"', c.Type, lambda x: x.typed == "hello" and not x.submits),
-    ("type 'it''", None, None),
+    ("type 'it'", c.Type, lambda x: x.typed == "it"),
+    ('type “smart”', c.Type, lambda x: x.typed == "smart"),
+    ("press `", c.Press, lambda x: x.keys == ("`",)),
+    ("hold ,", c.Hold, lambda x: x.key == ","),
+    ("release ,", c.Release, lambda x: x.key == ","),
+    ("press ctrl+,", c.Press, lambda x: x.keys == ("ctrl", ",")),
     ('press enter', c.Press, lambda x: x.keys == ("enter",) and x.submits),
     ('press ctrl+shift+t', c.Press, lambda x: x.keys == ("ctrl", "shift", "t") and not x.submits),
     ('press Control + Shift + T', c.Press, lambda x: x.keys == ("ctrl", "shift", "t")),
@@ -83,9 +88,9 @@ def refused(line: str, **kw) -> str:
     ("wait 1.5s", c.Wait, lambda x: x.ms == 1500),
     ("sleep 0", c.Wait, lambda x: x.ms == 0),
     ("inspect 10 20 100 50", c.Inspect, lambda x: x.rect == c.Rect(10, 20, 100, 50, "grid") and not x.acts),
-    ('open "Firefox"', c.Open, lambda x: x.target == "Firefox" and not x.url),
-    ('open "Downloads"', c.Open, lambda x: x.target == "Downloads"),
-    ('open "https://example.org/a?b=1"', c.Open, lambda x: x.url),
+    ('open "Firefox"', c.Open, lambda x: (x.kind, x.target) == ("app", "Firefox") and not x.url),
+    ('open "Downloads"', c.Open, lambda x: (x.kind, x.target) == ("folder", "downloads")),
+    ('open "https://example.org/a?b=1"', c.Open, lambda x: x.url and x.kind == "url"),
     ("copy 10 20 100 50", c.Copy, lambda x: x.rect.w == 100),
     ('point "the Apply button"', c.PointAt, lambda x: x.description == "the Apply button" and not x.acts),
     ("done", c.Done, lambda x: x.summary == "" and not x.acts),
@@ -100,14 +105,12 @@ def refused(line: str, **kw) -> str:
     ("focus #4", c.ElementFocus, lambda x: x.element_id == 4),          # focusing a disabled element is allowed
 ])
 def test_every_verb_parses_into_its_command(line, kind, check):
-    if kind is None:
-        return
     cmd = one(line)
     assert type(cmd) is kind
     assert check(cmd)
-    assert cmd.line == 1 and cmd.raw == c.clean(line)
-    again = one(cmd.text())                 # the canonical line parses to the same command
-    assert again == cmd or type(cmd) in (c.ElementPress, c.ElementFocus, c.ElementType)
+    assert cmd.line == 1 and cmd.raw == (cmd.shown() if cmd.hides_text else c.clean(line))
+    again = one(cmd.text())                 # the canonical line parses to the same command, element forms too
+    assert again == cmd and again.text() == cmd.text()
 
 
 def test_every_table_entry_is_reachable_and_documented():
@@ -124,6 +127,8 @@ def test_the_models_habits_are_accepted():
     for line in ("- click 10 20", "* click 10 20", "1. click 10 20", "2) click 10 20", "`click 10 20`",
                  "click(10, 20)", "click 10,20", "CLICK 10 20", "> click 10 20"):
         assert one(line).text() == "click 10 20 left", line
+    assert one("- `click 10 20`").text() == "click 10 20 left"
+    assert one("``click 10 20``").text() == "click 10 20 left"
     assert one("type “smart”").typed == "smart"
     assert one('type: "colon"').typed == "colon"
 
@@ -250,13 +255,40 @@ def test_a_line_break_in_typed_text_is_submit_like():
     assert one("press enter").submits and one("press return").submits and not one("press tab").submits
 
 
-def test_open_takes_an_app_a_folder_or_an_http_link_only():
-    for target in ("Firefox", "Text Editor", "~/Downloads", "/home/u/Documents", "https://example.org",
-                   "http://localhost:8080/x"):
-        assert one(f'open "{target}"').target == target
-    for target in ("file:///etc/passwd", "javascript:alert(1)", "ssh://host", "mailto:a@b.c", "data:text/html,x",
-                   "https://user@example.org", "https:///nohost", "https://exa mple.org", "http://a\\b.org"):
-        assert "expected: open" in refused(f'open "{target}"'), target
+def test_open_takes_an_http_link_an_app_name_or_a_known_folder_only():
+    for target in ("Firefox", "Text Editor", "Notes.app", "LibreOffice_Calc", "gnome-terminal", "Café"):
+        assert (one(f'open "{target}"').kind, one(f'open "{target}"').target) == ("app", target)
+    for target in ("https://example.org", "http://localhost:8080/x", "https://example.org/a%20b?q=1#top"):
+        assert (one(f'open "{target}"').kind, one(f'open "{target}"').target) == ("url", target)
+    for target, folder in (("Downloads", "downloads"), ("home", "home"), ("Home Folder", "home"),
+                           ("Movies", "videos"), ("photos", "pictures")):
+        assert (one(f'open "{target}"').kind, one(f'open "{target}"').target) == ("folder", folder)
+    assert set(c.FOLDERS) == {"home", "desktop", "documents", "downloads", "pictures", "music", "videos"}
+
+
+@pytest.mark.parametrize("target, why", [
+    # paths, flags, UNC paths and drives: never a path from the model
+    ("~/Downloads", "never a path"), ("/home/u/Documents", "never a path"), ("/Applications/Safari.app", "path"),
+    ("../etc", "path"), ("..", "holds .."), ("a..b", "holds .."), (".hidden", "starts with a dot"),
+    ("\\\\server\\share", "never a path"), ("C:\\Windows", "not a C: link"), ("-a Safari", "hyphen"),
+    ("--args x", "hyphen"), ("Safari --new", "hyphen"), ("calc;rm", "only letters"), ("a&b", "only letters"),
+    ("$(id)", "only letters"), ("Notepad++", "only letters"),
+    # other schemes
+    ("file:///etc/passwd", "file: link"), ("javascript:alert(1)", "javascript: link"), ("ssh://host", "ssh: link"),
+    ("mailto:a@b.c", "mailto: link"), ("data:text/html,x", "data: link"), ("smb://srv/share", "smb: link"),
+    ("vscode://x", "vscode: link"), ("localhost:8080", "localhost: link"),
+    # http(s) links Freefall's open_links.py refuses, and sitematch's host rule
+    ("https://user@example.org", "plain host"), ("https://u:p@example.org", "plain host"),
+    ("https:///nohost", "plain host"), ("https:", "plain host"), ("https://exa mple.org", "plain http"),
+    ("http://a\\b.org", "plain http"), ('https://a.org/\\"x', "plain http"), ("https://a.org/<x>", "plain http"),
+    ("https://a.org/>", "plain http"), ("https://a.org/%zz", "plain http"), ("https://a.org/%4", "plain http"),
+    ("https://a.org/%0a", "plain http"), ("https://a.org/%00", "plain http"), ("https://a.org:0/", "plain host"),
+    ("https://a.org:/", "plain host"), ("https://a.org:99999/", "does not parse"), ("https://a.org:x/", "parse"),
+    ("https://%61.org/", "plain host"),
+])
+def test_open_refuses_paths_flags_and_other_schemes_with_the_reason(target, why):
+    msg = refused(f'open "{target}"')
+    assert why in msg and "expected: open" in msg, msg
 
 
 # --------------------------------------------------------------------------------------------- elements (C1)
@@ -411,7 +443,7 @@ def test_the_convention_is_read_through_vision_coords():
     assert m.point(c.Point(10, 20, "pixels")) == (21.0, 41.0)
     with pytest.raises(ev.PlanError):
         m.shot_pixels(c.Point(W, 5, "pixels"))
-    assert m.shot_rect(c.Rect(0, 0, 1000, 1000, "grid")) == (0, 0, W - 1, H - 1)
+    assert m.shot_rect(c.Rect(0, 0, 1000, 1000, "grid")) == (0, 0, W, H)              # the whole frame
     assert m.shot_rect(c.Rect(1200, 700, 500, 500, "pixels")) == (1200, 700, 80, 100)    # clipped (C5)
 
 
@@ -440,7 +472,8 @@ def test_every_command_plans_its_events_as_a_pure_function():
     assert kinds(one_("hold mouse right")) == ["mouse_down right"]
     assert kinds(one_("release mouse")) == ["mouse_up left"]
     assert kinds(one_("wait 300")) == ["wait 300"]
-    assert kinds(one_('open "Firefox"')) == ['open "Firefox"']
+    assert kinds(one_('open "Firefox"')) == ['open app "Firefox"']
+    assert one_('open "downloads"') == [ev.Open("downloads", "folder")]
     assert kinds(one_("press #3")) == ["element press #3"]
     assert kinds(one_("focus #3")) == ["element focus #3"]
     assert kinds(one_('type #3 "abc"')) == ["element type #3 (3 chars)"]
@@ -509,7 +542,7 @@ def test_every_command_runs_against_the_fake():
     result, f = run('press #12\nfocus #3\ntype #3 "abc"\nopen "Firefox"\nopen "https://example.org"\ndone "ok"')
     assert result.ok
     assert f.acted == [("press", 12, None), ("focus", 3, None), ("type", 3, "abc")]
-    assert f.opened == ["Firefox", "https://example.org"]
+    assert f.opened == [("app", "Firefox"), ("url", "https://example.org")]
     assert f.table[3].value == "oldabc" and f.table[3].focused
     assert [r.status for r in result.lines][-1] == "no-input"
 
@@ -743,3 +776,264 @@ def test_a_new_backend_is_one_class():
     assert abstract == {"_capture", "_elements", "_post", "_act", "_open", "_held", "_release_all"}
     with pytest.raises(TypeError):
         be.Backend()
+
+
+# =========================================================================================== review fixes (C1, C2)
+# F1: nothing stays held on any path.
+def test_probe_a_an_interrupt_part_way_through_a_post_still_lets_go_of_what_it_pressed():
+    """The backend pressed ctrl and was interrupted before it answered; release all fails too: the executor still
+    knows ctrl may be down and posts its key-up."""
+    for held_fails in (False, True):
+        cmds, f = prepared("hold ctrl\nclick 1 1")
+        real_post = f._post
+
+        def interrupted(events, timeout, real_post=real_post, f=f):
+            if not f.posted:                                 # the first post: ctrl goes down, then the interrupt
+                real_post(events, timeout)
+                raise KeyboardInterrupt
+            return real_post(events, timeout)
+        f._post = interrupted
+        f.fail("release_all")
+        if held_fails:
+            f.fail("held", times=5)
+        with pytest.raises(KeyboardInterrupt):
+            execute(cmds, f)
+        assert f.state.empty, (held_fails, f.state)
+        assert f.posted[-1] == ev.KeyUp("ctrl")
+
+
+def test_probe_b_a_failed_release_is_not_forgotten_and_is_tried_again():
+    """`release all` fails twice and its fallback post once: shift is still let go at the end of the turn."""
+    f = fake().fail("release_all", times=2).fail("post", after=1)
+    result, f = run("hold shift\nrelease all", f)
+    assert result.lines[-1].status == "failed" and "release all did not go through" in result.lines[-1].detail
+    assert f.state.empty and result.release_error is None and result.released == ["shift"]
+    # every way of letting go fails: the error is reported, shift stays known as held, and the next turn lets go
+    # of it before anything else runs
+    f = fake().fail("release_all", times=3).fail("post", after=1, times=2)
+    ex = be.Executor(f, sleep=lambda s: None)
+    result = ex.run(turn("hold shift\nrelease all", f), f.frame.mapping)
+    assert result.release_error and "release all" in result.release_error and not result.ok
+    assert "letting go failed" in result.text() and ex.held.keys == ["shift"]
+    result = ex.run(turn("click 1 1", f), f.frame.mapping)
+    assert result.ok and f.state.empty and ex.held.empty
+    assert f.posted.index(ev.KeyUp("shift")) < f.posted.index(ev.MouseDown())
+    # still failing at the next turn: nothing in it runs
+    f = fake().fail("release_all", times=9).fail("post", after=1, times=9)
+    ex = be.Executor(f, sleep=lambda s: None)
+    ex.run(turn("hold shift", f), f.frame.mapping)
+    result = ex.run(turn("click 1 1", f), f.frame.mapping)
+    assert [r.status for r in result.lines] == ["skipped"] and result.release_error
+    assert not any(isinstance(e, ev.MouseDown) for e in f.posted)
+
+
+def test_probe_c_what_the_backend_says_it_holds_is_released_and_a_failure_is_never_hidden():
+    # the backend holds ctrl, which the executor never pressed (another client, an earlier crash): release all
+    # fails, so the executor posts ctrl's key-up from what the backend reports
+    f = fake().fail("release_all")
+    f.state.apply(ev.KeyDown("ctrl"))
+    result, f = run("click 1 1", f)
+    assert f.state.empty and result.release_error is None and "ctrl" in result.released
+    # release all fails and the backend cannot say what is held: that is reported, never treated as nothing held
+    f = fake().fail("held", times=2).fail("release_all")
+    result, f = run("click 1 1", f)
+    assert result.release_error and "what is held" in result.release_error and not result.ok
+    # a name the backend reports that no release event can name is an error, after the others went up
+    f = fake().fail("release_all")
+    f.state.apply(ev.KeyDown("shift"))
+    f.state.apply(ev.KeyDown("hyperkey"))
+    result, f = run("click 1 1", f)
+    assert f.state.keys == ["hyperkey"] and "shift" in result.released
+    assert result.release_error and "no release event names" in result.release_error
+    # a release all failure is quiet only when the backend says nothing is held and nothing is known
+    f = fake().fail("held").fail("release_all")
+    result, f = run("click 1 1", f)
+    assert result.release_error is None and result.ok
+
+
+def test_a_failed_move_back_is_reported_on_its_own():
+    f = fake().fail("act").fail("post", after=4)          # the 5th post is the move back before the release
+    result, f = run(HOLDING + "press #12", f)
+    assert result.lines[-1].status == "failed"
+    assert result.back_error and result.release_error is None and not result.ok
+    assert f.state.empty and "moving the held button back failed" in result.text()
+
+
+# F2: keys are never glued from spaces.
+@pytest.mark.parametrize("line", ["press ctrl+alt+d e l", "press alt+f 4", "press d e l", "press e n t e r",
+                                  "press ctrl + shift + t a", "press page up"])
+def test_spaces_inside_a_key_name_are_refused(line):
+    assert "space inside a key name" in refused(line)
+
+
+def test_spaces_around_a_plus_are_allowed():
+    assert one("press Control + Shift + T").keys == ("ctrl", "shift", "t")
+    assert one("press cmd + +").keys == ("cmd", "+")
+    assert one("press  enter ").keys == ("enter",)
+
+
+# F4: typed text is never in a result, a refusal, a dry run line or a turn's text.
+def test_typed_text_never_appears_in_any_result_refusal_or_dry_run():
+    secret = "hunter2-Zq9"
+    seen: list[str] = []
+    # refusals of the parser
+    for line in (f'type "{secret}" extra', f'type "{secret}', f'type "{secret}\x00"', f'type "{secret}' + "x" * 2001
+                 + '"', f'write #4 "{secret}"', f'type #99 "{secret}"', f'typ "{secret}"', f'tpye #3 "{secret}"',
+                 f'type "{secret} "'):
+        t = c.parse(line, elements=TABLE)
+        assert t.refused, line
+        seen += [r.text() for r in t.refused] + [repr(r) for r in t.refused]
+    many = c.parse("\n".join(["wait 1"] * 6 + [f'type "{secret}"']))
+    seen += many.reasons() + [repr(many)]
+    # commands, the executor's results, the dry run
+    f = fake()
+    cmds = turn(f'type "{secret}"\ntype #3 "{secret}"\ntype #7 "{secret}"', f)
+    seen += [repr(x) for x in cmds] + [x.raw for x in cmds] + [x.shown() for x in cmds]
+    for text in (f'type "{secret}"\ntype #3 "{secret}"', f'type #7 "{secret}"\ntype "{secret}"',
+                 f'focus #7\ntype "{secret}"'):
+        result, _ = run(text)
+        seen += [result.text(), repr(result)] + [r.text() for r in result.lines]
+    out: list[str] = []
+    dry = be.dry_run(cmds, f.frame.mapping, write=out.append)
+    seen += out + [dry.text(), repr(dry)]
+    f2 = fake().fail("post")
+    result, _ = run(f'type "{secret}"', f2)
+    seen += [result.text(), repr(result)]
+    assert seen and not [s for s in seen if secret in s or "hunter2" in s]
+
+
+# F5: no control character or separator anywhere on a line.
+@pytest.mark.parametrize("line", ["click 1 1 press enter", "move 1\x0b2", "wait 5\x0c", "click 1\r1",
+                                  "press ctrl\x85+a", "click 1 1", 'type "a\\ b"', 'type "a\\\x0bb"',
+                                  "# a comment click 1 1", "\x0c", "click\xa01 1", "press ​ctrl+a"])
+def test_a_control_character_or_separator_anywhere_is_refused(line):
+    msg = refused(line)
+    assert "control character" in msg, msg
+
+
+def test_a_tab_between_words_and_a_trailing_cr_are_fine():
+    assert one("click\t1\t1").text() == "click 1 1 left"
+    assert c.parse("click 1 1\r").ok
+    assert "control character" in refused('type "a\tb"')            # a raw tab inside typed text is written \t
+
+
+# F7: smart quotes are outer quotes only; inside, every character stays.
+def test_smart_quotes_are_kept_inside_strings():
+    assert one('type "Say “hello”"').typed == "Say “hello”"
+    assert one('type "don’t"').typed == "don’t"
+    assert one("type ‘single’").typed == "single"
+    assert one('note "it’s “quoted”"').note == "it’s “quoted”"
+    assert one('open "https://example.org/don’t"').target == "https://example.org/don’t"
+    assert "closing quote" in refused('type “mismatched"')
+    assert "after the closing quote" in refused("type 'it''")
+
+
+# F8: the mapping validates what it is given; rectangles span the whole frame.
+def test_the_mapping_refuses_non_finite_and_boolean_values():
+    nan, inf = float("nan"), float("inf")
+    for region in ((nan, 0, 10, 10), (0, inf, 10, 10), (True, 0, 10, 10), (0, 0, 10, -1), (0, 0, nan, 10),
+                   (0, 0, 10), "abcd"):
+        with pytest.raises(ValueError):
+            ev.Mapping(10, 10, region)
+    for scale in (nan, inf, True, 0, -2.0, "2"):
+        with pytest.raises(ValueError):
+            ev.Mapping(10, 10, (0, 0, 10, 10), scale)
+    m = ev.Mapping.identity(W, H)
+    for p in ((True, 0), (nan, 0), (0, inf), ("1", 0)):
+        with pytest.raises(ev.PlanError):
+            m.to_screen(*p)
+        with pytest.raises(ev.PlanError):
+            m.to_shot(*p)
+
+
+def test_rectangles_map_over_the_whole_screenshot(monkeypatch):
+    m = ev.Mapping(W, H, (0, 0, 2 * W, 2 * H))
+    assert m.shot_rect(c.Rect(0, 0, 1000, 1000, "grid")) == (0, 0, W, H)
+    assert m.shot_rect(c.Rect(500, 500, 500, 500, "grid")) == (W // 2, H // 2, W // 2, H // 2)
+    assert m.shot_rect(c.Rect(0, 0, W, H, "pixels")) == (0, 0, W, H)
+    assert m.shot_rect(c.Rect(10, 20, 5, 6, "pixels")) == (10, 20, 5, 6)
+    assert m.shot_rect(c.Rect(1000, 1000, 5, 5, "grid")) == (W - 1, H - 1, 1, 1)
+    for w, h in ((0, 5), (5, 0), (-1, 5)):
+        with pytest.raises(ev.PlanError, match="positive"):
+            m.shot_rect(c.Rect(1, 1, w, h, "grid"))
+    for conv in vision_coords.CONVENTIONS.values():
+        assert conv.bounds is not None, conv.name           # the bounds come from scout/vision_coords.py
+    frac = dataclasses.replace(vision_coords.CONVENTIONS["grid"], name="frac", bounds=None)
+    monkeypatch.setitem(vision_coords.CONVENTIONS, "frac", frac)
+    with pytest.raises(ev.PlanError, match="no bounds"):
+        m.shot_rect(c.Rect(1, 1, 5, 5, "frac"))
+
+
+# F9: the seam checks timeouts, values and events, and never raises.
+def test_the_seam_checks_timeouts_values_and_events():
+    f = fake()
+    for t in (float("inf"), float("nan"), -1, 0, True, "5", None):
+        assert not f.capture(timeout=t).ok and "finite positive timeout" in f.capture(timeout=t).error
+    for events in (None, "mouse", 5, [None], [ev.MouseMove(float("nan"), 1)], [ev.KeyDown("hyperdrive")],
+                   [ev.KeyDown("Control")], [ev.MouseDown("side")], [ev.Text(5)], [ev.Scroll(1.5, 0)],
+                   [ev.Scroll(True, 0)], [ev.Open("Firefox")], [ev.ReleaseAll()]):
+        r = f.post(events)
+        assert not r.ok and r.code == "refused", events
+    assert f.posted == [] and f.post((ev.KeyDown("ctrl"), ev.KeyUp("ctrl"))).ok
+
+    class Wrong(FakeBackend):
+        def _capture(self, timeout):
+            return be.Result("not a frame")                 # an ok Result with the wrong value
+
+        def _elements(self, timeout):
+            return be.Result([1, 2])
+
+        def _held(self, timeout):
+            return be.Result(error=None, value=[5])
+
+        def _act(self, element, action, text, timeout):
+            return be.Result(object())
+    w = Wrong()
+    for r in (w.capture(), w.elements(), w.held(), w.act(FIELD, "press")):
+        assert not r.ok and "not what the seam expects" in r.error
+    assert not f.act(FIELD, "type").ok and not f.act(FIELD, "press", "x").ok
+    for target, what in (("/etc", "app"), ("file:///etc", "url"), ("Documents", "app"), ("/tmp", "folder"),
+                         ("Firefox", "path"), (5, "app")):
+        assert f.open(target, what).code == "refused", (target, what)
+    assert f.opened == [] and f.open("downloads", "folder").ok and f.opened == [("folder", "downloads")]
+
+
+# F10: ASCII digits only; no Unicode look-alike is a key.
+@pytest.mark.parametrize("line", ["click ١٠ ٢٠", "move ١ 1", "press #١٢", "wait ٥", "click 1 1 x٢", "scroll 1 1 0 ٣",
+                                  "press K", "press ａ", "hold Α", "1٫ click 1 1"])
+def test_only_ascii_digits_and_exact_key_symbols(line):
+    assert refused(line)
+
+
+def test_key_symbols_from_the_table_still_work():
+    assert one("press ⌘+a").keys == ("cmd", "a")
+    assert one("hold ⌥").key == "alt" and one("press ↑").keys == ("up",)
+
+
+# F11: one button and one count a click.
+def test_a_click_takes_one_button_and_one_count():
+    assert "one button" in refused("click 1 1 left right")
+    assert "one count" in refused("click 1 1 x2 x3")
+    assert "no other button" in refused("rightclick 1 1 left")
+    assert one("rightclick 1 1 right x2").text() == "click 1 1 right x2"
+    assert one("click 1 1 x2 middle").text() == "click 1 1 middle x2"
+
+
+# F13: the fake's and the executor's edges.
+def test_the_fake_and_executor_edges():
+    for bad in (-1, True, 1.5):
+        with pytest.raises(ValueError):
+            fake().fail_after(bad)
+        with pytest.raises(ValueError):
+            fake().fail("post", times=bad)
+    off = be.Element(4, "button", "Off", enabled=False, rect=(500, 100, 80, 30))
+    assert fake().act(off, "press").code == "refused"
+    assert fake().act(off, "focus").ok
+    now = [0.0]
+    cmds, f = prepared("wait 0")
+    ex = be.Executor(f, clock=lambda: now[0], turn_timeout=10, sleep=lambda s: None)
+    real = ex._remaining
+    ex._remaining = lambda: 0.0                              # the turn's time is exactly spent
+    result = ex.run(cmds, f.frame.mapping)
+    assert result.lines[0].status == "timeout"
+    ex._remaining = real
