@@ -18,7 +18,11 @@ from scout.browser.consent import (
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "consent"
-WAIT_MS = int(TEST_BROWSER_TIMEOUT * 1000)   # how long a click or a banner's closing may take (tests/timing.py)
+# How long a click or a banner's closing may take (tests/timing.py). A third of the browser timeout: reject_consent
+# spends its whole limit on a banner whose outer host stays visible (usercentrics: the box inside its shadow root
+# hides, the host does not) before it checks the clicked button, so a longer limit only makes that test slower; the
+# 1 s it had before was too short for a click on a loaded machine.
+WAIT_MS = int(TEST_BROWSER_TIMEOUT * 1000 / 3)
 
 
 def run(coro):

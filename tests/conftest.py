@@ -2,6 +2,7 @@
 the user's own Scout folder, vault or OS keyring."""
 
 import inspect
+import threading
 import re
 import types
 from pathlib import Path
@@ -32,6 +33,37 @@ def _private_task_and_library_folders(tmp_path, monkeypatch):
     tasks/ and library-inbox/, which two test runs at once in one checkout share."""
     monkeypatch.setenv("SCOUT_TASKS_DIR", str(tmp_path / "default-tasks"))
     monkeypatch.setenv("SCOUT_LIBRARY_DIR", str(tmp_path / "default-library"))
+    before = {t for t in threading.enumerate() if t.name.startswith("scout-sub-")}
+    yield
+    # A sub-agent part the test gave up (Q7: a stalled part's thread runs on as a daemon) wakes up later and still
+    # writes its trace into TaskRecord.dir, which reads SCOUT_TASKS_DIR at that moment: once this fixture has put the
+    # setting back, into the checkout's tasks/. Its thread ends before the test's folders are undone.
+    from timing import TEST_BROWSER_TIMEOUT
+    for t in threading.enumerate():
+        if t.name.startswith("scout-sub-") and t not in before:
+            t.join(TEST_BROWSER_TIMEOUT)
+
+
+# -- nothing is left in the checkout's own folders --------------------------------------------------------------------
+# Every test writes its task records and library items into its own temporary folder (above). Outside a test (a
+# module fixture, a thread that outlives its test, collection), the settings point at one folder of the run's own, never
+# the checkout's tasks/ and library-inbox/ (which a real Scout and other test runs share); anything found there at the
+# end of the run is named and fails it, so a test that escapes is caught, not silent.
+
+_OUTSIDE: dict[str, Path] = {}
+
+
+def pytest_configure(config):
+    import os
+    import tempfile
+    root = Path(tempfile.mkdtemp(prefix="scout-tests-outside-"))
+    for var, name in (("SCOUT_TASKS_DIR", "tasks"), ("SCOUT_LIBRARY_DIR", "library-inbox")):
+        _OUTSIDE[var] = root / name
+        os.environ[var] = str(root / name)
+
+
+def _left_outside_a_test() -> list[str]:
+    return [str(p) for folder in _OUTSIDE.values() if folder.is_dir() for p in sorted(folder.iterdir())]
 
 
 @pytest.fixture(autouse=True)
@@ -231,6 +263,12 @@ def pytest_terminal_summary(terminalreporter):
         for nodeid in _unmarked_browser_tests:
             terminalreporter.write_line(f"{nodeid}  (add @pytest.mark.browser, or a sign to BROWSER_SIGNS in "
                                         "tests/conftest.py)")
+    left = _left_outside_a_test()
+    if left:
+        terminalreporter.write_sep("-", "written outside any test (would have gone into the checkout's tasks/ or "
+                                        "library-inbox/): the run fails")
+        for path in left:
+            terminalreporter.write_line(path)
 
 
 # -- no browser outlives the test run -------------------------------------------------------------------------------
@@ -259,6 +297,11 @@ _note_local_browsers()
 
 def pytest_sessionfinish(session, exitstatus):
     import os
+    import shutil
+    if _left_outside_a_test():
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+    elif _OUTSIDE:
+        shutil.rmtree(next(iter(_OUTSIDE.values())).parent, ignore_errors=True)
     import signal
     import subprocess
     for pid, folder in _started_browsers:
