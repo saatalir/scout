@@ -777,8 +777,9 @@ class Scout:
                 e = store.get(name)
                 if e is not None:
                     g = self._guard_for(e)
-                    for value, kind in signup.secrets_of(e):
-                        secrets.add(value, kind)
+                    own = store.get(str(e.mail.get("entry"))) if e.mail.get("provider") == "own" else None
+                    for value, kind in signup.secrets_of(e) + (signup.secrets_of(own) if own else []):
+                        secrets.add(value, kind)       # ... and the user's own mailbox it was read from
                         if kind != "username":
                             g.add(value, "password")
                     if self._browser is not None:
@@ -821,8 +822,9 @@ class Scout:
 
     # -- S5: sign_up ----------------------------------------------------------------------------------------------
     def _sign_up(self, a: dict) -> dict:
-        """S5: make one account on an allowed site (scout/signup.py). The model gets only signed_up, or the reason
-        and what to do next; the record keeps the site, the vault entry's name, the outcome and the reason."""
+        """S5: make one account on a site (any site but the excluded ones; scout/signup.py). The model gets only
+        signed_up, or the reason and what to do next; the record keeps the site, the vault entry's name, the outcome
+        and the reason."""
         from . import vault
         site = str(a.get("site") or "").strip()
         if self._desktop is not None:
@@ -836,14 +838,18 @@ class Scout:
             store, register = vault.Vault(), signup.Register()
         except Exception as e:  # noqa: BLE001 - SCOUT_HOME unusable (inside the repository, unset in a test)
             return self._signed_up(site, signup.refused(f"the vault and the sign-up register cannot be found: "
-                                                        f"{str(e)[:300]}", "report it: the user fixes SCOUT_HOME"))
-        holder: dict = {}
+                                                        f"{str(e)[:300]}", "report it: the user fixes SCOUT_HOME",
+                                                        gate="signup-setup"))
+        holder: dict = {"early": []}
 
         def remember(value: str, kind: str) -> None:       # secrets the mailbox makes, the moment they exist
             if isinstance(value, str) and value:
                 self._secrets.add(value, kind)
-                if kind != "username" and "guard" in holder:
-                    holder["guard"].add(value, "password")
+                if kind != "username":                     # the guard is made below: what came first waits for it
+                    if "guard" in holder:
+                        holder["guard"].add(value, "password")
+                    else:
+                        holder["early"].append(value)
         domain, refusal, provider = signup.check(site, url, tor=bool(self.rec.tor), state=self.rec.state,
                                                  store=store, register=register, remember=remember)
         if refusal is not None:
@@ -857,6 +863,8 @@ class Scout:
         self._secrets.add(account.password, "password")
         holder["guard"] = guard = self._guard_for(account)
         guard.add(account.password, "password")
+        for value in holder.pop("early"):                  # the own mailbox's password, from check()
+            guard.add(value, "password")
         stay = self._sign_in_profile(account, url)
         if stay is not None:
             return self._signed_up(domain, signup.from_refusal(stay), url=url)
@@ -867,10 +875,11 @@ class Scout:
                                                           gate="signup-setup"), url=url)
         if claimed is not None:
             return self._signed_up(domain, signup.refused(claimed, signup.NEXT_NO_RETRY, gate="signup-once"), url=url)
+        self._hide_on(account.domains)                     # wide hiding before anything is typed
         result = signup.SignUp(self.browser, account, approve=self._gate, provider=provider, tor=bool(self.rec.tor),
                                secrets=self._secrets, guard=guard, register=register, store=store,
-                               task_id=self.rec.id, terms_ok=signup.terms_allowed()).run()
-        self._hide_on(account.domains)
+                               task_id=self.rec.id, terms_ok=signup.terms_allowed(),
+                               excluded=signup.excluded_domains()).run()
         try:                                               # the browser tools act on the page as it is now
             self.browser.run(self.browser._read(), timeout=60)
         except Exception:  # noqa: BLE001 - the next browser_read reads it
@@ -897,6 +906,8 @@ class Scout:
             self._deny("signup-failed", what, url=url, why=r.reason)
         trace.event(self.rec.dir, "sign_up", site=site or None, outcome=r.outcome, reason=r.reason[:300])
         self.notify(f"sign-up on {site or '?'}: {r.outcome}" + (f" ({r.reason[:160]})" if r.reason else ""))
+        for note in r.notes:                               # e.g. a vault entry that could not be updated
+            self.notify(f"sign-up on {site or '?'}: {note[:400]}")
         out = r.for_model()
         if r.handoff:
             out["_handoff"] = r.handoff

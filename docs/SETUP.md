@@ -386,21 +386,28 @@ put it there. A secret a page draws is still in a screenshot's pixels.
 
 ### 4.7 Signing up (`sign_up`)
 
-`sign_up(site)` makes one account on a site you allowed, so a task can carry on where a site needs one. The model
+`sign_up(site)` makes one account on a site, so a task can carry on where a site needs one. The model
 only asks for it; Scout's own code makes a mailbox, fills the form, submits it, reads the confirmation link from
 the mail and opens it. The model gets `signed_up: true`, or `false` with the reason and what to do next; never the
 address, the password, the mailbox's credentials or the link.
 
-**The allowlist.** Nothing is allowed until you list sites:
+**Where it may sign up.** On every site except the ones you exclude (your decision of 2026-12-22; empty by
+default):
 
 ```bash
-SCOUT_SIGNUP_DOMAINS=example.org,forum.example.net     # in .env; their subdomains too
+SCOUT_SIGNUP_EXCLUDE=bank.example,mail.example.org     # in .env; their subdomains too
 ```
 
+An excluded site is refused before anything is typed and before any mailbox is made, whether it is the site named
+or the page the browser is on (`sign_up("bank.example")` on `accounts.bank.example` is refused when
+`accounts.bank.example` is listed), and so is a form that submits to one. A value that is not a domain stops every
+sign-up with the setting and the fix. `scout show` lists the hint ("remove the site from `SCOUT_SIGNUP_EXCLUDE`").
+`SCOUT_SIGNUP_DOMAINS`, the earlier allowlist, is retired: when it is still set, `run` and `resume` print a note
+that it has no effect.
+
 The page must be on the named site (the same domain rule as `sign_in`: https, plain http only on a loopback host;
-the form, its frame and where it submits are checked again at the moment of each fill and of the submit). A site
-off the list is refused before anything is typed, and `scout show` lists the hint ("add the site to
-`SCOUT_SIGNUP_DOMAINS`").
+the form, its frame and where it submits are checked again at the moment of each fill and of the submit). A page,
+form or link off the site is a different refusal (`signup-domain`): open the site's own sign-up page instead.
 
 **The mailbox.** `SCOUT_SIGNUP_MAILBOX`:
 
@@ -417,27 +424,39 @@ off the list is refused before anything is typed, and `scout show` lists the hin
   arrive after the sign-up count. IMAP cannot go through Tor, so with Tor on `own` is refused, never used directly.
 
 Scout waits up to 5 minutes for the confirmation message, reading the mailbox every 10 seconds. Only a link on the
-site's own domains (or their subdomains) is opened, in the browser and in the site's profile; a link to anywhere
-else, or one that says unsubscribe, cancel, delete or "not me", is never followed.
+site's own domains (or their subdomains) that passes the `sign_in` domain rule (https, plain http only on a
+loopback host) is opened, in the browser and in the site's profile; a link to anywhere else, or one that says
+unsubscribe, cancel, delete or "not me" in any of its texts or its address, is never followed. Scout reports
+`confirmed` only when it is sure: a link that does not open, a server error or a page that still asks for a code
+is `unconfirmed` (a hand-off naming the mailbox); a 4xx answer or an error on the page is `failed`. A mailbox
+answer Scout cannot read fully (a message without an id, an empty message, an IMAP command that fails) is an error
+with the cause and the fix, never a message skipped.
 
 **What stays with you.** A CAPTCHA, a required field Scout cannot fill truthfully (a name, a birth date, a phone
 number, an address, a choice, anything else), a page that asks for payment details or an identity document, and a
 terms box end in a structured hand-off before anything is submitted. Scout never invents personal data. To let
-Scout tick a terms box, set `SCOUT_SIGNUP_ACCEPT_TERMS=yes`. The submit itself goes through the approval gate as a
+Scout tick a terms box, set `SCOUT_SIGNUP_ACCEPT_TERMS=yes`. A terms box is one that names terms, conditions,
+privacy, a policy, a EULA or rules (a bare "I agree" is not); marketing, newsletter, age and residency boxes never
+are: a required one is handed to you, an optional one stays unticked. The submit itself goes through the approval gate as a
 `sign-up` (like any irreversible action: `auto` approves it within `SCOUT_AUTO_APPROVE_DOMAINS`, `ask` asks you,
 `deny` denies it).
 
 **The credentials.** The password is generated (24 characters, mixed). Before the form is submitted, the account
 goes into the vault as an entry named after the site (`vault list` shows it with `sign-up pending`), with the
 mailbox's own credentials; after the confirmation the mark is cleared and `sign_in` uses it like any entry. If the
-site turns the sign-up down, the entry stays, marked `failed`. Every value is filled by code, never recorded, and
-scrubbed from everything Scout records or shows the model (§4.6), the address included.
+site turns the sign-up down, the entry stays, marked `failed`. If the vault cannot be updated after the submit, the
+outcome and the notice say so (the entry keeps its `pending` mark). Every value is filled by code, never recorded,
+and scrubbed from everything Scout records or shows the model (§4.6), the address included; with `own`, your
+mailbox's password is watched by the request guard too.
 
 **One account per site.** The register `$SCOUT_HOME/signups.json` (beside the vault) keeps one entry per site
 with its outcome and date: `confirmed`, `rejected-address`, `captcha`, `needs-person`, `unconfirmed`, `failed`, or
 `pending` while one runs. Scout refuses to sign up again on a site with a vault entry ("use `sign_in`") or with
 any register entry but a failure before anything was submitted, and never makes a second account to get around a
-rejection, a limit or a ban. Scout never clears the register:
+rejection, a limit or a ban. For this rule a site is broad: two domains are one site when one is the other or a
+subdomain of it, or when they share a registrable domain (`www.example.org` and `accounts.example.org`), and every
+entry of the site counts (any one that blocks, blocks). Credentials keep the exact rule of §4.6. Scout never clears
+the register:
 
 ```bash
 python -m scout signups list                 # every site, its outcome and date

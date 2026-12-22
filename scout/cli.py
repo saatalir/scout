@@ -395,7 +395,12 @@ def _vault(a) -> int:
                 return 0
             print(f"error: the vault has no site {a.site!r}", file=sys.stderr)
             return 1
-        v.make_entry(a.site, domains=a.domain, username=a.user, password="-")   # the names, before any secret
+        if a.mailbox_address and not a.mailbox_imap:
+            print("error: --mailbox-address marks your own mailbox only together with --mailbox-imap HOST[:PORT]; "
+                  "nothing was stored", file=sys.stderr)
+            return 1
+        mail = {"imap": a.mailbox_imap, "address": a.mailbox_address} if a.mailbox_imap else None
+        v.make_entry(a.site, domains=a.domain, username=a.user, password="-", mail=mail)   # before any secret
         exists = store.get(a.site) is not None
         if exists and not a.replace and not _yes(f"The vault already has {a.site}. Replace it? [y/N] "):
             print(f"error: not replaced: the vault already has {a.site} (pass --replace to replace it without "
@@ -406,7 +411,6 @@ def _vault(a) -> int:
             print("error: the two passwords differ; nothing was stored", file=sys.stderr)
             return 1
         seed = getpass.getpass("One-time-code seed (base32, as the site shows it): ") if a.otp else None
-        mail = {"imap": a.mailbox_imap, "address": a.mailbox_address} if a.mailbox_imap else None
         entry = v.make_entry(a.site, domains=a.domain, username=a.user, password=password, otp_seed=seed,
                              notes=a.notes or "", mail=mail)
         replaced = store.add(entry, replace=exists or a.replace)
@@ -424,6 +428,7 @@ def _signups(a) -> int:
     """V2 S5: the sign-up register (one entry per site; Scout never clears it) and a sign-up's mailbox."""
     from . import signup, vault as v
     from .config import HomeError
+    from .net import TorUnavailable
     try:
         reg = signup.Register()
         if a.signups_cmd == "list":
@@ -468,6 +473,11 @@ def _signups(a) -> int:
                     print(f"    {u}")
         print(f"{len(ids)} message(s).")
         return 0
+    except TorUnavailable as e:
+        print(f"error: Tor is not reachable, so the mailbox was not read (never directly instead): {e}. Fix: check "
+              "the Tor host (python scripts/browser_check.py --tor --search test), or run without --tor if the mailbox may be "
+              "read directly", file=sys.stderr)
+        return 1
     except (signup.SignUpError, v.VaultError, HomeError, signup.sitematch.SiteError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
@@ -700,7 +710,8 @@ def main(argv: list[str] | None = None) -> int:
         if campaign_given:
             campaign.configure(rec.state, minutes=session, until=a.until, max_sessions=a.max_sessions)
 
-    retired = retired_payments_note()
+    from .signup import retired_domains_note
+    retired = "\n".join(n for n in (retired_payments_note(), retired_domains_note()) if n)
     if retired and a.cmd != "resume":
         print(retired)
     from . import handoffs
