@@ -18,7 +18,7 @@ On 2026-12-22 the user said to start Stage 2 (Strata comes later) and decided th
 
 | Group | Packages | Brief | Builder branch | State |
 | --- | --- | --- | --- | --- |
-| A | S2 vault, S1 site profiles | [V2-brief-s1-s2.md](V2-brief-s1-s2.md) | `t3/stage2-vault-site-profiles` (from `c92dd5f`); builder done: `a086053` S2, `45df26f` S1, 862 tests | In review (Gemini Neon, `c92dd5f..45df26f`, detached) |
+| A | S2 vault, S1 site profiles | [V2-brief-s1-s2.md](V2-brief-s1-s2.md) | `t3/stage2-vault-site-profiles` (from `c92dd5f`); builder done: `a086053` S2, `45df26f` S1, 862 tests | Reviewed (13 findings); fixes building on `t3/stage2a-review-fixes` from `45df26f` |
 | B | S4 approvals (with the user's decision), S6 hand-off contract | [V2-brief-s4-s6.md](V2-brief-s4-s6.md) | `t3/s4-approvals-s6-handoff` (from `c92dd5f`); builder done: `ee0b19b` S4, `b78c4e0` S6, 882 tests | In review (Gemini Neon, `c92dd5f..b78c4e0`, detached) |
 | C | S3 `sign_in` | [V2-brief-s3.md](V2-brief-s3.md) (drafted; checked against what A and B built before it is sent) | — | Waits for A, B |
 | D | S5 sign-up | [V2-brief-s5.md](V2-brief-s5.md) (drafted; checked against S3 before it is sent) | — | Waits for C |
@@ -115,3 +115,26 @@ Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md]
 ## Stage 2
 
 See the State section above; each group gets its own section here when it starts.
+
+### Group A: S2 vault, S1 site profiles
+
+- **Builder** (Claude Opus): `a086053` S2 (`scout/vault.py`: AES-256-GCM file, `KEY_SOURCES` env then OS keyring, fails closed, `Entry` masks secrets, `entry_for_url`, `otp_now`; `SCOUT_HOME`), `45df26f` S1 (`scout/site_profiles.py`: `$SCOUT_HOME/site-profiles.yaml` merged into the browser config, `move_for`, `--slot` through `FIXED_PER_TASK`, gate `site-profile-tor`). 862 tests pass.
+- **Review** (Gemini Neon, `c92dd5f..45df26f`, 862 passed), each checked by the orchestrator:
+
+| Id | Finding | Decision |
+| --- | --- | --- |
+| F1 | High: URL parsing: `https://evil.net\@example.com/` and `javascript:`/`mailto:`/`file:` URLs matched `example.com`; `a:b` passed as a domain | **Real** (verified). Only http(s), no backslash or userinfo in the authority |
+| F2 | High: matching by registrable domain collapses unknown public suffixes (`mybank.com.uy` and `evil.com.uy` → `com.uy`; `blogspot.co.uk`); for credentials that is the unsafe direction | **Real** (verified). Design change: a stored domain is the host the user typed; a URL matches it or its subdomains; bare public suffixes refused |
+| F3 | Medium: Unicode domains refused (IDNA conversion unreachable) | **Real.** IDNA-encode before matching |
+| F4 | Medium: malformed vault keys accepted (base64 decoder skips garbage) | **Real.** Strict canonical format |
+| F5 | Medium: the Tor hint tells the user to add a second profile for the same site, which `profile add` refuses | **Real.** Uniqueness per (site, route); a move prefers the profile of the task's route |
+| F6 | Medium: `site-profiles.yaml` entries not validated (a name could put browser data inside the repository; negative port; errors not `ConfigError`) | **Real.** Validated on load |
+| F7 | Medium: sub-agents lose the parent's `--slot` when the parent's browser is not open yet | **Real.** Inherit the slot |
+| F8 | Medium: switching with an open session and keeping the user's tabs (rule 9) untested | **Real.** Test added |
+| F9 | Low: the moved-to profile is not used on resume | **Real.** Used when it still exists and its route matches |
+| F10 | Low: read-only vault calls create `SCOUT_HOME` and a lock file; `.env`'s key not loaded on that path | **Real.** Created only on write; tests never load `.env` there |
+| F11 | Low: an empty `--otp` answer stores no seed silently | **Real.** An error |
+| F12 | Low: a site profile's parent folder not 0700 when made by `start_local` | **Real** |
+| F13 | Improvements: note before a refused `--slot`; malformed decrypted JSON; a transient keyring read error could lead to a key overwrite; campaign preflight ignores `--slot`; test gaps | **All taken** |
+
+- **Fixes:** delegated to a Claude Opus fix builder on `t3/stage2a-review-fixes` (from `45df26f`), then a fresh review.
