@@ -62,6 +62,12 @@ class FakeBackend(Backend):
         self.state = ev.Held()
         self._script: dict[str, list[tuple[str, Any]]] = {op: [] for op in OPERATIONS}
         self._changes: list[tuple[str, int, dict]] = []
+        self._shows: list[Frame] = []
+
+    def show(self, *frames: Frame) -> "FakeBackend":
+        """The next captures return these frames in order (C5's tests); the last one then stays on screen."""
+        self._shows.extend(frames)
+        return self
 
     # -- scripting
     def _queue(self, op: str, what: str, arg: Any, times: int, after: int) -> "FakeBackend":
@@ -125,6 +131,8 @@ class FakeBackend(Backend):
     # -- the backend
     def _capture(self, timeout: float) -> Frame | Result:
         scripted = self._scripted("capture", timeout)
+        if scripted is None and self._shows:
+            self.frame = self._shows.pop(0)
         return self.frame if scripted is None else scripted
 
     def _elements(self, timeout: float) -> list[Element] | Result:

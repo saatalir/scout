@@ -8,6 +8,7 @@ bad value refused with the fix. Offline; nothing here posts a real OS event or o
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import time
 from pathlib import Path
@@ -521,3 +522,442 @@ def test_the_window_title_is_shown_to_the_person_but_never_makes_a_payment():
                              ApprovalPolicy(mode="ask"), ask_human=lambda s: asked.append(s) or True)
     assert review.runnable and asked and asked[0].endswith(" in Mail")
     assert review.rulings[0].record()["app"] == "Mail"
+
+
+# ================================================================================================ C5: capture
+import random
+import struct as _struct
+import zlib as _zlib
+
+from scout.computer import capture as cap
+from scout.computer.backend import Frame
+from scout.computer.fake import FakeBackend
+
+
+def picture(w: int = 320, h: int = 200, colour=(255, 255, 255), boxes=(), channels: int = 3) -> cap.Image:
+    """An image of one colour with boxes ((x, y, w, h, colour), …) drawn on it."""
+    px = bytes(colour[:channels])
+    rows = [bytearray(px * w) for _ in range(h)]
+    for x, y, bw, bh, col in boxes:
+        for r in rows[y:y + bh]:
+            r[x * channels:(x + bw) * channels] = bytes(col[:channels]) * bw
+    return cap.Image(w, h, channels, tuple(bytes(r) for r in rows))
+
+
+def frame_of(img: cap.Image, region=None, scale: float = 1.0) -> Frame:
+    return Frame(cap.encode(img), img.width, img.height, region, scale)
+
+
+class Clock:
+    """A clock that moves only when Scout sleeps."""
+
+    def __init__(self):
+        self.t = 0.0
+        self.slept: list[float] = []
+
+    def __call__(self) -> float:
+        return self.t
+
+    def sleep(self, s: float) -> None:
+        self.slept.append(s)
+        self.t += s
+
+
+def capturer(fake: FakeBackend, **settings) -> tuple[cap.Capturer, Clock]:
+    clock = Clock()
+    return cap.Capturer(fake, cap.CaptureSettings(**settings), clock=clock, sleep=clock.sleep), clock
+
+
+def reference_png(img: cap.Image, filters: list[int], colour: int | None = None, palette: bytes | None = None,
+                  stored: list[bytes] | None = None) -> bytes:
+    """A PNG written the slow, obvious way, row by row with the given filter types (the test's own encoder)."""
+    bpp = 1 if palette else img.channels
+    rows = stored or list(img.rows)
+    out = bytearray()
+    prior = bytes(len(rows[0]))
+    for row, ft in zip(rows, filters):
+        f = bytearray(len(row))
+        for i, v in enumerate(row):
+            a = row[i - bpp] if i >= bpp else 0
+            b = prior[i]
+            c_ = prior[i - bpp] if i >= bpp else 0
+            pred = [0, a, b, (a + b) // 2, None][ft]
+            if ft == 4:
+                p = a + b - c_
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c_)
+                pred = a if pa <= pb and pa <= pc else b if pb <= pc else c_
+            f[i] = (v - pred) & 0xFF
+        out += bytes([ft]) + f
+        prior = row
+    ctype = colour if colour is not None else {1: 0, 2: 4, 3: 2, 4: 6}[img.channels]
+
+    def chunk(kind, data):
+        return _struct.pack(">I", len(data)) + kind + data + _struct.pack(">I", _zlib.crc32(kind + data) & 0xFFFFFFFF)
+    body = chunk(b"IHDR", _struct.pack(">IIBBBBB", img.width, len(rows), 8, ctype, 0, 0, 0))
+    if palette:
+        body += chunk(b"PLTE", palette)
+    return cap.PNG_SIGNATURE + body + chunk(b"IDAT", _zlib.compress(bytes(out))) + chunk(b"IEND", b"")
+
+
+def noisy(w: int, h: int, channels: int, seed: int) -> cap.Image:
+    rnd = random.Random(seed)
+    return cap.Image(w, h, channels, tuple(bytes(rnd.randrange(256) for _ in range(w * channels)) for _ in range(h)))
+
+
+# -- the codec
+@pytest.mark.parametrize("channels", [1, 2, 3, 4])
+def test_every_png_filter_type_decodes_exactly(channels):
+    img = noisy(37, 25, channels, seed=channels)
+    filters = [i % 5 for i in range(img.height)]
+    assert cap.decode(reference_png(img, filters)).image.rows == img.rows
+    assert cap.decode(cap.encode(img)).image.rows == img.rows               # Scout's own encoder round-trips
+
+
+def test_a_palette_png_decodes_to_rgb():
+    palette = bytes([10, 20, 30, 200, 100, 0, 255, 255, 255])
+    stored = [bytes([0, 1, 2, 1]), bytes([2, 2, 0, 0])]
+    img = cap.Image(4, 2, 1, tuple(stored))
+    d = cap.decode(reference_png(img, [1, 4], colour=3, palette=palette, stored=stored))
+    assert d.image.channels == 3
+    assert d.image.rows[0] == bytes([10, 20, 30, 200, 100, 0, 255, 255, 255, 200, 100, 0])
+
+
+def test_decoding_against_the_frame_before_gives_the_same_pixels():
+    rnd = random.Random(7)
+    base = noisy(64, 48, 3, seed=1)
+    before = cap.decode(reference_png(base, [rnd.randrange(5) for _ in range(48)]))
+    for trial in range(20):
+        rows = [bytearray(r) for r in base.rows]
+        for _ in range(rnd.randrange(1, 4)):
+            y, x = rnd.randrange(48), rnd.randrange(64)
+            rows[y][x * 3:x * 3 + 3] = bytes(rnd.randrange(256) for _ in range(3))
+        img = cap.Image(64, 48, 3, tuple(bytes(r) for r in rows))
+        png = reference_png(img, [rnd.randrange(5) for _ in range(48)])
+        assert cap.decode(png, before).image.rows == cap.decode(png).image.rows == img.rows, trial
+
+
+@pytest.mark.parametrize("bad,what", [
+    (b"GIF89a", "not a PNG"), (cap.PNG_SIGNATURE + b"\x00\x00", "cut short"),
+])
+def test_a_frame_scout_cannot_read_names_the_fix(bad, what):
+    with pytest.raises(cap.CaptureError, match=what) as e:
+        cap.decode(bad)
+    assert "Fix:" in str(e.value)
+
+
+def test_a_sixteen_bit_or_interlaced_png_is_refused_with_the_fix():
+    png = bytearray(cap.encode(picture(4, 4)))
+    png[24] = 16                                                             # bit depth
+    with pytest.raises(cap.CaptureError, match="bit depth 16.*Fix: the backend must send 8-bit RGB"):
+        cap.decode(bytes(png))
+
+
+# -- unchanged frames are skipped
+def test_an_unchanged_frame_is_not_sent_again():
+    fake = FakeBackend()
+    fake.frame = frame_of(picture())
+    c5, _ = capturer(fake)
+    first = c5.frame()
+    again = c5.frame()
+    assert first.changed and not again.changed
+    assert again.png == first.png and again.source is first.source
+    assert [s.changed for s in c5.ring.latest(5)] == [True, False]
+
+
+def test_the_same_pixels_in_other_png_bytes_are_unchanged():
+    fake = FakeBackend()
+    img = picture(boxes=[(10, 10, 30, 30, (0, 0, 0))])
+    fake.frame = frame_of(img)
+    c5, _ = capturer(fake)
+    c5.frame()
+    fake.frame = Frame(reference_png(img, [4] * img.height), img.width, img.height)    # other filters, same pixels
+    assert not c5.frame().changed
+
+
+def test_a_small_change_counts_even_where_freefalls_mean_would_miss_it():
+    fake = FakeBackend()
+    fake.frame = frame_of(picture(1280, 800))
+    c5, _ = capturer(fake)
+    c5.frame()
+    fake.frame = frame_of(picture(1280, 800, boxes=[(600, 400, 12, 12, (0, 160, 0))]))     # a ticked box
+    shot = c5.frame()
+    assert shot.changed and shot.score < 1.5                                 # Freefall's mean: under its 1.5
+
+
+def test_a_hue_change_at_the_same_brightness_counts():
+    fake = FakeBackend()
+    fake.frame = frame_of(picture(boxes=[(0, 0, 40, 40, (200, 0, 0))]))
+    c5, _ = capturer(fake)
+    c5.frame()
+    fake.frame = frame_of(picture(boxes=[(0, 0, 40, 40, (0, 200, 0))]))
+    assert c5.frame().changed
+
+
+def test_a_change_of_a_few_faint_pixels_does_not_count():
+    fake = FakeBackend()
+    fake.frame = frame_of(picture(1280, 800, colour=(250, 250, 250)))
+    c5, _ = capturer(fake)
+    c5.frame()
+    fake.frame = frame_of(picture(1280, 800, colour=(250, 250, 250), boxes=[(5, 5, 1, 1, (249, 249, 249))]))
+    assert not c5.frame().changed
+
+
+def test_force_sends_an_unchanged_frame():
+    fake = FakeBackend()
+    fake.frame = frame_of(picture())
+    c5, _ = capturer(fake)
+    c5.frame()
+    assert c5.frame(force=True).changed
+
+
+# -- a changed frame is sent once it settled
+def test_a_changed_frame_is_sent_after_it_settles():
+    fake = FakeBackend()
+    a, b, final = (frame_of(picture(boxes=[(i * 20, 0, 20, 20, (0, 0, 0))])) for i in range(3))
+    c5, clock = capturer(fake, poll_ms=100, quiet_ms=300, settle_ms=3000)
+    fake.frame = a
+    c5.frame()
+    fake.show(b, b, final)                     # an animation: b, then the final screen, which stays
+    shot = c5.frame()
+    assert shot.changed and shot.settled
+    assert shot.png == final.png
+    # the first frame settled at 0.3 s; then b, b, and the final screen at 0.5 s, unchanged until 0.8 s: it waited
+    # for the final screen to stay unchanged for 300 ms, polling every 100 ms
+    assert clock.t == pytest.approx(0.8) and all(s == pytest.approx(0.1) for s in clock.slept)
+
+
+def test_a_screen_that_never_settles_gives_the_newest_frame_marked_unsettled():
+    fake = FakeBackend()
+    frames = [frame_of(picture(boxes=[((i % 10) * 20, 0, 20, 20, (0, 0, 0))])) for i in range(60)]
+    fake.show(*frames)
+    c5, clock = capturer(fake, poll_ms=100, quiet_ms=300, settle_ms=1000)
+    shot = c5.frame()
+    assert shot.changed and not shot.settled
+    assert clock.t == pytest.approx(1.0)
+    assert shot.png == frames[10].png          # the newest frame when the time ran out
+
+
+def test_a_clock_that_does_not_move_never_stalls_the_wait():
+    fake = FakeBackend()
+    c5 = cap.Capturer(fake, cap.CaptureSettings(poll_ms=100, settle_ms=1000), clock=lambda: 0.0,
+                      sleep=lambda s: None)
+    shot = c5.frame()
+    assert not shot.settled and fake.calls.count("capture") == 12
+
+
+def test_quiet_ms_zero_takes_one_capture():
+    fake = FakeBackend()
+    c5, clock = capturer(fake, quiet_ms=0)
+    assert c5.frame().settled and clock.slept == [] and fake.calls == ["capture"]
+
+
+# -- the ring
+def test_the_ring_keeps_the_last_frames_in_memory_only(monkeypatch, tmp_path):
+    import builtins
+    import pathlib
+
+    def no_files(*a, **k):
+        raise AssertionError("capture must never write a file")
+    real_open = builtins.open
+
+    def guarded_open(file, mode="r", *a, **k):
+        if any(m in mode for m in "wax+"):
+            no_files()
+        return real_open(file, mode, *a, **k)
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(pathlib.Path, "write_bytes", no_files)
+    monkeypatch.setattr(pathlib.Path, "write_text", no_files)
+    fake = FakeBackend(320, 200)
+    c5, _ = capturer(fake, ring=3, max_width=None)
+    for i in range(5):
+        fake.frame = frame_of(picture(boxes=[(i * 10, 0, 10, 10, (0, 0, 0))]))
+        c5.frame()
+        c5.inspect(c.Rect(0, 0, 100, 100, "grid"))
+    assert len(c5.ring) == 3 and c5.ring.seq == 5 and c5.ring.changes == 5
+    assert [s.seq for s in c5.ring.latest(3)] == [3, 4, 5]
+
+
+# -- the setting
+def test_by_default_the_frame_is_the_backends_own_png_at_full_resolution():
+    fake = FakeBackend()
+    fake.frame = frame_of(picture(1280, 800, boxes=[(1, 1, 3, 3, (9, 9, 9))]))
+    shot, _ = capturer(fake)
+    s = shot.frame()
+    assert s.png is fake.frame.png and (s.width, s.height) == (1280, 800) and not s.scaled
+    assert cap.CaptureSettings.from_env({}).max_width is None
+    assert cap.CaptureSettings.from_env({"SCOUT_COMPUTER_FRAME": "full"}).max_width is None
+
+
+def test_the_frame_setting_is_honoured():
+    settings = cap.CaptureSettings.from_env({"SCOUT_COMPUTER_FRAME": "640"})
+    assert settings.max_width == 640
+    fake = FakeBackend()
+    fake.frame = frame_of(picture(1280, 800, boxes=[(0, 0, 100, 100, (200, 10, 30))]))
+    clock = Clock()
+    c5 = cap.Capturer(fake, settings, clock=clock, sleep=clock.sleep)
+    shot = c5.frame()
+    assert (shot.width, shot.height) == (640, 400) and shot.scaled
+    img = cap.decode(shot.png).image
+    assert (img.width, img.height) == (640, 400) and img.rows[10][30:33] == bytes([200, 10, 30])
+    # the element table follows the frame: rectangles in the frame's pixels
+    button = Element(1, "push button", "OK", rect=(100, 200, 80, 40))
+    assert shot.elements([button])[0].rect == (50, 100, 40, 20)
+    # a frame already narrower than the setting is sent as it is
+    clock = Clock()
+    narrow = cap.Capturer(FakeBackend(320, 200), settings, clock=clock, sleep=clock.sleep).frame()
+    assert (narrow.width, narrow.height) == (320, 200) and not narrow.scaled
+
+
+@pytest.mark.parametrize("value", ["abc", "100", "0", "-640", "640px", "99999", "6 40", "١٢٨٠"])
+def test_a_bad_frame_setting_is_refused_with_the_fix(value):
+    with pytest.raises(cap.CaptureError) as e:
+        cap.CaptureSettings.from_env({"SCOUT_COMPUTER_FRAME": value})
+    msg = str(e.value)
+    assert "SCOUT_COMPUTER_FRAME" in msg and repr(value) in msg and "Fix:" in msg and "full" in msg
+
+
+def test_every_capture_setting_is_one_table_entry():
+    fields = {f.name for f in dataclasses.fields(cap.CaptureSettings)}
+    assert [s.field for s in cap.SETTINGS] == [f.name for f in dataclasses.fields(cap.CaptureSettings)]
+    assert fields == {s.field for s in cap.SETTINGS}
+    defaults = cap.CaptureSettings()
+    for s in cap.SETTINGS:
+        assert s.doc and getattr(defaults, s.field) == s.default
+    assert [s.env for s in cap.SETTINGS if s.env] == ["SCOUT_COMPUTER_FRAME"]
+
+
+# -- inspect
+def test_inspect_crops_at_full_resolution_and_zooms_a_small_region():
+    fake = FakeBackend()
+    img = picture(1280, 800, boxes=[(100, 100, 10, 10, (200, 10, 30))])
+    fake.frame = frame_of(img)
+    c5, _ = capturer(fake, max_width=640)                   # the model sees a half-size frame
+    c5.frame()
+    crop = c5.inspect(c.Rect(50, 50, 10, 10, "pixels"))     # frame pixels 50..60 = full-resolution 100..120
+    assert crop.frame_rect == (50, 50, 10, 10) and crop.source_rect == (100, 100, 20, 20)
+    assert crop.zoom == 4 and (crop.width, crop.height) == (80, 80)
+    pixels = cap.decode(crop.png).image
+    assert pixels.rows[0][:3] == bytes([200, 10, 30]) and pixels.rows[79][-3:] == bytes([255, 255, 255])
+    assert pixels.rows[39][39 * 3:40 * 3] == bytes([200, 10, 30])     # full-resolution pixel (109, 109), zoomed
+
+
+def test_inspect_in_the_grid_convention():
+    fake = FakeBackend(1000, 500)
+    c5, _ = capturer(fake, inspect_zoom=1)
+    c5.frame()
+    crop = c5.inspect(c.Rect(100, 200, 300, 400, "grid"))
+    assert crop.source_rect == (100, 100, 300, 200)
+
+
+@pytest.mark.parametrize("rect,want", [
+    (c.Rect(1200, 700, 500, 500, "pixels"), (1200, 700, 80, 100)),    # past the right and bottom edges: clipped
+    (c.Rect(900, 900, 500, 500, "grid"), (1152, 720, 128, 80)),
+    (c.Rect(0, 0, 5000, 5000, "pixels"), (0, 0, 1280, 800)),
+])
+def test_inspect_bounds_are_clipped_to_the_frame(rect, want):
+    fake = FakeBackend()
+    c5, _ = capturer(fake)
+    c5.frame()
+    assert c5.inspect(rect).source_rect == want
+
+
+@pytest.mark.parametrize("rect", [
+    c.Rect(1280, 0, 10, 10, "pixels"), c.Rect(-5, 0, 10, 10, "pixels"), c.Rect(10, 10, 0, 10, "pixels"),
+    c.Rect(10, 10, 10, -3, "pixels"), c.Rect(1001, 0, 10, 10, "grid"),
+])
+def test_an_empty_or_outside_inspect_region_is_refused(rect):
+    fake = FakeBackend()
+    c5, _ = capturer(fake)
+    c5.frame()
+    with pytest.raises(cap.Refused):
+        c5.inspect(rect)
+
+
+def test_inspect_before_any_frame_is_refused():
+    c5, _ = capturer(FakeBackend())
+    with pytest.raises(cap.Refused, match="needs a frame first"):
+        c5.inspect(c.Rect(0, 0, 10, 10, "pixels"))
+
+
+def test_inspect_from_a_parsed_command():
+    fake = FakeBackend()
+    c5, _ = capturer(fake)
+    shot = c5.frame()
+    t = c.parse("inspect 10 20 30 40", coords="pixels", size=(shot.width, shot.height))
+    assert t.ok
+    assert c5.inspect(t.commands[0].rect).source_rect == (10, 20, 30, 40)
+
+
+# -- the mapping round trip
+@pytest.mark.parametrize("region,scale,max_width", [
+    (None, 1.0, None), ((0.0, 0.0, 640.0, 400.0), 2.0, None), ((-1280.0, 200.0, 1280.0, 800.0), 1.0, 640),
+    (None, 1.0, 500),
+])
+def test_the_mapping_round_trips_between_screenshot_and_screen(region, scale, max_width):
+    fake = FakeBackend()
+    fake.frame = frame_of(picture(1280, 800), region, scale)
+    c5, _ = capturer(fake, max_width=max_width)
+    shot = c5.frame()
+    m = shot.mapping
+    for px, py in [(0, 0), (shot.width - 1, shot.height - 1), (shot.width // 3, shot.height // 7)]:
+        sx, sy = m.to_screen(px, py)
+        assert m.to_shot(sx, sy) == (px, py)
+        assert m.from_device(*m.to_device(sx, sy)) == pytest.approx((sx, sy))
+    # the crop's own mapping lands on the same place of the screen as the frame's
+    crop = c5.inspect(c.Rect(shot.width // 4, shot.height // 4, 40, 30, "pixels"))
+    for cx, cy in [(0, 0), (crop.width - 1, crop.height - 1)]:
+        sx, sy = crop.mapping.to_screen(cx, cy)
+        assert crop.mapping.to_shot(sx, sy) == (cx, cy)
+        fx, fy = m.to_shot(sx, sy)
+        x, y, w, h = crop.frame_rect
+        # at a scale that is not a whole number, the crop covers the edge pixels of the frame rectangle whole: its
+        # last pixel may fall one frame pixel past the edge, never more
+        assert x <= fx <= x + w and y <= fy <= y + h
+
+
+# -- varied setups: a backend that cannot capture
+@pytest.mark.parametrize("how,code_fix", [
+    ("fail", "check the desktop helper"), ("time_out", "did not answer in time"),
+])
+def test_a_backend_that_cannot_capture_names_the_cause_and_the_fix(how, code_fix):
+    fake = FakeBackend()
+    getattr(fake, how)("capture")
+    c5, _ = capturer(fake)
+    with pytest.raises(cap.CaptureError) as e:
+        c5.frame()
+    assert "fake could not capture the screen" in str(e.value) and code_fix in str(e.value)
+
+
+def test_a_frame_whose_size_disagrees_with_its_png_is_refused():
+    fake = FakeBackend()
+    fake.frame = Frame(cap.encode(picture(320, 200)), 640, 400)
+    c5, _ = capturer(fake)
+    with pytest.raises(cap.CaptureError, match="Fix: the backend's Frame must give the PNG's own size"):
+        c5.frame()
+
+
+def test_every_seam_error_code_has_a_fix():
+    from scout.computer.backend import CODES
+    assert {"failed", "timeout", "unsupported", "refused", "gone"} <= set(cap.FIXES)
+    assert set(cap.FIXES) <= set(CODES)
+
+
+def test_the_frame_sent_stays_known_when_the_ring_fills_with_unchanged_ones():
+    fake = FakeBackend(320, 200)
+    c5, _ = capturer(fake, ring=2)
+    first = c5.frame()
+    for _ in range(5):
+        assert not c5.frame().changed
+    assert c5.sent is not None and c5.sent.seq == first.seq
+    assert c5.inspect(c.Rect(0, 0, 10, 10, "pixels")).source_rect == (0, 0, 10, 10)
+
+
+def test_the_same_pixels_on_another_part_of_the_screen_are_a_change():
+    fake = FakeBackend()
+    img = picture()
+    fake.frame = frame_of(img)
+    c5, _ = capturer(fake)
+    c5.frame()
+    fake.frame = frame_of(img, region=(320.0, 0.0, 320.0, 200.0))
+    shot = c5.frame()
+    assert shot.changed and shot.mapping.region == (320.0, 0.0, 320.0, 200.0)
