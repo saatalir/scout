@@ -136,7 +136,7 @@ In flight. The builders were started again at about 19:05 and continue the work 
 | What | Branch | Next step on restart |
 | --- | --- | --- |
 | C3 gate, C5 capture | **Merged** `841c44b` (2354 tests) | Nothing; the second fix round's review is in the backlog |
-| C4 desktop helper | **Merged** `1183f7f` (2479 tests); live check all OK (`scripts/desktop_check.py`, and a web page's element table) | Nothing; its review is in the backlog |
+| C4 desktop helper | **Merged** `1183f7f` (2398 tests); live check all OK (`scripts/desktop_check.py`, and a web page's element table) | Nothing; its review is in the backlog |
 | C6, C7, C8 the loop, typed questions, described points | brief docs/V2-brief-c6-c8.md (with what C4's live check showed); builder on branch `t3/v2-stage3-c6-c8` | The orchestrator's check, the live task on the VM desktop, merge |
 | V0 | **Done.** G4: repeat 1 7/7, repeat 2 6/7 (o04), repeat 3 6/7 (o01) = 19/21, 90 % (threshold 75 %; 95 % on the old model). Run in chunks because of the 2-hour limit; the VM went from 4 to 8 GB during repeat 2 | Nothing. V0's numbers are in V2.md |
 | Regression check: G1–G3 on `v2` code | **Done: 92 % (55/60), the same as Version 1.** Misses: r02 three times (over 30 steps: publishers refuse the downloads; Version 1 had it once, 39 steps) and d01 twice (the right dataset saved as its data file, the check wants the zip; also twice on Version 1) | For F2: look for a free copy (arXiv, Europe PMC `?pdf=render`, OpenAlex locations) before the publisher, and stop trying a host that keeps refusing |
