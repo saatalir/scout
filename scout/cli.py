@@ -13,6 +13,8 @@
     python -m scout status [<task id>]       # live, finished, died on launch, died mid-step, unknown (Q3)
     python -m scout status --live            # exit 0 when a run is live on this host (use it, not pgrep)
     python -m scout status <task id> --fix   # a stale `running` record becomes `paused`
+    python -m scout vault add <site> --domain example.com --user me [--otp]   # asks for the password (S2)
+    python -m scout vault list | remove <site>
 
 Tor (SCOUT_TOR): "ask" asks once at the start of the task; "on"/"off" decide;
 --tor/--no-tor override. The Tor choice and the approval mode are stored in the record: on `resume`,
@@ -242,6 +244,54 @@ def _schedule(a) -> int:
     return 0
 
 
+def _vault(a) -> int:
+    """V2 S2: `vault add / list / remove`. Secrets are read with getpass only (never from the command line or the
+    environment) and never printed; `list` prints site names and domains, nothing else."""
+    import getpass
+    from . import vault as v
+    from .config import HomeError
+    try:
+        store = v.Vault()
+        if a.vault_cmd == "list":
+            sites = store.sites()
+            for site, domains in sites:
+                print(f"{site}  {', '.join(domains)}")
+            print(f"{len(sites)} site(s) in the vault.")
+            return 0
+        if a.vault_cmd == "remove":
+            if store.remove(a.site):
+                print(f"removed {a.site} from the vault")
+                return 0
+            print(f"error: the vault has no site {a.site!r}", file=sys.stderr)
+            return 1
+        v.make_entry(a.site, domains=a.domain, username=a.user, password="-")   # the names, before any secret
+        exists = store.get(a.site) is not None
+        if exists and not a.replace and not _yes(f"The vault already has {a.site}. Replace it? [y/N] "):
+            print(f"error: not replaced: the vault already has {a.site} (pass --replace to replace it without "
+                  "asking)", file=sys.stderr)
+            return 1
+        password = getpass.getpass(f"Password for {a.site}: ")
+        if password != getpass.getpass("The password again: "):
+            print("error: the two passwords differ; nothing was stored", file=sys.stderr)
+            return 1
+        seed = getpass.getpass("One-time-code seed (base32, as the site shows it): ") if a.otp else None
+        entry = v.make_entry(a.site, domains=a.domain, username=a.user, password=password, otp_seed=seed,
+                             notes=a.notes or "")
+        replaced = store.add(entry, replace=exists or a.replace)
+    except (v.VaultError, HomeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    given = [d.strip().lower() for d in a.domain]
+    widened = [d for d in entry.domains if d not in given]
+    print(f"{'replaced' if replaced else 'added'} {a.site} in the vault {store.path}: domains "
+          f"{', '.join(entry.domains)}; user name, password" + (", one-time-code seed" if entry.otp_seed else "")
+          + (", notes" if entry.notes else "") + ".")
+    if widened:
+        print(f"note: kept as registrable domains ({', '.join(widened)}): every page on them and their subdomains "
+              "matches this entry.")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="scout", description="Online Scout: a local-first web research agent.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -292,6 +342,19 @@ def main(argv: list[str] | None = None) -> int:
     show = sub.add_parser("show", help="print a task record")
     show.add_argument("task_id")
     sub.add_parser("list", help="list tasks")
+    vau = sub.add_parser("vault", help="site credentials for sign-in, in an encrypted file (V2 S2)")
+    vsub = vau.add_subparsers(dest="vault_cmd", required=True)
+    vadd = vsub.add_parser("add", help="add a site (asks for the password; never pass a secret as an argument)")
+    vadd.add_argument("site")
+    vadd.add_argument("--domain", action="append", required=True,
+                      help="a domain the credentials belong to (repeat for more); kept as its registrable domain")
+    vadd.add_argument("--user", required=True, help="the user name or e-mail address to sign in with")
+    vadd.add_argument("--notes", help="free text kept with the entry (never printed by list)")
+    vadd.add_argument("--otp", action="store_true", help="also ask for the site's one-time-code seed (base32)")
+    vadd.add_argument("--replace", action="store_true", help="replace an existing entry without asking")
+    vsub.add_parser("list", help="site names and their domains")
+    vrm = vsub.add_parser("remove", help="remove a site")
+    vrm.add_argument("site")
     pro = sub.add_parser("promote", help="propose playbooks from flows that succeeded at least --min times (D4)")
     pro.add_argument("--min", type=int, default=2, dest="min_runs")
     a = ap.parse_args(argv)
@@ -311,6 +374,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "schedule":
         return _schedule(a)
+
+    if a.cmd == "vault":
+        return _vault(a)
 
     if a.cmd == "status":
         return _status(a)

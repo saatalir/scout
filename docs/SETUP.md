@@ -166,6 +166,9 @@ cp .env.example .env
 | `SCOUT_SCRUB_PLACES` | `Springfield,Ohio` | Place names to remove from captured search pages (§8 step 6). |
 | `SCOUT_SCRUB_REGIONS` | `US` | ISO country codes to remove from captured pages. |
 | `SCOUT_VISION_COORDS` | `grid` | How the vision role gives a position on a screenshot: `grid` or `pixels` (below). |
+| `SCOUT_HOME` | `~/.online-scout` | Scout's own folder for personal files: the vault and the site profiles (§4.5, §6.1). Never inside the repository. |
+| `SCOUT_VAULT_FILE` | (empty) | The vault file; empty = `$SCOUT_HOME/vault`. |
+| `SCOUT_VAULT_KEY` | (empty) | Only on a host with no OS keyring: the vault key (§4.5). |
 
 `config/browsers.yaml` reads these with `${VAR:-default}`, so the committed config holds no machine details. `.env` is in `.gitignore`; never commit it.
 
@@ -206,6 +209,50 @@ DuckDuckGo search through `local-research` passed; an agent task with `--where l
 python.org pages in the local Brave, downloaded and verified a 12 MB zip and saved two library items (done in 8
 steps, 14 claims verified); `desktop_open` refuses with the local-mode message. Tor through a local tor service
 was not tried (no tor installed here).
+
+### 4.5 The vault (site credentials)
+
+Scout keeps the credentials of the sites it may sign in to in one encrypted file on this machine, the vault
+(`$SCOUT_HOME/vault`, or `SCOUT_VAULT_FILE`; `SCOUT_HOME` defaults to `~/.online-scout`, mode 0700). Only the
+`sign_in` tool (V2 S3) will read it, and it types the password itself: the model never sees it.
+
+**Add a site.** The password is asked twice, without echo; with `--otp` the one-time-code seed is asked too (the
+base32 key a site shows under "can't scan the code? enter it by hand"). A secret is never given as an argument or
+an environment variable.
+
+```bash
+python -m scout vault add mybank --domain mybank.example --user me@mail.example [--otp] [--notes "…"]
+python -m scout vault add mybank --domain mybank.example --domain mybank-login.example --user me --replace
+python -m scout vault list            # site names and their domains only
+python -m scout vault remove mybank
+```
+
+Each domain is kept as its registrable domain (`accounts.mybank.example` becomes `mybank.example`), and a page
+matches an entry only when its own registrable domain is exactly one of the entry's domains: a look-alike
+(`mybank.example.evil.net`, `myb4nk.example`) never matches. A domain belongs to one entry only. Adding a site that
+is already there asks first; `--replace` skips the question.
+
+**Where the key lives.** The file is AES-256-GCM with a random 32-byte key. The key comes from the first of these
+that has one:
+
+1. `SCOUT_VAULT_KEY`: the key as URL-safe base64 (for a host with no keyring);
+2. the OS keyring (macOS Keychain, Secret Service on Linux): service `online-scout`, account `vault-key`.
+
+The first `vault add` makes the key and stores it in the OS keyring. Keep a copy somewhere safe (a password
+manager): without the key the vault cannot be opened. Scout fails closed: when the vault file exists and no key is
+found, or the key does not match, or the file was changed, it stops with an error and reads and writes nothing. It
+never makes a new key for an existing file.
+
+**A host with no OS keyring** (a headless Linux box): make a key and put it in `.env` (git-ignored), then add
+sites as usual:
+
+```bash
+python -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
+# .env:  SCOUT_VAULT_KEY=<the printed key>
+```
+
+Anyone who can read `.env` can then open the vault, so keep `.env` private (mode 0600). To move the vault to
+another machine, copy the file and supply the same key there (keyring entry or `SCOUT_VAULT_KEY`).
 
 ## 5. The browser VM
 
@@ -487,6 +534,7 @@ An earlier run, before a vision update on Strata, scored 86% on vision and took 
 | VNC `:5900` / noVNC `:6080` | VM loopback only | Published by `tailscale serve` to the tailnet, over HTTPS. **VNC has no password**, so anyone on the tailnet can see and use the browsers. Keep the tailnet to your own devices, or restrict the VM with Tailscale ACLs. |
 | SSH to the VM | Tailnet (and the libvirt NAT network) | Key-only for `scout`. Scout's key is used for nothing else. |
 | Tor SOCKS `:9050` | VM loopback only | Only the VM's own processes can use it. |
+| The vault (`$SCOUT_HOME/vault`) | This machine only, outside the repository | AES-256-GCM, mode 0600; the key in the OS keyring (or `SCOUT_VAULT_KEY` in the private `.env`). Nothing prints a secret; `vault list` shows site names and domains only (§4.5). |
 | Committed test fixtures | Public, with the repository | Scrubbed: no scripts, session tokens, coordinates, IP addresses, or configured place names and region codes. A test enforces this. |
 
 **Choices made on purpose:**

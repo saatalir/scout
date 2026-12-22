@@ -45,6 +45,40 @@ def vision_coords_setting(value: str | None = None) -> str:
     return name
 
 
+HOME_DEFAULT = "~/.online-scout"     # SCOUT_HOME: Scout's own folder for personal files (V2 S2, S1)
+
+
+class HomeError(RuntimeError):
+    pass
+
+
+def outside_repository(path: Path, what: str) -> Path:
+    """Personal files (the vault, the site profiles and their browser data) never live inside the repository
+    (AGENTS.md rule 7). Returns the path, resolved."""
+    p = Path(path).expanduser().resolve()
+    if p == ROOT.resolve() or ROOT.resolve() in p.parents:
+        raise HomeError(f"{what} ({p}) is inside the repository: personal files must live outside it. "
+                        "Set SCOUT_HOME (or the variable that names it) to a folder outside the checkout.")
+    return p
+
+
+def scout_home(create: bool = True) -> Path:
+    """V2 S2: Scout's own folder for personal files that must never be in the repository: the vault and the site
+    profiles (with a local site profile's browser data). `SCOUT_HOME`, default ~/.online-scout, created with mode
+    0700. Under pytest an unset SCOUT_HOME is an error, so a test can never reach the user's own folder (the
+    suite's conftest sets it to a temporary folder)."""
+    load_dotenv(ROOT / ".env", override=False)
+    raw = os.getenv("SCOUT_HOME", "").strip()
+    if not raw and os.environ.get("PYTEST_CURRENT_TEST"):
+        raise HomeError("SCOUT_HOME is not set in a test: tests must never reach the user's own folder "
+                        "(tests/conftest.py sets it to a temporary folder)")
+    path = outside_repository(Path(raw or HOME_DEFAULT), "SCOUT_HOME")
+    if create and not path.exists():
+        path.mkdir(parents=True, mode=0o700)
+        os.chmod(path, 0o700)                     # mkdir's mode is masked by the umask
+    return path
+
+
 def load_settings(env_file: str | os.PathLike | None = None) -> Settings:
     load_dotenv(env_file or ROOT / ".env", override=False)
     router = os.getenv("SCOUT_ROUTER", "direct").strip().lower()

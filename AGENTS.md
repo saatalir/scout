@@ -26,7 +26,8 @@ This file is for coding agents. It gives you the facts you need to change this r
 
 | Path | Responsibility | Key symbols |
 | --- | --- | --- |
-| `scout/config.py` | Settings from `.env` | `load_settings()`, `Settings`, `ROOT` |
+| `scout/config.py` | Settings from `.env`; V2 S2: `SCOUT_HOME`, Scout's own folder for personal files (default `~/.online-scout`, mode 0700, never inside the repository; under pytest an unset `SCOUT_HOME` is an error) | `load_settings()`, `Settings`, `ROOT`, `scout_home()`, `outside_repository()`, `HomeError` |
+| `scout/vault.py` | V2 S2: the vault: site credentials in one AES-256-GCM file (`$SCOUT_HOME/vault` or `SCOUT_VAULT_FILE`; header = associated data, fresh nonce per write, atomic 0600 writes under a lock); the key from `KEY_SOURCES` in order (`SCOUT_VAULT_KEY`, then the OS keyring), made by the first `vault add`; fails closed (no key for an existing file, a wrong key or a damaged file: nothing read or written); `Entry` masks every secret in `repr`/`str`; `entry_for_url` matches a registrable domain exactly; one-time codes (RFC 6238) in code; `scout vault add/list/remove` | `Vault`, `Entry`, `make_entry()`, `KEY_SOURCES`, `KeySource`, `find_key()`, `entry_for_url()`, `otp_now()`, `totp()`, `VaultError` |
 | `scout/llm.py` | Role-based model client | `LLM.chat(role, messages, tools=…, max_tokens=…) -> ChatResult` (`.text`, `.tool_calls`, `.raw`) |
 | `scout/browser/config.py` | Browser hosts, profiles, search settings (incl. `where`: vm or local profile pair); `${VAR:-default}` expansion | `load_browser_config()`, `parse_browser_config()`, `expand_env()`, `Host`, `Profile`, `SearchConfig`, `ConfigError` |
 | `scout/browser/hosts.py` | Starting browsers: local, or over SSH via the VM helper plus a tunnel | `start_profile()`, `run_helper()`, `helper_start_args()`, `Endpoint`, `BrowserHostError` |
@@ -138,6 +139,8 @@ python -m scout status <id> [--fix]                    # live / finished / died 
 | Change a gate threshold | `evals/thresholds.yaml` | Record the reason in the commit message |
 | Add a vision coordinate convention (e.g. 0–1 fractions) | One `Convention` entry in `CONVENTIONS` in `scout/vision_coords.py`; nothing else (the setting, the prompt, the password question and the eval read the table) | A conversion test in `tests/test_v2_q9.py`; then `evals.run --suites vision` with `SCOUT_VISION_COORDS=<name>` |
 | The element check is too loose or too strict | `labels_agree()` in `scout/vision.py` (one function); opposite actions are entries in `OPPOSITE_GROUPS` (word sets), `OPPOSITE_PHRASES` and `NEGATIONS` | A case in `test_labels_agree` (`tests/test_v2_q9.py`) |
+| Keep the vault key somewhere else (a password manager, another keyring) | One `KeySource` (a `get` function, and a `put` if it can store a new key) in `KEY_SOURCES` in `scout/vault.py`, in the order it is tried | A test with the source faked: the key is found there; with no key and an existing file, nothing is written |
+| Add a field to a vault entry | A field with a default on `Entry` in `scout/vault.py` (after `password`), and its argument in `make_entry()` and `scout vault add`; a secret field is masked by `Entry.__repr__` and never printed | A test in `tests/test_v2_stage2a.py` that an older vault (without the field) loads, and that no secret shows |
 | Keep an eval case out of a suite's gate score | `gated=False` on its `CaseResult` (the vision suite: `Case(..., gated=False)`); `evals/run.py` reports such cases on their own "(apart)" line | Say in the case why, and when it joins the gate |
 
 ## 6. Conventions
@@ -172,4 +175,7 @@ python -m scout status <id> [--fix]                    # live / finished / died 
 | `SCOUT_APPROVALS` | `ask` / `auto` / `deny` | Who approves irreversible actions (§3 rule 5); `scout run --approvals` sets the task's own mode, kept in its record; a resumed task uses the stricter of its mode and this setting |
 | `SCOUT_AUTO_APPROVE_DOMAINS`, `SCOUT_AUTO_APPROVE_PAYMENTS` | comma list / `yes`/`no` | Limits on `auto` approvals |
 | `SCOUT_VISION_COORDS` | `grid` / `pixels` | How the vision role gives positions: `grid` (default) = 0–1000 on both axes, converted to pixels in code; `pixels` = screenshot pixels, with the size stated in the prompt. Belongs to the model (SETUP §4.2). Other values are refused |
+| `SCOUT_HOME` | path | Scout's own folder for personal files (default `~/.online-scout`, mode 0700): the vault and the site profiles. Never inside the repository; tests set it to a temporary folder (`tests/conftest.py`) |
+| `SCOUT_VAULT_FILE` | path | The vault (default `$SCOUT_HOME/vault`) |
+| `SCOUT_VAULT_KEY` | URL-safe base64 | The vault key, for a host with no OS keyring; tried before the keyring. Never a secret on the command line: `vault add` asks with `getpass` |
 | `SCOUT_CHAOS_DOWN` | comma list of hosts | **Tests and evals only:** makes those hosts unreachable (fault injection, eval task r12) |

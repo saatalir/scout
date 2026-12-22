@@ -1,0 +1,417 @@
+"""V2 S2: the vault. Site credentials in one encrypted file on the workstation, for `sign_in` (S3) to use.
+
+    python -m scout vault add <site> --domain example.com --user me [--notes "…"] [--otp] [--replace]
+    python -m scout vault list            # site names and their domains, nothing else
+    python -m scout vault remove <site>
+
+The file (`SCOUT_VAULT_FILE`, default `$SCOUT_HOME/vault`) is a small header and one AES-256-GCM ciphertext:
+
+    b"SCOUTVLT" | version (1 byte) | nonce (12 bytes) | ciphertext and tag
+
+The header is the associated data, so a change to any byte of the file fails the tag. A fresh nonce is drawn on every
+write; writes are atomic (temporary file, fsync, rename) with mode 0600, and every read-modify-write holds an
+exclusive lock on `<vault>.lock`, so two processes adding at once never lose an entry.
+
+The key is 32 random bytes. It is looked up in KEY_SOURCES, in order: `SCOUT_VAULT_KEY` (URL-safe base64, for a host
+with no keyring), then the OS keyring (service KEY_SERVICE, account KEY_ACCOUNT). The first `vault add` with no vault
+file makes the key and stores it in the first source that can store one. It fails closed: a vault file with no key
+anywhere is an error (a new key would orphan the file), and a wrong key or a damaged file reads nothing and writes
+nothing.
+
+Secrets never leave this module in text: an Entry's repr and str mask everything but the site and its domains, and
+no error message carries a value from an entry or the key. S3 reads `entry.password` itself and types it; the model
+never sees it.
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import contextlib
+import dataclasses
+import fcntl
+import hashlib
+import hmac
+import json
+import os
+import re
+import struct
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, ClassVar, Iterator
+
+from .config import HomeError, outside_repository, scout_home
+from .independence import registrable_domain
+
+MAGIC = b"SCOUTVLT"
+VERSION = 1
+NONCE_BYTES = 12
+KEY_BYTES = 32
+TAG_BYTES = 16
+KEY_SERVICE = "online-scout"          # the OS keyring entry that holds the vault key
+KEY_ACCOUNT = "vault-key"
+SITE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+NEW_KEY_HINT = ('python -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"')
+
+
+class VaultError(RuntimeError):
+    """A vault problem, with its cause and the fix. Never carries a secret."""
+
+
+class KeySourceError(RuntimeError):
+    """One key source could not be read or written (the reason, never a key)."""
+
+
+# -- the key ----------------------------------------------------------------------------------------------------
+
+def _decode_key(text: str, where: str) -> bytes:
+    raw = text.strip()
+    try:
+        key = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+    except (binascii.Error, ValueError):
+        key = b""
+    if len(key) != KEY_BYTES:
+        raise VaultError(f"{where} is not a vault key (it must be {KEY_BYTES} bytes as URL-safe base64). "
+                         f"Make one with: {NEW_KEY_HINT}")
+    return key
+
+
+def encode_key(key: bytes) -> str:
+    return base64.urlsafe_b64encode(key).decode()
+
+
+def _env_key() -> bytes | None:
+    raw = os.environ.get("SCOUT_VAULT_KEY", "").strip()
+    return _decode_key(raw, "SCOUT_VAULT_KEY") if raw else None
+
+
+def _keyring():
+    import keyring
+    backend = keyring.get_keyring()
+    if os.environ.get("PYTEST_CURRENT_TEST") and not getattr(backend, "scout_test_backend", False):
+        raise HomeError("a test reached the real OS keyring: tests/conftest.py must install the fake backend")
+    return backend
+
+
+def _keyring_key() -> bytes | None:
+    from keyring.errors import KeyringError
+    try:
+        stored = _keyring().get_password(KEY_SERVICE, KEY_ACCOUNT)
+    except KeyringError as e:
+        raise KeySourceError(f"the OS keyring could not be read ({type(e).__name__})") from None
+    return _decode_key(stored, "the key in the OS keyring") if stored else None
+
+
+def _keyring_store(key: bytes) -> None:
+    from keyring.errors import KeyringError
+    try:
+        _keyring().set_password(KEY_SERVICE, KEY_ACCOUNT, encode_key(key))
+    except KeyringError as e:
+        raise KeySourceError(f"the OS keyring could not store the key ({type(e).__name__})") from None
+
+
+@dataclass(frozen=True)
+class KeySource:
+    """Where the vault key can come from. `get` returns the key or None (raises KeySourceError when the source
+    cannot be read); `put` stores a new key (None: this source is only read). A new source, a password manager
+    for example, is one function or two and one entry in KEY_SOURCES."""
+    name: str
+    get: Callable[[], bytes | None]
+    put: Callable[[bytes], None] | None = None
+
+
+KEY_SOURCES: tuple[KeySource, ...] = (
+    KeySource("SCOUT_VAULT_KEY", lambda: _env_key()),
+    KeySource("the OS keyring", lambda: _keyring_key(), lambda k: _keyring_store(k)),
+)
+
+
+def find_key() -> tuple[bytes | None, list[str]]:
+    """The key from the first source that has one, and why the sources before it had none."""
+    problems = []
+    for src in KEY_SOURCES:
+        try:
+            key = src.get()
+        except KeySourceError as e:
+            problems.append(f"{src.name}: {e}")
+            continue
+        if key is not None:
+            return key, problems
+        problems.append(f"{src.name}: no key")
+    return None, problems
+
+
+def _new_key() -> bytes:
+    """A new key, stored in the first source that can store one. Nothing stored: an error with the fix."""
+    key = os.urandom(KEY_BYTES)
+    problems = []
+    for src in KEY_SOURCES:
+        if src.put is None:
+            continue
+        try:
+            src.put(key)
+            if src.get() == key:
+                return key
+            problems.append(f"{src.name}: the key did not read back")
+        except KeySourceError as e:
+            problems.append(f"{src.name}: {e}")
+    raise VaultError("no place to keep a new vault key (" + "; ".join(problems) + "). On a host with no OS keyring, "
+                     f"make a key with {NEW_KEY_HINT} and set it as SCOUT_VAULT_KEY (in .env, which is git-ignored), "
+                     "then add the site again. Keep a copy of the key: without it the vault cannot be opened.")
+
+
+# -- entries ----------------------------------------------------------------------------------------------------
+
+def normalize_domain(value: str) -> str:
+    """A domain as the vault keeps it: the registrable domain (subdomains dropped), lower case, ASCII (IDNA)."""
+    d = registrable_domain(str(value or "").strip())
+    if not d or ("." not in d and ":" not in d and d != "localhost"):
+        raise VaultError(f"{value!r} is not a domain (for example: example.com)")
+    try:
+        return d.encode("idna").decode("ascii")
+    except UnicodeError:
+        return d
+
+
+def normalize_seed(seed: str) -> str:
+    """A one-time-code seed as base32 (spaces and case ignored); an error names no part of it."""
+    s = re.sub(r"[\s-]", "", str(seed or "")).upper().rstrip("=")
+    try:
+        if not s or not base64.b32decode(s + "=" * (-len(s) % 8)):
+            raise ValueError
+    except (binascii.Error, ValueError):
+        raise VaultError("the one-time-code seed is not base32 (the letters A-Z and digits 2-7 a site shows "
+                         "under 'enter the key by hand')") from None
+    return s
+
+
+@dataclass
+class Entry:
+    """One site's credentials. The fields after `password` have defaults, so a vault written before a field
+    existed still loads; a field written by a newer Scout is kept in `extra` and written back as it was.
+    `repr` and `str` show the site and its domains only."""
+    site: str
+    domains: tuple[str, ...]
+    username: str
+    password: str
+    otp_seed: str | None = None          # base32
+    notes: str = ""
+    extra: dict = field(default_factory=dict)
+
+    REQUIRED: ClassVar[tuple[str, ...]] = ("domains", "username", "password")
+
+    def __repr__(self) -> str:
+        return (f"Entry(site={self.site!r}, domains={self.domains!r}, username=<hidden>, password=<hidden>, "
+                f"otp_seed={'<hidden>' if self.otp_seed else None}, notes=<hidden>)")
+
+    __str__ = __repr__
+
+    def to_dict(self) -> dict:
+        out = {k: v for k, v in self.extra.items()}
+        for f in dataclasses.fields(self):
+            if f.name not in ("site", "extra"):
+                v = getattr(self, f.name)
+                out[f.name] = list(v) if isinstance(v, tuple) else v
+        return out
+
+    @classmethod
+    def from_dict(cls, site: str, raw: dict) -> "Entry":
+        missing = [k for k in cls.REQUIRED if not raw.get(k)]
+        if missing:
+            raise VaultError(f"the vault entry {site!r} has no {', '.join(missing)}: remove it and add it again")
+        known = {f.name for f in dataclasses.fields(cls)} - {"site", "extra"}
+        kw = {k: raw[k] for k in known if k in raw}
+        kw["domains"] = tuple(kw["domains"])
+        return cls(site=site, extra={k: v for k, v in raw.items() if k not in known}, **kw)
+
+
+def make_entry(site: str, *, domains: list[str], username: str, password: str, otp_seed: str | None = None,
+               notes: str = "") -> Entry:
+    """A checked entry: a site name, at least one domain (each kept as its registrable domain), a user name and a
+    password; the seed, when given, base32."""
+    if not SITE_RE.match(site or ""):
+        raise VaultError(f"bad site name {site!r}: use letters, digits, '.', '-' and '_' (up to 64)")
+    doms = tuple(dict.fromkeys(normalize_domain(d) for d in domains or []))
+    if not doms:
+        raise VaultError("an entry needs at least one domain (--domain example.com)")
+    if not username:
+        raise VaultError("an entry needs a user name (--user)")
+    if not password:
+        raise VaultError("an entry needs a password")
+    return Entry(site=site, domains=doms, username=username, password=password,
+                 otp_seed=normalize_seed(otp_seed) if otp_seed else None, notes=notes or "")
+
+
+# -- the file ---------------------------------------------------------------------------------------------------
+
+def vault_path() -> Path:
+    """SCOUT_VAULT_FILE, else $SCOUT_HOME/vault; never inside the repository."""
+    home = scout_home()                       # loads .env, and refuses an unset SCOUT_HOME under pytest
+    raw = os.environ.get("SCOUT_VAULT_FILE", "").strip()
+    return outside_repository(Path(raw), "SCOUT_VAULT_FILE") if raw else home / "vault"
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{time.monotonic_ns()}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    dfd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
+
+
+def _seal(key: bytes, entries: dict[str, Entry]) -> bytes:
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    nonce = os.urandom(NONCE_BYTES)
+    header = MAGIC + bytes([VERSION]) + nonce
+    plain = json.dumps({"entries": {s: e.to_dict() for s, e in sorted(entries.items())}}).encode()
+    return header + AESGCM(key).encrypt(nonce, plain, header)
+
+
+def _open(key: bytes, data: bytes, path: Path) -> dict[str, Entry]:
+    from cryptography.exceptions import InvalidTag
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    head = len(MAGIC) + 1 + NONCE_BYTES
+    if len(data) < head + TAG_BYTES or not data.startswith(MAGIC):
+        raise VaultError(f"{path} is not a Scout vault file, or it is damaged. Nothing was read or written.")
+    if data[len(MAGIC)] != VERSION:
+        raise VaultError(f"{path} has vault format {data[len(MAGIC)]}, which this Scout does not know (it knows "
+                         f"{VERSION}), or the file is damaged. Nothing was read or written.")
+    header = data[:head]
+    try:
+        plain = AESGCM(key).decrypt(header[-NONCE_BYTES:], data[head:], header)
+    except InvalidTag:
+        raise VaultError(f"the vault {path} cannot be opened: the key does not match it, or the file was changed or "
+                         "damaged. Nothing was read or written. Check SCOUT_VAULT_KEY or the OS keyring entry "
+                         f"({KEY_SERVICE} / {KEY_ACCOUNT}).") from None
+    try:
+        raw = json.loads(plain)["entries"]
+    except (ValueError, KeyError, TypeError):
+        raise VaultError(f"the vault {path} opened but its contents are not readable. Nothing was written.") from None
+    return {site: Entry.from_dict(site, e) for site, e in raw.items()}
+
+
+class Vault:
+    """The vault file. Every method locks it: shared to read, exclusive to change."""
+
+    def __init__(self, path: str | os.PathLike | None = None):
+        self.path = Path(path) if path else vault_path()
+
+    @contextlib.contextmanager
+    def _locked(self, exclusive: bool) -> Iterator[None]:
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd = os.open(self.path.with_name(self.path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            yield
+        finally:
+            os.close(fd)                          # closing releases the lock
+
+    def _key_for_existing(self) -> bytes:
+        key, problems = find_key()
+        if key is None:
+            raise VaultError(f"the vault {self.path} exists but no key was found ({'; '.join(problems)}). Supply the "
+                             "key it was made with: in the OS keyring (service "
+                             f"{KEY_SERVICE}, account {KEY_ACCOUNT}) or as SCOUT_VAULT_KEY. Scout does not make a new "
+                             "key, which would lock this file for good.")
+        return key
+
+    def _read(self) -> dict[str, Entry]:
+        if not self.path.exists():
+            return {}
+        return _open(self._key_for_existing(), self.path.read_bytes(), self.path)
+
+    def entries(self) -> dict[str, Entry]:
+        with self._locked(exclusive=False):
+            return self._read()
+
+    def sites(self) -> list[tuple[str, tuple[str, ...]]]:
+        """For `vault list`: each site and its domains, nothing else."""
+        return [(s, e.domains) for s, e in sorted(self.entries().items())]
+
+    def get(self, site: str) -> Entry | None:
+        return self.entries().get(site)
+
+    def add(self, entry: Entry, *, replace: bool = False) -> bool:
+        """Store an entry; True when it replaced one. An existing site needs replace=True. A domain already in
+        another site's entry is refused (one entry per domain, so a page matches one entry at most)."""
+        with self._locked(exclusive=True):
+            if self.path.exists():
+                key = self._key_for_existing()
+                entries = _open(key, self.path.read_bytes(), self.path)
+            else:
+                key, _ = find_key()
+                key = key or _new_key()
+                entries = {}
+            existed = entry.site in entries
+            if existed and not replace:
+                raise VaultError(f"the vault already has {entry.site!r}: pass --replace to replace it")
+            for other in entries.values():
+                shared = set(other.domains) & set(entry.domains)
+                if other.site != entry.site and shared:
+                    raise VaultError(f"{', '.join(sorted(shared))} already belongs to the entry {other.site!r}: "
+                                     "one entry per domain")
+            entries[entry.site] = entry
+            _atomic_write(self.path, _seal(key, entries))
+            return existed
+
+    def remove(self, site: str) -> bool:
+        with self._locked(exclusive=True):
+            if not self.path.exists():
+                return False
+            key = self._key_for_existing()
+            entries = _open(key, self.path.read_bytes(), self.path)
+            if site not in entries:
+                return False
+            del entries[site]
+            _atomic_write(self.path, _seal(key, entries))
+            return True
+
+    def entry_for_url(self, url: str) -> Entry | None:
+        """The entry whose domains hold the URL's registrable domain, exactly: a look-alike never matches."""
+        try:
+            site = normalize_domain(url)
+        except VaultError:
+            return None
+        for e in self.entries().values():
+            if site in e.domains:
+                return e
+        return None
+
+
+def entry_for_url(url: str, vault: Vault | None = None) -> Entry | None:
+    """For S3: the entry for the page at `url` (its registrable domain matched exactly), or None."""
+    return (vault or Vault()).entry_for_url(url)
+
+
+# -- one-time codes (RFC 6238) ----------------------------------------------------------------------------------
+
+def totp(secret: bytes, at: float | None = None, *, digits: int = 6, step: int = 30,
+         algorithm: str = "sha1") -> str:
+    """The time-based one-time code for `secret` at time `at` (default now)."""
+    counter = int((time.time() if at is None else at) // step)
+    mac = hmac.new(secret, struct.pack(">Q", counter), getattr(hashlib, algorithm)).digest()
+    offset = mac[-1] & 0x0F
+    code = (struct.unpack(">I", mac[offset:offset + 4])[0] & 0x7FFFFFFF) % (10 ** digits)
+    return str(code).zfill(digits)
+
+
+def otp_now(entry: Entry, at: float | None = None) -> str:
+    """For S3: the entry's current one-time code, computed in code (6 digits, 30 s, SHA-1: what sites use)."""
+    if not entry.otp_seed:
+        raise VaultError(f"the vault entry {entry.site!r} has no one-time-code seed (add it again with --otp)")
+    s = normalize_seed(entry.otp_seed)
+    return totp(base64.b32decode(s + "=" * (-len(s) % 8)), at)
