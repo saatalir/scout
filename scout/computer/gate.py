@@ -29,6 +29,17 @@ line is not fully known (an arrow, history, a paste, completion, a very long lin
 `unchecked-command`: allowed on a disposable desktop (the VM container, `Backend.disposable`), the person in every
 mode on any other. Dangerous text is denied everywhere.
 
+**What the gate promises, and what it does not.** What is judged is what is acted on: that is a guarantee, and it
+is structural. Each line is judged on the screen read just before it (a pointer move reads it again: a hover opens
+menus); a table that cannot be read is read twice and then refuses every line that presses, types or puts a key
+down; a line the person approved is judged again once they answered and runs only when nothing it acts on changed;
+points are resolved into the pixels the click lands on; the pointer is never carried from one turn to the next.
+Reading shell text is a best effort: a determined spelling always gets past patterns. On the VM the guarantee is
+the container (no capabilities, disposable); on a person's own desktop it is `unchecked-command` (a Return whose
+line is not fully known asks the person) and the table of destructive commands (`DESTRUCTIVE_COMMANDS`, the S4
+class `destructive-command`). Keys whose text the typed line cannot follow in a shell place (a held character, shift
+with a symbol) are refused: use type.
+
 Typed text never appears in a verdict, a summary or a hint: only its length.
 """
 
