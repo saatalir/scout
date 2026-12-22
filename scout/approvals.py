@@ -18,6 +18,8 @@ an `Action` decides, and its rule says what happens under each mode:
     identity      a passport, an identity card, a selfie, "verify your identity" (several languages): the
                   person, in every mode
     sign-in       declared by the caller (S3's sign_in, after its own domain check): no approval, in any mode
+    sign-up       declared by the caller (S5's sign_up, after its own checks): like irreversible (auto approves
+                  it within the domain limit, ask asks, deny denies)
     no-change     the submit button of a form with an explicit method="get", no script, no password, file or
                   text area, submitting to the page's own origin, whose names and action URL say nothing like
                   send, delete, confirm or log out: no approval
@@ -437,6 +439,10 @@ def _sign_in(a: Action) -> bool:
     return a.kind == "sign-in"
 
 
+def _sign_up(a: Action) -> bool:
+    return a.kind == "sign-up"
+
+
 def _changes_nothing(a: Action) -> bool:
     """Only positive facts, all of them: the element is the form's submitter; the method attribute says GET; no
     inline, DOM-property or framework script and no javascript: action; the input types are known and none is a
@@ -478,6 +484,7 @@ ACTION_CLASSES: tuple[ActionClass, ...] = (
     ActionClass("payment", _payment, {"auto": PERSON, "ask": PERSON, "deny": DENY}, "approval-payment"),
     ActionClass("identity", _identity, {"auto": PERSON, "ask": PERSON, "deny": DENY}, "approval-identity"),
     ActionClass("sign-in", _sign_in, {"auto": ALLOW, "ask": ALLOW, "deny": ALLOW}),
+    ActionClass("sign-up", _sign_up, {"auto": AUTO, "ask": PERSON, "deny": DENY}),
     ActionClass("no-change", _changes_nothing, {"auto": ALLOW, "ask": ALLOW, "deny": ALLOW}),
     ActionClass("irreversible", _always, {"auto": AUTO, "ask": PERSON, "deny": DENY}),
 )

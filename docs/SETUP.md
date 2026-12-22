@@ -384,6 +384,76 @@ browser-wide guard, which does not see redirect hops. After a sign-in, a body th
 (a stream, a file part left out) goes to other sites: it can only carry a secret if a script of the trusted site
 put it there. A secret a page draws is still in a screenshot's pixels.
 
+### 4.7 Signing up (`sign_up`)
+
+`sign_up(site)` makes one account on a site you allowed, so a task can carry on where a site needs one. The model
+only asks for it; Scout's own code makes a mailbox, fills the form, submits it, reads the confirmation link from
+the mail and opens it. The model gets `signed_up: true`, or `false` with the reason and what to do next; never the
+address, the password, the mailbox's credentials or the link.
+
+**The allowlist.** Nothing is allowed until you list sites:
+
+```bash
+SCOUT_SIGNUP_DOMAINS=example.org,forum.example.net     # in .env; their subdomains too
+```
+
+The page must be on the named site (the same domain rule as `sign_in`: https, plain http only on a loopback host;
+the form, its frame and where it submits are checked again at the moment of each fill and of the submit). A site
+off the list is refused before anything is typed, and `scout show` lists the hint ("add the site to
+`SCOUT_SIGNUP_DOMAINS`").
+
+**The mailbox.** `SCOUT_SIGNUP_MAILBOX`:
+
+- `mailtm` (the default): a fresh temporary address from mail.tm's API, through Scout's HTTP client: with the
+  task's Tor choice on, through Tor or not at all.
+- `own`: your own mailbox. Mark its vault entry once (the password is asked with `getpass`; an app password if your
+  provider asks for one):
+
+  ```bash
+  python -m scout vault add mail --domain mail.example.org --user you@example.org --mailbox-imap imap.example.org
+  ```
+
+  It is read over IMAP with TLS (port 993 unless you give `host:port`), INBOX read-only, and only messages that
+  arrive after the sign-up count. IMAP cannot go through Tor, so with Tor on `own` is refused, never used directly.
+
+Scout waits up to 5 minutes for the confirmation message, reading the mailbox every 10 seconds. Only a link on the
+site's own domains (or their subdomains) is opened, in the browser and in the site's profile; a link to anywhere
+else, or one that says unsubscribe, cancel, delete or "not me", is never followed.
+
+**What stays with you.** A CAPTCHA, a required field Scout cannot fill truthfully (a name, a birth date, a phone
+number, an address, a choice, anything else), a page that asks for payment details or an identity document, and a
+terms box end in a structured hand-off before anything is submitted. Scout never invents personal data. To let
+Scout tick a terms box, set `SCOUT_SIGNUP_ACCEPT_TERMS=yes`. The submit itself goes through the approval gate as a
+`sign-up` (like any irreversible action: `auto` approves it within `SCOUT_AUTO_APPROVE_DOMAINS`, `ask` asks you,
+`deny` denies it).
+
+**The credentials.** The password is generated (24 characters, mixed). Before the form is submitted, the account
+goes into the vault as an entry named after the site (`vault list` shows it with `sign-up pending`), with the
+mailbox's own credentials; after the confirmation the mark is cleared and `sign_in` uses it like any entry. If the
+site turns the sign-up down, the entry stays, marked `failed`. Every value is filled by code, never recorded, and
+scrubbed from everything Scout records or shows the model (§4.6), the address included.
+
+**One account per site.** The register `$SCOUT_HOME/signups.json` (beside the vault) keeps one entry per site
+with its outcome and date: `confirmed`, `rejected-address`, `captcha`, `needs-person`, `unconfirmed`, `failed`, or
+`pending` while one runs. Scout refuses to sign up again on a site with a vault entry ("use `sign_in`") or with
+any register entry but a failure before anything was submitted, and never makes a second account to get around a
+rejection, a limit or a ban. Scout never clears the register:
+
+```bash
+python -m scout signups list                 # every site, its outcome and date
+python -m scout signups mail example.org     # an unconfirmed sign-up: the mailbox's address and its site links
+python -m scout signups remove example.org   # only when the site has no account from Scout
+```
+
+A register that cannot be read stops every sign-up, with the file and the fix.
+
+**The live check.** The tests never call mail.tm. Before relying on it, run once (it makes one throwaway address,
+reads its empty inbox and deletes it; one OK / FAIL line per layer):
+
+```bash
+python scripts/mailbox_check.py            # --tor: through Tor
+```
+
 ## 5. The browser VM
 
 ### 5.1 Create the VM

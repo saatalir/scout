@@ -15,6 +15,10 @@
     python -m scout status <task id> --fix   # a stale `running` record becomes `paused`
     python -m scout vault add <site> --domain example.com --user me [--otp]   # asks for the password (S2)
     python -m scout vault list | remove <site>
+    python -m scout vault add MAIL --domain mail.example.org --user you@example.org --mailbox-imap imap.example.org
+                                             # your own mailbox for sign-ups (S5, SCOUT_SIGNUP_MAILBOX=own)
+    python -m scout signups list | remove <site>   # the sign-up register: one account per site (S5)
+    python -m scout signups mail <site>      # the address and the messages' site links of a sign-up's mailbox
     python -m scout profile add <name> --site example.com [--base research]   # a site profile (S1)
     python -m scout profile list | remove <name>
     python -m scout run --slot <name> "…"     # the task uses that site profile (fixed per task)
@@ -378,8 +382,11 @@ def _vault(a) -> int:
         store = v.Vault()
         if a.vault_cmd == "list":
             sites = store.sites()
+            entries = store.entries()
             for site, domains in sites:
-                print(f"{site}  {', '.join(domains)}")
+                e = entries[site]
+                marks = (["your mailbox"] if e.is_mailbox else []) + ([f"sign-up {e.signup}"] if e.signup else [])
+                print(f"{site}  {', '.join(domains)}" + (f"  ({'; '.join(marks)})" if marks else ""))
             print(f"{len(sites)} site(s) in the vault.")
             return 0
         if a.vault_cmd == "remove":
@@ -399,16 +406,71 @@ def _vault(a) -> int:
             print("error: the two passwords differ; nothing was stored", file=sys.stderr)
             return 1
         seed = getpass.getpass("One-time-code seed (base32, as the site shows it): ") if a.otp else None
+        mail = {"imap": a.mailbox_imap, "address": a.mailbox_address} if a.mailbox_imap else None
         entry = v.make_entry(a.site, domains=a.domain, username=a.user, password=password, otp_seed=seed,
-                             notes=a.notes or "")
+                             notes=a.notes or "", mail=mail)
         replaced = store.add(entry, replace=exists or a.replace)
     except (v.VaultError, HomeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
     print(f"{'replaced' if replaced else 'added'} {a.site} in the vault {store.path}: domains "
           f"{', '.join(entry.domains)} (and their subdomains); user name, password"
-          + (", one-time-code seed" if entry.otp_seed else "") + (", notes" if entry.notes else "") + ".")
+          + (", one-time-code seed" if entry.otp_seed else "") + (", notes" if entry.notes else "")
+          + ("; marked as your mailbox for sign-ups (SCOUT_SIGNUP_MAILBOX=own)" if entry.is_mailbox else "") + ".")
     return 0
+
+
+def _signups(a) -> int:
+    """V2 S5: the sign-up register (one entry per site; Scout never clears it) and a sign-up's mailbox."""
+    from . import signup, vault as v
+    from .config import HomeError
+    try:
+        reg = signup.Register()
+        if a.signups_cmd == "list":
+            rows = reg.entries()
+            for domain, e in sorted(rows.items()):
+                again = "may sign up again" if signup.clean_failure(e) else "no second sign-up"
+                print(f"{domain}  {e.get('outcome', '?')}  {signup._day(e.get('at'))}  vault entry "
+                      f"{e.get('entry') or '-'}  ({again})" + (f"\n    {e['reason']}" if e.get("reason") else ""))
+            print(f"{len(rows)} site(s) in the sign-up register {reg.path}.")
+            return 0
+        if a.signups_cmd == "remove":
+            gone = reg.remove(a.site)
+            if not gone:
+                print(f"error: the sign-up register has no entry for {a.site!r}", file=sys.stderr)
+                return 1
+            print(f"removed {', '.join(gone)} from the sign-up register. Scout may sign up there again. A vault entry "
+                  "for the site, if any, still stops it: remove it too (python -m scout vault remove SITE) only when "
+                  "the site has no account.")
+            return 0
+        # mail: the mailbox of the account sign_up made for the site
+        try:
+            found = reg.find(signup.sitematch.normalize_domain(a.site))
+        except signup.sitematch.SiteError:                 # not a domain: a vault entry's name
+            found = None
+        name = (found[1].get("entry") if found else None) or a.site
+        e = v.Vault().get(name)
+        if e is None or not e.mail.get("provider"):
+            print(f"error: no account made by sign_up for {a.site!r} in the vault", file=sys.stderr)
+            return 1
+        box = signup.Mailbox.from_dict(e.mail)
+        tor = bool(a.tor)
+        provider = signup.provider_for(box.provider, tor=tor, remember=lambda value, kind: None, store=v.Vault())
+        from .net import http_client
+        print(f"mailbox: {box.provider}, address {box.address}")
+        with http_client(tor) as client:
+            ids = provider.list_ids(client, box)
+            for mid in ids:
+                msg = provider.read(client, box, mid)
+                links = [u for u, _ in signup.links_in(msg) if any(signup.sitematch.url_matches(u, d) for d in e.domains)]
+                print(f"- from {msg.sender or '?'}: {msg.subject or '(no subject)'}")
+                for u in links:
+                    print(f"    {u}")
+        print(f"{len(ids)} message(s).")
+        return 0
+    except (signup.SignUpError, v.VaultError, HomeError, signup.sitematch.SiteError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
 
 
 def _profile(a) -> int:
@@ -510,9 +572,21 @@ def main(argv: list[str] | None = None) -> int:
     vadd.add_argument("--notes", help="free text kept with the entry (never printed by list)")
     vadd.add_argument("--otp", action="store_true", help="also ask for the site's one-time-code seed (base32)")
     vadd.add_argument("--replace", action="store_true", help="replace an existing entry without asking")
+    vadd.add_argument("--mailbox-imap", metavar="HOST[:PORT]",
+                      help="mark this entry as your own mailbox for sign-ups (SCOUT_SIGNUP_MAILBOX=own): its IMAP "
+                           "server, TLS (port 993 by default); the user name and password are the mailbox's")
+    vadd.add_argument("--mailbox-address", help="the mailbox's e-mail address, when the user name is not it")
     vsub.add_parser("list", help="site names and their domains")
     vrm = vsub.add_parser("remove", help="remove a site")
     vrm.add_argument("site")
+    sgn = sub.add_parser("signups", help="the sign-up register: one account per site, never cleared by Scout (V2 S5)")
+    ssub = sgn.add_subparsers(dest="signups_cmd", required=True)
+    ssub.add_parser("list", help="every site Scout signed up on (or tried), its outcome and date")
+    srm = ssub.add_parser("remove", help="remove a site's entry (only when the site has no account from Scout)")
+    srm.add_argument("site", help="the site's domain, or its vault entry's name")
+    sml = ssub.add_parser("mail", help="the address of a sign-up's mailbox and its messages' links on the site")
+    sml.add_argument("site", help="the site's domain, or its vault entry's name")
+    sml.add_argument("--tor", action="store_true", help="read the mailbox through Tor")
     prf = sub.add_parser("profile", help="site profiles: a persistent browser profile per site you sign in to (V2 S1)")
     psub = prf.add_subparsers(dest="profile_cmd", required=True)
     padd = psub.add_parser("add", help="add a site profile")
@@ -549,6 +623,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "profile":
         return _profile(a)
+
+    if a.cmd == "signups":
+        return _signups(a)
 
     if a.cmd == "status":
         return _status(a)
