@@ -125,6 +125,14 @@ Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md]
 
 **Left for the user:** the engine check (the vision suite over 3 repeats under `grid`); the orchestrator runs nothing against the model server.
 
+## Stage 3
+
+| Group | Packages | Brief | Builder branch | State |
+| --- | --- | --- | --- | --- |
+| 1 | C1 command lines, C2 planned events and the backend seam | [V2-brief-c1-c2.md](V2-brief-c1-c2.md) | (set when it starts) | Starting (offline; runs beside S5's last fixes and V0's G4) |
+
+Order after group 1 (V2.md §6): C3 + C5, C4, C6 + C7 + C8, C10 + C9, C11, C12; N9 (environment drift) slotted in early.
+
 ## Stage 2
 
 See the State section above; each group gets its own section here when it starts.
