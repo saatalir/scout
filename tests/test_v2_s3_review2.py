@@ -24,6 +24,7 @@ from scout.config import ROOT
 from scout.steplog import StepLog
 from scout.task import TaskRecord
 
+from timing import SLOW, quiet, wait_for
 from test_v2_s3 import (PASSWORD, SEED, USER, Site, add_entry, fills, no_secret_anywhere, one_step,  # noqa: F401
                         page, results, task, url)
 
@@ -277,7 +278,7 @@ def test_saving_a_long_record_scans_only_what_is_new(tasks):
     for _ in range(5):
         rec.save()
     assert s.scans == first, "unchanged entries were scanned again"
-    assert time.perf_counter() - t0 < 10
+    assert time.perf_counter() - t0 < 10 * SLOW
     rec.messages.append({"role": "tool", "tool_call_id": "c-new", "content": f"the password is {PASSWORD}"})
     rec.save()
     assert s.scans - first <= 3 and rec.messages[-1]["content"] == "the password is [secret]"
@@ -388,7 +389,7 @@ def test_every_encoding_and_every_header_is_read(site, fills):
     try:
         r.run(r._goto(url(site, "/headers")))
         out = signin.SignIn(r, entry, approve=lambda a: True).run()
-        time.sleep(1.0)
+        quiet(1.0)                                             # what the page's scripts send has time to arrive
         assert out.signed_in is False                          # the site does not know this password
         sent = evil_requests()
         assert not any(carried(ODD, " ".join(x)) for x in sent), "the password reached evil.localhost"
@@ -428,7 +429,7 @@ def test_a_delayed_submit_after_a_failed_sign_in_delivers_nothing(site, fills):
         assert out.signed_in is False and out.outcome == "failed"
         values = [r.run(r.page.locator(sel).input_value()) for sel in ("input[type=email]", "input[type=password]")]
         assert values == ["", ""]
-        time.sleep(2.5)
+        quiet(2.5)                                             # the page's own submit, 1.5 s later, has come and gone
         assert not any(PASSWORD in x[3] or USER in unquote(x[3]) for x in evil_requests())
     finally:
         r.close()
@@ -442,13 +443,15 @@ def test_the_guard_stays_after_the_sign_in_and_on_a_later_context(site, fills):
         r.run(r._goto(url(site, "/login")))
         si = signin.SignIn(r, entry, approve=lambda a: True)
         assert si.run().signed_in
+        blocks = si.guard.blocks
         r.run(r._goto(url(site, "/later")))
-        time.sleep(0.5)
+        wait_for(lambda: si.guard.blocks > blocks, what="the guard blocking the page's request")
         assert evil_requests() == []
         assert si.guard.blocks >= 1 and si.guard.drain()
         r.switch("s3-test")
+        blocks = si.guard.blocks
         r.run(r._goto(url(site, "/later")))
-        time.sleep(0.5)
+        wait_for(lambda: si.guard.blocks > blocks, what="the guard blocking the page's request after the switch")
         assert evil_requests() == []
         assert si.guard.drain()
     finally:

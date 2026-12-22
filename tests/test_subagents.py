@@ -15,6 +15,7 @@ from scout.library import items_for_task
 from scout.resilience import RetryPolicy
 from scout.task import TaskRecord
 from test_phase1 import call, handler
+from timing import TEST_BROWSER_TIMEOUT
 
 
 @pytest.fixture(autouse=True)
@@ -29,7 +30,8 @@ class Router:
 
     def __init__(self, scripts: dict[str, list]):
         self.scripts = {k: list(v) for k, v in scripts.items()}
-        self.lock = threading.Lock()
+        self.lock = threading.Condition()
+        self.parent = next(iter(self.scripts), None)  # the first script is the parent's conversation
         self.active = self.peak = 0
         self.tools_seen: dict[str, list[str]] = {}
 
@@ -43,7 +45,12 @@ class Router:
             self.peak = max(self.peak, self.active)
             self.tools_seen[key] = [t["function"]["name"] for t in kw.get("tools") or []]
             turn = self.scripts[key].pop(0) if self.scripts[key] else "…"
-        time.sleep(0.05)                              # overlap so concurrency is observable
+            self.lock.notify_all()
+            if key != self.parent:
+                # overlap so concurrency is observable: until two calls have run at once, a part's call waits for
+                # another part's (on a loaded machine the second thread can start well after a fixed short sleep)
+                self.lock.wait_for(lambda: self.peak >= 2, timeout=TEST_BROWSER_TIMEOUT)
+        time.sleep(0.05)
         with self.lock:
             self.active -= 1
         msg = (SimpleNamespace(content="", tool_calls=turn) if isinstance(turn, list)

@@ -14,6 +14,7 @@ import pytest
 
 from scout.tools import web
 from test_phase1 import make_pdf
+from timing import SLOW, TEST_BROWSER_TIMEOUT
 
 
 @pytest.fixture(autouse=True)
@@ -501,6 +502,13 @@ class Parts:
         return _turn(turn)
 
 
+def wake_abandoned_parts(llm):
+    llm.release.set()
+    for t in threading.enumerate():
+        if t.name.startswith("scout-sub-"):
+            t.join(TEST_BROWSER_TIMEOUT)
+
+
 def test_a_stalled_part_is_given_up_while_the_others_finish(monkeypatch):
     def save(title, doi):
         return [call("save_to_library", title=title, kind="paper", doi=doi, source="crossref")]
@@ -513,9 +521,11 @@ def test_a_stalled_part_is_given_up_while_the_others_finish(monkeypatch):
     })
     parent = TaskRecord.create("Survey hydrogen storage.", tor=False)
     t0 = _time.monotonic()
-    rec = Scout(parent, llm=llm, client_factory=mock, sub_stall_seconds=0.5,
+    # the stall limit is what tells the hanging part from the others: long enough that a part that is merely slow
+    # on a loaded machine (Q2, Q3) is never taken for a stalled one (tests/timing.py)
+    rec = Scout(parent, llm=llm, client_factory=mock, sub_stall_seconds=2.0 * SLOW,
                 model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None)).run()
-    assert _time.monotonic() - t0 < 10
+    assert _time.monotonic() - t0 < 10 * SLOW
     assert rec.status == "done" and set(llm.started[1:]) == {Q1, Q2, Q3}   # the third part started too
     result = _json.loads(next(m["content"] for m in rec.messages if m["role"] == "tool"))
     by_q = {p["question"]: p for p in result["parts"]}
@@ -530,10 +540,9 @@ def test_a_stalled_part_is_given_up_while_the_others_finish(monkeypatch):
     assert not (child.dir / liveness.FILE).exists()
     # the abandoned thread wakes up later: it writes nothing, to its record or to the parent's
     before = TaskRecord.load(parent.id)
-    llm.release.set()
-    for t in threading.enumerate():
-        if t.name.startswith("scout-sub-"):
-            t.join(5)
+    events = (child.dir / "events.jsonl").read_text()
+    wake_abandoned_parts(llm)
+    assert (child.dir / "events.jsonl").read_text() == events
     after = TaskRecord.load(stalled["task_id"])
     assert after.status == "partial" and after.report == child.report and len(after.steps) == 1
     assert TaskRecord.load(parent.id).files == before.files and not (child.dir / liveness.FILE).exists()
@@ -543,12 +552,15 @@ def test_a_part_that_hangs_on_its_first_turn_fails_as_stalled():
     llm = Parts({"Survey": [[call("research_subtasks", subtasks=[Q1, Q2])], [call("finish", report="[partial]")]],
                  Q1: ["HANG"], Q2: [[call("finish", report="nothing found")]]})
     rec = Scout(TaskRecord.create("Survey hydrogen storage.", tor=False), llm=llm, client_factory=mock,
-                sub_stall_seconds=0.3, model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None)).run()
-    llm.release.set()
+                sub_stall_seconds=0.5 * SLOW, model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None)).run()
     result = _json.loads(next(m["content"] for m in rec.messages if m["role"] == "tool"))
     stalled = result["parts"][0]
     assert stalled["status"] == "stalled" and stalled["saved"] == 0 and stalled["last_step"] is None
-    assert TaskRecord.load(stalled["task_id"]).status == "failed"
+    child = TaskRecord.load(stalled["task_id"])
+    assert child.status == "failed"
+    events = (child.dir / "events.jsonl").read_text()
+    wake_abandoned_parts(llm)
+    assert (child.dir / "events.jsonl").read_text() == events         # a part given up writes nothing more
 
 
 # -- Q8: denial hints ----------------------------------------------------------------------------------------
@@ -593,6 +605,9 @@ def scout_with_gates(script, **kw):
     s._browser = runner
     s._vision = vision.VisionTools(llm=None, screen=lambda: Screen(), approve=s._gate, on_denial=s._denied_by_tool)
     return s
+
+
+scout_with_gates.starts_no_browser = True
 
 
 def test_a_denied_approval_a_password_field_and_a_captcha_are_in_the_record():

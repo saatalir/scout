@@ -17,6 +17,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from timing import TEST_BROWSER_TIMEOUT
 from playwright.sync_api import sync_playwright
 
 from scout.browser import open_browser
@@ -193,7 +194,7 @@ def test_remote_profile_through_helper_and_tunnel(fake_ssh_env):
     run(go())
     # stop_on_exit is false: the remote browser keeps running for the next task.
     port = cfg.profile("remote").port
-    assert httpx.get(f"http://127.0.0.1:{port}/json/version", timeout=2).status_code == 200
+    assert httpx.get(f"http://127.0.0.1:{port}/json/version", timeout=TEST_BROWSER_TIMEOUT).status_code == 200
     subprocess.run([str(Path(os.environ["PATH"].split(os.pathsep)[0]) / "scout-browser"), "stop", "remote"],
                    capture_output=True, timeout=30)
 

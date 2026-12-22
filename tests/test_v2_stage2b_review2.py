@@ -10,6 +10,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from timing import TEST_BROWSER_TIMEOUT
 
 import scout.cli
 from scout import campaign, handoffs, vision
@@ -335,7 +336,7 @@ def test_a_hand_off_check_never_saves_over_a_run_that_started_meanwhile(stub_sco
     def slow_check(r):
         if threading.current_thread().name == "checker":
             inside.set()
-            go.wait(5)
+            go.wait(TEST_BROWSER_TIMEOUT)
             seen["run.json"] = (r.dir / "run.json").exists()
         return real(r)
     monkeypatch.setattr(handoffs, "check", slow_check)
@@ -344,11 +345,11 @@ def test_a_hand_off_check_never_saves_over_a_run_that_started_meanwhile(stub_sco
     def meanwhile():
         drop(rec)
         checker.start()
-        assert inside.wait(5)
+        assert inside.wait(TEST_BROWSER_TIMEOUT)
         threading.Timer(0.5, go.set).start()
     monkeypatch.setattr(scout.cli, "startup_check", meanwhile)
     assert scout.cli.main(["resume", rec.id]) == 0
-    checker.join(5)
+    checker.join(TEST_BROWSER_TIMEOUT)
     after = TaskRecord.load(rec.id)
     assert seen["run.json"] is False                                     # the check ran before the run was live
     assert after.status == "done" and after.handoffs[0]["status"] == "closed" and len(after.files) == 1

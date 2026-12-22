@@ -44,6 +44,9 @@ VIDEO_EXT = (".mp4", ".mkv", ".webm", ".mov")
 
 
 def library_dir() -> Path:
+    if os.environ.get("PYTEST_CURRENT_TEST") and not os.getenv("SCOUT_LIBRARY_DIR"):
+        raise RuntimeError("SCOUT_LIBRARY_DIR is not set in a test: tests never write into the checkout's own folder "
+                           "(tests/conftest.py sets it to a temporary folder)")
     load_dotenv(ROOT / ".env", override=False)
     d = Path(os.getenv("SCOUT_LIBRARY_DIR") or ROOT / "library-inbox").expanduser()
     d.mkdir(parents=True, exist_ok=True)

@@ -6,6 +6,7 @@ import asyncio
 from pathlib import Path
 
 import pytest
+from timing import TEST_BROWSER_TIMEOUT
 
 from scout.browser import open_browser
 from scout.browser.consent import (
@@ -17,6 +18,11 @@ from scout.browser.consent import (
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "consent"
+# How long a click or a banner's closing may take (tests/timing.py). A third of the browser timeout: reject_consent
+# spends its whole limit on a banner whose outer host stays visible (usercentrics: the box inside its shadow root
+# hides, the host does not) before it checks the clicked button, so a longer limit only makes that test slower; the
+# 1 s it had before was too short for a click on a loaded machine.
+WAIT_MS = int(TEST_BROWSER_TIMEOUT * 1000 / 3)
 
 
 def run(coro):
@@ -54,7 +60,7 @@ def test_platform_names():
 ])
 def test_platform_pages(name):
     async def go(page):
-        r = await reject_consent(page, timeout_ms=1000)
+        r = await reject_consent(page, timeout_ms=WAIT_MS)
         consent = await page.evaluate("document.body.dataset.consent")
         return r, consent
     r, consent = run(with_page(go, name))
@@ -65,7 +71,7 @@ def test_platform_pages(name):
 
 def test_onetrust_settings():
     async def go(page):
-        r = await reject_consent(page, timeout_ms=1000)
+        r = await reject_consent(page, timeout_ms=WAIT_MS)
         consent = await page.evaluate("document.body.dataset.consent")
         return r, consent
     r, consent = run(with_page(go, "onetrust_settings"))
@@ -76,7 +82,7 @@ def test_onetrust_settings():
 @pytest.mark.parametrize("name", ["generic_de", "generic_el", "generic_en"])
 def test_generic_pages(name):
     async def go(page):
-        r = await reject_consent(page, timeout_ms=1000)
+        r = await reject_consent(page, timeout_ms=WAIT_MS)
         consent = await page.evaluate("document.body.dataset.consent")
         return r, consent
     r, consent = run(with_page(go, name))
@@ -98,8 +104,8 @@ def test_accept_only_and_no_banner():
 def test_late_banner():
     async def go(page):
         r1 = await reject_consent(page, timeout_ms=500)
-        await asyncio.sleep(1.2)
-        r2 = await reject_consent(page, timeout_ms=1000)
+        await page.wait_for_selector("#onetrust-banner-sdk", state="visible", timeout=WAIT_MS)   # it came
+        r2 = await reject_consent(page, timeout_ms=WAIT_MS)
         consent = await page.evaluate("document.body.dataset.consent")
         return r1, r2, consent
     r1, r2, consent = run(with_page(go, "late_banner"))
