@@ -7,6 +7,7 @@ Scout runs this over SSH. Every command prints one JSON object on stdout.
         --window 1280,800 --locale en-US --timezone UTC
     scout-browser stop research
     scout-browser status [research]
+    scout-browser version                 # for `scout doctor`: this file's sha256, and whether the desktop can start
 
 Disposable desktops (Phase 3 D1; rootless podman, image scout-desktop):
 
@@ -328,6 +329,26 @@ def cmd_desktop_list(a) -> None:
     out({"ok": True, "desktops": [n.removeprefix("scout-desk-") for n in raw.split()]})
 
 
+VERSION_PODMAN_SECONDS = 6     # below `scout doctor`'s limit for the whole ssh call (doctor.SSH_SECONDS)
+
+
+def cmd_version(a) -> None:
+    """For `scout doctor` (V2 N9): the sha256 of this file, which Scout compares with the repository's copy (any
+    difference means setup.sh was not rerun after a change), and whether the disposable desktop could start (podman
+    and its image are there; nothing is started)."""
+    import hashlib
+    digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    image = None
+    if shutil.which(PODMAN):
+        try:
+            image = subprocess.run([PODMAN, "image", "exists", IMAGE], capture_output=True,
+                                   timeout=VERSION_PODMAN_SECONDS).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            image = None
+    out({"ok": True, "sha256": digest, "podman": bool(shutil.which(PODMAN)), "desktop_image": image,
+         "image": IMAGE})
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(prog="scout-browser")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -373,6 +394,7 @@ def main() -> None:
     x.add_argument("file")
     x.set_defaults(fn=cmd_desktop_fetch)
     sub.add_parser("desktop-list").set_defaults(fn=cmd_desktop_list)
+    sub.add_parser("version").set_defaults(fn=cmd_version)
     a = ap.parse_args()
     a.fn(a)
 

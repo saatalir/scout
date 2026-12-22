@@ -186,7 +186,21 @@ Scout logs in to the browser VM with **its own dedicated key**, never with a pas
 ssh-keygen -t ed25519 -N "" -C "scout" -f ~/.ssh/scout_ed25519
 ```
 
-Scout passes `-i <key> -o IdentitiesOnly=yes -o BatchMode=yes`, so SSH never falls back to other keys or a password prompt. A problem shows up as an immediate, readable error rather than a run that hangs.
+Scout passes `-i <key> -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes` (and the host after `--`), so SSH never falls back to other keys or a password prompt, and never accepts a host key it does not already know, whatever `~/.ssh/config` says (`StrictHostKeyChecking no` or `accept-new` there change nothing for Scout). A problem shows up as an immediate, readable error rather than a run that hangs.
+
+**A new VM's host key is added by you, once, after comparing fingerprints.** On the VM's own console (not over the network), print its key's fingerprint:
+
+```bash
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
+
+On this machine, see what the network presents and compare the two `SHA256:` values:
+
+```bash
+ssh-keyscan -t ed25519 -- <browser-vm> | ssh-keygen -lf -
+```
+
+Only if they are the same, connect once by hand and answer `yes` (`ssh -i ~/.ssh/scout_ed25519 -- scout@<browser-vm> true`); that writes the key into `~/.ssh/known_hosts`, and Scout's runs use it from then on. After a reinstall (a changed key), remove the old one first with `ssh-keygen -R <browser-vm>`, only after the same comparison. `python -m scout doctor` prints these commands with the real names (§11.1).
 
 ---
 
@@ -848,6 +862,61 @@ An earlier run, before a vision update on Strata, scored 86% on vision and took 
 | `test_fixtures_are_scrubbed` fails | A capture still contains location or session data | Set `SCOUT_SCRUB_PLACES` / `SCOUT_SCRUB_REGIONS`, then recapture or rerun `scrub_html` on the file |
 | The live view does not load | `tailscale serve` is missing, or HTTPS certificates are off | Turn on HTTPS certificates in the admin console, then rerun `setup.sh` |
 | Strata slows down when the VM is busy | Memory pressure on `<strata-host>` | `free -g`; keep VMs within the available RAM |
+
+### 11.1 When something moved (`scout doctor`)
+
+Machines change under Scout: the model server moves host or port or serves another model, the VM is reinstalled
+(a new host key, Scout's key no longer authorized) or renamed, a Tailscale is logged out, the helper on the VM is
+older than the repository's. `.env` still names the old values. Run:
+
+```bash
+python -m scout doctor            # one line per probe: OK, WARN, FAIL or SKIP, the cause and the exact fix
+python -m scout doctor --json     # the same, for agents
+python -m scout doctor --tor      # also the Tor route (or --task <id>: that task's choice; --where vm|local)
+```
+
+It exits 0 when nothing FAILs and finishes in seconds when a host is down (short timeouts). It changes nothing:
+not `.env`, not `known_hosts`, not keys, routing or the Tor choice, and it never reads a vault key or entry. Every
+command it prints is quoted for the shell (a value from the setup, such as a key comment, can never run as a
+command when you paste it).
+`run` and `resume` run the same probes for the model server before the first step (a failure stops the run with
+its fix); the pin and the browser host are printed as notes. The browser host and its alternates get 10 seconds in
+all there (`doctor.STARTUP_VM_SECONDS`), so a VM that is down never holds up for long a run that needs no browser;
+`scout doctor` itself has no such cap.
+
+| What `scout doctor` reports | What to do |
+| --- | --- |
+| `model-server`: nothing listens, no route, the name does not resolve, a timeout | Start Strata, or set `STRATA_BASE_URL` to where it listens now. If it may be in one of a few places, list them in `STRATA_BASE_URL_ALTERNATES` (below) |
+| `model-server`/`tailscale`: Tailscale logged out, or the host offline in the tailnet | Sign in (`tailscale up` or the app) on this machine; start the host, or `sudo tailscale up` on its console |
+| `api-key`: the server refused the key (401/403) | Set `STRATA_API_KEY` (or `LITELLM_API_KEY`) to the key the server was started with |
+| `model`: another model is served | The line names it and `STRATA_MODEL=<served>`. Scout never switches by itself: set it only if you mean to, then rerun the gates (`python -m evals.run --repeats 3`), since the last passed gate was measured on another model |
+| `answer-budget`: "model not loaded" | Load the model in Strata, or pin the one it serves (as above) |
+| `strata-pin`: WARN, fields changed (model, context, slots, template) | A run works; results are not comparable with the last passed gate until the gates are rerun |
+| `vm-name`: the name does not resolve | Set `SCOUT_VM_HOST` to the VM's name or address now (`tailscale status` lists the tailnet) |
+| `vm-ssh`: a changed host key, with the expected and the presented fingerprints | Check the key on the VM's own console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`). Only if it matches the presented one: `ssh-keygen -R <host>`, then connect once by hand (the line is printed). If it does not match, do not connect. No alternate is ever tried after a changed key |
+| `vm-ssh`: no key is known for the host | Compare the console's fingerprint with `ssh-keyscan -t ed25519 <host> \| ssh-keygen -lf -`; only if they match, connect once by hand |
+| `vm-ssh`: Permission denied (publickey) | The line prints Scout's public key and the command that adds it to `authorized_keys` on the VM (or put it in `deploy/browser-vm/authorized_keys` and rerun §5.4) |
+| `vm-helper`: missing, older (no `version` command) or another sha256 | Copy `deploy/browser-vm/` to the VM and rerun `setup.sh` (§5.4; the command is printed) |
+| `desktop`: podman or the `scout-desktop` image missing | Rerun `setup.sh`; nothing was started to find out |
+| `tor`: SKIP | The Tor choice is off or `ask`; `--tor` or `--task <id>` checks it. The choice is never changed |
+| `tor`: FAIL | The line names the host the route really goes through (the alternate in use, the VM, or this machine for `SCOUT_WHERE=local`): `systemctl status tor` on the VM, or start tor on this machine. A task with Tor on stops until it answers; it never falls back to direct. SKIP when that host did not connect (`vm-ssh`) |
+| `local-browser` (`SCOUT_WHERE=local`) | Install the browser named, or free the port named |
+| `tailscale`: SKIP | No `tailscale` command on this machine: the tailnet checks are skipped (a setup without Tailscale needs none) |
+| `tailscale`: WARN, timed out or exited with an unknown text | Run `tailscale status` by hand; the tailnet's state is unknown, so it is never reported OK |
+| `settings`: a URL is not a model server URL | A bad port, a space, a line break or another control character in `STRATA_BASE_URL` (or `LITELLM_BASE_URL`): fix the variable named |
+| `vm-name`/`vm-ssh`: the address is not a host name | `SCOUT_VM_HOST` (or the host's address in the browser config) holds something ssh could read as an option or worse (a leading `-`, a space, `;`): ssh is not called; set it to the VM's name or address |
+| `scout-home`: not a folder, or its mode | FAIL when `SCOUT_HOME` is a file; WARN when Scout itself lacks read, write or enter on it, or others have any access: `chmod 700` as printed |
+| `scout-home`, `vault`: mode or key source | `chmod` as printed; set `SCOUT_VAULT_KEY` or unlock the keyring (§4.5) |
+
+**Alternates (safe fallbacks only).** `STRATA_BASE_URL_ALTERNATES` (with `SCOUT_ROUTER=direct`) and
+`SCOUT_VM_HOST_ALTERNATES` are comma lists, empty by default. When the configured value fails, Scout tries them in
+order; the first that passes the same checks (the model server: answers, accepts the key, serves `STRATA_MODEL`;
+the VM: ssh in batch mode with Scout's key and strict host-key checking, and the helper answering) is used for that
+run only, and the run says which (`note: this run uses …; .env is unchanged`). An alternate that connects but fails a
+later check is named with why, and not used: the run keeps the configured value, and `vm-ssh` reports the configured
+host's failure. Set the value in `.env` once the move is for good. A changed host key is never an alternative: it
+stops. Nothing here changes routing, keys or the Tor choice. With `SCOUT_ROUTER=litellm`, `STRATA_BASE_URL_ALTERNATES`
+is not used, and `model-server` says so whenever it is set.
 
 ---
 

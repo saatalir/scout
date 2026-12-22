@@ -3,10 +3,12 @@ model Scout is configured to use, so a wrong `.env` fails at once with its fix i
 was made and the first model turn timed out.
 
     problem = model_server_problem()      # None when the server is fine, else the cause and the fix
+    answer = ask_models(settings)         # the same, by kind (scout doctor, V2 N9, reads it)
     budget = token_budget()               # the answer length the server accepts, with a note for the person
 
-The CLI calls it through `scout.cli.startup_check`, which tests (and any caller that has its own model, such as
-the eval runner, which builds `Scout` directly) can replace. The key is never printed.
+The CLI calls it through `scout.cli.startup_check`, with the drift probes of scout/doctor.py (V2 N9), which tests
+(and any caller that has its own model, such as the eval runner, which builds `Scout` directly) can replace. The
+key is never printed.
 """
 
 from __future__ import annotations
@@ -34,18 +36,66 @@ def _without_keys(text: str, settings: Settings) -> str:
     return text
 
 
-def model_server_problem(settings: Settings | None = None, *, timeout: float = CHECK_SECONDS,
-                         http_client: Any = None, seen: dict | None = None) -> str | None:
-    """None when the model server answers and lists the configured model; otherwise one message with the cause
-    and the fix (which `.env` variable, which URL was tried). Respects SCOUT_ROUTER: through LiteLLM the proxy
-    must list the role `planner` (Scout's main loop asks for it); directly, Strata must list STRATA_MODEL, or
-    only answer when STRATA_MODEL=auto. `seen`: a dict that gets the listing's entries as the server sent them
-    (`seen["models"]`), so token_budget does not ask for them again."""
-    try:
-        settings = settings or load_settings()
-    except ValueError as e:                                 # a bad value in .env: name the variable it came from
-        var = next((v for v in SETTING_VARIABLES if v in str(e)), "SCOUT_REQUEST_TIMEOUT (a number of seconds)")
-        return f"the settings could not be read: {e}. Fix {var} in .env."
+def settings_problem(e: ValueError) -> str:
+    """A bad value in .env, named by the variable it came from (a float() error names nothing: the request timeout)."""
+    var = next((v for v in SETTING_VARIABLES if v in str(e)), "SCOUT_REQUEST_TIMEOUT (a number of seconds)")
+    return f"the settings could not be read: {e}. Fix {var} in .env."
+
+
+# What a model server's /v1/models answer was (ask_models). A new kind is one name here and its message below.
+ANSWER_KINDS = ("ok", "unreachable", "timeout", "key", "error", "no-planner", "empty", "not-listed")
+
+
+@dataclass(frozen=True)
+class ModelsAnswer:
+    """One model server's answer to the model list (V2 N9: scout doctor reads it by kind; Q1's check by message)."""
+    kind: str                       # one of ANSWER_KINDS
+    url: str                        # the /models URL asked
+    message: str | None = None      # None when kind is ok: the cause and the fix, the keys removed
+    models: tuple[str, ...] = ()    # the ids listed
+    listing: list | None = None     # the entries as the server sent them (token_budget reuses them)
+    cause: str = ""                 # the error's text (with what it wraps), the keys removed: read by doctor.CAUSES
+    status: int | None = None       # the HTTP status of a refused answer
+
+    @property
+    def answered(self) -> bool:
+        """The server answered HTTP at all (it is there), whatever it said."""
+        return self.kind not in ("unreachable", "timeout")
+
+
+def error_text(e: BaseException) -> str:
+    """The error's message and those of the errors it wraps (an OpenAI connection error says only "Connection
+    error."; the socket's reason is in what it wraps), one per line, each once."""
+    seen, parts, cur = set(), [], e
+    while cur is not None and id(cur) not in seen and len(parts) < 6:
+        seen.add(id(cur))
+        text = str(cur).strip()
+        if text and text not in parts:
+            parts.append(text)
+        cur = cur.__cause__ or cur.__context__
+    return "\n".join(parts)
+
+
+def served_hint(models: list[str] | tuple[str, ...]) -> str:
+    """What STRATA_MODEL would use the model served now, and whether the last passed gate was measured on it
+    (evals/strata_pin.json). Scout never switches by itself (AGENTS.md rule 1: the model is pinned in .env)."""
+    if not models:
+        return ""
+    served = models[0]
+    text = f" STRATA_MODEL={served} would use the model it serves now; Scout never switches by itself."
+    from . import strata_info
+    pin = strata_info.load_pin() or {}
+    pinned = (pin.get("fingerprint") or {}).get("model")
+    if pinned and pinned != served:
+        text += (f" The last passed gate ({pin.get('gate') or 'evals/strata_pin.json'}) was measured on {pinned!r}, "
+                 f"not {served!r}: rerun the gates (python -m evals.run --repeats 3) before trusting results on it.")
+    return text
+
+
+def ask_models(settings: Settings, *, timeout: float = CHECK_SECONDS, http_client: Any = None) -> ModelsAnswer:
+    """The model server's model list, judged: does it answer, accept the key, list what Scout asks for? Respects
+    SCOUT_ROUTER: through LiteLLM the proxy must list the role `planner` (Scout's main loop asks for it); directly,
+    Strata must list STRATA_MODEL, or only answer when STRATA_MODEL=auto."""
     from openai import OpenAI
     url = f"{settings.base_url}/models"
     litellm = settings.router == "litellm"
@@ -53,48 +103,72 @@ def model_server_problem(settings: Settings | None = None, *, timeout: float = C
     key_var = "LITELLM_API_KEY" if litellm else "STRATA_API_KEY"
     what = "the LiteLLM proxy" if litellm else "the model server (Strata)"
     client = None
+    listing = None
     try:
         client = OpenAI(base_url=settings.base_url, api_key=settings.api_key, timeout=timeout, max_retries=0,
                         **({"http_client": http_client} if http_client is not None else {}))
         raw = client.models.with_raw_response.list()
         models = [m.id for m in raw.parse().data]
-        if seen is not None:
-            try:
-                seen["models"] = raw.http_response.json().get("data")
-            except Exception:  # noqa: BLE001 - only a shortcut: token_budget asks again
-                pass
+        try:
+            listing = raw.http_response.json().get("data")
+        except Exception:  # noqa: BLE001 - only a shortcut: token_budget asks again
+            listing = None
     except Exception as e:  # noqa: BLE001 - every failure is reported with its fix
         import openai
         # a server may echo the key it refused: the configured keys are taken out before anything is cut or shown
         text = _without_keys(str(e), settings)
         cause = f"{type(e).__name__}: {text.splitlines()[0][:160] if text else ''}".rstrip(": ")
+        status = getattr(e, "status_code", None)
         if isinstance(e, openai.AuthenticationError | openai.PermissionDeniedError):
-            fix = f"check {key_var} in .env (the server refused the key)"
+            kind, fix = "key", f"check {key_var} in .env (the server refused the key)"
         elif isinstance(e, openai.APITimeoutError):
+            kind = "timeout"
             fix = (f"the server did not answer within {timeout:.0f}s: check that it is running and that {url_var} "
                    "in .env points at it")
         else:
+            kind = "error" if isinstance(e, openai.APIStatusError) else "unreachable"
             fix = f"check that {what} is running and that {url_var} in .env points at it"
-        return f"{what} did not answer at {url} ({cause}). Fix: {fix}."
+        return ModelsAnswer(kind, url, f"{what} did not answer at {url} ({cause}). Fix: {fix}.",
+                            cause=_without_keys(error_text(e), settings), status=status)
     finally:
         if client is not None and http_client is None:      # our own connection pool: not kept for the whole run
             client.close()
+    found = dict(url=url, models=tuple(models), listing=listing)
     if litellm:
         if "planner" not in models:
-            return (f"the LiteLLM proxy at {url} does not list the role 'planner' (it lists: "
-                    f"{', '.join(models[:8]) or 'nothing'}). Fix: render and load config/litellm.template.yaml, "
-                    "or set SCOUT_ROUTER=direct in .env.")
-        return None
+            return ModelsAnswer("no-planner", message=(
+                f"the LiteLLM proxy at {url} does not list the role 'planner' (it lists: "
+                f"{', '.join(models[:8]) or 'nothing'}). Fix: render and load config/litellm.template.yaml, "
+                "or set SCOUT_ROUTER=direct in .env."), **found)
+        return ModelsAnswer("ok", **found)
     wanted = settings.strata_model
     if not wanted or wanted == "auto":
         if not models:
-            return f"the model server at {url} lists no models. Fix: load a model in Strata, or check {url_var} in .env."
-        return None
+            return ModelsAnswer("empty", message=(
+                f"the model server at {url} lists no models. Fix: load a model in Strata, or check {url_var} in "
+                ".env."), **found)
+        return ModelsAnswer("ok", **found)
     if wanted not in models:
-        return (f"the model server at {url} does not list STRATA_MODEL={wanted!r} (it lists: "
-                f"{', '.join(models[:8]) or 'nothing'}). Fix: set STRATA_MODEL in .env to a listed model, or load "
-                f"{wanted!r} in Strata.")
-    return None
+        return ModelsAnswer("not-listed", message=(
+            f"the model server at {url} does not list STRATA_MODEL={wanted!r} (it lists: "
+            f"{', '.join(models[:8]) or 'nothing'}). Fix: set STRATA_MODEL in .env to a listed model, or load "
+            f"{wanted!r} in Strata.{served_hint(models)}"), **found)
+    return ModelsAnswer("ok", **found)
+
+
+def model_server_problem(settings: Settings | None = None, *, timeout: float = CHECK_SECONDS,
+                         http_client: Any = None, seen: dict | None = None) -> str | None:
+    """None when the model server answers and lists the configured model; otherwise one message with the cause
+    and the fix (which `.env` variable, which URL was tried): ask_models' message. `seen`: a dict that gets the
+    listing's entries as the server sent them (`seen["models"]`), so token_budget does not ask for them again."""
+    try:
+        settings = settings or load_settings()
+    except ValueError as e:                                 # a bad value in .env: name the variable it came from
+        return settings_problem(e)
+    answer = ask_models(settings, timeout=timeout, http_client=http_client)
+    if seen is not None and answer.listing is not None:
+        seen["models"] = answer.listing
+    return answer.message
 
 
 # -- the token budget (scout/budgets.py) ---------------------------------------------------------------------------
@@ -109,6 +183,7 @@ class TokenBudget:
     source: str                # budgets.Ceiling.source: server, context, default, setting, refusal
     note: str                  # one line for the person
     problem: str | None = None
+    failure: str = ""          # what failed, alone (the error's text, the keys removed): scout doctor reads its cause
 
 
 def _cause(e: BaseException, settings: Settings | None, n: int = 120) -> str:
@@ -144,14 +219,16 @@ def token_budget(settings: Settings | None = None, *, timeout: float = CHECK_SEC
         cause = _cause(e, settings if isinstance(settings, Settings) else None)
         return TokenBudget(None, budgets.DEFAULT_MAX_TOKENS, "default",
                            f"the answer budget could not be checked ({cause}): the run uses the ceiling it finds "
-                           f"(default {budgets.DEFAULT_MAX_TOKENS}; {var} caps it).")
+                           f"(default {budgets.DEFAULT_MAX_TOKENS}; {var} caps it).", failure=cause)
     finally:
         if llm is not None and http_client is None:
             llm.client.close()
     problems = [r.problem for r in results if r.problem]
     first = results[0]
     note = " ".join(r.note for r in results)
-    return TokenBudget(first.tokens, first.ceiling, first.source, note, problem=problems[0] if problems else None)
+    failure = "\n".join(r.failure for r in results if r.failure)
+    return TokenBudget(first.tokens, first.ceiling, first.source, note, problem=problems[0] if problems else None,
+                       failure=failure)
 
 
 def _probe(llm: Any, settings: Settings, model: str, roles: list[str], timeout: float, listing: list | None,
@@ -205,4 +282,4 @@ def _probe(llm: Any, settings: Settings, model: str, roles: list[str], timeout: 
                  "refused once and retried).")
     if failed:
         note += f" The probe call did not answer ({failed}): the budget is not confirmed."
-    return TokenBudget(works, after.tokens, after.source, note)
+    return TokenBudget(works, after.tokens, after.source, note, failure=failed)

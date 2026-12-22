@@ -129,15 +129,36 @@ def _keyring_store(key: bytes) -> None:
 class KeySource:
     """Where the vault key can come from. `get` returns the key or None (raises KeySourceError when the source
     cannot be read); `put` stores a new key (None: this source is only read). A new source, a password manager
-    for example, is one function or two and one entry in KEY_SOURCES."""
+    for example, is one function or two and one entry in KEY_SOURCES. `present` (V2 N9, for `scout doctor`) says
+    whether the source can be used, without reading any key: (usable, what was seen); None: it cannot be told."""
     name: str
     get: Callable[[], bytes | None]
     put: Callable[[bytes], None] | None = None
+    present: Callable[[], tuple[bool, str]] | None = None
+
+
+def _env_key_present() -> tuple[bool, str]:
+    """Is SCOUT_VAULT_KEY set? Its value is neither decoded nor shown."""
+    return (True, "set") if os.environ.get("SCOUT_VAULT_KEY", "").strip() else (False, "not set")
+
+
+def _keyring_present() -> tuple[bool, str]:
+    """Is an OS keyring backend usable? Nothing is read from it (no password prompt either)."""
+    try:
+        backend = _keyring()
+    except HomeError:
+        raise
+    except Exception as e:  # noqa: BLE001 - a broken keyring install is reported, not raised
+        return False, f"no keyring backend ({type(e).__name__})"
+    from keyring.backends import fail
+    if isinstance(backend, fail.Keyring) or getattr(backend, "priority", 1) <= 0:
+        return False, f"no usable keyring backend ({type(backend).__name__})"
+    return True, f"available ({type(backend).__module__.rsplit('.', 1)[-1]} {type(backend).__name__})"
 
 
 KEY_SOURCES: tuple[KeySource, ...] = (
-    KeySource("SCOUT_VAULT_KEY", lambda: _env_key()),
-    KeySource("the OS keyring", lambda: _keyring_key(), lambda k: _keyring_store(k)),
+    KeySource("SCOUT_VAULT_KEY", lambda: _env_key(), present=lambda: _env_key_present()),
+    KeySource("the OS keyring", lambda: _keyring_key(), lambda k: _keyring_store(k), present=lambda: _keyring_present()),
 )
 
 

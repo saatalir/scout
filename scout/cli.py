@@ -23,13 +23,15 @@
     python -m scout profile list | remove <name>
     python -m scout run --slot <name> "…"     # the task uses that site profile (fixed per task)
     python -m scout handoffs [<task id>]     # check the drop folders, then list the open hand-offs (S6)
+    python -m scout doctor [--json] [--tor | --task <id>]   # what moved, with the exact fix (V2 N9)
 
 Tor (SCOUT_TOR): "ask" asks once at the start of the task; "on"/"off" decide;
 --tor/--no-tor override. The Tor choice and the approval mode are stored in the record: on `resume`,
 --tor/--no-tor/--approvals equal to the record are ignored with a note, a different value exits with status 2.
 A task's approval mode decides from its first run to its last (S4): SCOUT_APPROVALS (default auto) is only the
 default for a new task; a resumed run uses the record's mode.
-Before the first step, run and resume check that the model server answers and lists STRATA_MODEL (Q1). --where overrides SCOUT_WHERE for this task. Approval
+Before the first step, run and resume check that the model server answers and lists STRATA_MODEL (Q1), and run
+the other startup probes of scout/doctor.py (N9: the pin, the browser host), whose problems are notes. --where overrides SCOUT_WHERE for this task. Approval
 gates ask on the terminal; without a terminal every approval that needs the person is denied.
 
 A schedule is only ever installed by the user's own `schedule` command; Scout never
@@ -72,15 +74,19 @@ def decide_tor(flag: bool | None) -> bool:
 
 
 def startup_check() -> str | None:
-    """Q1: the model server answers and lists the configured model (scout.startup), and accepts the answer budget
-    (scout/budgets.py: the value that works is printed, once). None when fine. Tests replace this function; the
-    eval runner builds Scout directly and does not go through it."""
-    from .startup import model_server_problem, token_budget
-    seen: dict = {}
-    problem = model_server_problem(seen=seen)
-    if problem:
-        return problem
-    budget = token_budget(listing=seen.get("models"))
+    """Q1 and V2 N9: the drift probes marked for startup (scout/doctor.py): the settings, the model server (an
+    alternate the user listed in STRATA_BASE_URL_ALTERNATES when it moved), its key and the pinned model stop the
+    run when they fail; the pin, the browser host (SCOUT_VM_HOST_ALTERNATES likewise) and its helper are notes.
+    Then the answer budget (scout/budgets.py: the value that works is printed, once). None when fine. Tests replace
+    this function; the eval runner builds Scout directly and does not go through it."""
+    from . import doctor
+    from .startup import token_budget
+    report = doctor.startup()
+    for note in report.notes:
+        print(f"note: {note}", file=sys.stderr)
+    if report.problem:
+        return report.problem
+    budget = token_budget(listing=report.listing)
     if budget.problem:
         return budget.problem
     print(f"note: {budget.note}", file=sys.stderr)
@@ -225,6 +231,36 @@ def _status(a) -> int:
     if not rows:
         print("No task is running.")
     return 0
+
+
+def _doctor(a) -> int:
+    """V2 N9: every drift probe (scout/doctor.py), one line each (or --json); exit 0 when none fails. Nothing is
+    changed: not .env, not known_hosts, not the Tor choice."""
+    import json
+    from . import doctor
+    tor = a.tor
+    if a.task:
+        try:
+            rec = TaskRecord.load(a.task)
+        except FileNotFoundError:
+            print(f"error: no task {a.task!r}", file=sys.stderr)
+            return 2
+        if tor is not None and rec.tor is not None and tor != rec.tor:
+            print(f"error: --{'' if tor else 'no-'}tor conflicts with task {rec.id}: its Tor choice is "
+                  f"{'on' if rec.tor else 'off'}", file=sys.stderr)
+            return 2
+        tor = rec.tor if tor is None else tor
+    results = doctor.run(doctor.Context(tor=tor))
+    if a.json:
+        print(json.dumps(doctor.as_json(results), indent=1))
+    else:
+        print("Scout doctor: what Scout depends on, and what moved\n")
+        for p, r in results:
+            print(doctor.line(p, r))
+        fails = sum(r.status == doctor.FAIL for _, r in results)
+        warns = sum(r.status == doctor.WARN for _, r in results)
+        print("\n" + (f"{fails} failed, {warns} warning(s)." if fails or warns else "Nothing moved: every check passed."))
+    return 1 if any(r.status == doctor.FAIL for _, r in results) else 0
 
 
 def _print_drops(events: list[dict]) -> None:
@@ -617,6 +653,14 @@ def main(argv: list[str] | None = None) -> int:
     psub.add_parser("list", help="site profiles, their sites, base and port")
     prm = psub.add_parser("remove", help="remove a site profile (its browser data is kept; the path is printed)")
     prm.add_argument("name")
+    doc = sub.add_parser("doctor", help="find what moved (model server, browser host, keys, Tor, vault) and say the "
+                                        "fix (V2 N9); exit 0 when nothing fails")
+    doc.add_argument("--json", action="store_true", help="the same results as JSON, for agents")
+    dg = doc.add_mutually_exclusive_group()
+    dg.add_argument("--tor", dest="tor", action="store_true", default=None, help="also check the Tor route")
+    dg.add_argument("--no-tor", dest="tor", action="store_false", help="skip the Tor route")
+    doc.add_argument("--task", metavar="ID", help="check for this task: its Tor choice")
+    doc.add_argument("--where", choices=["vm", "local"], default=None, help=where_help)
     pro = sub.add_parser("promote", help="propose playbooks from flows that succeeded at least --min times (D4)")
     pro.add_argument("--min", type=int, default=2, dest="min_runs")
     a = ap.parse_args(argv)
@@ -648,6 +692,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "status":
         return _status(a)
+
+    if a.cmd == "doctor":
+        return _doctor(a)
 
     if a.cmd == "handoffs":
         return _handoffs(a)

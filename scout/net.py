@@ -61,7 +61,7 @@ def tor_proxy_url() -> Iterator[str]:
     local = free_port()
     proc = subprocess.Popen(
         ["ssh", *SSH_OPTS, *profile.host.ssh_opts, "-N", "-o", "ExitOnForwardFailure=yes",
-         "-L", f"127.0.0.1:{local}:{proxy.hostname}:{proxy.port}", profile.host.target],
+         "-L", f"127.0.0.1:{local}:{proxy.hostname}:{proxy.port}", "--", profile.host.target],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
     try:
         _wait_port(local, proc)

@@ -850,17 +850,15 @@ def test_through_litellm_each_roles_model_is_probed():
 
 
 def test_the_cli_prints_the_budget_once(monkeypatch, capsys):
+    from scout import doctor
     monkeypatch.setattr(scout.cli, "startup_check", REAL_STARTUP_CHECK)   # conftest stubs it
     seen = {}
-
-    def problem(**kw):
-        kw["seen"]["models"] = ["the listing"]
-        return None
 
     def budget(**kw):
         seen.update(kw)
         return startup.TokenBudget(None, 65536, "default", "the note")
-    monkeypatch.setattr(startup, "model_server_problem", problem)
+    # the model server's probes (scout/doctor.py, N9) pass and hand on the listing they got
+    monkeypatch.setattr(doctor, "startup", lambda: doctor.StartupReport(listing=["the listing"]))
     monkeypatch.setattr(startup, "token_budget", budget)
     assert scout.cli.startup_check() is None
     assert capsys.readouterr().err.count("note: the note") == 1
