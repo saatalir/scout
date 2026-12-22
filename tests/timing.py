@@ -2,10 +2,11 @@
 
 Tests share this machine with other test runs, evals and browsers. A test that waits for something (a local
 browser's request, a page's script, a server's first answer) waits for the condition, with a generous deadline,
-never a fixed sleep that happens to be long enough on an idle machine. `SCOUT_TEST_SLOW` (a factor, default 1;
-e.g. 2 on a heavily loaded machine) scales every deadline here and, through tests/conftest.py, the time limits of
-the local browser operations Scout's own code makes (signin's fill and load limits, the browser tools' click and
-navigation limits). Nothing a test checks changes: only how long it is willing to wait for it.
+never a fixed sleep that happens to be long enough on an idle machine. `TEST_BROWSER_TIMEOUT` is the one named
+limit; `SCOUT_TEST_SLOW` (a factor, default 1; e.g. 2 on a heavily loaded machine) scales it and every deadline
+here. Through tests/conftest.py it also sets the floor of the time limits Scout's own code gives the local browser
+(a browser's start, signin's fill and load) and scales the others (signin's settle time, the browser tools'
+navigation). Nothing a test checks changes: only how long it is willing to wait for it.
 """
 
 from __future__ import annotations

@@ -151,16 +151,22 @@ def _no_secrets_from_other_tests():
 
 
 @pytest.fixture(autouse=True)
-def _browser_limits_for_a_slow_machine(monkeypatch):
-    """SCOUT_TEST_SLOW (tests/timing.py) also lengthens the time limits Scout's own code gives the local browser
-    (module constants, never what a test checks). At the default factor 1 nothing changes."""
-    from timing import SLOW
-    if SLOW == 1:
-        return
+def _browser_limits_for_a_loaded_machine(monkeypatch):
+    """The time limits Scout's own code gives the local browser (module constants; never what a test checks) are
+    lengthened for the tests, which share the machine with other test runs, evals and browsers: a fill or a load
+    may take up to TEST_BROWSER_TIMEOUT (tests/timing.py), a browser just started twice that (a cold Chromium start
+    on a loaded machine took over 30 s); the settle and navigation limits are scaled by SCOUT_TEST_SLOW. They only
+    matter when something is slow: a test that passes takes no longer."""
+    from timing import SLOW, TEST_BROWSER_TIMEOUT
     from scout import signin
-    from scout.browser import agent_tools
-    for mod, name in ((signin, "LOAD_TIMEOUT_MS"), (signin, "FILL_TIMEOUT_MS"), (signin, "SETTLE_SECONDS"),
-                      (agent_tools, "NAV_TIMEOUT_MS")):
+    from scout.browser import agent_tools, hosts
+    at_least = {(signin, "LOAD_TIMEOUT_MS"): TEST_BROWSER_TIMEOUT * 1000,
+                (signin, "FILL_TIMEOUT_MS"): TEST_BROWSER_TIMEOUT * 1000,
+                (hosts, "LAUNCH_SECONDS"): 2 * TEST_BROWSER_TIMEOUT}
+    for (mod, name), floor in at_least.items():
+        value = getattr(mod, name)
+        monkeypatch.setattr(mod, name, type(value)(max(value * SLOW, floor)))
+    for mod, name in ((signin, "SETTLE_SECONDS"), (agent_tools, "NAV_TIMEOUT_MS")):
         value = getattr(mod, name)
         monkeypatch.setattr(mod, name, type(value)(value * SLOW))
 

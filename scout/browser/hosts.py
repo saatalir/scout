@@ -62,6 +62,9 @@ class Endpoint:
                 print(f"[scout.browser] cleanup failed: {e}", file=sys.stderr)
 
 
+LAUNCH_SECONDS = 30.0      # how long a local browser just started may take to answer on its debugging port
+
+
 def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -196,7 +199,8 @@ async def start_local(profile: Profile, chromium_path: str | None = None, temp_r
     finally:
         log.close()
     try:
-        ver = await wait_for_cdp(port, proc=proc, what=f"{profile.browser} ({profile.name}); log {log_path}")
+        ver = await wait_for_cdp(port, timeout=LAUNCH_SECONDS, proc=proc,
+                                 what=f"{profile.browser} ({profile.name}); log {log_path}")
     except BaseException:
         await _terminate(proc)
         raise
