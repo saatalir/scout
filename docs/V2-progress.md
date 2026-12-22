@@ -125,16 +125,20 @@ Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md]
 
 **Left for the user:** the engine check (the vision suite over 3 repeats under `grid`); the orchestrator runs nothing against the model server.
 
-## If the session stops (token limits; the user, 2026-12-22: they refresh at 18:20)
+## If the session stops (updated 2026-12-22, 19:10)
 
-In flight when this was written (nothing is lost if a session ends: every builder commits on its own branch, every result is in a file):
+**What went wrong at 18:21, so it is not repeated.** The alarm fired on time, but a scheduled prompt runs on whatever provider the orchestrator's thread is set to at that moment. The thread had been switched to Antigravity's Opus, whose own quota had run out at about 16:10 (it resets the next morning), so the run failed at once. The Claude limit had refreshed; nothing used it. **The thread must be on the Claude provider when an alarm fires.** Alarms are set every 5 hours until Sunday 2026-12-27, 23:21.
 
-| What | Where | Next step on restart |
+In flight. The builders were started again at about 19:05 and continue the work saved at the pause (`refs/wip/*-20261222-1605`). They are told to commit as they go, since only commits survive a usage limit. The older branches without `-2` hold no commits: ignore them.
+
+| What | Branch | Next step on restart |
 | --- | --- | --- |
-| C3 gate, C5 capture (builder) | branch `t3/v2-stage3-c3-c5-gate-capture`; at the pause (16:05) no commits, uncommitted work in its worktree (`scout/computer/gate.py`, `tests/test_v2_c3_c5.py`, fixtures; +5019 lines), saved as `refs/wip/c3-c5-20261222-1605` | If it has commits C3 and C5: review (Gemini Neon), fixes, merge. If not: a new builder continues from the uncommitted work (worktree, else the wip ref) with docs/V2-brief-c3-c5.md; never restart from the branch tip and discard it |
-| N9 environment drift (builder) | branch `t3/n9-environment-drift-doctor`; at the pause no commits, uncommitted work (`scout/doctor.py`, `tests/test_v2_n9.py`, +2086 lines), saved as `refs/wip/n9-20261222-1605` | Same: review, fixes, merge; or continue the uncommitted work with docs/V2-brief-n9.md |
-| Test stability (builder) | branch `t3/v2-test-stability`; at the pause no commits, still running its tests, uncommitted work (`tests/timing.py`, conftest, 12 test files; +324 lines), saved as `refs/wip/test-stability-20261222-1605` | Same: review, merge; or continue the uncommitted work; the brief is in the delegation message summarised in the Stage 3 table above |
-| V0 G4 repeat 3 | `results/v0-g4-r3a-20261222.log` (o01–o04), then run o05, o06, c01 the same way into `v0-g4-r3b-…`; runs from a detached worktree of `main` with `.env` as it is now | Read the logs; when all three repeats are in, record the G4 result (repeats 1 and 2: 13/14) and V0 is done. At the pause: o01 failed (`fact 'texas'`, 39 steps), o02 passed, o03 running |
+| C3 gate, C5 capture | `t3/v2-stage3-c3-c5-gate-capture-2` (from `0554046`) | Finished (one commit per package, reported): review (Gemini Neon), fixes, merge. Stopped: a new builder continues from the branch's last commit and any uncommitted work in its worktree, with docs/V2-brief-c3-c5.md. Never start over |
+| N9 environment drift | `t3/n9-environment-drift-doctor-2` (from `0554046`) | Same, with docs/V2-brief-n9.md |
+| Test stability | `t3/v2-test-stability-2` (from `dbba065`, then `0554046` merged in) | Same; the task: conditions instead of sleeps, one scalable browser timeout, ports, folders and state per test, no task folders left in `tasks/`, a `browser` marker; no check weakened |
+| V0 G4 repeat 3 | `results/v0-g4-r3b-20261222.log` (o05, o06, c01), from the detached worktree of `main` | Chunk a: 3/4 (o01 failed: `fact 'texas'`). All repeats so far: 16/18. When chunk b is in, record G4 and V0 is done |
+
+Before starting a builder, check that none is already running for the same package (T3 can resume a stopped one itself).
 
 Then Stage 3 group 3 (C4, the desktop helper on the VM) and on in the order of the Stage 3 table.
 
@@ -143,10 +147,10 @@ Then Stage 3 group 3 (C4, the desktop helper on the VM) and on in the order of t
 | Group | Packages | Brief | Builder branch | State |
 | --- | --- | --- | --- | --- |
 | 1 | C1 command lines, C2 planned events and the backend seam | [V2-brief-c1-c2.md](V2-brief-c1-c2.md) | `t3/stage3-c1-c2-command-lines-events` (from `cddcfe0`); built `65ef82c` C1, `284cb5a` C2 (105 new tests; Freefall commit `67d3757` read; `LICENSES/freefall-MIT.txt` added); reviewed: 4 high, all real (keys left held on three failure paths; spaces glued keys into chords such as ctrl+alt+delete; `open` took executable paths, flags and malformed URLs; typed text kept in line results), 5 medium, 3 low | Fixes `2cb3bee` on `t3/stage3-c1-c2-review-fixes` (1690 tests; `open` narrowed to http(s) URLs, app names and a table of known folders); re-review: F2, F3, F5–F8, F11–F13 fixed; new N1, N2 high (a failed check of what is held hidden; a turn could run while a release was pending), N4 high (an unknown-verb refusal echoed quoted text), N3, N5 medium, N6, N7 low. Last fixes `90a6527`. **Merged** (1785 tests) |
-| — | Test stability under load and a `browser` marker for quick runs (housekeeping: local-Chromium tests flake when several builders and evals run at once) | in the delegation message | `t3/v2-test-stability` (from `dbba065`) | Building |
+| — | Test stability under load and a `browser` marker for quick runs (housekeeping: local-Chromium tests flake when several builders and evals run at once) | in the delegation message | `t3/v2-test-stability-2` (from `dbba065`) | Building (continues saved work) |
 
-| 2 | C3 gate, C5 capture | [V2-brief-c3-c5.md](V2-brief-c3-c5.md) | `t3/v2-stage3-c3-c5-gate-capture` (from `0554046`) | Building |
-| — | N9 environment drift (`scout doctor`), brought forward beside Stage 3 | [V2-brief-n9.md](V2-brief-n9.md) | `t3/n9-environment-drift-doctor` (from `0554046`) | Building |
+| 2 | C3 gate, C5 capture | [V2-brief-c3-c5.md](V2-brief-c3-c5.md) | `t3/v2-stage3-c3-c5-gate-capture-2` (from `0554046`) | Building (continues saved work) |
+| — | N9 environment drift (`scout doctor`), brought forward beside Stage 3 | [V2-brief-n9.md](V2-brief-n9.md) | `t3/n9-environment-drift-doctor-2` (from `0554046`) | Building (continues saved work) |
 
 Order after group 1 (V2.md §6): C3 + C5, C4, C6 + C7 + C8, C10 + C9, C11, C12; N9 (environment drift) slotted in early.
 
