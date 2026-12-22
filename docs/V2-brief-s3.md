@@ -18,7 +18,7 @@ You are the builder for one work package in Online Scout, a local-first web agen
 2. Read `AGENTS.md` fully, then `docs/V2.md` §2, §3 and the Stage 2 table in §4. The S3 row is your specification, and its Acceptance column is what your tests must show. Rule 5 changes with S3: only the `sign_in` tool enters a password, from the vault, on the vault entry's own domain; the model never sees it; `browser_type` and the vision tools still refuse password fields.
 3. Read the code you will build on before changing it:
    - `scout/vault.py` (S2): entries, the lookup by URL, the one-time codes.
-   - The site profiles (S1), and how a task moves to one.
+   - `scout/sitematch.py` (the one rule for which site a URL belongs to), `scout/site_profiles.py` (S1: `move_for`, `add`, `slot_problem`) and `Scout._site_move` / `BrowserRunner.switch` in the agent.
    - `scout/approvals.py` (S4): the action classes, the `sign-in` class, `Action`.
    - `scout/hints.py`: `GATES`.
    - `scout/agent.py`: `_browser_call`, `_deny`, the hand-off contract of S6, `TOOLS`, `SYSTEM`.
@@ -52,23 +52,23 @@ The first command must print a path inside your checkout, not the main one. All 
 **The tool**
 
 - `sign_in(site?)`: a browser tool for the agent.
-  - `site` is a vault entry's name. When it is missing, the entry is the one for the current page's registrable domain.
+  - `site` is a vault entry's name. When it is missing, the entry is the one `vault.entry_for_url(page URL)` returns (the most specific match).
   - The tool works only in the browser, never on the desktop.
   - The model gets back only `{signed_in: true}`, or `{signed_in: false, reason, next}`. It never gets the user name, the password, the one-time code, the field contents or the entry's notes.
 
 **The domain check, in code, before anything is typed**
 
-- The page's registrable domain (`independence.registrable_domain`, from the page's real URL after redirects) must be one of the entry's domains, exactly.
-- The form's action, when it has one, must be on a domain of the entry too.
+- The page's real URL (after redirects) must match one of the entry's domains by `scout/sitematch.py`'s rule (`url_matches`: http(s), no backslash or user name in the authority, the host is the stored domain or a subdomain of it). Never use `independence.registrable_domain` for this: it collapses unknown public suffixes (the reason sitematch exists).
+- The form's effective action URL (the submitter's `formaction`, else the form's `action`, read with `getAttribute` as S4's `FORM_FACTS_JS` does), when it has one, must match a domain of the entry too.
 - A sign-in form inside a frame counts only when the frame's own URL passes the same check.
 - A look-alike domain, another site, `http:` on a site that has `https:` in the entry, or a form that posts elsewhere: refused. Nothing is typed, and the refusal is a new Q8 gate (`sign-in-domain`) in `GATES`.
 - An `http:` page is refused unless the host is a loopback address, so the tests can run.
 
 **The site profile**
 
-- Before typing, the session moves to the entry's site profile (S1's move), so the sign-in persists for later tasks.
-- No site profile for the entry: one is created for it, from the default base (S1), and the record notes it. The user put the site in the vault, so they want it signed in.
-- The Tor rules of S1 hold: a Tor task never moves to a non-Tor profile. When it would have to, the sign-in is refused with the reason, and the Tor choice is never changed.
+- Before typing, the session moves to the entry's site profile (`site_profiles.move_for` and `Scout._site_move`, with `BrowserRunner.switch`), so the sign-in persists for later tasks. If the move closed the page, the sign-in page is opened again in the site profile before anything else.
+- No site profile for the entry: one is created for it with `site_profiles.add(name, entry.domains, base=the base of the task's route)` (name derived from the entry's site name, made valid and unique), and the record notes it. The user put the site in the vault, so they want it signed in.
+- The Tor rules of S1 hold (`move_for` prefers the profile of the task's route; gate `site-profile-tor`): a Tor task never moves to a non-Tor profile, and a created profile is based on the task's route. When it would have to, the sign-in is refused with the reason, and the Tor choice is never changed.
 
 **Finding the fields, in code**
 

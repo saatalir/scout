@@ -54,10 +54,10 @@ The first command must print a path inside your checkout. All existing tests mus
 **What to build**: follow the S5 row. The points it leaves open are decided below. Record each decision you rely on in your commit message.
 
 - **The tool.** `sign_up(site)` is a browser tool. `site` is a domain.
-  - **Where it may sign up.** Only when the page's registrable domain is in `SCOUT_SIGNUP_DOMAINS`, which is empty by default, so nothing is allowed until the user lists sites. Use the same domain check as `sign_in`: the page, the form's action and the frame.
+  - **Where it may sign up.** Only when the page's URL matches a domain in `SCOUT_SIGNUP_DOMAINS` (`sitematch.url_matches`: the domain or its subdomains), which is empty by default, so nothing is allowed until the user lists sites. Use the same domain check as `sign_in`: the page, the form's action and the frame.
   - **Refusals.** A domain off the list is refused before anything is typed. Every refusal is a Q8 gate with its unlock text, for example "the user adds the site to `SCOUT_SIGNUP_DOMAINS`".
   - **What the model gets back.** Only `{signed_up: true}` or `{signed_up: false, reason, next}`. It never gets the address, the password, the mailbox's token or the link.
-- **One account per site.** This is in code and persistent, in a small register in `$SCOUT_HOME` beside the vault, one entry per registrable domain with its outcome and date. Each of these is refused, with the reason:
+- **One account per site.** This is in code and persistent, in a small register in `$SCOUT_HOME` beside the vault, one entry per site domain (as `sitematch.normalize_domain` writes it; a page matches an entry by `sitematch`'s rule) with its outcome and date. Each of these is refused, with the reason:
   - a site that already has a vault entry ("use `sign_in`");
   - a site with an earlier sign-up of any outcome other than a clean failure before submitting;
   - a site that rejected the address, limited or banned the account.
@@ -82,7 +82,7 @@ The first command must print a path inside your checkout. All existing tests mus
   - **A terms checkbox** is ticked only if the user allowed it with `SCOUT_SIGNUP_ACCEPT_TERMS=yes`. Otherwise it is a hand-off.
   - **Approval:** the submit is an S4 action class `sign-up`, added to the table. It behaves like `irreversible`: `auto` approves it within the domain limit, `ask` asks, `deny` denies.
 - **The confirmation link.**
-  - It is read from the mailbox. Only a link whose registrable domain is one of the site's domains is opened, in the browser, under the site's profile (create one as S3 does).
+  - It is read from the mailbox. Only an http(s) link that matches one of the site's domains (`sitematch.url_matches`) is opened, in the browser, under the site's profile (create one as S3 does).
   - Other links are ignored, and none is followed outside the site.
   - No message before the deadline: the outcome is `unconfirmed`, recorded in the register, with a hand-off naming the mailbox.
 - **Outcomes, each recorded in the register and the record:**
