@@ -872,17 +872,18 @@ def test_every_secret_used_is_scrubbed_from_everything_recorded_or_shown(site, f
 def test_the_scrubber_forms_and_limits():
     from scout import redact
     s = redact.Secrets()
-    s.add("john", "username")
+    s.add("john.doe42", "username")
     s.add("p@ss w0rd/1", "password")
     s.add("123456", "code")
-    s.add("abc", "username")                               # too short: would blot out ordinary words
-    text = ("john signed in to johnsbank.example; JOHN again; pw p%40ss%20w0rd%2F1 / p%40ss+w0rd/1 / p@ss w0rd/1 / "
-            "p%40ss%20w0rd%2f1 / p@ss+w0rd%2F1; code 123456 but not 9123456; abc")
+    s.add("john", "username")                              # not distinctive: would blot out ordinary words
+    s.add("abc_1", "username")                             # too short
+    text = ("john.doe42 signed in to john.doe42bank.example; JOHN.DOE42 again; pw p%40ss%20w0rd%2F1 / p%40ss+w0rd/1 / "
+            "p@ss w0rd/1 / p%40ss%20w0rd%2f1 / p@ss+w0rd%2F1; code 123456 but not 9123456; john abc_1")
     out = s.scrub(text)
-    assert "johnsbank.example" in out and "9123456" in out and out.endswith("abc")
-    assert "john " not in out and "JOHN" not in out and "w0rd" not in out and " 123456" not in out
+    assert "john.doe42bank.example" in out and "9123456" in out and out.endswith("john abc_1")
+    assert "john.doe42 " not in out and "JOHN" not in out and "w0rd" not in out and " 123456" not in out
     assert "hidden" in repr(s) and "w0rd" not in repr(s)
-    obj = {"a": ["x john y", ("p@ss w0rd/1",)], "b": 3}
+    obj = {"a": ["x john.doe42 y", ("p@ss w0rd/1",)], "b": 3}
     assert s.scrub_obj(obj) is obj and obj["a"][0] == "x [secret] y" and obj["a"][1] == ("[secret]",)
 
 
@@ -899,7 +900,7 @@ def test_the_request_guard_aborts_only_secret_carrying_requests_elsewhere():
         def __init__(self):
             self.done = None
 
-        async def abort(self):
+        async def abort(self, *a):
             self.done = "abort"
 
         async def fallback(self):
@@ -915,7 +916,8 @@ def test_the_request_guard_aborts_only_secret_carrying_requests_elsewhere():
              (Req("https://cdn.example.net/app.js"), "fallback")]
     for req, want in cases:
         r = Route()
-        asyncio.run(si._guard(r, req))
+        req.headers = {}
+        asyncio.run(si.guard.route(r, req))
         assert r.done == want, req.url
     assert si.blocked
 

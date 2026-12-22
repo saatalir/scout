@@ -276,8 +276,15 @@ the one-time code or the notes.
    typing and of submitting, on the live page: just before each field is filled and before the submit, the page's
    address, the frame's address and where and how the form submits are read again (a page's own script can change
    them while Scout types, even from the user-name field), and each field is filled in the very page where Scout
-   found it (a page a script navigated to is never typed into). For the whole sign-in, a request from the browser
-   that carries the password, the user name or a code to any other site is blocked, and the sign-in stops.
+   found it (a page a script navigated to is never typed into). From the first `sign_in` to the end of the task, a
+   request from the browser that carries the password, a code or the seed to any other site (in its address, its
+   body or any header, as typed or encoded in any way: percent-encoded once or twice, with `+` for spaces, as HTML
+   entities or JSON escapes) is blocked, on every page and after every move to another site profile; so is each
+   hop of a redirect (a site that answers the sign-in with a redirect to another site never gets the password
+   there). The browser itself sends every request: Scout never fetches one in its place (that would leave from
+   your workstation, outside the VM and Tor). During a sign-in a blocked request stops it; afterwards it is kept as
+   a denial hint (`sign-in-domain`). When a sign-in fails or is refused, the fields Scout filled are emptied at
+   once, so a script of the page has nothing left to send.
 2. **The site profile.** The browser moves to the site profile for the site (§6.1), so the sign-in is kept for
    later tasks. When there is none, Scout makes one for the entry's domains, named after the entry, based on the
    profile the task runs in, and says so (`state.site_profiles_made`). A task never leaves its Tor choice: when the
@@ -285,13 +292,19 @@ the one-time code or the notes.
    task's route with `python -m scout profile add … --base research-tor`, or the reverse).
 3. **The fields and steps.** Scout finds the user-name field, the password field and the form's submit button
    (`FIELD_RULES`, `SUBMIT_RULES` in `scout/signin.py`), and follows a sign-in in several steps (user name, Next,
-   password; a one-time code), up to four submits. A form with two password fields or a "new password" field
+   password; a one-time code), up to four submits. A form is submitted by its own button, or, when it has none,
+   by the form itself with its own method and address (never by Enter, which would use a hidden default button);
+   a form with any button (visible or not) that submits elsewhere or by GET is refused before anything is typed.
+   A form with two password fields or a "new password" field
    (sign-up, password change), or two password fields outside any form, is not a sign-in and is refused. A sign-in
    form that would send the password or code by GET (no `method="post"`: the password would land in the address,
    where histories and logs keep it) is refused before anything is typed; a page whose script signs in without a
    form is fine.
-4. **One-time codes.** With a seed in the entry (`vault add --otp`), Scout computes the current code and enters
-   it. Without one, the task stops in a hand-off: *enter the code sent to you* (`python -m scout handoffs`, §12 "Running tasks"),
+4. **One-time codes.** A code step is a field marked `autocomplete="one-time-code"`, or named for a one-time
+   code (otp, 2FA, MFA, passcode, verification code, security code, authentication code, sign-in code, two-step,
+   SMS code: never a bare "code", "token" or "verification"), and it must be the only input of its form. A postal
+   code, a promo code or a card's security code on the account page is not one. With a seed in the entry
+   (`vault add --otp`), Scout computes the current code and enters it. Without one, the task stops in a hand-off: *enter the code sent to you* (`python -m scout handoffs`, §12 "Running tasks"),
    with the page where to enter it; resume the task when done.
 5. **CAPTCHAs and bot checks** are never solved: a page that shows one, before or during the sign-in, ends the task
    in a hand-off to you, at that page.
@@ -305,8 +318,11 @@ the one-time code or the notes.
    another name (`vault add` under a new name, then `vault remove` the old one) if you want it to sign in
    unattended.
 7. **The outcome.** Signed in: the password and one-time-code fields are gone and no error shows. Not signed in:
-   the page shows an error (such as "incorrect password"), or Scout cannot confirm it (a code field shown again in
-   words Scout does not know is not a success). A failed sign-in is not retried in the same task: the next
+   the page shows an error, or Scout cannot confirm it (a code field shown again in
+   words Scout does not know is not a success). Error words count only while a password or code field is still
+   there, inside an alert box (`role="alert"`, an error or alert element), or as a sign-in phrase such as "login
+   failed", "incorrect password" or "account locked": a dashboard that says "0 failed builds" is a success. A
+   failed sign-in is not retried in the same task: the next
    `sign_in` for that site is refused with the first reason, and `scout show` lists the hint (check the entry with
    `python -m scout vault add <site> --replace`, or sign in yourself through a hand-off). Anything that stops a
    sign-in after something was submitted (the page moved off the site, a later field could not be filled, the click
@@ -321,11 +337,15 @@ page of a site `sign_in` used in the task) also e-mail fields and fields named f
 
 A site may still show them again by itself: the user name in a greeting, the password in the address it redirects
 to, the code in a field. So the task keeps the secrets it used (the user name, the password, every code it
-computed, the seed) in memory only, and every place that records text or shows it to the model replaces them with
-`[secret]`: the task record (each time it is saved), the trace, the evidence files, every tool result, the
-messages the model reads, the hand-off and the report, the approval question and the terminal notes. A resumed task
-reads them again from the vault for the sites it signed in to. A user name shorter than four characters is not
-replaced (it would blot out ordinary words), and a user name is replaced only as a whole word. Text a page draws is
+computed, the seed) in memory only, and replaces them with `[secret]` in everything written into the task folder or
+the library (the task record each time it is saved, the trace, the evidence, the `--log` file, the playbook trace,
+a campaign's archived transcripts and notes, library items) and in everything sent to the model (every role: the
+planner, the report checks, the vision role, the sub-agents). Only text is replaced, never the record's structure:
+its id, statuses, tool names, roles and file paths stay as they are. A resumed task reads them again from the vault
+for the sites it signed in to, and the request guard with them. A user name is replaced only when it is
+distinctive (at least six characters, with something other than letters in it, such as an e-mail address) and only
+as a whole word; a plain word such as `john` is left alone (it would blot out ordinary text). A downloaded file is
+kept as it was fetched. Text a page draws is
 still in its pixels: a screenshot of a page that prints your password in its text shows it there.
 
 They do reach the browser profile like any sign-in (the site's own cookies, and whatever the browser itself keeps);

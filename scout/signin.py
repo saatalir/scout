@@ -12,8 +12,12 @@ What happens, in code, in this order:
    `sign-in-domain`; nothing is typed. And again at the moment of use (`SignIn._checked`): immediately before every
    fill and every submit, the page, the frame, the element's own document and the live form target (`LIVE_JS`); the
    element by its handle, bound to its document. A password or code goes only into a form whose method is an
-   explicit post (or no form: a script sends it). A request guard on the browser context aborts, for the whole
-   sign-in, any request that carries a secret to a host off the entry's domains (`SignIn._guard`).
+   explicit post (or no form: a script sends it), and never into a form with a submitter (visible or not) that
+   submits elsewhere or by another method. A form is submitted by its button, or by requestSubmit() with no
+   submitter (its own method and action), never by Enter (fields outside any form only). The request guard
+   (`RequestGuard`) stays on the browser for the rest of the task, on every context and page: any request carrying
+   the password, a code or the seed, in any encoding, in its URL, body or headers, to a host off the entry's
+   domains is aborted, each redirect hop too (CDP).
 3. The site profile (the agent, `Scout._sign_in_profile`): the browser moves to the entry's site profile so the
    sign-in persists; none for the site: one is made from the profile of the task's route. Never across the Tor choice.
 4. The fields (FIELD_RULES, one ordered table), the submit control (SUBMIT_RULES), steps (user name, then Next, then
@@ -22,7 +26,8 @@ What happens, in code, in this order:
 5. Each submit goes through the approval gate as an `Action(kind="sign-in")`: the payment and identity classes come
    first (a sign-in on a payment page still asks the person); an ordinary sign-in needs no approval in any mode.
 6. The outcome (OUTCOME_RULES): signed in, or a failure with its reason. A failure ends: a second `sign_in` for the
-   same site in the task is refused (ATTEMPT_LIMIT) and the failure is a Q8 hint (`sign-in-failed`).
+   same site in the task is refused (ATTEMPT_LIMIT) and the failure is a Q8 hint (`sign-in-failed`); every field it
+   filled that is still on the page is emptied first.
 
 The secret never leaves the vault and the page. Values are filled by Playwright's `fill` on the located element:
 through no agent tool, into no log. The page JS here reads attributes and label texts, never a field's value. A
@@ -38,12 +43,15 @@ ATTEMPT_LIMIT).
 from __future__ import annotations
 
 import asyncio
+import base64
+import html
 import ipaddress
 import re
 import secrets
+import threading
 from dataclasses import dataclass, field
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 from . import sitematch
 from .approvals import Action, normalise, page_action
@@ -134,6 +142,7 @@ class Survey:
     form_actions: dict[tuple[int, int], str | None] = field(default_factory=dict)
     foreign_password: bool = False           # a password field in a frame that failed the domain check
     text: str = ""
+    alerts: str = ""                         # the text of alert regions (role=alert, aria-live, error classes)
 
     def passwords(self) -> list[Field]:
         return [f for f in self.fields if f.type == "password"]
@@ -147,12 +156,24 @@ class Survey:
 TEXT_TYPES = ("text", "email", "tel", "number", "")
 USER_WORDS = re.compile(r"(?<!\w)(user\w*|e ?mail\w*|login|log in|sign in|account\w*|benutzer\w*|identifiant|"
                         r"usuario|utente|χρηστ\w*)(?!\w)")
-OTP_WORDS = re.compile(r"(?<!\w)(otp|totp|2fa|mfa|one time|verification|authenticat\w*|security code|code|"
-                       r"token|bestatigungscode|codigo|κωδικ\w*)(?!\w)")
+# One-time-code wording only: never a bare "code", "token", "verification" or "authenticat*" (a postal code, a promo
+# code, an API token). Read over normalised names (lower case, `_ - / .` as spaces, camelCase split).
+OTP_WORDS = re.compile(r"(?<!\w)(otp|totp|2fa|mfa|one ?time( pass ?code| code| password| pin)?|passcode|"
+                       r"verification code|security code|authentication code|authenticator code|"
+                       r"(log ?in|sign ?in) code|2 ?step|two ?step|sms code|"
+                       r"bestatigungscode|einmalcode|codigo de verificacion|code de verification|"
+                       r"κωδικος επαληθευσης)(?!\w)")
 
 
 def _tokens(f: Field) -> set[str]:
     return set(f.autocomplete.split())
+
+
+def challenge_form(f: Field, fields: list[Field]) -> bool:
+    """A one-time code goes only into a challenge form: the code field is the only text-like input of its form (or,
+    outside any form, of its frame); hidden inputs are never surveyed. A card form's "security code" beside a card
+    number, or a search form's code field beside other inputs, is no challenge."""
+    return all(g.k == f.k for g in fields if g.form == f.form)
 
 
 @dataclass(frozen=True)
@@ -161,14 +182,17 @@ class FieldRule:
     recognises: str
     test: Callable[[Field], bool]
     after_secret_only: bool = False     # only once a password or code was submitted in this sign-in
+    challenge: bool = False             # only the sole text-like input of its form (challenge_form)
 
 
 FIELD_RULES: tuple[FieldRule, ...] = (
     FieldRule("password", "type=password (not a new password)",
               lambda f: f.type == "password" and "new-password" not in _tokens(f)),
-    FieldRule("otp", "autocomplete=one-time-code", lambda f: "one-time-code" in _tokens(f) and f.type != "password"),
-    FieldRule("otp", "names such as otp, code, 2fa, verification",
-              lambda f: f.type in TEXT_TYPES and bool(OTP_WORDS.search(f.text)), after_secret_only=True),
+    FieldRule("otp", "autocomplete=one-time-code, alone in its form",
+              lambda f: "one-time-code" in _tokens(f) and f.type != "password", challenge=True),
+    FieldRule("otp", "one-time-code wording (otp, 2fa, passcode, verification code...), alone in its form",
+              lambda f: f.type in TEXT_TYPES and bool(OTP_WORDS.search(f.text)), after_secret_only=True,
+              challenge=True),
     FieldRule("username", "autocomplete=username or email",
               lambda f: f.type in TEXT_TYPES and bool(_tokens(f) & {"username", "email"})),
     FieldRule("username", "type=email", lambda f: f.type == "email"),
@@ -182,7 +206,8 @@ def fields_for(role: str, fields: list[Field], *, after_secret: bool, taken: set
     for rule in FIELD_RULES:
         if rule.role != role or (rule.after_secret_only and not after_secret):
             continue
-        hit = [f for f in fields if f.k not in taken and rule.test(f)]
+        hit = [f for f in fields if f.k not in taken and rule.test(f)
+               and (not rule.challenge or challenge_form(f, fields))]
         if hit:
             return hit
     return []
@@ -284,10 +309,22 @@ def submit_for(anchor: Field, buttons: list[Button], *, secret_step: bool = True
 
 # -- the outcome rules ---------------------------------------------------------------------------------------------
 
+# Error words count only (a) while a password or real code field is still on the page, (b) inside an alert region
+# (role=alert, aria-live=assertive, an element whose class or id says error, alert or invalid: Survey.alerts), or
+# (c) as a sign-in-specific phrase anywhere (SIGN_IN_ERRORS). "0 failed builds" on a dashboard is none of them.
 ERROR_WORDS = re.compile(r"(?<!\w)(incorrect|invalid|wrong|not recogni[sz]ed|does ?n[o']?t match|do ?n[o']?t match|"
                          r"try again|failed|unknown (user|account|email)|no account|could ?n[o']?t sign|unable to sign|"
                          r"falsch|ungultig|fehlgeschlagen|incorrecto|incorrecta|invalido|errato|errata|"
                          r"λαθος|λανθασμεν\w*)(?!\w)")
+
+
+SIGN_IN_ERRORS = re.compile(r"(?<!\w)((log ?in|sign ?in|authentication) (attempt )?(failed|unsuccessful|error)|"
+                            r"(incorrect|wrong|invalid) (user ?name|e ?mail|password|credentials|login|passcode|code)|"
+                            r"invalid (user ?name|e ?mail) or password|(user ?name|e ?mail) or password (is )?"
+                            r"(incorrect|invalid|wrong)|(could ?n[o']?t|can ?n[o']?t|unable to) (sign|log) ?in|"
+                            r"account (is )?(locked|disabled|suspended)|too many (failed )?(sign ?in |log ?in )?"
+                            r"attempts|anmeldung fehlgeschlagen|falsches passwort|contrasena incorrecta|"
+                            r"mot de passe incorrect|λαθος κωδικος)(?!\w)")
 
 
 @dataclass(frozen=True)
@@ -333,10 +370,17 @@ def outcome(facts: Facts) -> tuple[bool, str]:
     return False, UNCLEAR
 
 
-def new_errors(before: str, after: str) -> bool:
-    """Error words on the page after the submit that were not there before it."""
-    was = {m.group(0) for m in ERROR_WORDS.finditer(normalise(before))}
-    return any(m.group(0) not in was for m in ERROR_WORDS.finditer(normalise(after)))
+def new_errors(before: str, after: str, words: re.Pattern = ERROR_WORDS) -> bool:
+    """Words of `words` on the page after the submit that were not there before it."""
+    was = {m.group(0) for m in words.finditer(normalise(before))}
+    return any(m.group(0) not in was for m in words.finditer(normalise(after)))
+
+
+def sign_in_errors(before: "Survey", after: "Survey", *, fields_left: bool) -> bool:
+    """Whether the page after a submit shows a sign-in error, by the three rules above (new since the submit)."""
+    return ((fields_left and new_errors(before.text, after.text))
+            or new_errors(before.alerts, after.alerts)
+            or new_errors(before.text, after.text, SIGN_IN_ERRORS))
 
 
 # -- the attempt limit ---------------------------------------------------------------------------------------------
@@ -409,7 +453,13 @@ def _survey_js() -> str:
     widgets = document.querySelectorAll('.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey], [id*=captcha i], ' +
                                         '[class*=captcha i], [name*=captcha i]').length;
   } catch (e) { widgets = 0; }
-  return {fields, buttons, formActions, frames, widgets, title: document.title || '',
+  let alerts = '';
+  try {
+    alerts = [...document.querySelectorAll('[role=alert], [aria-live=assertive], [class*=error i], [id*=error i], ' +
+                                          '[class*=alert i], [id*=alert i], [class*=invalid i], [id*=invalid i]')]
+      .filter(vis).map(e => _text(e.innerText || '')).join(' \n ').slice(0, 4000);
+  } catch (e) { alerts = ''; }
+  return {fields, buttons, formActions, frames, widgets, alerts, title: document.title || '',
           text: _text(document.body ? document.body.innerText : '').slice(0, 6000)};
 }
 """
@@ -437,17 +487,46 @@ def _live_js() -> str:
         && _formOf(btn) === form) sub = btn;
   }
   const pick = (a) => (sub && _has(sub, 'form' + a)) ? _attr(sub, 'form' + a) : (_has(form, a) ? _attr(form, a) : null);
+  const resolve = (a) => {
+    if (a === null || a.trim() === '') return doc.URL;
+    try { return new URL(a.trim(), doc.baseURI).href; } catch (e) { return 'invalid:'; }
+  };
   const m = pick('method');
   out.method = m === null ? null : m.trim().toLowerCase();
-  const a = pick('action');
-  if (a === null || a.trim() === '') out.action = doc.URL;
-  else { try { out.action = new URL(a.trim(), doc.baseURI).href; } catch (e) { out.action = 'invalid:'; } }
+  out.action = resolve(pick('action'));
+  // every submitter of the form that is not disabled, visible or not (a 1x1 button is still the default button):
+  // its own formaction and formmethod, when it has them
+  out.submitters = [];
+  const isSub = (b) => { const t = b.tagName.toLowerCase(), ty = (_attr(b, 'type') || '').trim().toLowerCase();
+    return (t === 'button' && (ty === '' || ty === 'submit')) || (t === 'input' && ['submit', 'image'].includes(ty)); };
+  const all = new Set([...doc.querySelectorAll('button, input')].filter(b => _formOf(b) === form));
+  for (const b of all) {
+    if (!isSub(b) || _has(b, 'disabled')) continue;
+    out.submitters.push({action: _has(b, 'formaction') ? resolve(_attr(b, 'formaction')) : null,
+                         method: _has(b, 'formmethod') ? (_attr(b, 'formmethod') || '').trim().toLowerCase() : null});
+  }
   return out;
 }
 """
 
 
 LIVE_JS = _live_js()
+
+
+def _request_submit_js() -> str:
+    """Submit the element's form with no submitter (its own method and action), by the prototype's method (a page's
+    own `form.requestSubmit` or a control named `requestSubmit` cannot stand in for it)."""
+    from .browser.agent_tools import FORM_JS
+    return "(el) => {" + FORM_JS + r"""
+  const form = _formOf(el);
+  if (!form) return false;
+  HTMLFormElement.prototype.requestSubmit.call(form);
+  return true;
+}
+"""
+
+
+REQUEST_SUBMIT_JS = _request_submit_js()
 
 
 def _page_facts_js() -> str:
@@ -498,6 +577,7 @@ async def survey(page: Any, domains: tuple[str, ...], *, after_secret: bool = Fa
             continue
         if fr is main:
             out.text = raw.get("text") or ""
+        out.alerts += (" \n " if out.alerts else "") + str(raw.get("alerts") or "")
         for f in raw.get("fields") or []:
             out.fields.append(Field(k=str(f["k"]), type=str(f.get("type") or "text"),
                                     autocomplete=str(f.get("autocomplete") or ""),
@@ -551,6 +631,155 @@ class Stop(Exception):
         self.result = result
 
 
+# -- the request guard ---------------------------------------------------------------------------------------------
+
+def _json_unescape(text: str) -> str:
+    out = re.sub(r"\\u([0-9a-fA-F]{4})", lambda m: chr(int(m.group(1), 16)), text)
+    return re.sub(r"\\([\"\\/])", r"\1", out)
+
+
+DECODINGS: tuple[Callable[[str], str], ...] = (unquote, unquote_plus, html.unescape, _json_unescape)
+DECODE_ROUNDS = 3
+
+
+def variants(text: str) -> set[str]:
+    """The text as sent and as every decoding (percent, percent with + for space, HTML entities, JSON escapes) and
+    their combinations, up to DECODE_ROUNDS deep, can read it: whichever way a page encodes a secret, one of these
+    holds it as typed."""
+    out, frontier = {text}, {text}
+    for _ in range(DECODE_ROUNDS):
+        new = set()
+        for t in frontier:
+            for f in DECODINGS:
+                try:
+                    u = f(t)
+                except Exception:  # noqa: BLE001
+                    continue
+                if u not in out:
+                    new.add(u)
+        if not new:
+            break
+        out |= new
+        frontier = new
+    return out
+
+
+class RequestGuard:
+    """For the rest of a task once it has run sign_in for a site: any request that carries the entry's password, a
+    code computed for it or its seed (never the user name: it is no secret to the site's neighbours), in its URL, its
+    body or any header, raw or in any encoding (`variants`), to a host off the entry's domains (sitematch's rule,
+    `url_problem`), is aborted. A body that cannot be read counts as carrying one.
+
+    It runs in two places on the browser (BrowserRunner.add_guard): a route on every context the task's browser opens
+    (site-profile switches too), and a CDP Fetch interception on every page, which also sees each hop of a redirect
+    (a 307 or 308 resends the body; Playwright's routes never see a redirect's next hop). The request always leaves
+    from the browser itself: nothing is fetched by Playwright's driver (that would leave from another machine and
+    outside Tor). `judge` is the one decision; blocks are counted, and those outside a running sign-in are queued
+    (`pending`) for the agent to record as denial hints."""
+
+    def __init__(self, site: str, domains: tuple[str, ...] | list[str]):
+        self.site, self.domains = site, tuple(domains)
+        self._values: set[str] = set()
+        self._codes: set[str] = set()
+        self._code_rx: re.Pattern | None = None
+        self._lock = threading.Lock()
+        self.blocks = 0
+        self.active = False                  # a sign-in is running (its own refusal names the block)
+        self.pending: list[tuple[str, bool]] = []   # blocked outside a sign-in (URL, body unread): denial hints
+
+    def __repr__(self) -> str:
+        return f"RequestGuard({self.site!r}, <{len(self._values) + len(self._codes)} hidden>)"
+
+    def add(self, value: Any, kind: str = "password") -> None:
+        """kind: password | seed | code (a user name is not watched for)."""
+        if not isinstance(value, str) or not value:
+            return
+        with self._lock:
+            if kind == "code" and value.isdigit():
+                self._codes.add(value)
+                self._code_rx = re.compile(r"(?<!\d)(" + "|".join(sorted(self._codes)) + r")(?!\d)")
+            elif kind == "seed":
+                compact = re.sub(r"[\s=]", "", value)
+                self._values |= {v for v in {value, compact, compact.upper(), compact.lower()} if v}
+            elif kind != "username":
+                self._values.add(value)
+
+    def carries(self, text: Any) -> bool:
+        if not isinstance(text, str) or not text:
+            return False
+        with self._lock:
+            values, rx = tuple(self._values), self._code_rx
+        if not values and rx is None:
+            return False
+        for t in variants(text):
+            if any(v in t for v in values) or (rx is not None and rx.search(t)):
+                return True
+        return False
+
+    def judge(self, url: str, headers: Any, body: str | None) -> bool:
+        """True: abort this request. `headers` a dict or (name, value) pairs; `body` None when it could not be
+        read."""
+        try:
+            off = url_problem(url, self.domains) is not None
+            if not off:
+                return False
+            pairs = list(headers.items()) if isinstance(headers, dict) else list(headers or [])
+            unread = body is None
+            carried = (unread or self.carries(url) or self.carries(body)
+                       or any(self.carries(f"{k}: {v}") or self.carries(str(v)) for k, v in pairs))
+        except Exception:  # noqa: BLE001 - a request Scout cannot judge, off the entry's domains: aborted
+            carried, unread = True, True
+        if carried:
+            with self._lock:
+                self.blocks += 1
+                if not self.active:
+                    self.pending.append((str(url)[:300], unread))
+        return carried
+
+    def drain(self) -> list[tuple[str, bool]]:
+        """The requests blocked outside a sign-in since the last drain: (URL, whether only because its body could
+        not be read)."""
+        with self._lock:
+            out, self.pending = self.pending, []
+        return out
+
+    async def route(self, route: Any, request: Any) -> None:
+        """The context route (Playwright): judge, then abort or hand on to the other routes."""
+        try:
+            try:
+                buf = request.post_data_buffer
+                body = buf.decode("utf-8", "replace") if buf else ""
+            except Exception:  # noqa: BLE001 - a body that cannot be read may carry anything
+                body = None
+            try:
+                headers = await request.all_headers()
+            except Exception:  # noqa: BLE001
+                headers = dict(request.headers or {})
+            if self.judge(request.url, headers, body):
+                await route.abort("blockedbyclient")
+                return
+        except Exception:  # noqa: BLE001 - fall through to the other handlers
+            pass
+        try:
+            await route.fallback()
+        except Exception:  # noqa: BLE001 - the request was already handled or the page went away
+            pass
+
+
+def cdp_request_body(request: dict) -> str | None:
+    """A CDP Fetch request's body as text: postData, else the postDataEntries' bytes; None when it has one that CDP
+    did not include (it could carry anything)."""
+    if request.get("postData") is not None:
+        return str(request["postData"])
+    entries = request.get("postDataEntries")
+    if entries:
+        try:
+            return "".join(base64.b64decode(e.get("bytes") or "").decode("utf-8", "replace") for e in entries)
+        except Exception:  # noqa: BLE001
+            return None
+    return None if request.get("hasPostData") else ""
+
+
 class SignIn:
     """One sign-in on the browser's current page with one vault entry. Runs the browser steps on the runner's loop
     and the approval gate (`approve`, the agent's `_gate`) on the caller's thread.
@@ -565,54 +794,39 @@ class SignIn:
     aborts any request that carries one of the secrets to a host off the entry's domains."""
 
     def __init__(self, runner: Any, entry: Any, approve: Callable[[Action], bool], *,
-                 otp: Callable[[Any], str] | None = None, secrets: Any = None):
+                 otp: Callable[[Any], str] | None = None, secrets: Any = None, guard: RequestGuard | None = None):
         from . import redact, vault
         self.r, self.entry, self.approve = runner, entry, approve
         self.otp = otp or vault.otp_now
         self.domains = tuple(entry.domains)
         self.secrets = secrets if secrets is not None else redact.Secrets()
+        self.guard = guard if guard is not None else RequestGuard(entry.site, self.domains)
         self.secret_sent = False
         self.submitted = False
-        self.blocked = False                 # the request guard stopped a request carrying a secret elsewhere
+        self._blocks_at_start = self.guard.blocks
         self._filled: list[Any] = []         # the handles filled in the current step (cleared on a failure)
-        self._context: Any = None
+        self._every_filled: list[Any] = []   # every handle filled in this sign-in (emptied when it fails)
+
+    @property
+    def blocked(self) -> bool:
+        """The request guard stopped a request carrying a secret elsewhere since this sign-in began."""
+        return self.guard.blocks > self._blocks_at_start
 
     def _remember(self) -> None:
-        """The secrets this sign-in may use, known to the task's scrubber (scout/redact.py) before anything is typed."""
+        """The secrets this sign-in may use, known to the task's scrubber (scout/redact.py) and to the request guard
+        before anything is typed."""
         self.secrets.add(self.entry.username, "username")
         self.secrets.add(self.entry.password, "password")
         self.secrets.add(self.entry.otp_seed, "seed")
+        self.guard.add(self.entry.password, "password")
+        self.guard.add(self.entry.otp_seed, "seed")
 
-    # the request guard (on the runner's loop)
-    async def _guard(self, route: Any, request: Any) -> None:
-        try:
-            try:
-                body = request.post_data_buffer
-                text = body.decode("utf-8", "replace") if body else ""
-            except Exception:  # noqa: BLE001 - a body that cannot be read may carry anything
-                text = None
-            carried = self.secrets.contains(request.url) or text is None or self.secrets.contains(text)
-            if carried and url_problem(request.url, self.domains):
-                self.blocked = True
-                await route.abort()
-                return
-        except Exception:  # noqa: BLE001 - fall through to the other handlers
-            pass
-        try:
-            await route.fallback()
-        except Exception:  # noqa: BLE001 - the request was already handled or the page went away
-            pass
-
-    def _watch(self, on: bool) -> None:
-        async def go():
-            if on:
-                page = await self.r._ensure()
-                self._context = page.context
-                await self._context.route("**/*", self._guard)
-            elif self._context is not None:
-                ctx, self._context = self._context, None
-                await ctx.unroute("**/*", self._guard)
-        self.r.run(go(), timeout=30)
+    def _watch(self) -> None:
+        """The request guard on the browser, for the rest of the task (never removed): on this context and every
+        later one, and on every page by CDP. Raises when the current page is not watched (nothing is typed)."""
+        self.r.add_guard(self.guard)
+        if not self.r.run(self.r.guard_ready(), timeout=30):
+            raise RuntimeError("the page's requests are not watched")
 
     # browser pieces (on the runner's loop)
     def _survey(self) -> Survey:
@@ -636,6 +850,18 @@ class SignIn:
             if secret_step and live.get("method") != "post":
                 return refused("the sign-in form sends with GET (no method=\"post\"): the password or code would "
                                "go into the address, where histories and logs keep it", "hand_to_human")
+            subs = live.get("submitters")
+            if not isinstance(subs, list):
+                return refused("Scout could not read the sign-in form's buttons", "hand_to_human")
+            for b in subs:            # a page with such a button (hidden or not) is not trusted with a password
+                a = b.get("action") if isinstance(b, dict) else "invalid:"
+                if a is not None and url_problem(a, self.domains):
+                    return refused(f"a button of the sign-in form submits to another place: "
+                                   f"{url_problem(a, self.domains)}", gate="sign-in-domain")
+                m = b.get("method") if isinstance(b, dict) else "invalid"
+                if secret_step and m is not None and m != "post":
+                    return refused("a button of the sign-in form sends with another method than POST "
+                                   f"(formmethod={str(m)[:20]!r})", "hand_to_human")
         return None
 
     async def _checked(self, target: Field, button: Button | None, *, secret_step: bool) -> tuple[Any, Any]:
@@ -670,6 +896,7 @@ class SignIn:
             h, _ = await self._checked(f, button, secret_step=secret_step)
             await h.evaluate("el => Element.prototype.setAttribute.call(el, 'data-scout-secret', '1')")
             self._filled.append(h)
+            self._every_filled.append(h)
             await h.fill(value(), timeout=FILL_TIMEOUT_MS)
         try:
             self.r.run(go(), timeout=30)
@@ -678,13 +905,18 @@ class SignIn:
         except Exception:  # noqa: BLE001 - never an exception's text: it could quote what was typed
             raise Stop(refused(f"could not fill the {what} field", NEXT_HAND_OFF)) from None
 
-    def _clear(self) -> None:
-        """Empty the fields filled in this step, by their handles (never a page a script navigated to)."""
-        handles, self._filled = self._filled, []
+    def _clear(self, every: bool = False) -> None:
+        """Empty the fields filled in this step (`every`: in this whole sign-in) that are still in their page, by
+        their handles (never a page a script navigated to)."""
+        handles, self._filled = (self._every_filled if every else self._filled), []
+        if every:
+            self._every_filled = []
 
         async def go():
             for h in handles:
                 try:
+                    if not await h.evaluate("el => el.isConnected"):
+                        continue
                     await h.fill("", timeout=2000)
                 except Exception:  # noqa: BLE001 - best effort: a page that went away keeps nothing of ours
                     pass
@@ -744,7 +976,13 @@ class SignIn:
             self.submitted = True                     # from here on, the attempt counts (ATTEMPT_LIMIT)
             if bh is not None:
                 await bh.click(timeout=LOAD_TIMEOUT_MS)
-            else:
+            elif anchor.form[1] >= 0:
+                # never Enter in a form: Enter submits with the form's default button, which may be a hidden one
+                # with a formaction or formmethod of its own. requestSubmit() with no submitter uses the form's own
+                # method and action, which _checked has just read.
+                if not await h.evaluate(REQUEST_SUBMIT_JS):
+                    raise Stop(refused("could not submit the sign-in form", NEXT_HAND_OFF))
+            else:                                     # fields outside any form (a script sends them): Enter
                 await h.press("Enter", timeout=LOAD_TIMEOUT_MS)
             for state in ("domcontentloaded", "load"):
                 try:
@@ -796,6 +1034,7 @@ class SignIn:
     def _code(self) -> str:
         code = self.otp(self.entry)
         self.secrets.add(code, "code")
+        self.guard.add(code, "code")
         return code
 
     def _step(self, s: Survey, p: Picked) -> str:
@@ -839,10 +1078,11 @@ class SignIn:
     def run(self) -> Result:
         self._remember()
         try:
-            self._watch(True)
+            self._watch()
         except Exception:  # noqa: BLE001 - without the guard, nothing is typed
             return refused("Scout could not watch the page's requests during the sign-in, so it does not sign in",
                            "hand_to_human")
+        self.guard.active = True
         try:
             r = self._run()
         except Stop as e:
@@ -852,13 +1092,11 @@ class SignIn:
                         "hand_to_human")
             if self.submitted:
                 r = Result(False, "failed", "the browser failed during the sign-in", NEXT_FAILED)
-        finally:
-            try:
-                self._watch(False)
-            except Exception:  # noqa: BLE001
-                pass
         if self.blocked:                      # the page tried to send a secret elsewhere: never a success
             r = refused(BLOCKED, gate="sign-in-domain")
+        if not r.signed_in:                   # before anything else: no filled field is left for a script to send
+            self._clear(every=True)
+        self.guard.active = False
         r.submitted = r.submitted or self.submitted
         if r.submitted and r.outcome == "refused":     # anything that ends a sign-in after a submit is a failure
             r.outcome, r.next = "failed", NEXT_FAILED
@@ -875,7 +1113,8 @@ class SignIn:
                 raise self._captcha(s)
             p = pick(s.fields, after_secret=self.secret_sent)
             if before is not None:
-                errors = new_errors(before.text, s.text)
+                left = bool(s.passwords()) or bool(fields_for("otp", s.fields, after_secret=True))
+                errors = sign_in_errors(before, s, fields_left=left)
                 wants = (p.otp is not None and "otp" not in sent) or \
                         (p.password is not None and "password" not in sent) or \
                         (p.username is not None and p.password is None and not sent)

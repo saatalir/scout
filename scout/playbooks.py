@@ -318,7 +318,14 @@ def trace_from_actions(actions: list[dict], objective: str) -> dict:
 
 
 def write_trace(path: Path, actions: list[dict], objective: str) -> Path | None:
+    """The trace, in the task folder. S3: every value is scrubbed of the secrets sign_in used in the task (keys and
+    structure kept), so a draft promoted from it (scout/promote.py) never carries one."""
     if not actions:
         return None
-    path.write_text(yaml.safe_dump(trace_from_actions(actions, objective), sort_keys=False, allow_unicode=True))
+    from .redact import lookup
+    trace = trace_from_actions(actions, objective)
+    secrets = lookup(path.parent)
+    if secrets is not None:
+        trace = secrets.scrubbed(trace, skip=frozenset())
+    path.write_text(yaml.safe_dump(trace, sort_keys=False, allow_unicode=True))
     return path

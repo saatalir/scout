@@ -424,6 +424,10 @@ class BrowserRunner:
         self._consent_tried: set[str] = set()        # page URLs where a banner was already handled (B6)
         self.on_denial: Callable[..., None] | None = None   # Q8: set by the agent; told when a gate here refuses
         self.secret_domains: tuple[str, ...] = ()    # S3: set by the agent: the domains sign_in used in this task
+        self.guards: list[Any] = []                  # S3: request guards (signin.RequestGuard), for the whole task
+        self._guard_ctx: Any = None                  # the context the guards' routes are on
+        self._guard_routes: set[int] = set()
+        self._guard_pages: dict[int, Any] = {}       # id(page or frame) -> the task attaching its CDP interception
 
     def _denied(self, gate: str, refused: str, url: str | None = None) -> None:
         """Q8: a gate here refused: the agent keeps a denial hint (never a value that was to be typed)."""
@@ -477,9 +481,88 @@ class BrowserRunner:
                     await self.setup(self.session.context)
                 if self.session.profile.host.kind != "local":
                     await self._remote_downloads()
+                if self.guards:
+                    await self._install_guards()
             self.page = await self.session.new_page()
             self._watch(self.page)
+            if self.guards:
+                await self._guard_page(self.page)
         return self.page
+
+    # -- S3: the request guards, for the rest of the task, on every context and every page ----------------------
+    def add_guard(self, guard: Any) -> None:
+        """Keep `guard` (its `route` and `judge`) on this browser for the rest of the task: on the open context and
+        each later one (site-profile switches), on every page by CDP Fetch interception (which sees redirect hops)."""
+        if guard not in self.guards:
+            self.guards.append(guard)
+        if self.session is not None:
+            self.run(self._install_guards(), timeout=30)
+
+    async def guard_ready(self) -> bool:
+        """The current page is watched by the guards (its CDP interception is on)."""
+        page = await self._ensure()
+        return bool(self.guards) and await self._guard_page(page)
+
+    async def _install_guards(self) -> None:
+        ctx = self.session.context
+        if self._guard_ctx is not ctx:
+            self._guard_ctx, self._guard_routes, self._guard_pages = ctx, set(), {}
+            ctx.on("page", lambda p: asyncio.ensure_future(self._guard_page(p)))
+        for g in list(self.guards):
+            if id(g) not in self._guard_routes:
+                await ctx.route("**/*", g.route)
+                self._guard_routes.add(id(g))
+        for p in list(ctx.pages):
+            await self._guard_page(p)
+
+    async def _guard_page(self, target: Any) -> bool:
+        """CDP Fetch interception on a page (or an out-of-process frame), once: True when it is on."""
+        key = id(target)
+        if key not in self._guard_pages:
+            self._guard_pages[key] = asyncio.ensure_future(self._attach_guard(target))
+        try:
+            return bool(await asyncio.shield(self._guard_pages[key]))
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _attach_guard(self, target: Any) -> bool:
+        try:
+            ctx = self.session.context
+            cdp = await ctx.new_cdp_session(target)
+        except Exception:  # noqa: BLE001 - not Chromium, or a frame in its page's process (the page's covers it)
+            return False
+        cdp.on("Fetch.requestPaused", lambda ev: asyncio.ensure_future(self._paused(cdp, ev)))
+        try:
+            await cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+        except Exception:  # noqa: BLE001
+            return False
+        if hasattr(target, "main_frame"):         # a page: its frames that run in a process of their own, too
+            def on_frame(fr):
+                if fr is target.main_frame:
+                    return
+                t = self._guard_pages.get(id(fr))
+                if t is not None and t.done() and (t.cancelled() or t.exception() or not t.result()):
+                    del self._guard_pages[id(fr)]          # not its own process before: try again after this move
+                asyncio.ensure_future(self._guard_page(fr))
+            target.on("framenavigated", on_frame)
+        return True
+
+    async def _paused(self, cdp: Any, ev: dict) -> None:
+        """One request paused by the CDP interception: every guard judges it; aborted, or let go on."""
+        from ..signin import cdp_request_body
+        req = ev.get("request") or {}
+        try:
+            body = cdp_request_body(req)
+            abort = any(g.judge(str(req.get("url") or ""), req.get("headers") or {}, body) for g in list(self.guards))
+        except Exception:  # noqa: BLE001
+            abort = False
+        try:
+            if abort:
+                await cdp.send("Fetch.failRequest", {"requestId": ev["requestId"], "errorReason": "BlockedByClient"})
+            else:
+                await cdp.send("Fetch.continueRequest", {"requestId": ev["requestId"]})
+        except Exception:  # noqa: BLE001 - the page went away
+            pass
 
     async def _remote_downloads(self) -> None:
         """Attached over CDP, Playwright would tell a remote browser to save downloads in a folder of *this*
@@ -906,6 +989,7 @@ class BrowserRunner:
         self.opener, self._popups, self._downloads, self._watched = {}, [], [], set()
         self.remote_dir, self._remote, self._remote_order = None, {}, []
         self._consent_tried, self.dialogs = set(), []
+        self._guard_ctx, self._guard_routes, self._guard_pages = None, set(), {}   # S3: on the next context again
         self.profile = profile
         return left
 
