@@ -985,6 +985,412 @@ def test_what_truly_sends_deletes_pays_or_signs_still_asks():
         assert d.asked and d.statuses[-1] == "refused", name
 
 
+# ================================================================ C3: the second review's findings (N1–N22, 2026-12-22)
+def test_a_line_the_person_approved_is_judged_again_and_refused_when_the_screen_changed():
+    """N2: the person approves a click on Send; meanwhile a password field takes its place: the click never goes
+    out, and the person is not asked again."""
+    f = fake(SEND, MESSAGE)
+    swapped = dataclasses.replace(PASSWORD, rect=SEND.rect)
+
+    def ask(summary: str) -> bool:
+        f.drop(SEND.id)
+        f.put(swapped)
+        asked.append(summary)
+        return True
+
+    asked: list[str] = []
+    d = Driver(f, ApprovalPolicy("ask"), ask_human=ask, sleep=lambda s: None)
+    t = c.parse(f"click {centre(SEND)}", coords="pixels", size=(W, H), elements=table(SEND, MESSAGE))
+    r = d.run(t.runnable, f.frame.mapping)
+    assert [x.status for x in r.turn.lines] == ["refused"] and len(asked) == 1
+    assert "the screen changed while waiting for the approval" in r.turn.lines[0].detail
+    assert not any(isinstance(e, ev.MouseDown) for e in f.posted)
+    # the same answer on a fresh read: it runs
+    f = fake(SEND, MESSAGE)
+    d = drive(f"click {centre(SEND)}", f, mode="ask", yes=True)
+    assert d.statuses == ["done"] and len(d.asked) == 1
+
+
+def test_a_focus_that_moved_while_waiting_refuses_the_approved_line():
+    body = dataclasses.replace(BODY)
+    f = fake(body, dataclasses.replace(SUBJECT, focused=False))
+    asked: list[str] = []
+
+    def ask(summary: str) -> bool:
+        asked.append(summary)
+        f.focus(SUBJECT.id)
+        return True
+
+    d = Driver(f, ApprovalPolicy("ask"), ask_human=ask, sleep=lambda s: None)
+    r = d.run(turn("press enter", body), f.frame.mapping)
+    assert [x.status for x in r.turn.lines] == ["refused"] and len(asked) == 1
+    assert not any(isinstance(e, ev.KeyDown) and e.key == "enter" for e in f.posted)
+
+
+def test_the_pointer_is_forgotten_between_turns_and_a_button_needs_a_move_first():
+    """N3: turn 1 holds at A and moves to B; letting go moves back to A. Turn 2's `hold mouse` is not judged at B
+    (or anywhere): it is refused until the pointer is moved in that turn."""
+    a, b = centre(NEXT), centre(SEND)
+    f = fake(NEXT, SEND)
+    driver = Driver(f, ApprovalPolicy("auto"), sleep=lambda s: None)
+    drive(f"move {a}\nhold mouse\nmove {b}", f, driver=driver)
+    assert driver.executor.held.pointer is None and driver.executor.held.empty
+    d = drive("hold mouse", f, driver=driver)
+    assert d.statuses == ["refused"] and d.rules == ["no-pointer"] and "move first" in d.last.how
+    d = drive("release mouse", f, driver=driver)
+    assert d.rules == ["no-pointer"]
+    d = drive(f"move {a}\nhold mouse\nrelease mouse", f, driver=driver)
+    assert d.statuses == ["done", "done", "done"]
+
+
+def test_letting_go_records_the_move_back():
+    f = fake(NEXT)
+    x = Executor(f, sleep=lambda s: None)
+    t = c.parse("move 10 10\nhold mouse\nmove 500 500", coords="pixels", size=(W, H), elements={})
+    x.run(t.runnable, f.frame.mapping, before=lambda cmd: None)
+    moves = [e for e in f.posted if isinstance(e, ev.MouseMove)]
+    assert (moves[-1].x, moves[-1].y) == (moves[0].x, moves[0].y)      # moved back before the button went up
+    assert x.held.pointer is None                            # and forgotten at the end of the turn
+
+
+class _Recording(g.Gate):
+    def __init__(self, fail_judge_on: int | None = None):
+        super().__init__()
+        self.ran_with: list = []
+        self.judged = 0
+        self.fail_judge_on = fail_judge_on
+
+    def judge(self, cmd, situation, held=None):
+        self.judged += 1
+        if self.judged == self.fail_judge_on:
+            raise RuntimeError("judge broke")
+        return super().judge(cmd, situation, held)
+
+    def ran(self, cmd, situation, held=None, *, ok=True):
+        assert situation is not None
+        self.ran_with.append(cmd.line)
+        super().ran(cmd, situation, held, ok=ok)
+
+
+@pytest.mark.parametrize("where", ["facts", "judge", "ask"])
+@pytest.mark.parametrize("on_line", [1, 2])
+def test_an_error_before_a_line_fails_it_lets_go_and_never_counts_it_as_run(where, on_line):
+    """N4: an error in the facts, the judge or the approval callback fails that line, lets go of what earlier lines
+    hold, and never reaches `gate.ran`."""
+    f = fake(SEND, MESSAGE)
+    calls = {"facts": 0}
+
+    def facts():
+        calls["facts"] += 1
+        if where == "facts" and calls["facts"] == on_line:
+            raise RuntimeError("facts broke")
+        return g.Facts()
+
+    def ask(summary: str) -> bool:
+        if where == "ask":
+            raise RuntimeError("the person's terminal broke")
+        return True
+
+    gate = _Recording(fail_judge_on=on_line if where == "judge" else None)
+    d = Driver(f, ApprovalPolicy("ask"), gate=gate, facts=facts, ask_human=ask, sleep=lambda s: None)
+    line = f"click {centre(SEND)}" if where == "ask" else "press a"
+    text = line if on_line == 1 else f"hold shift\n{line}"
+    t = c.parse(text, coords="pixels", size=(W, H), elements=table(SEND, MESSAGE))
+    r = d.run(t.runnable, f.frame.mapping)
+    assert r.turn.lines[on_line - 1].status == "failed"
+    assert gate.ran_with == list(range(1, on_line))
+    assert f.state.empty and not d.executor.held.keys            # shift was let go
+    if on_line == 2:
+        assert r.turn.released == ["shift"]
+
+
+def test_keys_are_let_go_through_the_driver_on_stop_and_on_timeout():
+    f = fake(SEND, MESSAGE)
+    d = Driver(f, ApprovalPolicy("ask"), sleep=lambda s: None,
+               ask_human=lambda s: d.executor.stop.set() or True)
+    t = c.parse(f"hold shift\nclick {centre(SEND)}", coords="pixels", size=(W, H), elements=table(SEND, MESSAGE))
+    r = d.run(t.runnable, f.frame.mapping)
+    assert [x.status for x in r.turn.lines] == ["done", "stopped"] and r.turn.released == ["shift"] and f.state.empty
+    now = [0.0]
+    f = fake(MESSAGE)
+
+    reads = iter([0.0, 100.0])
+
+    def facts():
+        now[0] += next(reads)                 # the second line's read took longer than the turn has
+        return g.Facts()
+
+    x = Executor(f, clock=lambda: now[0], sleep=lambda s: None)
+    d = Driver(f, ApprovalPolicy("auto"), executor=x, facts=facts)
+    t = c.parse('hold shift\ntype "a"', coords="pixels", size=(W, H), elements=table(MESSAGE))
+    r = d.run(t.runnable, f.frame.mapping)
+    assert r.turn.lines[-1].status == "timeout" and r.turn.released == ["shift"] and f.state.empty
+
+
+def test_waiting_for_the_person_does_not_count_against_the_turns_time_limit():
+    """N13: the person took longer than the turn's 60 s to answer; the approved click still runs."""
+    now = [0.0]
+    f = fake(SEND, MESSAGE)
+    x = Executor(f, clock=lambda: now[0], sleep=lambda s: None)
+
+    def ask(summary: str) -> bool:
+        now[0] += 600.0
+        return True
+
+    d = Driver(f, ApprovalPolicy("ask"), executor=x, ask_human=ask)
+    t = c.parse(f"click {centre(SEND)}\nwait 100", coords="pixels", size=(W, H), elements=table(SEND, MESSAGE))
+    r = d.run(t.runnable, f.frame.mapping)
+    assert [x.status for x in r.turn.lines] == ["done", "done"]
+
+
+def test_the_executor_reads_held_keys_for_press_too():
+    """N6: shift held by one line and insert pressed by the next paste into a focused password field."""
+    f = fake(FOCUSED_PW)
+    denied = []
+    t = c.parse("hold shift\npress insert", coords="pixels", size=(W, H), elements={})
+    r = Executor(f, on_denial=lambda gate, refused: denied.append(gate)).run(t.runnable, f.frame.mapping)
+    assert [x.status for x in r.lines] == ["done", "refused"] and denied == ["password"]
+    assert not any(isinstance(e, ev.KeyDown) and e.key == "insert" for e in f.posted)
+
+
+def test_a_crop_is_judged_on_the_pixels_the_click_lands_on():
+    """N18: a click found on an `inspect` crop is judged on the capture's pixels, where the click lands."""
+    from scout.computer import capture as cap
+    from scout.computer.driver import mappings
+    pw = Element(2, "password text", "Password", rect=(800, 400, 300, 60), password=True)
+    f = FakeBackend(1280, 800, elements=[pw])
+    c5 = cap.Capturer(f, cap.CaptureSettings(quiet_ms=0, settle_ms=0), clock=lambda: 0.0, sleep=lambda s: None)
+    shot = c5.frame()
+    crop = c5.inspect(c.Rect(700, 300, 500, 300, "pixels"))
+    m, source = mappings(crop)
+    assert m is crop.mapping and source == shot.capture
+    cx, cy = crop.mapping.to_shot(950, 430)                       # the password field's middle, on the crop
+    t = c.parse(f"click {int(cx)} {int(cy)}", coords="pixels", size=(crop.width, crop.height), elements={})
+    r = Driver(f, ApprovalPolicy("auto"), sleep=lambda s: None).run(t.runnable, crop)
+    assert r.rulings[0].verdict.rule == "password" and not any(isinstance(e, ev.MouseDown) for e in f.posted)
+    with pytest.raises(TypeError):
+        mappings(object())
+
+
+def test_a_password_field_whose_name_also_holds_a_harmless_phrase_is_one():
+    """N7: the harmless phrase is taken out first, then the rest is read."""
+    named = el(8, "entry", "Password (see password requirements)", (10, 10, 300, 30), focused=True)
+    assert one('type "x"', named).rule == "password"
+    assert one('type #8 "x"', named).rule == "password"
+    assert g.says_password(el(9, "entry", "Contraseña", focused=True))
+    assert not g.says_password(el(9, "entry", "Password requirements", focused=True))
+
+
+@pytest.mark.parametrize("name", ["Show password", "Reveal password", "show the password"])
+def test_pressing_show_password_is_refused_by_the_password_gate(name):
+    """N15: it would put the password on the screen the model sees."""
+    b = el(9, "push button", name, (10, 10, 120, 20))
+    for line in (f"click {centre(b)}", "press #9"):
+        v = one(line, b)
+        assert (v.outcome, v.rule, v.gate) == (g.DENIED, "password", "password"), line
+    assert one("press space", dataclasses.replace(b, focused=True)).rule == "password"
+    for harmless in ("Hide password", "Forgot password?", "Password rules"):
+        h = el(9, "push button", harmless, (10, 10, 120, 20))
+        assert one(f"click {centre(h)}", h).outcome == g.ALLOWED, harmless
+
+
+def test_a_text_field_named_password_counts_on_the_screen_and_under_a_press():
+    named = el(8, "entry", "Password", (100, 400, 200, 30))
+    assert one(f"click {centre(named)}", named).rule == "password"
+    assert one('type "x"', named, NEXT).rule == "password"          # unknown focus, a password field on screen
+    assert one('type "x"', NEXT, el(9, "push button", "Password help", (0, 0, 9, 9))).rule != "password"
+
+
+def test_typing_under_a_held_key_still_counts_as_entering_text():
+    """N15: `hold ctrl` then `type "x"` with an unknown focus and a password field on screen is refused."""
+    v = g.Gate().judge(turn('type "x"')[0], situation(PASSWORD, NEXT), ev.Held(keys=["ctrl"]))
+    assert v.rule == "password"
+
+
+def test_every_line_a_return_runs_is_checked_not_only_the_first():
+    """N8: `type "ls\\nsud\\t\\n"` on a person's own desktop: the second line is completed and unknown."""
+    d = drive('type "ls\\nsud\\t\\n"', term_fake(), mode="auto")
+    assert d.rules == ["unchecked-command"] and d.asked
+    lines, rest = g.walk(g.TypedLine(), "ls\nsud\t\nab")
+    assert [(t.text, t.known) for t in lines] == [("ls", True), ("sud\t", False)] and rest == g.TypedLine("ab")
+    lines, rest = g.walk(g.TypedLine("ls \\"), "\n-la\n")
+    assert [(t.text, t.known) for t in lines] == [("ls \\\n-la", True)] and rest == g.TypedLine()
+    assert g.TypedLine().after("x" * (g.TYPED_LINE_CAP + 5)).known is False
+
+
+@pytest.mark.parametrize("text", ['hold o', 'hold space', 'hold enter', 'press shift+\\', 'press shift+1',
+                                  'hold shift\npress 7'])
+def test_keys_the_typed_line_cannot_follow_are_refused_in_a_terminal(text):
+    """N9: `type "sud"`, `hold o`, `release o`, `type " ls\\n"` spells sudo unseen; shift with a symbol is a pipe."""
+    d = drive(f'type "sud"\n{text}', term_fake(), mode="auto")
+    assert d.rules[-1] == "shell-keys" and d.statuses[-1] == "refused" and not d.denials
+    assert "use type" in d.last.how
+
+
+def test_shift_held_reads_with_a_letter_and_keys_stay_free_outside_a_terminal():
+    d = drive('type "sud"\nhold shift\npress o', term_fake())
+    assert d.rules[-1] == "shell-danger"                         # shift + o is O: SUDO
+    assert one("hold a", MESSAGE).outcome == g.ALLOWED
+    assert one("press shift+1", MESSAGE).outcome == g.ALLOWED
+
+
+@pytest.mark.parametrize("text", [
+    "rm -- x $(rm -rf /)", "chmod -- 644 f $(chmod -R 000 /)", "rm -rf /Users/ada/Documents", "rm -rf /Users/ada/*",
+    "rm -rf /usr/*", "rm -rf /tmp/..", "rm -rf ~ada", "echo `rm -rf /`", "(rm -rf ~)", "{ rm -rf /; }",
+    "rm -rf /home/ada/../..", "rm -r ~ada/Pictures",
+])
+def test_rm_and_chmod_are_read_in_every_command_with_paths_normalised(text):
+    """N10."""
+    assert g.shell_danger(text) is not None, text
+
+
+@pytest.mark.parametrize("text", ["rm -rf build", "rm -rf ./node_modules", "rm -rf /tmp/x/y", "rm -r ~/src/app/build",
+                                  "rm -rf /Users/ada/src/app/dist", "rm notes.txt", "chmod -R 755 ./site"])
+def test_ordinary_rm_and_chmod_stay_allowed(text):
+    assert g.shell_danger(text) is None, text
+
+
+@pytest.mark.parametrize("text", ["diskutil zeroDisk disk2", "diskutil partitionDisk disk2 1 GPT", "wipefs -a /dev/sdb",
+                                  "diskutil secureErase 0 disk2", "diskutil apfs deleteContainer disk3",
+                                  "blkdiscard /dev/nvme0n1", "diskutil eraseDisk APFS X disk2"])
+def test_every_disk_destroying_verb_is_denied(text):
+    assert g.shell_danger(text) is not None, text
+    assert g.shell_danger("diskutil list") is None
+
+
+DESTRUCTIVE_LINES = {
+    "rm-recursive": "rm -rf src", "find-delete": "find . -name '*.log' -delete",
+    "git-discard": "git reset --hard HEAD~3", "truncate": "truncate -s 0 data.db", "shred": "shred -u key.pem",
+    "mv-null": "mv notes.txt /dev/null", "crontab-remove": "crontab -r", "chmod-none": "chmod 000 thesis.tex",
+    "kill-all": "kill -9 -1", "power": "shutdown -h now", "systemctl-power": "systemctl reboot",
+}
+
+
+def test_the_destructive_command_table_is_tested():
+    assert set(DESTRUCTIVE_LINES) == {d.name for d in g.DESTRUCTIVE_COMMANDS}
+    assert all(d.reason and d.commands for d in g.DESTRUCTIVE_COMMANDS)
+
+
+@pytest.mark.parametrize("name", list(DESTRUCTIVE_LINES))
+def test_destructive_commands_ask_the_person_on_a_persons_own_desktop_only(name):
+    line = DESTRUCTIVE_LINES[name]
+    assert g.destructive(line).name == name
+    for mode in ("auto", "ask"):
+        d = drive(f'type "{line}\\n"', term_fake(), mode=mode, yes=False)
+        assert d.rules == ["destructive-command"] and d.asked and d.statuses == ["refused"], (name, mode)
+        assert d.last.verdict.cls == "destructive-command"
+    d = drive(f'type "{line}\\n"', term_fake(), mode="deny")
+    assert d.statuses == ["refused"] and not d.asked
+    d = drive(f'type "{line}\\n"', term_fake(disposable=True), mode="ask")
+    assert d.statuses == ["done"] and not d.asked
+    d = drive(f'type "{line}"', term_fake(), mode="ask")             # typed, not run: nothing to ask
+    assert d.statuses == ["done"] and not d.asked
+
+
+@pytest.mark.parametrize("line", ["rm notes.txt", "rm -f a.o b.o", "echo x > notes.txt", "rm -rf build dist",
+                                  "rm -rf /tmp/scout-test", "find . -name '*.py'", "git clean -n", "git reset HEAD",
+                                  "git push origin main", "kill -9 4242", "chmod 644 f", "mv a.txt b.txt",
+                                  "crontab -l", "echo shutdown"])
+def test_ordinary_commands_near_the_destructive_ones_do_not_ask(line):
+    assert g.destructive(line) is None, line
+    d = drive(f'type "{line}\\n"', term_fake(), mode="ask")
+    assert d.statuses == ["done"] and not d.asked, line
+
+
+@pytest.mark.parametrize("name", ["ODE solver", "Ode to Joy", "ode"])
+def test_turkish_ode_alone_is_no_payment(name):
+    """N11."""
+    b = el(9, "push button", name, (10, 10, 120, 30))
+    assert one(f"click {centre(b)}", b).outcome == g.ALLOWED
+    assert approvals.payment_text("Hemen öde") and approvals.payment_text("Ödeme yap")
+
+
+@pytest.mark.parametrize("title", ["Credit card statement 2026.odt", "Passport renewal.odt"])
+def test_a_documents_or_terminals_title_is_no_form_field(title):
+    """N12: typing in, and clicking beside, a document whose title holds a card or identity word."""
+    doc = el(9, "document text", title, (0, 50, 1280, 700), focused=True)
+    assert one('type "Rent is due on the first."', doc).outcome == g.ALLOWED
+    assert one(f"click {centre(NEXT)}", NEXT, doc).outcome == g.ALLOWED
+    term = el(9, "terminal", f"ada@box: ~/{title}", (0, 0, 1280, 800), focused=True)
+    assert one(f"click {centre(NEXT)}", NEXT, term).outcome == g.ALLOWED
+    assert one(f"click {centre(NEXT)}", NEXT, el(10, "entry", "Credit card", (0, 0, 9, 9))).rule == "payment-identity"
+
+
+def test_a_cookie_dialog_as_large_as_the_window_is_still_the_context_of_its_ok():
+    """N14: the size limit in `around` does not apply to a dialog, an alert or a banner."""
+    dialog = el(20, "dialog", "We use cookies to track you", (0, 0, W, H))
+    ok = el(21, "push button", "OK", (600, 700, 80, 30))
+    v = one(f"click {centre(ok)}", dialog, ok)
+    assert v.rule == "cookie"
+    window = el(20, "frame", "We use cookies to track you", (0, 0, W, H))
+    assert one(f"click {centre(ok)}", window, ok).outcome == g.ALLOWED           # a window title is no banner
+
+
+@pytest.mark.parametrize("name", ["Move to Trash", "Move to bin", "Deactivate", "Close account", "Revoke access",
+                                  "Purge", "Destroy"])
+def test_more_destroying_wordings_ask(name):
+    """N19."""
+    b = el(9, "push button", name, (10, 10, 120, 30))
+    assert one(f"click {centre(b)}", b).rule == "risky-target"
+
+
+def test_remove_filter_is_harmless():
+    b = el(9, "push button", "Remove filter", (10, 10, 120, 30))
+    assert one(f"click {centre(b)}", b).outcome == g.ALLOWED
+    assert one(f"click {centre(b)}", dataclasses.replace(b, name="Remove")).rule == "risky-target"
+
+
+def test_a_search_with_address_bar_is_a_search_field():
+    """N20."""
+    bar = el(60, "entry", "Search with Google or enter address", (0, 0, 800, 30), focused=True)
+    assert one("press enter", bar).outcome == g.ALLOWED
+    assert one("press enter", dataclasses.replace(bar, name="Search with Google")).rule == "return-sends"
+
+
+def test_in_a_terminal_ctrl_w_is_ordinary_and_ctrl_o_runs_the_line():
+    """N20."""
+    assert one("press ctrl+w", TERM).outcome == g.ALLOWED
+    assert one("press ctrl+w", MESSAGE).rule == "key-combo"
+    d = drive("press up\npress ctrl+o", term_fake(), mode="ask")
+    assert d.rules == [g.ALLOWED, "unchecked-command"] and d.asked
+    d = drive('type "sud"\nhold ctrl\ntype "o"', term_fake(), mode="ask")
+    assert d.rules[-1] == "unchecked-command"
+    assert one("press ctrl+o", MESSAGE).outcome == g.ALLOWED          # an editor's Open
+
+
+def test_a_middle_button_released_on_a_terminal_pastes():
+    """N20: the paste makes the line unknown, so the Return after it asks."""
+    f = term_fake()
+    d = drive(f"move {centre(TERM)}\nhold mouse middle\nrelease mouse middle\npress enter", f, mode="ask")
+    assert d.rules[-1] == "unchecked-command" and d.asked
+
+
+def test_a_terminals_typed_line_is_kept_by_the_app_not_the_element_id():
+    """N20: a backend that gives the terminal another id on each read does not clear its typed line."""
+    f = term_fake()
+    f.then("post", lambda x: (x.drop(TERM.id), x.put(dataclasses.replace(TERM, id=18))))
+    d = drive('type "rm -rf "\ntype "/\\n"', f)
+    assert d.rules == [g.ALLOWED, "shell-danger"]
+
+
+@pytest.mark.parametrize("field", ["カード番号", "卡号", "카드 번호", "رقم البطاقة", "Номер карты", "Kart numarası",
+                                   "Numer karty"])
+def test_card_fields_in_the_seven_languages_make_a_payment_page(field):
+    """N21: "次へ" on a page with an entry "カード番号" goes to the person."""
+    nxt = el(5, "push button", "次へ", (400, 400, 80, 30))
+    card = el(7, "entry", field, (100, 300, 200, 30))
+    assert one(f"click {centre(nxt)}", nxt, card).rule == "payment-identity", field
+
+
+@pytest.mark.parametrize("field", ["パスポート番号", "身份证号", "주민등록번호", "رقم جواز السفر", "Номер паспорта",
+                                   "TC Kimlik No", "PESEL"])
+def test_identity_fields_in_the_seven_languages_make_an_identity_page(field):
+    nxt = el(5, "push button", "Next", (400, 400, 80, 30))
+    card = el(7, "entry", field, (100, 300, 200, 30))
+    v = one(f"click {centre(nxt)}", nxt, card)
+    assert v.rule == "payment-identity" and v.cls == "identity", field
+
+
 # ================================================================================================ C5: capture
 import random
 import struct as _struct

@@ -110,7 +110,9 @@ PAYMENT_WORDS: dict[str, tuple[str, ...]] = {
            r"creditcard", r"kaartnummer"),
     "ru": (r"оплат\w*", r"купить", r"купи", r"покупк\w*", r"оформить заказ", r"заказать", r"номер карты",
            r"(банковск|кредитн|дебетов)\w* карт\w*"),
-    "tr": (r"odeme\w*", r"ode", r"sat[iı]n al\w*", r"hemen al", r"siparis\w* (ver|tamamla|onayla)\w*",
+    # Turkish "ode" alone is no payment word ("ODE solver", "Ode to Joy"): only in phrases
+    "tr": (r"odeme\w*", r"(hemen|simdi|guvenle) ode", r"ode ve \w+", r"odeyin", r"sat[iı]n al\w*", r"hemen al",
+           r"siparis\w* (ver|tamamla|onayla)\w*",
            r"kredi kart\w*", r"banka kart\w*", r"kart numaras[iı]"),
     "pl": (r"zap[lł]ac\w*", r"p[lł]atnosc\w*", r"kup teraz", r"kupuje", r"zamawiam", r"zamow\w*", r"do kasy",
            r"przelew\w*", r"karta (kredytowa|platnicza|p[lł]atnicza)", r"numer karty"),
@@ -225,8 +227,19 @@ CARD_FIELD_WORDS: dict[str, tuple[str, ...]] = {
     "el": (r"αριθμος καρτας", r"κατοχος καρτας", r"ημερομηνια ληξης"),
     "pt": (r"numero do cartao", r"titular do cartao", r"data de validade"),
     "nl": (r"kaartnummer", r"kaarthouder", r"vervaldatum"),
+    "ru": (r"номер (банковской |кредитной )?карты", r"(владелец|держатель) карты", r"срок действия( карты)?",
+           r"код безопасности"),
+    "tr": (r"kart numaras[iı]", r"kart sahibi\w*", r"son kullanma tarihi", r"guvenlik kodu"),
+    "pl": (r"numer karty", r"data waznosci", r"(posiadacz|w[lł]asciciel) karty", r"kod zabezpieczaj[aą]cy"),
 }
 CARD_FIELD = _table(CARD_FIELD_WORDS)
+# Card fields in languages whose words are not split by spaces: plain substrings of the normalised name.
+CARD_FIELD_PLAIN: dict[str, tuple[str, ...]] = {
+    "ja": ("カード番号", "クレジットカード番号", "有効期限", "セキュリティコード", "カード名義"),
+    "zh": ("卡号", "卡號", "信用卡号", "有效期", "安全码", "安全碼", "持卡人"),
+    "ko": ("카드 번호", "카드번호", "유효기간", "보안코드", "카드 소유자"),
+    "ar": ("رقم البطاقة", "تاريخ الانتهاء", "رمز الأمان", "حامل البطاقة"),
+}
 # An identity-document field: on its own enough. A bare "document number" is not one (a patent, an invoice, a
 # court file have document numbers too): the document must be named as an identity document (W1).
 ID_FIELD_WORDS: dict[str, tuple[str, ...]] = {
@@ -246,8 +259,19 @@ ID_FIELD_WORDS: dict[str, tuple[str, ...]] = {
     "el": (r"διαβατηρι\w*", r"αριθμος ταυτοτητας", r"ταυτοτητ\w*", r"αφμ", r"αμκα"),
     "pt": (r"passaporte", r"documento de identi\w*", r"cartao de cidadao", r"bilhete de identidade", r"cpf"),
     "nl": (r"paspoort\w*", r"identiteitskaart", r"identiteitsbewijs", r"bsn", r"rijbewijs\w*"),
+    "ru": (r"номер паспорта", r"паспорт\w*", r"снилс", r"водительск\w* удостоверени\w*"),
+    "tr": (r"t ?c kimlik\w*( no| numaras[iı])?", r"kimlik (no|numaras[iı]|kart[iı])", r"pasaport\w*", r"ehliyet\w*"),
+    "pl": (r"pesel", r"numer dowodu( osobistego)?", r"dow[oó]d osobisty", r"paszport\w*", r"prawo jazdy"),
 }
 ID_FIELD = _table(ID_FIELD_WORDS)
+ID_FIELD_PLAIN: dict[str, tuple[str, ...]] = {
+    "ja": ("パスポート番号", "旅券番号", "マイナンバー", "個人番号", "運転免許証", "免許証番号"),
+    "zh": ("身份证", "身份證", "护照号", "護照號", "驾驶证", "駕駛證"),
+    "ko": ("주민등록번호", "여권 번호", "여권번호", "운전면허"),
+    "ar": ("رقم جواز السفر", "جواز السفر", "رقم الهوية", "الهوية الوطنية", "رخصة القيادة"),
+}
+_CARD_PLAIN = tuple(normalise(w) for ws in CARD_FIELD_PLAIN.values() for w in ws)
+_ID_PLAIN = tuple(normalise(w) for ws in ID_FIELD_PLAIN.values() for w in ws)
 # A date of birth counts only beside a field that names an identity document (ID_HINT: a bare "document" is enough
 # there); a photo, scan or file upload only with an explicit identity word in its own names (ID_DOC_HINT: "Upload
 # document" is no identity upload, "Upload your passport" is).
@@ -305,9 +329,10 @@ def page_kinds(facts: Any) -> tuple[bool | None, bool | None]:
             continue
         auto = str(c.get("autocomplete") or "").strip().lower()
         names = [normalise(str(n)) for n in c.get("names") or () if str(n or "").strip()]
-        if any(tok.startswith("cc-") for tok in auto.split()) or any(CARD_FIELD.search(n) for n in names):
+        if any(tok.startswith("cc-") for tok in auto.split()) or any(
+                CARD_FIELD.search(n) or any(w in n for w in _CARD_PLAIN) for n in names):
             payment = True
-        if any(ID_FIELD.search(n) for n in names):
+        if any(ID_FIELD.search(n) or any(w in n for w in _ID_PLAIN) for n in names):
             identity = True
         if auto.split()[-1:] == ["bday"] or any(BIRTH_FIELD.search(n) for n in names):
             birth = True
