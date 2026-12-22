@@ -131,10 +131,10 @@ In flight when this was written (nothing is lost if a session ends: every builde
 
 | What | Where | Next step on restart |
 | --- | --- | --- |
-| C3 gate, C5 capture (builder) | branch `t3/v2-stage3-c3-c5-gate-capture` | If it has commits C3 and C5: review (Gemini Neon), fixes, merge. If not: send docs/V2-brief-c3-c5.md again from the branch's tip |
-| N9 environment drift (builder) | branch `t3/n9-environment-drift-doctor` | Same: review, fixes, merge; or send docs/V2-brief-n9.md again |
-| Test stability (builder) | branch `t3/v2-test-stability` | Same: review, merge; the brief is in the delegation message summarised in the Stage 3 table above |
-| V0 G4 repeat 3 | `results/v0-g4-r3a-20261222.log` (o01–o04), then run o05, o06, c01 the same way into `v0-g4-r3b-…`; runs from a detached worktree of `main` with `.env` as it is now | Read the logs; when all three repeats are in, record the G4 result (repeats 1 and 2: 13/14) and V0 is done |
+| C3 gate, C5 capture (builder) | branch `t3/v2-stage3-c3-c5-gate-capture`; at the pause (16:05) no commits, uncommitted work in its worktree (`scout/computer/gate.py`, `tests/test_v2_c3_c5.py`, fixtures; +5019 lines), saved as `refs/wip/c3-c5-20261222-1605` | If it has commits C3 and C5: review (Gemini Neon), fixes, merge. If not: a new builder continues from the uncommitted work (worktree, else the wip ref) with docs/V2-brief-c3-c5.md; never restart from the branch tip and discard it |
+| N9 environment drift (builder) | branch `t3/n9-environment-drift-doctor`; at the pause no commits, uncommitted work (`scout/doctor.py`, `tests/test_v2_n9.py`, +2086 lines), saved as `refs/wip/n9-20261222-1605` | Same: review, fixes, merge; or continue the uncommitted work with docs/V2-brief-n9.md |
+| Test stability (builder) | branch `t3/v2-test-stability`; at the pause no commits, still running its tests, uncommitted work (`tests/timing.py`, conftest, 12 test files; +324 lines), saved as `refs/wip/test-stability-20261222-1605` | Same: review, merge; or continue the uncommitted work; the brief is in the delegation message summarised in the Stage 3 table above |
+| V0 G4 repeat 3 | `results/v0-g4-r3a-20261222.log` (o01–o04), then run o05, o06, c01 the same way into `v0-g4-r3b-…`; runs from a detached worktree of `main` with `.env` as it is now | Read the logs; when all three repeats are in, record the G4 result (repeats 1 and 2: 13/14) and V0 is done. At the pause: o01 failed (`fact 'texas'`, 39 steps), o02 passed, o03 running |
 
 Then Stage 3 group 3 (C4, the desktop helper on the VM) and on in the order of the Stage 3 table.
 
