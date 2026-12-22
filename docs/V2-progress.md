@@ -125,6 +125,19 @@ Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md]
 
 **Left for the user:** the engine check (the vision suite over 3 repeats under `grid`); the orchestrator runs nothing against the model server.
 
+## If the session stops (token limits; the user, 2026-12-22: they refresh at 18:20)
+
+In flight when this was written (nothing is lost if a session ends: every builder commits on its own branch, every result is in a file):
+
+| What | Where | Next step on restart |
+| --- | --- | --- |
+| C3 gate, C5 capture (builder) | branch `t3/v2-stage3-c3-c5-gate-capture` | If it has commits C3 and C5: review (Gemini Neon), fixes, merge. If not: send docs/V2-brief-c3-c5.md again from the branch's tip |
+| N9 environment drift (builder) | branch `t3/n9-environment-drift-doctor` | Same: review, fixes, merge; or send docs/V2-brief-n9.md again |
+| Test stability (builder) | branch `t3/v2-test-stability` | Same: review, merge; the brief is in the delegation message summarised in the Stage 3 table above |
+| V0 G4 repeat 3 | `results/v0-g4-r3a-20261222.log` (o01–o04), then run o05, o06, c01 the same way into `v0-g4-r3b-…`; runs from a detached worktree of `main` with `.env` as it is now | Read the logs; when all three repeats are in, record the G4 result (repeats 1 and 2: 13/14) and V0 is done |
+
+Then Stage 3 group 3 (C4, the desktop helper on the VM) and on in the order of the Stage 3 table.
+
 ## Stage 3
 
 | Group | Packages | Brief | Builder branch | State |
