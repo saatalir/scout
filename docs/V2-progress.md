@@ -18,8 +18,8 @@ On 2026-12-22 the user said to start Stage 2 (Strata comes later) and decided th
 
 | Group | Packages | Brief | Builder branch | State |
 | --- | --- | --- | --- | --- |
-| A | S2 vault, S1 site profiles | [V2-brief-s1-s2.md](V2-brief-s1-s2.md) | `t3/stage2-vault-site-profiles` (from `c92dd5f`) | Building |
-| B | S4 approvals (with the user's decision), S6 hand-off contract | [V2-brief-s4-s6.md](V2-brief-s4-s6.md) | `t3/s4-approvals-s6-handoff` (from `c92dd5f`) | Building |
+| A | S2 vault, S1 site profiles | [V2-brief-s1-s2.md](V2-brief-s1-s2.md) | `t3/stage2-vault-site-profiles` (from `c92dd5f`); builder done: `a086053` S2, `45df26f` S1, 862 tests | In review (Gemini Neon, `c92dd5f..45df26f`, detached) |
+| B | S4 approvals (with the user's decision), S6 hand-off contract | [V2-brief-s4-s6.md](V2-brief-s4-s6.md) | `t3/s4-approvals-s6-handoff` (from `c92dd5f`); builder done: `ee0b19b` S4, `b78c4e0` S6, 882 tests | In review (Gemini Neon, `c92dd5f..b78c4e0`, detached) |
 | C | S3 `sign_in` | [V2-brief-s3.md](V2-brief-s3.md) (drafted; checked against what A and B built before it is sent) | — | Waits for A, B |
 | D | S5 sign-up | [V2-brief-s5.md](V2-brief-s5.md) (drafted; checked against S3 before it is sent) | — | Waits for C |
 
