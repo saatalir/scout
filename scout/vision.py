@@ -120,9 +120,11 @@ def _image_message(png: bytes, prompt: str) -> list[dict]:
                 {"type": "text", "text": prompt}]}]
 
 
-def look(llm, png: bytes, question: str) -> str:
-    """Ask the vision role a question about a screenshot."""
-    r = llm.chat("vision", _image_message(png, question), max_tokens=budgets.tokens("vision-look", llm))
+def look(llm, png: bytes, question: str, *, max_tokens: int | None = None) -> str:
+    """Ask the vision role a question about a screenshot. `max_tokens` is for the eval suite only (it keeps the
+    budget its gate was measured with); Scout's own calls take the table's (scout/budgets.py)."""
+    budget = max_tokens if max_tokens is not None else budgets.tokens("vision-look", llm)
+    r = llm.chat("vision", _image_message(png, question), max_tokens=budget)
     answer = _strip(r.text)
     if not answer:
         raise RuntimeError("the vision model returned an empty answer")
@@ -135,8 +137,9 @@ def coords_for(llm) -> str:
     return vision_coords.convention(name).name if isinstance(name, str) else vision_coords_setting()
 
 
-def locate(llm, png: bytes, target: str, coords: str | None = None) -> dict:
-    """Where to click for `target`, asked in convention `coords` (default: `coords_for(llm)`).
+def locate(llm, png: bytes, target: str, coords: str | None = None, *, max_tokens: int | None = None) -> dict:
+    """Where to click for `target`, asked in convention `coords` (default: `coords_for(llm)`). `max_tokens`: as
+    for `look`, the eval suite's only.
 
     Returns {"x", "y"} in screenshot pixels with the "label" the model read, the convention and the model's own
     numbers ("answer"); or {"missing": reason}; or {"captcha": True}."""
@@ -146,7 +149,8 @@ def locate(llm, png: bytes, target: str, coords: str | None = None) -> dict:
               f'Reply with only a JSON object: {{"x": {conv.number}, "y": {conv.number}, "label": "<the visible text '
               'of what you chose>"}; or {"missing": "<why>"} if it is not visible; or {"captcha": true} if a CAPTCHA '
               'or bot check is showing.')
-    r = llm.chat("vision", _image_message(png, prompt), max_tokens=budgets.tokens("vision-locate", llm))
+    budget = max_tokens if max_tokens is not None else budgets.tokens("vision-locate", llm)
+    r = llm.chat("vision", _image_message(png, prompt), max_tokens=budget)
     got = parse_json(r.text)
     if not isinstance(got, dict):
         return {"missing": f"the vision model gave no usable position ({_strip(r.text)[:120]!r})"}

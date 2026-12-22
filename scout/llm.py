@@ -57,11 +57,13 @@ class LLM:
     def _budget_key(self, role: str) -> tuple[str, str]:
         return (self.settings.base_url, self.model_for(role))
 
-    def server_ceiling(self, role: str = "planner") -> "budgets.Ceiling":
-        """The served model's own maximum output (what the server reports, else the default, lowered by a
-        refusal), asked once per process and model. A server that cannot be reached now (or a model that cannot
-        be resolved yet) gives the default for this call only, uncached: the call itself then meets the outage
-        under its caller's retry policy, and a later call asks again."""
+    def server_ceiling(self, role: str = "planner", *, listing: list | None = None) -> "budgets.Ceiling":
+        """The served model's ceiling (an explicit output limit the server reports, else the default; never above
+        its context length; lowered by a refusal), asked once per process and model. A server that gives no
+        answer about its limits now (or a model that cannot be resolved yet) gives the default, uncached, and is
+        not asked again for budgets.UNREACHABLE_SECONDS: the call itself then meets the outage under its
+        caller's retry policy, without waiting on these requests each time. `listing`: a /v1/models answer
+        already in hand (the startup check's)."""
         try:
             key = self._budget_key(role)
         except Exception:  # noqa: BLE001 - STRATA_MODEL=auto and the listing failed: the call will say why
@@ -71,9 +73,10 @@ class LLM:
             try:
                 reported = budgets.server_maximum(self.client, self.settings.base_url, key[1],
                                                   litellm=self.settings.router == "litellm",
-                                                  timeout=min(10.0, self.settings.request_timeout))
-            except budgets.Unreachable:
-                return budgets.resolve(None)
+                                                  timeout=min(budgets.INFO_SECONDS, self.settings.request_timeout),
+                                                  listing=listing)
+            except budgets.Unreachable as e:
+                return budgets.unreachable(key, budgets.resolve(e.partial))
             found = budgets.remember(key, budgets.resolve(reported))
         return found
 
@@ -123,7 +126,11 @@ class LLM:
         calls that need a quick judgement rather than deliberation; a server that rejects it gets a plain call.
         max_retries overrides the client's own retry for this call: a caller that retries itself (the planner
         turn, Scout._model_turn) passes 0, so a timed-out request is not repeated twice over (rule 15).
-        max_tokens: None = the ceiling (the model's maximum, or SCOUT_MAX_TOKENS); a number is kept below it."""
+        max_tokens: None = the ceiling (the model's maximum, or SCOUT_MAX_TOKENS); a number is kept below it, and
+        a number below budgets.MIN_TOKENS is refused (AGENTS.md §3 rule 2: the model reasons first)."""
+        if max_tokens is not None and max_tokens < budgets.MIN_TOKENS:
+            raise ValueError(f"max_tokens={max_tokens} is below {budgets.MIN_TOKENS}: the model reasons before it "
+                             "answers and would return an empty answer (AGENTS.md §3 rule 2)")
         if think is not None:
             body = dict(extra.pop("extra_body", None) or {})
             body["chat_template_kwargs"] = {**body.get("chat_template_kwargs", {}), "enable_thinking": think}
@@ -131,7 +138,7 @@ class LLM:
                 return self.chat(role, messages, tools=tools, tool_choice=tool_choice, temperature=temperature,
                                  max_tokens=max_tokens, max_retries=max_retries, extra_body=body, **extra)
             except openai.BadRequestError as e:
-                if budgets.NAMES_BUDGET.search(str(e)):     # the budget, not the think flag: already retried once
+                if budgets.NAMES_BUDGET.search(budgets.error_text(e)):   # the budget, not the flag: retried once
                     raise
         top = self.max_output(role)
         kwargs: dict[str, Any] = dict(
@@ -160,13 +167,13 @@ class LLM:
         )
 
     def _create(self, client: Any, kwargs: dict, role: str) -> tuple[Any, dict]:
-        """One request. A server that refuses the budget (an error naming max_tokens or the context length) is
-        asked once more with the budget `budgets.after_refusal` reads from its error; an output limit learnt so
-        is the ceiling from then on. Any other error, or a second refusal, is raised."""
+        """One request. A server that refuses the budget is asked once more with the budget
+        `budgets.after_refusal` reads from the phrasing of its error; an output limit learnt so is the ceiling from
+        then on. Any other error, a refusal with no budget worth trying, or a second refusal, is raised."""
         try:
             return client.chat.completions.create(**kwargs), kwargs
         except (openai.BadRequestError, openai.UnprocessableEntityError) as e:
-            retry = budgets.after_refusal(f"{e} {getattr(e, 'body', '') or ''}", kwargs.get("max_tokens"))
+            retry = budgets.after_refusal(budgets.error_text(e), kwargs.get("max_tokens"))
             if retry is None:
                 raise
         kwargs = {**kwargs, "max_tokens": retry.tokens}

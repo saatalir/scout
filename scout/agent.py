@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 from dataclasses import replace
@@ -274,6 +275,12 @@ def _policy_for(record: TaskRecord) -> ApprovalPolicy:
     return ApprovalPolicy.from_env(getattr(record, "approvals", None) or None)
 
 
+def _request_timeout(llm: Any) -> float:
+    """The request timeout of the run's model client (SCOUT_REQUEST_TIMEOUT), for budgets.after_timeout."""
+    t = getattr(getattr(llm, "settings", None), "request_timeout", None)
+    return float(t) if isinstance(t, (int, float)) and t > 0 else float(os.getenv("SCOUT_REQUEST_TIMEOUT", "300"))
+
+
 def _outage(e: BaseException) -> bool:
     """What the outage policy retries: transient errors other than a timeout. A timed-out turn has its own
     schedule in Scout._model_turn; were the policy to retry it too, the two would multiply."""
@@ -336,6 +343,7 @@ class Scout:
         self.tool_seconds = tool_seconds
         self.model_policy = model_policy or RetryPolicy(attempts=12, base=5, cap=90,
                                                         max_elapsed=MODEL_OUTAGE_MINUTES * 60)
+        self._tokens_per_s: float | None = None     # the fastest answer of this run, tokens a second (budgets)
         self.downloads: dict[str, web.Download] = {}
         self._files_lock = __import__("threading").Lock()
         self.tools = tools or TOOLS
@@ -1247,15 +1255,20 @@ class Scout:
         """One planner turn. Outages are retried patiently by the policy (R6). A turn that timed out (a slow
         model, Q2) is not the policy's to retry: it is retried here, in place, MODEL_TIMEOUT_RETRIES more times
         with growing waits, and then the task pauses (model-timeout). The budget is the table's (scout/budgets.py:
-        "planner-turn", "final-turn" for the closing report or the session notes), by default the model's own
-        maximum. A turn cut off by the length limit stays an empty answer (AGENTS.md §3 rule 2); it is retried
-        with a bigger budget only while the budget is below the ceiling (a number in the table under the
-        setting), doubling up to the ceiling; at the ceiling it is returned as it is, never retried. After the
-        deadline has passed, a research turn that was cut off goes straight to the closing report and one that
-        timed out pauses the task; a final turn that timed out is retried once (each retry is another full
-        turn past the time box)."""
-        budget = budgets.tokens("final-turn" if final else "planner-turn", self.llm)
+        "planner-turn", "final-turn" for the closing report or the session notes), by default the ceiling; the
+        ceiling is looked up once per turn. Each retry after a timeout asks for less (`budgets.after_timeout`:
+        what the server can decode within the request timeout at the speed measured in this run, at most half the
+        last budget, never below budgets.TIMEOUT_FLOOR), so a long answer ends cut off by the length limit instead
+        of timing out again; the reduced budget is in the trace and is also the most this turn grows to. A turn
+        cut off by the length limit stays an empty answer (AGENTS.md §3 rule 2); it is retried with a bigger
+        budget only while the accepted budget is below the ceiling (looked up again: a refusal may have lowered
+        it) and was not lowered for this call by a refusal, doubling up to the ceiling; at the ceiling it is
+        returned as it is, never retried. After the deadline has passed, a research turn that was cut off goes
+        straight to the closing report and one that timed out pauses the task; a final turn that timed out is
+        retried once (each retry is another full turn past the time box)."""
         top = budgets.ceiling(self.llm, "planner")
+        budget = budgets.tokens("final-turn" if final else "planner-turn", self.llm, top=top)
+        fits: int | None = None                 # after a timeout: the most this turn may ask for
         cuts = timeouts = 0
         while True:
             self._check_stop()
@@ -1267,15 +1280,21 @@ class Scout:
                     classify=_outage,
                     on_retry=self._on_outage_retry)
             except Exception as e:  # noqa: BLE001
-                trace.event(self.rec.dir, "model_error", seconds=round(time.perf_counter() - t0, 2),
-                            error=f"{type(e).__name__}: {str(e)[:300]}")
                 allowed = MODEL_TIMEOUT_RETRIES if not self.deadline.expired else (1 if final else 0)
-                if _timed_out(e) and timeouts < allowed:
+                retry = _timed_out(e) and timeouts < allowed
+                smaller = budgets.after_timeout(budget, _request_timeout(self.llm), self._tokens_per_s) if retry \
+                    else None
+                trace.event(self.rec.dir, "model_error", seconds=round(time.perf_counter() - t0, 2),
+                            error=f"{type(e).__name__}: {str(e)[:300]}", max_tokens=budget,
+                            **({"retry_max_tokens": smaller} if smaller is not None else {}))
+                if retry:
                     self._check_stop()      # a part given up while its turn hung: no retry, no sign of life
                     timeouts += 1
                     wait = MODEL_TIMEOUT_BACKOFF * 2 ** (timeouts - 1)
+                    fewer = f" with max_tokens={smaller}" if smaller < budget else ""
+                    budget = fits = smaller
                     self.notify(f"model turn timed out ({type(e).__name__}); retry {timeouts} of "
-                                f"{allowed} in {wait:.0f}s")
+                                f"{allowed} in {wait:.0f}s{fewer}")
                     self._progress()        # Q7: a model call that ended (timed out) is a sign of life
                     self.model_policy.sleep(wait)
                     self._check_stop()
@@ -1283,9 +1302,14 @@ class Scout:
                 if is_transient(e):
                     raise ModelUnavailable(f"{type(e).__name__}: {e}") from e
                 raise
-            trace.event(self.rec.dir, "model", seconds=round(time.perf_counter() - t0, 2), max_tokens=budget,
+            seconds = time.perf_counter() - t0
+            accepted = r.max_tokens if isinstance(getattr(r, "max_tokens", None), int) else budget
+            done = getattr(r, "completion_tokens", None)
+            if isinstance(done, int) and done >= budgets.SPEED_MIN_TOKENS and seconds > 0:
+                self._tokens_per_s = max(self._tokens_per_s or 0.0, done / seconds)
+            trace.event(self.rec.dir, "model", seconds=round(seconds, 2), max_tokens=accepted,
                         finish_reason=_finish_reason(r), prompt_tokens=getattr(r, "prompt_tokens", None),
-                        completion_tokens=getattr(r, "completion_tokens", None), messages=len(self.rec.messages),
+                        completion_tokens=done, messages=len(self.rec.messages),
                         tools=[c.function.name for c in r.tool_calls], text_chars=len(r.text or ""),
                         offered=len(tools if tools is not None else self.tools))
             self._progress()
@@ -1294,10 +1318,13 @@ class Scout:
                     self.notify("model answer cut off after the time budget ended; closing instead of retrying")
                     return r
                 cuts += 1
-                if cuts >= 3 or budget >= top:          # at the maximum: a bigger budget does not exist
-                    self.notify(f"model answer cut off at max_tokens={budget}; not retried")
+                top = budgets.ceiling(self.llm, "planner")      # a refusal in this turn may have lowered it
+                if fits is not None:
+                    top = min(top, fits)
+                if cuts >= 3 or accepted >= top or accepted < budget:   # at the maximum, or the prompt's room
+                    self.notify(f"model answer cut off at max_tokens={accepted}; not retried")
                     return r
-                budget = min(budget * 2, top)
+                budget = min(accepted * 2, top)
                 self.notify(f"model answer cut off; retrying with max_tokens={budget}")
                 continue
             return r

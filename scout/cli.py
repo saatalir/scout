@@ -72,10 +72,11 @@ def startup_check() -> str | None:
     (scout/budgets.py: the value that works is printed, once). None when fine. Tests replace this function; the
     eval runner builds Scout directly and does not go through it."""
     from .startup import model_server_problem, token_budget
-    problem = model_server_problem()
+    seen: dict = {}
+    problem = model_server_problem(seen=seen)
     if problem:
         return problem
-    budget = token_budget()
+    budget = token_budget(listing=seen.get("models"))
     if budget.problem:
         return budget.problem
     print(f"note: {budget.note}", file=sys.stderr)

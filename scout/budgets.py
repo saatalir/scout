@@ -1,21 +1,32 @@
 """Token budgets: how long a model answer may be, per call kind, in one table.
 
-The user's hardware runs the model at full length, so by default no answer is capped below the model's own
-maximum. One setting, `SCOUT_MAX_TOKENS`:
+The user's hardware runs the model at full length, so by default no answer is capped below what the server
+allows. One setting, `SCOUT_MAX_TOKENS`:
 
-    max        (the default) the model's own maximum output, as the server reports it for the served model
-               (`server_maximum()`); a server that reports nothing usable: DEFAULT_MAX_TOKENS
-    <number>   at least MIN_TOKENS: every call is capped at that number (never above the server's maximum)
+    max        (the default) the ceiling: an explicit output limit the server reports for the served model
+               (`server_maximum()`; the smallest one reported), else DEFAULT_MAX_TOKENS (65536); in either case
+               never more than the runtime context length when the server reports one. A context length alone
+               never raises the ceiling: it is the prompt and the answer together, not a promise about the answer.
+    <number>   at least MIN_TOKENS: every call is capped at that number (never above the ceiling)
 
 Every call site takes its budget from BUDGETS (`tokens(kind, llm)`): one entry per call kind, "max" by default,
 so a new call kind is one entry. A number in an entry is that call's own budget, still capped by the setting
 and the server. Nothing below MIN_TOKENS (AGENTS.md §3 rule 2: the model reasons before it answers).
 
-A server that refuses a max_tokens value (an error naming max_tokens or the context length) is retried once
-(`after_refusal()`): with the largest allowed value the error states (for a context-length refusal that names
-the prompt's size: the context less the prompt), else with half; never below MIN_TOKENS. An output limit learnt
-that way lowers the ceiling for the rest of the process (`learn()`); a context-length one holds for that call
-only, since the room left depends on the prompt.
+A server that refuses a max_tokens value is asked once more (`after_refusal()`), read only by the phrasing of
+its error, never from any number in it:
+
+    an output limit ("max_tokens must be <= N", "at most N", "the maximum ... is N", "exceeds the limit of N")
+        N, when MIN_TOKENS <= N < the value sent; N is then the ceiling for the rest of the process (`learn()`)
+    a context length with the prompt's size (vLLM, OpenAI, llama.cpp)
+        the context less the prompt, for that call only (the room depends on the prompt); none when the room
+        is under MIN_TOKENS (the prompt is the problem: the error stands)
+    anything else that names the budget
+        half the value sent, at least MIN_TOKENS, for that call only
+
+A turn that timed out at a large budget (`after_timeout()`) is tried again with what the server can decode
+within the request timeout (the speed measured in the run, else DEFAULT_TOKENS_PER_SECOND), so a long answer
+ends with finish_reason=length instead of timing out again.
 """
 
 from __future__ import annotations
@@ -23,13 +34,23 @@ from __future__ import annotations
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
 SETTING = "SCOUT_MAX_TOKENS"
 MAX = "max"
-DEFAULT_MAX_TOKENS = 65536     # "max" when the server reports no maximum (said once by the startup check)
+DEFAULT_MAX_TOKENS = 65536     # the ceiling when the server reports no output limit (said once by the startup check)
 MIN_TOKENS = 512               # AGENTS.md §3 rule 2: never below this for a call that needs an answer
+
+# A turn that timed out (scout/agent.py, Q2): the next try asks for what fits in the request timeout.
+DEFAULT_TOKENS_PER_SECOND = 40.0   # decode speed assumed when the run has measured none yet
+TIMEOUT_SHARE = 0.8                # of the request timeout, for decoding (the rest: the prompt, the network)
+TIMEOUT_FLOOR = 4096               # a timed-out turn's budget is never cut below this (nor below MIN_TOKENS)
+SPEED_MIN_TOKENS = 64              # an answer at least this long measures the speed (its tokens / its seconds)
+
+INFO_SECONDS = 10.0                # each request for the server's limits
+UNREACHABLE_SECONDS = 60.0         # a server that gave no answer about its limits is not asked again for this long
 
 
 @dataclass(frozen=True)
@@ -72,19 +93,35 @@ def setting(value: str | None = None) -> int | None:
     return n
 
 
+def error_text(e: BaseException) -> str:
+    """An API error's text with its body (where servers put the details), for reading a refusal."""
+    return f"{e} {getattr(e, 'body', '') or ''}"
+
+
 # -- what the server reports -------------------------------------------------------------------------------------
 
 # Field names servers use, by meaning. A new server's field is one entry.
 OUTPUT_FIELDS = ("max_output_tokens", "max_completion_tokens", "max_tokens", "max_new_tokens",
                  "n_predict")    # llama.cpp's server-wide n_predict (-1 = no limit: not usable)
+# The runtime context length (what the server was started with; never the length the model was trained on).
 CONTEXT_FIELDS = ("max_model_len", "context_length", "context_window", "max_context_length", "max_context",
-                  "n_ctx", "n_ctx_train")
-NESTED = ("meta", "model_info", "top_provider", "default_generation_settings", "params", "limits")
+                  "n_ctx")
+NESTED = ("meta", "model_info", "litellm_params", "top_provider", "default_generation_settings", "params", "limits")
+
+# An HTTP status that means "the server answered: it does not serve this path". Any other error status (408,
+# 425, 429, 5xx, 401, 403) or no answer at all means the server's limits are unknown for now.
+NOT_SERVED = (404, 405, 501)
+
+
+@dataclass(frozen=True)
+class Reported:
+    output: int | None = None      # the smallest explicit output limit reported
+    context: int | None = None     # the smallest runtime context length reported
 
 
 def _ints(d: Any, names: tuple[str, ...], depth: int = 0) -> list[int]:
     """The usable values of the named fields in `d` and its known sub-objects (a value below MIN_TOKENS is not
-    a usable maximum: llama.cpp's n_predict -1 means "no limit")."""
+    a usable limit: llama.cpp's n_predict -1 means "no limit")."""
     if not isinstance(d, dict) or depth > 2:
         return []
     out = [v for k in names for v in [d.get(k)] if isinstance(v, int) and not isinstance(v, bool)
@@ -94,59 +131,75 @@ def _ints(d: Any, names: tuple[str, ...], depth: int = 0) -> list[int]:
     return out
 
 
-def from_reports(reports: list[Any]) -> int | None:
-    """The model's maximum output from what the server reported (a /v1/models entry, llama.cpp-style /props and
-    /health, LiteLLM's /model/info entry): the largest output field, never more than the smallest context
-    length; with no output field, the context length; None when nothing is usable."""
+def from_reports(reports: list[Any]) -> Reported:
+    """What the server reported (a /v1/models entry, llama.cpp-style /props and /health, LiteLLM's /model/info
+    entry): the smallest explicit output limit and the smallest runtime context length, each None when absent."""
     outputs = [n for r in reports for n in _ints(r, OUTPUT_FIELDS)]
     contexts = [n for r in reports for n in _ints(r, CONTEXT_FIELDS)]
-    if outputs:
-        return min([max(outputs), *contexts]) if contexts else max(outputs)
-    return min(contexts) if contexts else None
+    return Reported(min(outputs) if outputs else None, min(contexts) if contexts else None)
 
 
 class Unreachable(Exception):
-    """No request for the server's maximum got an answer (an outage, not "nothing reported"): not cached."""
+    """The server gave no usable answer about its limits (an outage, a busy or loading server, a refused key):
+    not cached as "reports nothing". `partial` is what the paths that did answer reported."""
+
+    def __init__(self, base_url: str, partial: Reported | None = None):
+        super().__init__(base_url)
+        self.partial = partial
 
 
 def server_maximum(client: Any, base_url: str, model: str, *, litellm: bool = False,
-                   timeout: float = 10.0) -> int | None:
-    """Ask the server what the served model's maximum output is. Every request goes through `client` (the run's
-    own OpenAI client, so a test's fake transport serves it). A path the server does not serve, or a field it
-    does not give, is "nothing reported" (None); Unreachable when no request was answered at all."""
+                   timeout: float = INFO_SECONDS, listing: list | None = None) -> Reported:
+    """Ask the server what it reports about the served model's limits. Every request goes through `client` (the
+    run's own OpenAI client, so a test's fake transport serves it). `listing` is a /v1/models answer already in
+    hand (the startup check's): it is not asked again. A path the server answers with 404/405/501, or a field it
+    does not give, is "nothing reported"; Unreachable when any path gave no answer (after a connection error or
+    a timeout, nothing more is asked in this lookup)."""
     import openai
     try:
         c = client.with_options(max_retries=0, timeout=timeout)
     except Exception:  # noqa: BLE001 - a client without the API (a test double): nothing reported
-        return None
+        return Reported()
     root = base_url.rstrip("/").removesuffix("/v1")
     reports: list[Any] = []
-    answered = [False]
+
+    class _Down(Exception):
+        pass
+
+    unknown = [False]
 
     def get(url: str) -> Any:
         try:
-            out = c.get(url, cast_to=object)
-            answered[0] = True
-            return out
-        except openai.APIStatusError:           # the server answered: it does not serve this path
-            answered[0] = True
+            return c.get(url, cast_to=object)
+        except openai.APIStatusError as e:
+            if e.status_code not in NOT_SERVED:          # busy, loading, rate-limited, refused: unknown for now
+                unknown[0] = True
             return None
-        except Exception:  # noqa: BLE001 - no answer (connection, timeout) or not JSON
+        except openai.APIConnectionError:                 # no answer (also a timeout): ask nothing more now
+            raise _Down() from None
+        except Exception:  # noqa: BLE001 - answered, but not JSON: nothing reported on this path
             return None
 
-    listing = get(base_url.rstrip("/") + "/models")
-    entries = listing.get("data") if isinstance(listing, dict) else None
-    if isinstance(entries, list):
-        reports += [e for e in entries if isinstance(e, dict) and e.get("id") == model]
-    if litellm:
-        info = get(root + "/model/info")
-        data = info.get("data") if isinstance(info, dict) else None
-        if isinstance(data, list):
-            reports += [e for e in data if isinstance(e, dict) and e.get("model_name") == model]
-    else:
-        reports += [r for r in (get(root + "/props"), get(root + "/health")) if isinstance(r, dict)]
-    if not answered[0]:
-        raise Unreachable(base_url)
+    try:
+        if listing is None:
+            got = get(base_url.rstrip("/") + "/models")
+            listing = got.get("data") if isinstance(got, dict) else None
+        if isinstance(listing, list):
+            reports += [e for e in listing if isinstance(e, dict) and e.get("id") == model]
+        if litellm:
+            info = get(root + "/model/info")
+            data = info.get("data") if isinstance(info, dict) else None
+            if isinstance(data, list):
+                reports += [e for e in data if isinstance(e, dict) and e.get("model_name") == model]
+        else:
+            for path in ("/props", "/health"):
+                r = get(root + path)
+                if isinstance(r, dict):
+                    reports.append(r)
+    except _Down:
+        raise Unreachable(base_url, from_reports(reports)) from None
+    if unknown[0]:
+        raise Unreachable(base_url, from_reports(reports))
     return from_reports(reports)
 
 
@@ -155,26 +208,49 @@ def server_maximum(client: Any, base_url: str, model: str, *, litellm: bool = Fa
 @dataclass(frozen=True)
 class Ceiling:
     tokens: int
-    source: str                # "server", "default" (the server reported nothing), "setting", "refusal"
+    source: str    # "server" (an explicit output limit), "context" (the default, lowered to the context length),
+                   # "default" (no output limit reported), "setting", "refusal"
 
 
 _KNOWN: dict[tuple[str, str], Ceiling] = {}
+_DOWN: dict[tuple[str, str], tuple[float, Ceiling]] = {}    # key -> (until, the ceiling to use meanwhile)
 _LOCK = threading.Lock()
+_clock = time.monotonic
 
 
 def known(key: tuple[str, str]) -> Ceiling | None:
+    """The ceiling found for `key`, or (while a server that gave no answer is not asked again) the one used
+    meanwhile; None: ask the server."""
     with _LOCK:
-        return _KNOWN.get(key)
+        if key in _KNOWN:
+            return _KNOWN[key]
+        down = _DOWN.get(key)
+        if down is not None:
+            if _clock() < down[0]:
+                return down[1]
+            del _DOWN[key]
+        return None
 
 
 def remember(key: tuple[str, str], ceiling: Ceiling) -> Ceiling:
     with _LOCK:
+        _DOWN.pop(key, None)
         return _KNOWN.setdefault(key, ceiling)
+
+
+def unreachable(key: tuple[str, str], ceiling: Ceiling) -> Ceiling:
+    """The server gave no answer about its limits: `ceiling` is used, uncached, for UNREACHABLE_SECONDS; then the
+    server is asked again."""
+    with _LOCK:
+        _DOWN[key] = (_clock() + UNREACHABLE_SECONDS, ceiling)
+    return ceiling
 
 
 def learn(key: tuple[str, str], tokens: int) -> None:
     """A refusal showed the server's output limit is `tokens`: the ceiling for the rest of the process."""
+    tokens = max(MIN_TOKENS, int(tokens))
     with _LOCK:
+        _DOWN.pop(key, None)
         old = _KNOWN.get(key)
         if old is None or tokens < old.tokens:
             _KNOWN[key] = Ceiling(tokens, "refusal")
@@ -184,16 +260,28 @@ def forget() -> None:
     """Tests: start from nothing known."""
     with _LOCK:
         _KNOWN.clear()
+        _DOWN.clear()
 
 
-def resolve(reported: int | None) -> Ceiling:
-    """The server's own ceiling: what it reported, else DEFAULT_MAX_TOKENS."""
-    return Ceiling(reported, "server") if reported is not None else Ceiling(DEFAULT_MAX_TOKENS, "default")
+def resolve(reported: Reported | None) -> Ceiling:
+    """The server's own ceiling: an explicit output limit, else DEFAULT_MAX_TOKENS; never above the runtime
+    context length when one is known."""
+    reported = reported or Reported()
+    ctx = reported.context
+    if reported.output is not None:
+        return Ceiling(reported.output if ctx is None else min(reported.output, ctx), "server")
+    if ctx is not None and ctx < DEFAULT_MAX_TOKENS:
+        return Ceiling(ctx, "context")
+    return Ceiling(DEFAULT_MAX_TOKENS, "default")
 
 
 def capped(c: Ceiling, cap: int | None) -> Ceiling:
-    """`c` under the setting (None = max: no cap)."""
-    return Ceiling(cap, "setting") if cap is not None and cap < c.tokens else c
+    """`c` under the setting (None = max: no cap); never below MIN_TOKENS."""
+    if cap is not None:
+        cap = max(MIN_TOKENS, int(cap))
+        if cap < c.tokens:
+            return Ceiling(cap, "setting")
+    return c
 
 
 def ceiling(llm: Any, role: str = "planner") -> int:
@@ -209,39 +297,93 @@ def ceiling(llm: Any, role: str = "planner") -> int:
     return cap if cap is not None else DEFAULT_MAX_TOKENS
 
 
-def tokens(kind: str, llm: Any) -> int:
-    """The budget of one call of `kind` (a key of BUDGETS) through `llm`."""
+def tokens(kind: str, llm: Any, *, top: int | None = None) -> int:
+    """The budget of one call of `kind` (a key of BUDGETS) through `llm`; `top` is a ceiling already looked up."""
     b = BUDGETS[kind]
-    top = ceiling(llm, b.role)
+    if top is None:
+        top = ceiling(llm, b.role)
     return top if b.tokens == MAX else max(MIN_TOKENS, min(int(b.tokens), top))
+
+
+# -- a turn that timed out ---------------------------------------------------------------------------------------
+
+def after_timeout(sent: int, timeout_s: float, tokens_per_s: float | None = None) -> int:
+    """The budget for the next try of a turn that timed out asking for `sent`: what the server can decode within
+    the request timeout (`tokens_per_s` measured in the run, else DEFAULT_TOKENS_PER_SECOND) x TIMEOUT_SHARE, and
+    at most half of `sent`; never below TIMEOUT_FLOOR (nor below MIN_TOKENS), and never more than `sent`."""
+    speed = tokens_per_s if tokens_per_s and tokens_per_s > 0 else DEFAULT_TOKENS_PER_SECOND
+    fits = int(speed * max(0.0, float(timeout_s)) * TIMEOUT_SHARE)
+    floor = min(int(sent), max(TIMEOUT_FLOOR, MIN_TOKENS))
+    return max(min(int(sent) // 2, fits), floor, MIN_TOKENS)
 
 
 # -- a refused budget ---------------------------------------------------------------------------------------------
 
-NAMES_BUDGET = re.compile(r"max_tokens|max_completion_tokens|max_new_tokens|n_predict|context[ _]length|"
-                          r"context window|maximum context|max_model_len|max_output_tokens", re.I)
-CONTEXT_AND_PROMPT = re.compile(r"maximum context length is (\d+).*?(\d+) (?:tokens )?in the (?:messages|prompt|input)",
-                                re.I | re.S)
+NAMES_BUDGET = re.compile(r"max_tokens|max_completion_tokens|max_new_tokens|n_predict|max_output_tokens|"
+                          r"max_model_len|context[ _](?:length|size|window)|maximum context", re.I)
+
+# An output limit: the error names the answer's budget ...
+OUTPUT_NAME = re.compile(r"max_tokens|max_completion_tokens|max_new_tokens|max_output_tokens|n_predict|"
+                         r"output (?:tokens|limit|length)|completion tokens", re.I)
+# ... and states its limit in one of these phrasings (a new phrasing is one alternative).
+LIMIT = re.compile(r"(?:must be\s*(?:<=|less than or equal to|at most|no (?:more|greater) than)|<=|\bat most|"
+                   r"\bno more than|\bcannot exceed|\bmaximum(?:\s+[a-z_'\"`]+){0,4}?\s+is|\blimit (?:of|is))"
+                   r"\s*:?\s*(\d+)", re.I)
+NAME_WINDOW = 100      # characters before a limit phrase in which the budget must be named
+
+# A context-length refusal, and the two numbers it may state (a new server's phrasing is one entry).
+CONTEXT_REFUSAL = re.compile(r"context[ _](?:length|size|window)|maximum context|max_model_len|n_ctx", re.I)
+CONTEXT_STATED = (
+    re.compile(r"context (?:length|size|window)(?: of| is|:)?\s*\(?(\d+)", re.I),     # OpenAI, vLLM, llama.cpp
+    re.compile(r"max_model_len(?: of| is|=|:)?\s*(\d+)", re.I),
+    re.compile(r"['\"]n_ctx['\"]\s*:\s*(\d+)"),                                         # llama.cpp's error body
+)
+PROMPT_STATED = (
+    re.compile(r"request has (\d+) input tokens", re.I),                               # vLLM (newer)
+    re.compile(r"prompt contains (?:at least )?(\d+) input tokens", re.I),             # vLLM (older)
+    re.compile(r"(\d+) (?:tokens )?in the messages", re.I),                            # OpenAI
+    re.compile(r"request \((\d+) tokens\) exceeds the available context size", re.I),  # llama.cpp
+    re.compile(r"['\"]n_prompt_tokens['\"]\s*:\s*(\d+)"),                               # llama.cpp's error body
+)
 
 
 @dataclass(frozen=True)
 class Retry:
     tokens: int
-    lasting: bool              # an output limit (kept for the process) or the room one prompt leaves (this call)
+    lasting: bool              # an output limit (kept for the process) or not (this call only)
+
+
+def _first(patterns: tuple[re.Pattern, ...], text: str) -> int | None:
+    for p in patterns:
+        m = p.search(text)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def output_limit(text: str) -> int | None:
+    """The output limit an error states in a limit phrasing next to the budget's name; None when it states none."""
+    for m in LIMIT.finditer(text):
+        if "context" in m.group(0).lower():
+            continue
+        if OUTPUT_NAME.search(text[max(0, m.start() - NAME_WINDOW):m.end()]):
+            return int(m.group(1))
+    return None
 
 
 def after_refusal(text: str, sent: int | None) -> Retry | None:
-    """The budget to retry a refused call with, once; None when the error is not about the budget or the budget
-    cannot go lower."""
-    if not sent or sent <= MIN_TOKENS or not NAMES_BUDGET.search(text or ""):
+    """The budget to retry a refused call with, once; None when the error is not about the budget or no budget
+    it allows is worth trying (see the module's docstring)."""
+    if not sent or sent <= MIN_TOKENS or not text or not NAMES_BUDGET.search(text):
         return None
-    m = CONTEXT_AND_PROMPT.search(text)
-    if m:
-        room = int(m.group(1)) - int(m.group(2))
-        if MIN_TOKENS <= room < sent:
-            return Retry(room, False)
-    stated = [n for n in (int(x) for x in re.findall(r"(?<![\w.])(\d{3,9})(?![\w.])", text))
-              if MIN_TOKENS <= n < sent]
-    if stated:
-        return Retry(max(stated), True)
-    return Retry(max(MIN_TOKENS, sent // 2), True)
+    half = Retry(max(MIN_TOKENS, sent // 2), False)
+    if CONTEXT_REFUSAL.search(text):
+        context, prompt = _first(CONTEXT_STATED, text), _first(PROMPT_STATED, text)
+        if context is None or prompt is None:
+            return half
+        room = context - prompt
+        return Retry(room, False) if MIN_TOKENS <= room < sent else None
+    limit = output_limit(text)
+    if limit is not None:
+        return Retry(limit, True) if MIN_TOKENS <= limit < sent else None
+    return half

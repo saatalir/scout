@@ -5,8 +5,10 @@ bounding boxes are known exactly and grounding answers can be scored.
 
 The cases go through Scout's own vision code (V2 Q9): text cases through
 `scout.vision.look`, point cases through `scout.vision.locate`, so the suite
-measures the prompt, the parser, the token budget (`scout/budgets.py`) and the
-coordinate conversion the agent uses. Point cases run under the convention of
+measures the prompt, the parser and the coordinate conversion the agent uses.
+The token budget is the suite's own, `EVAL_TOKENS` (2048, the budget the gate
+was measured with before scout/budgets.py gave Scout the model's maximum), so
+results stay comparable with the earlier runs; Scout itself keeps "max". Point cases run under the convention of
 `SCOUT_VISION_COORDS` (the model client's settings), recorded in each result.
 
 Cases marked `gated=False` (the small targets) are reported on their own line
@@ -28,6 +30,7 @@ NAME = "vision"
 W, H = 1280, 800
 FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
 CACHE = Path(__file__).resolve().parent.parent / ".cache"
+EVAL_TOKENS = 2048   # the vision gate's budget (comparable runs); never below 512 (AGENTS.md §3 rule 2)
 APART = "small target: reported apart, not in the gate, until V2.md §7 question 4 is decided"
 
 
@@ -73,6 +76,11 @@ class _Metered:
     def __init__(self, llm, meter: Meter):
         self.llm, self.meter, self.last = llm, meter, ""
         self.settings = getattr(llm, "settings", None)
+
+    def __getattr__(self, name):          # max_output, model_for, ...: the model client's own
+        if name == "llm":
+            raise AttributeError(name)
+        return getattr(self.llm, name)
 
     def chat(self, role, messages, **kw):
         r = self.llm.chat(role, messages, **kw)
@@ -124,7 +132,7 @@ def _run_case(llm, case: Case, fixtures: dict, coords: str):
         extra: dict = {} if case.gated else {"apart": APART}
 
         if case.kind == "text":
-            answer = vision.look(eyes, fx["png"], case.question)
+            answer = vision.look(eyes, fx["png"], case.question, max_tokens=EVAL_TOKENS)
             ok = case.expected in norm(answer)
             return CaseResult(suite=NAME, case=case.name, passed=ok, score=float(ok), gated=case.gated,
                               detail="correct" if ok else f"expected '{case.expected}', got {answer[:100]!r}",
@@ -132,7 +140,7 @@ def _run_case(llm, case: Case, fixtures: dict, coords: str):
 
         box = fx["boxes"][case.target]
         cx, cy = box[0] + box[2] / 2, box[1] + box[3] / 2
-        where = vision.locate(eyes, fx["png"], case.question, coords)
+        where = vision.locate(eyes, fx["png"], case.question, coords, max_tokens=EVAL_TOKENS)
         extra.update({"answer": strip_thinking(eyes.last)[:200], "convention": coords, "target_box": box})
         if "x" not in where:
             why = "a CAPTCHA was reported" if where.get("captcha") else where.get("missing", "no position")

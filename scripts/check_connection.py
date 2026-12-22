@@ -80,7 +80,7 @@ def main() -> int:
         tool = {"type": "function", "function": {
             "name": "get_weather", "description": "Get the current weather for a city.",
             "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
-        r = llm.chat("planner", [{"role": "user", "content": "What's the weather in Paris?"}], tools=[tool], max_tokens=200)
+        r = llm.chat("planner", [{"role": "user", "content": "What's the weather in Paris?"}], tools=[tool], max_tokens=512)
         if not r.tool_calls:
             raise RuntimeError(f"no tool call; replied {r.text[:80]!r}")
         c = r.tool_calls[0]

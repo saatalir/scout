@@ -1,5 +1,6 @@
-"""Token budgets (scout/budgets.py): the model's own maximum by default (SCOUT_MAX_TOKENS), one table per call
-kind, the refusal fallback, and what the startup check says."""
+"""Token budgets (scout/budgets.py): the ceiling by default (an explicit output limit, else 65536; never the context
+alone; SCOUT_MAX_TOKENS caps it), one table per call kind, what the server's answers mean, refusals read by their
+phrasing, a timed-out turn retried with a budget it can finish, and what the startup check says."""
 
 from __future__ import annotations
 
@@ -39,38 +40,50 @@ def refusal(message: str) -> httpx.Response:
 
 
 class Server:
-    """A model server: `entry` is merged into the model's /v1/models entry, `props` (llama.cpp-style) and
-    `info` (LiteLLM /model/info entries) are served when given; `limit` refuses any larger max_tokens with
-    `message` (formatted with the limit); every request is kept."""
+    """A model server: `entry` is merged into the model's /v1/models entry; `props` (llama.cpp-style), `health`
+    and `info` (LiteLLM /model/info entries) are served when given; `status` answers a path with that HTTP status
+    instead; `down` paths raise a timeout. `limit` refuses any larger max_tokens with `message` (formatted with
+    the limit, the value sent and the key the request carried: a server may echo it). Every request is kept."""
 
-    def __init__(self, entry: dict | None = None, *, props: dict | None = None, info: list | None = None,
-                 limit: int | None = None, message: str = "max_tokens must be at most {limit}"):
-        self.entry, self.props, self.info, self.limit, self.message = entry or {}, props, info, limit, message
+    def __init__(self, entry: dict | None = None, *, props: dict | None = None, health: dict | None = None,
+                 info: list | None = None, limit: int | None = None,
+                 message: str = "max_tokens must be at most {limit}", status: dict | None = None,
+                 down: tuple = ()):
+        self.entry, self.props, self.health, self.info = entry or {}, props, health, info
+        self.limit, self.message, self.status, self.down = limit, message, status or {}, down
         self.requests: list[tuple[str, dict]] = []
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
         body = json.loads(request.content) if request.content else {}
         self.requests.append((path, body))
+        key = next((p for p in self.status if path.endswith(p)), None)
+        if key is not None:
+            return httpx.Response(self.status[key], json={"error": "status"})
+        if any(path.endswith(p) for p in self.down):
+            raise httpx.ReadTimeout("no answer", request=request)
         if path.endswith("/models"):
             return httpx.Response(200, json={"object": "list", "data": [
-                {"id": "other", "object": "model", "max_model_len": 999999},
+                {"id": "other", "object": "model", "max_model_len": 999999, "max_output_tokens": 999999},
                 {"id": MODEL, "object": "model", **self.entry}]})
         if path == "/props" and self.props is not None:
             return httpx.Response(200, json=self.props)
+        if path == "/health" and self.health is not None:
+            return httpx.Response(200, json=self.health)
         if path == "/model/info" and self.info is not None:
             return httpx.Response(200, json={"data": self.info})
         if path.endswith("/chat/completions"):
             if self.limit is not None and body.get("max_tokens", 0) > self.limit:
-                return refusal(self.message.format(limit=self.limit, sent=body.get("max_tokens")))
+                return refusal(self.message.format(limit=self.limit, sent=body.get("max_tokens"),
+                                                   key=request.headers.get("authorization", "")))
             return answer()
         return httpx.Response(404, json={"error": "not found"})
 
     def sent(self) -> list[int]:
         return [b.get("max_tokens") for p, b in self.requests if p.endswith("/chat/completions")]
 
-    def info_gets(self) -> int:
-        return sum(1 for p, _ in self.requests if not p.endswith("/chat/completions"))
+    def info_gets(self) -> list[str]:
+        return [p for p, _ in self.requests if not p.endswith("/chat/completions")]
 
 
 def llm_for(server: Server, **kw) -> LLM:
@@ -112,21 +125,26 @@ def test_the_setting_reaches_the_settings(monkeypatch, tmp_path):
     assert config.load_settings(tmp_path / "none.env").max_tokens is None
 
 
-# -- the server's maximum ----------------------------------------------------------------------------------------
+# -- the ceiling (F2): an explicit output limit, else 65536; never above the runtime context ------------------------
 
-@pytest.mark.parametrize("entry, props, want", [
-    ({"max_model_len": 32768}, None, 32768),                                         # vLLM
-    ({"max_completion_tokens": 8192, "context_length": 131072}, None, 8192),          # an output limit
-    ({"max_output_tokens": 200000, "context_length": 32768}, None, 32768),           # never past the context
-    ({"top_provider": {"max_completion_tokens": 16000, "context_length": 64000}}, None, 16000),
+@pytest.mark.parametrize("entry, props, health, want, source", [
+    ({"max_model_len": 32768}, None, None, 32768, "context"),                       # vLLM: a context, below 65536
+    ({"max_completion_tokens": 8192, "context_length": 131072}, None, None, 8192, "server"),   # an output limit
+    ({"max_output_tokens": 200000, "context_length": 32768}, None, None, 32768, "server"),    # never past the context
+    ({"max_output_tokens": 30000, "max_tokens": 20000}, None, None, 20000, "server"),         # the smallest output
+    ({"top_provider": {"max_completion_tokens": 16000, "context_length": 64000}}, None, None, 16000, "server"),
     ({"meta": {"n_ctx_train": 262144}}, {"default_generation_settings": {"n_ctx": 40960,
-                                                                         "params": {"n_predict": -1}}}, 40960),
-    ({}, {"default_generation_settings": {"n_ctx": 40960, "params": {"n_predict": 20000}}}, 20000),
+                                                                         "params": {"n_predict": -1}}}, None,
+     40960, "context"),
+    ({"meta": {"n_ctx_train": 262144}}, None, None, 65536, "default"),               # the trained length: never read
+    ({}, {"default_generation_settings": {"n_ctx": 40960, "params": {"n_predict": 20000}}}, None, 20000, "server"),
+    ({"context_length": 1048576}, None, None, 65536, "default"),                     # a context alone never raises it
+    ({}, None, {"status": "ok", "max_context": 1048576}, 65536, "default"),          # our Strata's /health
 ])
-def test_the_server_reported_maximum_is_used(entry, props, want):
-    server = Server(entry, props=props)
+def test_the_ceiling_is_an_output_limit_else_the_default(entry, props, health, want, source):
+    server = Server(entry, props=props, health=health)
     llm = llm_for(server)
-    assert llm.ceiling().source == "server" and llm.max_output() == want
+    assert (llm.max_output(), llm.ceiling().source) == (want, source)
     ask(llm)
     assert server.sent() == [want]
 
@@ -137,6 +155,9 @@ def test_litellm_reports_through_model_info():
     llm = llm_for(server, router="litellm")
     ask(llm)
     assert server.sent() == [12000]
+    server = Server(info=[{"model_name": "planner", "litellm_params": {"model": "x", "max_tokens": 9000}}])
+    ask(llm_for(server, router="litellm", litellm_base_url="http://proxy2.invalid/v1"))
+    assert server.sent() == [9000]                                     # litellm_params is read too
 
 
 def test_the_default_when_the_server_reports_nothing():
@@ -152,25 +173,26 @@ def test_the_ceiling_is_asked_once_per_run():
     llm = llm_for(server)
     ask(llm)
     gets = server.info_gets()
+    assert gets == ["/v1/models", "/props", "/health"]
     ask(llm)
     llm_for(server).max_output()                                    # another client in the same run: known
     assert server.info_gets() == gets and server.sent() == [32768, 32768]
 
 
 def test_a_number_caps_every_call(monkeypatch):
-    server = Server({"max_model_len": 32768})
+    server = Server({"max_output_tokens": 32768})
     llm = llm_for(server, max_tokens=4096)
     ask(llm)
     ask(llm, max_tokens=24000)
     ask(llm, max_tokens=1000)                                        # below the cap: kept
     assert server.sent() == [4096, 4096, 1000] and llm.ceiling().source == "setting"
-    big = Server({"max_model_len": 32768})
+    big = Server({"max_output_tokens": 32768})
     ask(llm_for(big, strata_base_url="http://other.invalid/v1", max_tokens=100000))
     assert big.sent() == [32768]                                    # never above the server's maximum
 
 
 def test_every_call_kind_gets_the_ceiling_by_default_and_a_number_is_kept_below_it(monkeypatch):
-    llm = llm_for(Server({"max_model_len": 32768}))
+    llm = llm_for(Server({"max_output_tokens": 32768}))
     assert all(budgets.tokens(kind, llm) == 32768 for kind in budgets.BUDGETS)
     monkeypatch.setitem(budgets.BUDGETS, "verify", budgets.Budget("extractor", 50000))
     assert budgets.tokens("verify", llm) == 32768
@@ -185,6 +207,69 @@ def test_a_test_double_gets_the_setting_or_the_default(monkeypatch):
     assert budgets.tokens("planner-turn", Double()) == budgets.DEFAULT_MAX_TOKENS
     monkeypatch.setenv("SCOUT_MAX_TOKENS", "3000")
     assert budgets.tokens("planner-turn", Double()) == 3000
+
+
+# -- what the server's answers mean (F3) ----------------------------------------------------------------------------
+
+@pytest.mark.parametrize("code", [404, 405, 501])
+def test_a_path_the_server_does_not_serve_is_nothing_reported(code):
+    server = Server(status={"/props": code, "/health": code})
+    llm = llm_for(server)
+    assert llm.ceiling().source == "default"
+    server.status, server.props = {}, {"default_generation_settings": {"params": {"n_predict": 8000}}}
+    assert llm.ceiling().source == "default"                           # answered: cached
+    assert len(server.info_gets()) == 3
+
+
+@pytest.mark.parametrize("code", [408, 425, 429, 500, 502, 503, 401, 403])
+def test_a_busy_or_refusing_server_is_not_cached_as_reporting_nothing(monkeypatch, code):
+    now = [1000.0]
+    monkeypatch.setattr(budgets, "_clock", lambda: now[0])
+    server = Server(status={"/props": code})
+    llm = llm_for(server)
+    assert llm.ceiling().source == "default"                           # for now
+    server.status, server.props = {}, {"default_generation_settings": {"params": {"n_predict": 8000}}}
+    asked = len(server.info_gets())
+    llm.ceiling()
+    assert len(server.info_gets()) == asked                            # not asked again within a minute
+    now[0] += budgets.UNREACHABLE_SECONDS + 1
+    assert (llm.ceiling().tokens, llm.ceiling().source) == (8000, "server")
+
+
+def test_after_no_answer_on_the_model_list_nothing_more_is_asked():
+    server = Server({"max_output_tokens": 8000}, down=("/models",))
+    llm = llm_for(server)
+    assert llm.ceiling().source == "default"
+    assert server.info_gets() == ["/v1/models"]                        # not /props, not /health
+    llm.ceiling()
+    assert server.info_gets() == ["/v1/models"]                        # and not again within a minute
+
+
+def test_an_unreachable_server_is_not_cached_as_reporting_nothing(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(budgets, "_clock", lambda: now[0])
+    state = {"down": True}
+    server = Server({"max_output_tokens": 32768})
+
+    def h(request):
+        if state["down"]:
+            raise httpx.ConnectError("down", request=request)
+        return server(request)
+    llm = LLM(settings(), http_client=httpx.Client(transport=httpx.MockTransport(h)))
+    assert llm.ceiling().source == "default"                          # for now, uncached
+    state["down"] = False
+    assert llm.ceiling().source == "default"                          # not asked again within a minute
+    now[0] += budgets.UNREACHABLE_SECONDS + 1
+    assert (llm.ceiling().tokens, llm.ceiling().source) == (32768, "server")
+
+
+def test_an_unresolvable_model_does_not_raise_before_the_call(monkeypatch):
+    def h(request):
+        raise httpx.ConnectError("down", request=request)
+    llm = LLM(settings(strata_model="auto"), http_client=httpx.Client(transport=httpx.MockTransport(h)))
+    assert llm.max_output() == budgets.DEFAULT_MAX_TOKENS               # the outage surfaces in chat, not here
+    with pytest.raises(openai.APIConnectionError):
+        ask(llm, max_retries=0)
 
 
 # -- the table is the only source ------------------------------------------------------------------------------
@@ -217,9 +302,52 @@ def test_every_call_kind_in_the_table_is_used_and_valid():
         assert b.tokens == budgets.MAX or (isinstance(b.tokens, int) and b.tokens >= budgets.MIN_TOKENS)
 
 
-# -- a refused budget ----------------------------------------------------------------------------------------------
+# -- a refused budget (F1): read only by the phrasing -------------------------------------------------------------
 
-def test_a_refused_budget_is_retried_once_with_the_value_the_error_states():
+VLLM_NEW = ("'max_tokens' or 'max_completion_tokens' is too large: 65536. This model's maximum context length is "
+            "32768 tokens and your request has 64 input tokens (65536 > 32768 - 64).")
+VLLM_OLD = ("This model's maximum context length is 32768 tokens. However, you requested 65536 output tokens and your "
+            "prompt contains at least 100 input tokens, for a total of at least 65636 tokens. Please reduce the "
+            "length of the input prompt or the number of requested output tokens. (parameter=max_tokens, "
+            "value=65536)")
+OPENAI = ("This model's maximum context length is 32768 tokens. However, you requested 65600 tokens (64 in the "
+          "messages, 65536 in the completion). Please reduce the length of the messages or completion.")
+LLAMA = "request (5000 tokens) exceeds the available context size (8192 tokens), try increasing it"
+LLAMA_BODY = ("the request exceeds the available context size, try increasing it {'code': 400, 'type': "
+              "'exceed_context_size_error', 'n_prompt_tokens': 3000, 'n_ctx': 8192}")
+
+
+@pytest.mark.parametrize("text, want", [
+    ("max_tokens must be <= 8192", budgets.Retry(8192, True)),
+    ("max_tokens must be less than or equal to 8192, got 65536", budgets.Retry(8192, True)),
+    ("Invalid 'max_tokens': must be at most 4096 for model-2025 (port 8080)", budgets.Retry(4096, True)),
+    ("The maximum value for max_tokens is 16384.", budgets.Retry(16384, True)),
+    ("max_completion_tokens exceeds the limit of 32000", budgets.Retry(32000, True)),
+    ("max_new_tokens: output limit of 20000 tokens", budgets.Retry(20000, True)),
+    ("max_tokens is too large for model-2025 (port 8080)", budgets.Retry(32768, False)),       # no limit phrasing
+    ("max_tokens 65536 is too large; try 1024 or 2048 after 3000 ms", budgets.Retry(32768, False)),
+    (VLLM_NEW, budgets.Retry(32704, False)),
+    (VLLM_OLD, budgets.Retry(32668, False)),
+    (OPENAI, budgets.Retry(32704, False)),
+    (LLAMA, budgets.Retry(3192, False)),
+    (LLAMA_BODY, budgets.Retry(5192, False)),
+    ("This model's maximum context length is 32768 tokens; reduce max_tokens", budgets.Retry(32768, False)),
+    ("This model's maximum context length is 32768 tokens and your request has 32500 input tokens "
+     "(max_tokens 65536)", None),                                                              # room < 512
+    ("max_tokens must be at most 100", None),                                                 # a limit below 512
+    ("max_tokens must be at most 70000", None),                                               # not below what was sent
+    ("messages: invalid role 'robot' at 8192", None),                                         # not the budget
+])
+def test_a_refusal_is_read_by_its_phrasing_only(text, want):
+    assert budgets.after_refusal(text, 65536) == want
+
+
+def test_nothing_is_retried_at_or_below_512():
+    assert budgets.after_refusal("max_tokens must be at most 100", 512) is None
+    assert budgets.after_refusal("max_tokens is too large", 900) == budgets.Retry(512, False)
+
+
+def test_a_stated_output_limit_is_retried_once_and_lasts_for_the_run():
     server = Server(limit=8192)
     llm = llm_for(server)
     r = ask(llm)
@@ -229,20 +357,28 @@ def test_a_refused_budget_is_retried_once_with_the_value_the_error_states():
     assert server.sent() == [65536, 8192, 8192] and llm.ceiling().source == "refusal"
 
 
-def test_a_refusal_without_a_number_is_retried_with_half():
-    server = Server(limit=40000, message="max_tokens is too large for this server")
-    r = ask(llm_for(server))
-    assert server.sent() == [65536, 32768] and r.max_tokens == 32768
+def test_a_refusal_without_a_limit_phrasing_is_retried_with_half_for_that_call_only():
+    server = Server(limit=40000, message="max_tokens is too large for model-2025 (port 8080)")
+    llm = llm_for(server)
+    assert ask(llm).max_tokens == 32768
+    assert server.sent() == [65536, 32768] and llm.ceiling().source == "default"     # not lasting
+    assert len(server.requests) == 3 + 2                               # one lookup, two calls
 
 
 def test_a_context_length_refusal_leaves_room_for_the_prompt_for_that_call_only():
-    msg = ("This model's maximum context length is 32768 tokens. However, you requested 65600 tokens (64 in the "
-           "messages, {sent} in the completion). Please reduce the length of the messages or completion.")
-    server = Server({"context_length": 100}, limit=32704, message=msg)
+    server = Server({"context_length": 100}, limit=32704, message=OPENAI)
     llm = llm_for(server)
     assert ask(llm).max_tokens == 32704
     assert server.sent() == [65536, 32704]
     assert llm.ceiling().source == "default"                          # depends on the prompt: not learnt
+
+
+def test_a_context_length_refusal_with_no_room_is_raised():
+    server = Server(limit=100, message=("This model's maximum context length is 32768 tokens and your request has "
+                                        "32500 input tokens (max_tokens={sent})"))
+    with pytest.raises(openai.BadRequestError):
+        ask(llm_for(server))
+    assert server.sent() == [65536]
 
 
 def test_a_second_refusal_is_raised_and_never_below_512():
@@ -252,9 +388,11 @@ def test_a_second_refusal_is_raised_and_never_below_512():
     assert server.sent() == [65536, 32768]                            # once, not a loop
     server = Server(limit=100, message="max_tokens must be at most 100")
     with pytest.raises(openai.BadRequestError):
+        ask(llm_for(server, strata_base_url="http://b.invalid/v1"))
+    assert server.sent() == [65536]                                   # a limit below 512: not retried
+    with pytest.raises(openai.BadRequestError):
         ask(llm_for(server, strata_base_url="http://b.invalid/v1"), max_tokens=512)
-    assert server.sent() == [512]                                     # never below 512: not retried
-    assert budgets.after_refusal("max_tokens must be at most 100", 900) == budgets.Retry(512, True)
+    assert server.sent() == [65536, 512]                              # at 512: not retried
 
 
 def test_another_bad_request_is_not_retried():
@@ -267,78 +405,250 @@ def test_another_bad_request_is_not_retried():
         ask(llm)
 
 
-# -- the startup check -----------------------------------------------------------------------------------------
-
-def test_the_startup_check_reports_the_servers_maximum():
-    b = startup.token_budget(settings(), http_client=httpx.Client(transport=httpx.MockTransport(
-        Server({"max_model_len": 32768}))))
-    assert (b.tokens, b.ceiling, b.source, b.problem) == (32768, 32768, "server", None)
-    assert "up to 32768 tokens" in b.note and "SCOUT_MAX_TOKENS" in b.note
-
-
-def test_the_startup_check_says_when_the_server_reports_no_maximum():
-    b = startup.token_budget(settings(), http_client=httpx.Client(transport=httpx.MockTransport(Server())))
-    assert b.source == "default" and b.problem is None
-    assert "reports no maximum" in b.note and "65536" in b.note and "SCOUT_MAX_TOKENS" in b.note
-
-
-def test_the_startup_check_reports_the_value_that_works_after_a_refusal():
-    b = startup.token_budget(settings(), http_client=httpx.Client(transport=httpx.MockTransport(Server(limit=8192))))
-    assert (b.tokens, b.ceiling, b.source, b.problem) == (8192, 8192, "refusal", None)
-    assert "refused max_tokens=65536; 8192 works" in b.note and "SCOUT_MAX_TOKENS=8192" in b.note
-
-
-def test_the_startup_check_fails_when_no_budget_is_accepted():
-    server = Server(limit=100, message="max_tokens is too large")
-    b = startup.token_budget(settings(), http_client=httpx.Client(transport=httpx.MockTransport(server)))
-    assert b.problem and "Fix: set SCOUT_MAX_TOKENS" in b.problem and "sk-secret-123" not in b.problem
-
-
-def test_a_probe_that_does_not_answer_is_a_note_not_a_problem():
-    def h(request):
-        if request.url.path.endswith("/chat/completions"):
-            raise httpx.ReadTimeout("slow", request=request)
-        return Server({"max_model_len": 32768})(request)
-    b = startup.token_budget(settings(), timeout=1, http_client=httpx.Client(transport=httpx.MockTransport(h)))
-    assert b.problem is None and b.tokens is None and "not confirmed" in b.note
-
-
-def test_the_cli_prints_the_budget_once(monkeypatch, capsys):
-    monkeypatch.setattr(scout.cli, "startup_check", REAL_STARTUP_CHECK)   # conftest stubs it
-    monkeypatch.setattr(startup, "model_server_problem", lambda: None)
-    monkeypatch.setattr(startup, "token_budget", lambda: startup.TokenBudget(None, 65536, "default", "the note"))
-    assert scout.cli.startup_check() is None
-    assert capsys.readouterr().err.count("note: the note") == 1
-    monkeypatch.setattr(startup, "token_budget",
-                        lambda: startup.TokenBudget(None, 65536, "default", "", problem="the fix"))
-    assert scout.cli.startup_check() == "the fix"
-
-
-def test_an_unreachable_server_is_not_cached_as_reporting_nothing():
-    state = {"down": True}
-    server = Server({"max_model_len": 32768})
-
-    def h(request):
-        if state["down"]:
-            raise httpx.ConnectError("down", request=request)
-        return server(request)
-    llm = LLM(settings(), http_client=httpx.Client(transport=httpx.MockTransport(h)))
-    assert llm.ceiling().source == "default"                          # for now, uncached
-    state["down"] = False
-    assert (llm.ceiling().tokens, llm.ceiling().source) == (32768, "server")
-
-
-def test_an_unresolvable_model_does_not_raise_before_the_call(monkeypatch):
-    def h(request):
-        raise httpx.ConnectError("down", request=request)
-    llm = LLM(settings(strata_model="auto"), http_client=httpx.Client(transport=httpx.MockTransport(h)))
-    assert llm.max_output() == budgets.DEFAULT_MAX_TOKENS               # the outage surfaces in chat, not here
-    with pytest.raises(openai.APIConnectionError):
-        ask(llm, max_retries=0)
-
-
 def test_a_budget_refusal_with_think_off_is_not_sent_again_without_the_flag():
     server = Server(limit=100, message="max_tokens is too large")
     with pytest.raises(openai.BadRequestError):
         ask(llm_for(server), think=False)
     assert server.sent() == [65536, 32768]
+
+
+# -- rule 2 (F7) ---------------------------------------------------------------------------------------------------
+
+def test_an_explicit_budget_below_512_is_refused_and_nothing_goes_below_512():
+    server = Server()
+    with pytest.raises(ValueError, match="512"):
+        ask(llm_for(server), max_tokens=511)
+    assert server.requests == []
+    budgets.learn(("u", "m"), 100)
+    assert budgets.known(("u", "m")).tokens == 512
+    assert budgets.capped(budgets.Ceiling(65536, "default"), 100).tokens == 512
+
+
+# -- a turn that timed out (F2 with Q2) ------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("sent, timeout, speed, want", [
+    (65536, 300, 84, 20160),          # what 300 s decode at 84 tok/s, x 0.8
+    (20160, 300, 84, 10080),          # at least halving each time
+    (65536, 300, None, 9600),         # no speed measured: DEFAULT_TOKENS_PER_SECOND (40)
+    (9600, 300, None, 4800),
+    (4800, 300, None, 4096),          # never below TIMEOUT_FLOOR
+    (4096, 300, None, 4096),
+    (2048, 300, None, 2048),          # never more than was sent
+    (65536, 300, 1000, 32768),        # a fast server: halving
+])
+def test_the_budget_after_a_timeout(sent, timeout, speed, want):
+    assert budgets.after_timeout(sent, timeout, speed) == want
+    assert budgets.DEFAULT_TOKENS_PER_SECOND == 40.0
+
+
+FINISH_CALL = {"id": "c1", "type": "function", "function": {"name": "finish",
+                                                            "arguments": json.dumps({"report": "Nothing to report."})}}
+
+
+def finish_answer() -> httpx.Response:
+    return httpx.Response(200, json={"id": "c", "object": "chat.completion", "created": 0, "model": MODEL,
+                                     "usage": {"prompt_tokens": 10, "completion_tokens": 100, "total_tokens": 110},
+                                     "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+                                         "role": "assistant", "content": None, "tool_calls": [FINISH_CALL]}}]})
+
+
+def scout_over(transport, sleeps: list):
+    from scout.agent import Scout
+    from scout.resilience import RetryPolicy
+    from scout.task import TaskRecord
+    from test_phase1 import mock_client
+    llm = LLM(settings(), http_client=httpx.Client(transport=httpx.MockTransport(transport)))
+    policy = RetryPolicy(attempts=2, base=0, cap=0, max_elapsed=600, sleep=sleeps.append)
+    return Scout(TaskRecord.create("Find papers on hydrogen.", tor=False), llm=llm, client_factory=mock_client,
+                 model_policy=policy)
+
+
+def test_a_timed_out_turn_is_retried_with_a_budget_it_can_finish(tmp_path, monkeypatch):
+    """The server only answers within the request timeout when max_tokens <= 5000: the first try (65536) times
+    out, the retry asks for what fits (after_timeout: 4096 at the default speed, 30 s timeout) and succeeds. The
+    reduced budget is in the trace."""
+    monkeypatch.setenv("SCOUT_LIBRARY_DIR", str(tmp_path / "library"))
+    monkeypatch.setenv("SCOUT_TASKS_DIR", str(tmp_path / "tasks"))
+    from scout import trace
+    sent, sleeps = [], []
+
+    def h(request):
+        if not request.url.path.endswith("/chat/completions"):
+            return httpx.Response(404)
+        n = json.loads(request.content)["max_tokens"]
+        sent.append(n)
+        if n > 5000:
+            raise httpx.ReadTimeout("too long to answer", request=request)
+        return finish_answer()
+    s = scout_over(h, sleeps)
+    rec = s.run()
+    assert rec.status == "done", rec.report
+    assert sent[:2] == [65536, 4096] and sleeps == [30]
+    events = trace.read(rec.dir)
+    err = next(e for e in events if e.get("event") == "model_error" or e.get("kind") == "model_error")
+    assert err["max_tokens"] == 65536 and err["retry_max_tokens"] == 4096
+    assert any(e.get("max_tokens") == 4096 and (e.get("event") or e.get("kind")) == "model" for e in events)
+
+
+def test_a_turn_that_keeps_timing_out_makes_one_lookup_not_one_per_try(tmp_path, monkeypatch):
+    """The review's probe: every request times out. On f7f1b32 that was 22 requests (three info GETs before the
+    turn and three before each of the four tries); now the turn's four tries and one lookup."""
+    monkeypatch.setenv("SCOUT_LIBRARY_DIR", str(tmp_path / "library"))
+    monkeypatch.setenv("SCOUT_TASKS_DIR", str(tmp_path / "tasks"))
+    paths, sleeps = [], []
+
+    def h(request):
+        paths.append(request.url.path)
+        raise httpx.ReadTimeout("no answer", request=request)
+    rec = scout_over(h, sleeps).run()
+    assert rec.status == "waiting" and rec.pause_reason == "model-timeout"
+    chats = [p for p in paths if p.endswith("/chat/completions")]
+    assert len(chats) == 4 and len(paths) <= len(chats) + 1, paths
+
+
+def cut_answer() -> httpx.Response:
+    return httpx.Response(200, json={"id": "c", "object": "chat.completion", "created": 0, "model": MODEL,
+                                     "usage": {"prompt_tokens": 10, "completion_tokens": 4096, "total_tokens": 4106},
+                                     "choices": [{"index": 0, "finish_reason": "length",
+                                                  "message": {"role": "assistant", "content": ""}}]})
+
+
+def model_events(rec) -> list[dict]:
+    from scout import trace
+    return [e for e in trace.read(rec.dir) if (e.get("event") or e.get("kind")) == "model"]
+
+
+def test_the_turn_traces_the_accepted_budget_and_grows_only_below_the_refreshed_ceiling(tmp_path, monkeypatch):
+    """The table asks 16384; the server states an output limit of 8192 and cuts the answer off there. The trace and
+    the note give 8192 (what was accepted), and the cut-off answer is not retried bigger: the ceiling, looked up
+    again, is now 8192."""
+    monkeypatch.setenv("SCOUT_LIBRARY_DIR", str(tmp_path / "library"))
+    monkeypatch.setenv("SCOUT_TASKS_DIR", str(tmp_path / "tasks"))
+    monkeypatch.setitem(budgets.BUDGETS, "planner-turn", budgets.Budget("planner", 16384))
+    sent, answers = [], [cut_answer, finish_answer]
+
+    def h(request):
+        if not request.url.path.endswith("/chat/completions"):
+            return httpx.Response(404)
+        n = json.loads(request.content)["max_tokens"]
+        sent.append(n)
+        if n > 8192:
+            return refusal("max_tokens must be <= 8192")
+        return answers.pop(0)()
+    s = scout_over(h, [])
+    notes = []
+    s.notify = notes.append
+    rec = s.run()
+    assert rec.status == "done", rec.report
+    assert [e["max_tokens"] for e in model_events(rec)] == [8192, 8192]
+    assert any("cut off at max_tokens=8192; not retried" in n for n in notes), notes
+    assert sent == [16384, 8192, 8192]
+
+
+def test_after_a_timeout_the_turn_does_not_grow_past_what_fits(tmp_path, monkeypatch):
+    """A retry after a timeout asks for 4096 and is cut off there: it is not doubled back into a timeout (the next
+    turn starts again from the table's budget)."""
+    monkeypatch.setenv("SCOUT_LIBRARY_DIR", str(tmp_path / "library"))
+    monkeypatch.setenv("SCOUT_TASKS_DIR", str(tmp_path / "tasks"))
+    sent, answers = [], [cut_answer, finish_answer]
+
+    def h(request):
+        if not request.url.path.endswith("/chat/completions"):
+            return httpx.Response(404)
+        n = json.loads(request.content)["max_tokens"]
+        sent.append(n)
+        if n > 5000:
+            raise httpx.ReadTimeout("too long", request=request)
+        return answers.pop(0)()
+    rec = scout_over(h, []).run()
+    assert sent[:3] == [65536, 4096, 65536]
+    assert rec.status in ("done", "failed", "partial", "waiting")
+
+
+# -- the startup check (F6) ----------------------------------------------------------------------------------------
+
+def client_for(server) -> httpx.Client:
+    return httpx.Client(transport=httpx.MockTransport(server))
+
+
+def test_the_startup_check_reports_the_servers_maximum():
+    b = startup.token_budget(settings(), http_client=client_for(Server({"max_output_tokens": 32768})))
+    assert (b.tokens, b.ceiling, b.source, b.problem) == (32768, 32768, "server", None)
+    assert "up to 32768 tokens" in b.note and "SCOUT_MAX_TOKENS" in b.note
+
+
+def test_the_startup_check_says_when_the_server_reports_no_maximum():
+    b = startup.token_budget(settings(), http_client=client_for(Server(health={"max_context": 1048576})))
+    assert (b.source, b.ceiling, b.problem) == ("default", 65536, None)
+    assert "reports no output limit" in b.note and "65536" in b.note and "SCOUT_MAX_TOKENS" in b.note
+    b = startup.token_budget(settings(strata_base_url="http://c.invalid/v1"),
+                             http_client=client_for(Server({"max_model_len": 32768})))
+    assert (b.source, b.ceiling) == ("context", 32768) and "context length" in b.note
+
+
+def test_the_startup_check_reports_the_value_that_works_after_a_refusal():
+    b = startup.token_budget(settings(), http_client=client_for(Server(limit=8192)))
+    assert (b.tokens, b.ceiling, b.source, b.problem) == (8192, 8192, "refusal", None)
+    assert "refused max_tokens=65536" in b.note and "8192 works" in b.note and "SCOUT_MAX_TOKENS=8192" in b.note
+
+
+def test_the_startup_check_fails_when_no_budget_is_accepted_and_never_shows_the_key():
+    server = Server(limit=100, message="max_tokens is too large (sent with {key})")
+    b = startup.token_budget(settings(), http_client=client_for(server))
+    assert b.problem and "Fix: set SCOUT_MAX_TOKENS" in b.problem
+    assert "sk-secret-123" in server.message.format(limit=0, sent=0, key="Bearer sk-secret-123")
+    assert "sk-secret-123" not in b.problem and "[key removed]" in b.problem
+
+
+def test_a_probe_that_does_not_answer_is_a_note_that_the_server_may_be_loading():
+    server = Server({"max_output_tokens": 32768}, down=("/chat/completions",))
+    b = startup.token_budget(settings(), timeout=1, http_client=client_for(server))
+    assert b.problem is None and b.tokens is None and "not confirmed" in b.note and "loading" in b.note
+
+
+def test_a_probe_failure_is_a_note_never_a_crash():
+    def h(request):
+        raise httpx.ConnectError("down", request=request)
+    b = startup.token_budget(settings(strata_model="auto"), http_client=httpx.Client(transport=httpx.MockTransport(h)))
+    assert b.problem is None and b.tokens is None and "could not be checked" in b.note
+
+
+def test_the_startup_check_reuses_the_model_list():
+    server = Server({"max_output_tokens": 32768})
+    seen: dict = {}
+    assert startup.model_server_problem(settings(), http_client=client_for(server), seen=seen) is None
+    before = len(server.info_gets())
+    b = startup.token_budget(settings(), http_client=client_for(server), listing=seen["models"])
+    assert b.ceiling == 32768
+    assert server.info_gets()[before:] == ["/props", "/health"]          # the model list is not asked again
+
+
+def test_through_litellm_each_roles_model_is_probed():
+    server = Server(info=[{"model_name": "planner", "model_info": {"max_output_tokens": 12000}},
+                          {"model_name": "vision", "model_info": {"max_output_tokens": 4000}}])
+    b = startup.token_budget(settings(router="litellm"), http_client=client_for(server))
+    assert b.ceiling == 12000 and b.problem is None
+    assert sorted(set(server.sent())) == [4000, 12000, 65536]
+    assert len(server.sent()) == len(config.ROLES)
+    assert "vision" in b.note and "browser" in b.note
+
+
+def test_the_cli_prints_the_budget_once(monkeypatch, capsys):
+    monkeypatch.setattr(scout.cli, "startup_check", REAL_STARTUP_CHECK)   # conftest stubs it
+    seen = {}
+
+    def problem(**kw):
+        kw["seen"]["models"] = ["the listing"]
+        return None
+
+    def budget(**kw):
+        seen.update(kw)
+        return startup.TokenBudget(None, 65536, "default", "the note")
+    monkeypatch.setattr(startup, "model_server_problem", problem)
+    monkeypatch.setattr(startup, "token_budget", budget)
+    assert scout.cli.startup_check() is None
+    assert capsys.readouterr().err.count("note: the note") == 1
+    assert seen == {"listing": ["the listing"]}
+    monkeypatch.setattr(startup, "token_budget",
+                        lambda **kw: startup.TokenBudget(None, 65536, "default", "", problem="the fix"))
+    assert scout.cli.startup_check() == "the fix"

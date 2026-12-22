@@ -379,7 +379,7 @@ def test_the_vision_suite_goes_through_locate_and_look():
     llm = Budgets()
     results = {r.case: r for r in vision_suite.run(llm, 1)}
     assert set(results) == {c.name for c in vision_suite.CASES}
-    assert {n for _, n in llm.seen} == {budgets.tokens("vision-locate", llm), budgets.tokens("vision-look", llm)}
+    assert {n for _, n in llm.seen} == {vision_suite.EVAL_TOKENS} == {2048}   # the gate's own budget, not "max"
     for case in vision_suite.CASES:
         r = results[case.name]
         assert r.gated is case.gated
@@ -661,3 +661,18 @@ def test_a_button_without_the_editable_flag_is_refused_before_any_click():
     out = tools(Eyes(where={"x": 10, "y": 10, "label": "Order ID"}), scr, coords="pixels").call(
         "vision_type", {"target": "the Order ID box", "text": "42"})
     assert "not a field" in out["error"] and not scr.clicks and not scr.typed
+
+
+def test_the_vision_eval_keeps_its_budget_and_the_meter_forwards_the_client():
+    """evals/suites/vision.py passes its own 2048 (comparable with earlier gate runs); scout.vision itself keeps the
+    table's budget; the meter forwards what it does not define (max_output, model_for) to the client."""
+    llm = Budgets()
+    llm.max_output = lambda role="planner": 9999
+    meter = vision_suite._Metered(llm, vision_suite.Meter())
+    assert meter.max_output("vision") == 9999 and meter.model_for("vision") == "fake"
+    png = vision_suite.render_fixtures()["small"]["png"]
+    vision.look(llm, png, "what?")
+    vision.locate(llm, png, "the button", "grid")
+    assert [n for _, n in llm.seen] == [9999, 9999]
+    vision.look(llm, png, "what?", max_tokens=2048)
+    assert llm.seen[-1][1] == 2048

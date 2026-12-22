@@ -13,7 +13,7 @@ def _neutral_policy_env(monkeypatch):
     monkeypatch.setenv("SCOUT_AUTO_APPROVE_PAYMENTS", "")    # retired (S4): when set, run/resume print a note
     monkeypatch.delenv("SCOUT_CHAOS_DOWN", raising=False)
     monkeypatch.setenv("SCOUT_CONSENT_WAIT", "0")          # no waiting for late consent banners (tests that need it set it)
-    monkeypatch.delenv("SCOUT_MAX_TOKENS", raising=False)  # the default (max) unless a test sets it
+    monkeypatch.setenv("SCOUT_MAX_TOKENS", "")             # the default (max) unless a test sets it; set, so .env cannot
 
 
 @pytest.fixture(autouse=True)
