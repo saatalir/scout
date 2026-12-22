@@ -299,12 +299,22 @@ def page_kinds(facts: Any) -> tuple[bool | None, bool | None]:
     return payment or frame, identity
 
 
-def payment_text(text: str, *, amounts: bool = False) -> bool:
-    """Whether one text speaks of paying (an amount counts only where `amounts` says: a button or a summary)."""
+# A form field's own name "order" (a sort control: <select name="order">, orderby, sort_order) says nothing about
+# paying; "order" with a committing verb or "now" still does. Applied to field descriptors only, never to the
+# summary, the element's names or the form's names and action URL.
+BARE_ORDER = re.compile(r"(?<!\w)(?<!place )(?<!confirm )(?<!submit )(?<!complete )(?<!finalise )(?<!finalize )"
+                        r"(?<!the )(?<!your )(?<!my )orders?(?! now)(?!\w)")
+
+
+def payment_text(text: str, *, amounts: bool = False, field: bool = False) -> bool:
+    """Whether one text speaks of paying (an amount counts only where `amounts` says: a button or a summary; a bare
+    "order" does not count in a form field's own descriptor, `field`)."""
     if CARD_TOKEN.search(text or ""):
         return True
-    n = normalise(text)
-    return bool(PAYMENT.search(_without_other_orders(n)) or (amounts and AMOUNT.search(n)))
+    n = _without_other_orders(normalise(text))
+    if field:
+        n = BARE_ORDER.sub(" ", n)
+    return bool(PAYMENT.search(n) or (amounts and AMOUNT.search(normalise(text))))
 
 
 def identity_text(text: str) -> bool:
@@ -407,7 +417,8 @@ def _payment(a: Action) -> bool:
     if a.page_payment:
         return True
     own = set(a.own_texts())
-    return any(payment_text(t, amounts=t in own) for t in a.texts())
+    fields = set((a.form or FormFacts()).fields) - own - set((a.form or FormFacts()).names)
+    return any(payment_text(t, amounts=t in own, field=t in fields) for t in a.texts())
 
 
 def _identity(a: Action) -> bool:

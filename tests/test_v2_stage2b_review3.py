@@ -378,3 +378,31 @@ def test_order_in_a_query_string_changes_nothing(url):
                                  "https://bank.test/s?step=place_order"])
 def test_order_in_the_path_or_placing_an_order_still_changes_something(url):
     assert classify(lookup(url)).name == "irreversible"
+
+
+# -- orchestrator: a sort control named "order" is no payment --------------------------------------------------------
+
+@pytest.mark.parametrize("field_names", [("order",), ("orderby",), ("sort_order",), ("orders",), ("Order", "order")])
+def test_a_sort_field_named_order_does_not_make_a_search_a_payment(field_names):
+    from scout.approvals import Action, FormFacts, classify
+    form = FormFacts(method="get", search=True, input_types=("search", "select-one", "submit"), names=("/search",),
+                     fields=("q", *field_names), scripted=False, submitter=True,
+                     action_url="https://example.org/search")
+    a = Action("Search for hydrogen", "https://example.org/search", names=("Search",), form=form)
+    assert classify(a).name == "no-change"
+
+
+@pytest.mark.parametrize("names,fields", [(("Place order",), ("qty",)), (("Continue",), ("place your order",)),
+                                          (("Order now",), ()), (("Continue",), ("cc-number",))])
+def test_order_with_a_committing_verb_is_still_a_payment(names, fields):
+    from scout.approvals import Action, FormFacts, classify
+    form = FormFacts(method="post", input_types=("text", "submit"), names=("/cart",), fields=fields, scripted=False,
+                     submitter=True, action_url="https://shop.example/cart")
+    assert classify(Action("Continue", "https://shop.example/cart", names=names, form=form)).name == "payment"
+
+
+def test_the_form_action_naming_an_order_still_counts():
+    from scout.approvals import Action, FormFacts, classify
+    form = FormFacts(method="post", input_types=("submit",), names=("/order",), fields=("qty",), scripted=False,
+                     submitter=True, action_url="https://shop.example/order")
+    assert classify(Action("Continue", "https://shop.example/cart", names=("Continue",), form=form)).name == "payment"
