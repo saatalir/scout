@@ -5,7 +5,8 @@ A convention belongs to the model (some answer on a 0–1000 grid, some in pixel
 
 - how the prompt asks for the centre of a target (`ask`), and how a question names a point (`phrase`);
 - whether an answer is in range (`in_range`);
-- how an answer maps to screenshot pixels (`to_pixels`) and back (`from_pixels`).
+- how an answer maps to screenshot pixels (`to_pixels`) and back (`from_pixels`);
+- the extent of its space on a w×h image (`bounds`: the far edges, so a rectangle's size maps to pixels; V2 C2/C5).
 
 The conversions are plain functions of a point and an image size, with no hidden state, so a caller can locate on a
 crop of the screen and map the point back (V2 C8). Adding a convention (for example 0–1 fractions) is one new entry.
@@ -31,6 +32,9 @@ class Convention:
     from_pixels: Callable[[int, int, int, int], tuple[float, float]]   # (px, py, w, h) → this convention
     range_text: Callable[[int, int], str]                     # (w, h) → the valid range, for a miss
     number: str = "<int>"                                     # the placeholder for a value in the reply's JSON
+    # (w, h) → the far edges of the convention's space, where a rectangle that covers the whole image ends; None: the
+    # convention has no rectangles (C5's crops and C2's `Mapping.shot_rect` refuse it)
+    bounds: Callable[[int, int], tuple[float, float]] | None = None
 
 
 def _grid_to_pixels(x: float, y: float, w: int, h: int) -> tuple[int, int]:
@@ -50,6 +54,7 @@ GRID_CONVENTION = Convention(
     to_pixels=_grid_to_pixels,
     from_pixels=_grid_from_pixels,
     range_text=lambda w, h: f"the 0-{GRID} grid",
+    bounds=lambda w, h: (GRID, GRID),
 )
 
 PIXELS_CONVENTION = Convention(
@@ -60,6 +65,7 @@ PIXELS_CONVENTION = Convention(
     to_pixels=lambda x, y, w, h: (round(x), round(y)),
     from_pixels=lambda px, py, w, h: (px, py),
     range_text=lambda w, h: f"the {w}x{h} screen",
+    bounds=lambda w, h: (w, h),
 )
 
 CONVENTIONS: dict[str, Convention] = {c.name: c for c in (GRID_CONVENTION, PIXELS_CONVENTION)}
