@@ -114,7 +114,7 @@ This file is for coding agents. It gives you the facts you need to change this r
 ```bash
 source .venv/bin/activate
 pytest -q                                              # offline; the full suite: must pass before any commit or merge
-pytest -q -m "not browser"                             # the quick offline pass (~30 s): every test but the local-Chromium ones
+pytest -q -m "not browser"                             # the quick offline pass (~40 s): every test but the local-Chromium ones
 SCOUT_TEST_SLOW=2 pytest -q                            # on a heavily loaded machine: every test deadline (tests/timing.py) x2
 python scripts/check_connection.py                     # needs Strata
 python scripts/browser_check.py research               # needs the browser VM
