@@ -54,8 +54,8 @@ class Profile:
     extensions: tuple[str, ...] = ()
     flags: tuple[str, ...] = ()
     stop_on_exit: bool = False
-    # V2 S1: set on a site profile only (scout/site_profiles.py): the profile it copies, its sites (registrable
-    # domains) and, on a local host, its own persistent data folder under SCOUT_HOME.
+    # V2 S1: set on a site profile only (scout/site_profiles.py): the profile it copies, its sites (stored domains,
+    # scout/sitematch.py: each matches itself and its subdomains) and, on a local host, its own persistent data folder under SCOUT_HOME.
     base: str | None = None
     sites: tuple[str, ...] = ()
     data_dir: str | None = None

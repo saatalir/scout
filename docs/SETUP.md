@@ -228,15 +228,21 @@ python -m scout vault list            # site names and their domains only
 python -m scout vault remove mybank
 ```
 
-Each domain is kept as its registrable domain (`accounts.mybank.example` becomes `mybank.example`), and a page
-matches an entry only when its own registrable domain is exactly one of the entry's domains: a look-alike
-(`mybank.example.evil.net`, `myb4nk.example`) never matches. A domain belongs to one entry only. Adding a site that
-is already there asks first; `--replace` skips the question.
+Each domain is kept as you type it (lower case, without a trailing dot; an international name such as
+`münchen.example` in its ASCII form `xn--mnchen-3ya.example`), never widened. A page matches an entry when its host
+is one of the entry's domains or a subdomain of one: `--domain mybank.example` covers `www.mybank.example` and
+`accounts.mybank.example`; `--domain accounts.mybank.example` covers only that host and its subdomains. Only `http`
+and `https` pages match, and never an address with a user name or a backslash before the host
+(`https://evil.example\@mybank.example/`). A look-alike (`mybank.example.evil.net`, `myb4nk.example`) or a
+neighbour under the same suffix (`evil.com.uy` for `mybank.com.uy`) never matches. Refused as domains: a single
+label (except `localhost`), a public suffix by itself (`com`, `co.uk`, `github.io`), an IP address other than a
+loopback one. A domain belongs to one entry only; a subdomain of it may have its own entry, which is then the
+more specific match. Adding a site that is already there asks first; `--replace` skips the question.
 
 **Where the key lives.** The file is AES-256-GCM with a random 32-byte key. The key comes from the first of these
 that has one:
 
-1. `SCOUT_VAULT_KEY`: the key as URL-safe base64 (for a host with no keyring);
+1. `SCOUT_VAULT_KEY`: the key as URL-safe base64, exactly as printed below (for a host with no keyring);
 2. the OS keyring (macOS Keychain, Secret Service on Linux): service `online-scout`, account `vault-key`.
 
 The first `vault add` makes the key and stores it in the OS keyring. Keep a copy somewhere safe (a password
@@ -413,8 +419,12 @@ python -m scout profile remove mybank        # removes the entry; prints where t
 - **Data:** on the VM the helper keeps it in `~/profiles/<name>` (one folder per profile, as for every profile);
   on this machine in `$SCOUT_HOME/site-profiles/<name>` (mode 0700), never in the repository. A site profile based
   on `local-test` stops its browser at the end of a task and keeps its data.
-- **Sites** are kept as registrable domains (`accounts.mybank.example` → `mybank.example`); a site belongs to one
-  site profile only.
+- **Sites** are kept as typed and matched as the vault matches its domains (§4.5): a page belongs to a site profile
+  when its host is one of its sites or a subdomain of one, over `http` or `https`; the most specific site wins. A
+  site belongs to one site profile per route: one that goes through Tor and one that does not may share it, so a
+  task of either Tor choice has one to move to.
+- The site-profiles file is checked when it is read (names, sites, base, ports 1024–65535): a mistake stops with
+  an error that names the file and the profile.
 
 **When a task uses one.**
 
@@ -422,13 +432,16 @@ python -m scout profile remove mybank        # removes the entry; prints where t
   that profile: Scout's tabs in the previous profile are closed (your own tabs are left alone), the tool result
   says so, and the record notes the move (`state.profile_moves`, an event `profile_move` in `events.jsonl`).
   It moves only to a site profile on the same host as the task's browser (a task never changes where its browser
-  runs). Sub-agents do not move.
+  runs). Sub-agents do not move: they use the parent's profile (its slot, or where it has moved). A resumed task
+  opens its browser in the site profile it last moved to, while that still exists and goes its route; otherwise in
+  the default profile, with a note.
 - **By hand:** `python -m scout run --slot mybank "…"` uses that site profile for the whole task. The slot is fixed
   per task, like the Tor choice: on `resume`, `--slot` equal to the record is ignored with a note, a different one
   is an error, and an older record without one takes it.
-- **Tor:** a task never leaves its route. A task with Tor on never moves to a site profile that does not go through
-  Tor (it stays where it is; the tool result says why, and the refusal is kept as a denial hint), and a task with
-  Tor off never moves to one that does. A `--slot` that contradicts the task's Tor choice, or names no site
+- **Tor:** a task never leaves its route. A task with Tor on moves only to a site profile that goes through Tor,
+  and a task with Tor off only to one that does not. When the only site profiles for a page go the other way, the
+  task stays where it is (the tool result says why, and the refusal is kept as a denial hint); adding a site profile
+  for the site based on the profile of its route (`--base research-tor`) unlocks it. A `--slot` that contradicts the task's Tor choice, or names no site
   profile, is refused before the task starts.
 
 **Signing in once:** start the site profile and sign in through the live view (on the VM) or the browser window

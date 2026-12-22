@@ -97,9 +97,10 @@ def _slot_refused(slot: str | None, tor: bool | None) -> bool:
     if not slot:
         return False
     from . import site_profiles
+    from .config import HomeError
     try:
         problem = site_profiles.slot_problem(load_browser_config(), slot, bool(tor))
-    except (ValueError, OSError) as e:                 # a broken site-profiles file
+    except (ValueError, OSError, HomeError) as e:      # a broken site-profiles file, or one inside the repository
         problem = str(e)
     if problem:
         print(f"error: --slot {slot}: {problem}", file=sys.stderr)
@@ -301,14 +302,9 @@ def _vault(a) -> int:
     except (v.VaultError, HomeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    given = [d.strip().lower() for d in a.domain]
-    widened = [d for d in entry.domains if d not in given]
     print(f"{'replaced' if replaced else 'added'} {a.site} in the vault {store.path}: domains "
-          f"{', '.join(entry.domains)}; user name, password" + (", one-time-code seed" if entry.otp_seed else "")
-          + (", notes" if entry.notes else "") + ".")
-    if widened:
-        print(f"note: kept as registrable domains ({', '.join(widened)}): every page on them and their subdomains "
-              "matches this entry.")
+          f"{', '.join(entry.domains)} (and their subdomains); user name, password"
+          + (", one-time-code seed" if entry.otp_seed else "") + (", notes" if entry.notes else "") + ".")
     return 0
 
 
@@ -402,7 +398,8 @@ def main(argv: list[str] | None = None) -> int:
     vadd = vsub.add_parser("add", help="add a site (asks for the password; never pass a secret as an argument)")
     vadd.add_argument("site")
     vadd.add_argument("--domain", action="append", required=True,
-                      help="a domain the credentials belong to (repeat for more); kept as its registrable domain")
+                      help="a domain the credentials belong to, e.g. login.example.com (repeat for more); pages on it "
+                           "and its subdomains match")
     vadd.add_argument("--user", required=True, help="the user name or e-mail address to sign in with")
     vadd.add_argument("--notes", help="free text kept with the entry (never printed by list)")
     vadd.add_argument("--otp", action="store_true", help="also ask for the site's one-time-code seed (base32)")
@@ -414,7 +411,8 @@ def main(argv: list[str] | None = None) -> int:
     psub = prf.add_subparsers(dest="profile_cmd", required=True)
     padd = psub.add_parser("add", help="add a site profile")
     padd.add_argument("name")
-    padd.add_argument("--site", action="append", required=True, help="a site (domain) it is for; repeat for more")
+    padd.add_argument("--site", action="append", required=True,
+                      help="a domain it is for, e.g. example.com (its subdomains too); repeat for more")
     padd.add_argument("--base", help="the profile it copies (default: the non-Tor profile of the current where); "
                                      "a Tor profile makes it go through Tor")
     psub.add_parser("list", help="site profiles, their sites, base and port")
@@ -600,12 +598,13 @@ def main(argv: list[str] | None = None) -> int:
         if flags is not None:
             for name, value in flags.takes.items():
                 setattr(rec, name, value)
-            for n in flags.take_notes:
-                print(n)
         if rec.tor is None:                   # an older record with no Tor choice and no flag: ask now (rule 3)
             rec.tor = decide_tor(None)
-        if _slot_refused(rec.slot, rec.tor):  # S1: the slot exists and matches the Tor choice; nothing written yet
-            return 2
+        if _slot_refused(rec.slot, rec.tor):  # S1: the slot exists and matches the Tor choice; nothing written yet,
+            return 2                          # and no note says a refused slot was taken
+        if flags is not None:
+            for n in flags.take_notes:
+                print(n)
         if stricter_note:
             print(stricter_note)
         rec.approvals = task_mode

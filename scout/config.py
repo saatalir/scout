@@ -66,10 +66,13 @@ def scout_home(create: bool = True) -> Path:
     """V2 S2: Scout's own folder for personal files that must never be in the repository: the vault and the site
     profiles (with a local site profile's browser data). `SCOUT_HOME`, default ~/.online-scout, created with mode
     0700. Under pytest an unset SCOUT_HOME is an error, so a test can never reach the user's own folder (the
-    suite's conftest sets it to a temporary folder)."""
-    load_dotenv(ROOT / ".env", override=False)
+    suite's conftest sets it to a temporary folder). Under pytest .env is not read here either, so a developer's
+    .env can never point a test at real files."""
+    testing = bool(os.environ.get("PYTEST_CURRENT_TEST"))
+    if not testing:
+        load_dotenv(ROOT / ".env", override=False)
     raw = os.getenv("SCOUT_HOME", "").strip()
-    if not raw and os.environ.get("PYTEST_CURRENT_TEST"):
+    if not raw and testing:
         raise HomeError("SCOUT_HOME is not set in a test: tests must never reach the user's own folder "
                         "(tests/conftest.py sets it to a temporary folder)")
     path = outside_repository(Path(raw or HOME_DEFAULT), "SCOUT_HOME")

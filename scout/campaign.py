@@ -252,18 +252,23 @@ def preflight(rec, *, llm_factory: Any = None, host_check: Any = None) -> str | 
     except Exception as e:  # noqa: BLE001
         return f"the model server did not answer ({type(e).__name__}: {str(e)[:120]})"
     try:
-        (host_check or _browser_host_answers)(bool(rec.tor))
+        if host_check is not None:
+            host_check(bool(rec.tor))
+        else:
+            _browser_host_answers(bool(rec.tor), getattr(rec, "slot", None))
     except Exception as e:  # noqa: BLE001
         return f"the browser host did not answer ({type(e).__name__}: {str(e)[:160]})"
     return None
 
 
-def _browser_host_answers(tor: bool) -> None:
+def _browser_host_answers(tor: bool, slot: str | None = None) -> None:
+    """The host of the task's browser answers: its site profile's (V2 S1 --slot) when it has one, else the search
+    profile's for its Tor choice."""
     import asyncio
     from .browser import load_browser_config
     from .browser.hosts import run_helper
     cfg = load_browser_config()
-    name = cfg.search.tor_profile if tor and cfg.search.tor_profile else cfg.search.profile
+    name = slot or (cfg.search.tor_profile if tor and cfg.search.tor_profile else cfg.search.profile)
     profile = cfg.profile(name)
     if profile.host.kind == "local":
         return

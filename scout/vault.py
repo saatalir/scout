@@ -18,6 +18,10 @@ file makes the key and stores it in the first source that can store one. It fail
 anywhere is an error (a new key would orphan the file), and a wrong key or a damaged file reads nothing and writes
 nothing.
 
+An entry's `domains` are the hosts the person typed, normalised (scout/sitematch.py): a page matches an entry when its
+host is one of them or a subdomain of one, over http or https, with no user name or backslash in its address. They
+are never widened to a "registrable domain" guess. When several entries match, the most specific domain wins.
+
 Secrets never leave this module in text: an Entry's repr and str mask everything but the site and its domains, and
 no error message carries a value from an entry or the key. S3 reads `entry.password` itself and types it; the model
 never sees it.
@@ -41,8 +45,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, ClassVar, Iterator
 
-from .config import HomeError, outside_repository, scout_home
-from .independence import registrable_domain
+from . import sitematch
+from .config import ROOT, HomeError, outside_repository, scout_home
 
 MAGIC = b"SCOUTVLT"
 VERSION = 1
@@ -52,6 +56,7 @@ TAG_BYTES = 16
 KEY_SERVICE = "online-scout"          # the OS keyring entry that holds the vault key
 KEY_ACCOUNT = "vault-key"
 SITE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+KEY_TEXT_RE = re.compile(r"^[A-Za-z0-9_-]{43}=?$")     # 32 bytes as URL-safe base64, with or without its padding
 NEW_KEY_HINT = ('python -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"')
 
 
@@ -66,11 +71,17 @@ class KeySourceError(RuntimeError):
 # -- the key ----------------------------------------------------------------------------------------------------
 
 def _decode_key(text: str, where: str) -> bytes:
+    """A key exactly as encode_key writes it (the padding optional): anything else (quotes, spaces, other
+    characters, text around it, a form that decodes but does not round-trip) is an error naming no part of it."""
     raw = text.strip()
-    try:
-        key = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
-    except (binascii.Error, ValueError):
-        key = b""
+    key = b""
+    if KEY_TEXT_RE.match(raw):
+        try:
+            key = base64.urlsafe_b64decode(raw.rstrip("=") + "=")
+        except (binascii.Error, ValueError):
+            key = b""
+        if encode_key(key).rstrip("=") != raw.rstrip("="):
+            key = b""
     if len(key) != KEY_BYTES:
         raise VaultError(f"{where} is not a vault key (it must be {KEY_BYTES} bytes as URL-safe base64). "
                          f"Make one with: {NEW_KEY_HINT}")
@@ -82,6 +93,9 @@ def encode_key(key: bytes) -> str:
 
 
 def _env_key() -> bytes | None:
+    if not os.environ.get("PYTEST_CURRENT_TEST"):          # never under pytest: a developer's .env must not reach a test
+        from dotenv import load_dotenv
+        load_dotenv(ROOT / ".env", override=False)
     raw = os.environ.get("SCOUT_VAULT_KEY", "").strip()
     return _decode_key(raw, "SCOUT_VAULT_KEY") if raw else None
 
@@ -127,27 +141,41 @@ KEY_SOURCES: tuple[KeySource, ...] = (
 )
 
 
-def find_key() -> tuple[bytes | None, list[str]]:
-    """The key from the first source that has one, and why the sources before it had none."""
-    problems = []
+def _find_key() -> tuple[bytes | None, list[str], dict[str, str]]:
+    """The key from the first source that has one, why the sources before it had none, and the sources that could
+    not be read (name: why)."""
+    problems, unreadable = [], {}
     for src in KEY_SOURCES:
         try:
             key = src.get()
         except KeySourceError as e:
             problems.append(f"{src.name}: {e}")
+            unreadable[src.name] = str(e)
             continue
         if key is not None:
-            return key, problems
+            return key, problems, unreadable
         problems.append(f"{src.name}: no key")
-    return None, problems
+    return None, problems, unreadable
 
 
-def _new_key() -> bytes:
-    """A new key, stored in the first source that can store one. Nothing stored: an error with the fix."""
+def find_key() -> tuple[bytes | None, list[str]]:
+    """The key from the first source that has one, and why the sources before it had none."""
+    key, problems, _ = _find_key()
+    return key, problems
+
+
+def _new_key(unreadable: dict[str, str] | None = None) -> bytes:
+    """A new key, stored in the first source that can store one. A source that could not be read just now
+    (`unreadable`) is never written: a passing read error must not replace a key that is there. Nothing stored: an
+    error with the fix."""
     key = os.urandom(KEY_BYTES)
+    unreadable = unreadable or {}
     problems = []
     for src in KEY_SOURCES:
         if src.put is None:
+            continue
+        if src.name in unreadable:
+            problems.append(f"{src.name}: {unreadable[src.name]}; not written, since it may hold a key already")
             continue
         try:
             src.put(key)
@@ -164,14 +192,11 @@ def _new_key() -> bytes:
 # -- entries ----------------------------------------------------------------------------------------------------
 
 def normalize_domain(value: str) -> str:
-    """A domain as the vault keeps it: the registrable domain (subdomains dropped), lower case, ASCII (IDNA)."""
-    d = registrable_domain(str(value or "").strip())
-    if not d or ("." not in d and ":" not in d and d != "localhost"):
-        raise VaultError(f"{value!r} is not a domain (for example: example.com)")
+    """A domain as the vault keeps it: the host as typed, normalised (sitematch.normalize_domain); never widened."""
     try:
-        return d.encode("idna").decode("ascii")
-    except UnicodeError:
-        return d
+        return sitematch.normalize_domain(value)
+    except sitematch.SiteError as e:
+        raise VaultError(str(e)) from None
 
 
 def normalize_seed(seed: str) -> str:
@@ -228,8 +253,8 @@ class Entry:
 
 def make_entry(site: str, *, domains: list[str], username: str, password: str, otp_seed: str | None = None,
                notes: str = "") -> Entry:
-    """A checked entry: a site name, at least one domain (each kept as its registrable domain), a user name and a
-    password; the seed, when given, base32."""
+    """A checked entry: a site name, at least one domain (each normalised, never widened), a user name and a
+    password; the seed, when given (an empty answer is an error, not "no seed"), base32."""
     if not SITE_RE.match(site or ""):
         raise VaultError(f"bad site name {site!r}: use letters, digits, '.', '-' and '_' (up to 64)")
     doms = tuple(dict.fromkeys(normalize_domain(d) for d in domains or []))
@@ -240,14 +265,14 @@ def make_entry(site: str, *, domains: list[str], username: str, password: str, o
     if not password:
         raise VaultError("an entry needs a password")
     return Entry(site=site, domains=doms, username=username, password=password,
-                 otp_seed=normalize_seed(otp_seed) if otp_seed else None, notes=notes or "")
+                 otp_seed=normalize_seed(otp_seed) if otp_seed is not None else None, notes=notes or "")
 
 
 # -- the file ---------------------------------------------------------------------------------------------------
 
 def vault_path() -> Path:
-    """SCOUT_VAULT_FILE, else $SCOUT_HOME/vault; never inside the repository."""
-    home = scout_home()                       # loads .env, and refuses an unset SCOUT_HOME under pytest
+    """SCOUT_VAULT_FILE, else $SCOUT_HOME/vault; never inside the repository. Finding the path creates nothing."""
+    home = scout_home(create=False)           # loads .env, and refuses an unset SCOUT_HOME under pytest
     raw = os.environ.get("SCOUT_VAULT_FILE", "").strip()
     return outside_repository(Path(raw), "SCOUT_VAULT_FILE") if raw else home / "vault"
 
@@ -299,6 +324,8 @@ def _open(key: bytes, data: bytes, path: Path) -> dict[str, Entry]:
                          f"({KEY_SERVICE} / {KEY_ACCOUNT}).") from None
     try:
         raw = json.loads(plain)["entries"]
+        if not isinstance(raw, dict) or not all(isinstance(s, str) and isinstance(e, dict) for s, e in raw.items()):
+            raise TypeError
     except (ValueError, KeyError, TypeError):
         raise VaultError(f"the vault {path} opened but its contents are not readable. Nothing was written.") from None
     return {site: Entry.from_dict(site, e) for site, e in raw.items()}
@@ -310,9 +337,21 @@ class Vault:
     def __init__(self, path: str | os.PathLike | None = None):
         self.path = Path(path) if path else vault_path()
 
+    def _make_folder(self) -> None:
+        """The vault's folder, made private (0700) when it is not there; SCOUT_HOME is made only here, on a write."""
+        folder = self.path.parent
+        if folder.exists():
+            return
+        if folder == scout_home(create=False):
+            scout_home(create=True)
+        else:
+            folder.mkdir(parents=True, mode=0o700)
+            os.chmod(folder, 0o700)
+
     @contextlib.contextmanager
     def _locked(self, exclusive: bool) -> Iterator[None]:
-        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if exclusive:
+            self._make_folder()
         fd = os.open(self.path.with_name(self.path.name + ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
@@ -335,6 +374,9 @@ class Vault:
         return _open(self._key_for_existing(), self.path.read_bytes(), self.path)
 
     def entries(self) -> dict[str, Entry]:
+        """Every entry; {} without creating anything when there is no vault file."""
+        if not self.path.exists():
+            return {}
         with self._locked(exclusive=False):
             return self._read()
 
@@ -347,14 +389,15 @@ class Vault:
 
     def add(self, entry: Entry, *, replace: bool = False) -> bool:
         """Store an entry; True when it replaced one. An existing site needs replace=True. A domain already in
-        another site's entry is refused (one entry per domain, so a page matches one entry at most)."""
+        another site's entry is refused (one entry per domain; a subdomain of another entry's domain may have its own
+        entry, and it is the more specific match)."""
         with self._locked(exclusive=True):
             if self.path.exists():
                 key = self._key_for_existing()
                 entries = _open(key, self.path.read_bytes(), self.path)
             else:
-                key, _ = find_key()
-                key = key or _new_key()
+                key, _, unreadable = _find_key()
+                key = key or _new_key(unreadable)
                 entries = {}
             existed = entry.site in entries
             if existed and not replace:
@@ -369,6 +412,8 @@ class Vault:
             return existed
 
     def remove(self, site: str) -> bool:
+        if not self.path.exists():
+            return False
         with self._locked(exclusive=True):
             if not self.path.exists():
                 return False
@@ -381,19 +426,19 @@ class Vault:
             return True
 
     def entry_for_url(self, url: str) -> Entry | None:
-        """The entry whose domains hold the URL's registrable domain, exactly: a look-alike never matches."""
-        try:
-            site = normalize_domain(url)
-        except VaultError:
+        """The entry for the page at `url` (sitematch.owners: its host is one of the entry's domains or a subdomain
+        of one; http or https only; no user name or backslash in the address); the most specific domain wins. A
+        look-alike, a sibling under the same suffix or another scheme never matches. None, creating nothing, when
+        there is no vault file."""
+        if sitematch.host_of(url) is None:
             return None
-        for e in self.entries().values():
-            if site in e.domains:
-                return e
-        return None
+        entries = self.entries()
+        found = sitematch.owners(url, {s: e.domains for s, e in sorted(entries.items())})
+        return entries[found[0][0]] if found else None
 
 
 def entry_for_url(url: str, vault: Vault | None = None) -> Entry | None:
-    """For S3: the entry for the page at `url` (its registrable domain matched exactly), or None."""
+    """For S3: the entry for the page at `url` (Vault.entry_for_url), or None."""
     return (vault or Vault()).entry_for_url(url)
 
 

@@ -556,12 +556,33 @@ class Scout:
                 from .browser.config import load_browser_config
                 cfg = load_browser_config()
                 profile = (cfg.search.tor_profile if self.rec.tor else cfg.search.profile) or cfg.search.profile
+                profile = self._resumed_profile(cfg, profile)
             self._browser = BrowserRunner(profile, setup=self.browser_setup)
             self._browser.downloads_dir = self.rec.downloads
             self._browser.screens_dir = self.rec.dir / "screenshots"
             self._browser.scratch_dir = self.rec.scratch       # Q4: temporary files stay in the task folder
             self._browser.on_denial = self._denied_by_tool     # Q8: its gates record denial hints
         return self._browser
+
+    def _resumed_profile(self, cfg, default: str) -> str:
+        """S1: a resumed task opens its browser where it last moved to (state.browser_profile), so a sign-in made
+        there is still at hand; only while that site profile exists, goes the task's route and runs on the host of
+        the default profile. Otherwise the default, with a note."""
+        saved = self.rec.state.get("browser_profile")
+        if not saved or saved == default:
+            return default
+        from . import site_profiles
+        p, here = cfg.profiles.get(saved), cfg.profiles.get(default)
+        if p is None or not p.base:
+            why = "it no longer exists"
+        elif site_profiles.routes_through_tor(cfg, saved) != bool(self.rec.tor):
+            why = f"it does not go the way of this task's Tor choice ({'on' if self.rec.tor else 'off'})"
+        elif here is not None and p.host.name != here.host.name:
+            why = f"it runs on {p.host.name}, and this task's browser runs on {here.host.name}"
+        else:
+            return saved
+        self.notify(f"the browser opens in {default}, not in the site profile {saved} it last used: {why}")
+        return default
 
     def _site_move(self, url: str) -> str | None:
         """S1: before a page opens, the browser moves to the site profile its site belongs to (site_profiles.move_for
@@ -861,7 +882,8 @@ class Scout:
                         task_minutes=minutes, tool_seconds=self.tool_seconds, model_policy=self.model_policy,
                         tools=sub_tools, save_task_id=self.save_task_id, verify=False,
                         stop=part.stop, on_progress=part.touch, site_moves=False,      # S1: a part does not move;
-                        browser_profile=self._browser.profile if self._browser else self.browser_profile)  # parent's
+                        browser_profile=(self._browser.profile if self._browser        # parent's, or its slot
+                                         else (self.rec.slot or self.browser_profile)))     # before it opened one
             try:
                 child = sub.run()
             except PartStopped:

@@ -180,6 +180,9 @@ async def start_local(profile: Profile, chromium_path: str | None = None, temp_r
     data_dir = (Path(tempfile.mkdtemp(prefix=f"scout-{profile.name}-", dir=temp_root)) if temp
                 else Path(profile.data_dir) if profile.data_dir else LOCAL_PROFILES / profile.name)
     data_dir.mkdir(parents=True, exist_ok=True, mode=0o700 if profile.data_dir else 0o777)
+    if profile.data_dir:                       # a site profile's cookies and sign-ins: private, whatever the umask
+        for folder in (data_dir.parent, data_dir):
+            os.chmod(folder, 0o700)
     env = dict(os.environ, TZ=profile.timezone)
     if temp and temp_root is not None and browser_tmpdir_fits(data_dir):
         env["TMPDIR"] = str(data_dir)          # the browser's own temp files go with its profile, removed on stop
