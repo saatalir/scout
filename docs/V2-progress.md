@@ -34,6 +34,8 @@ On 2026-12-22 the user said to go through S3 and S5 without stopping, and that t
 
 **V0 G1–G4:** running from a detached worktree of `main` (`52f9820`, Version 1 code, so a Version 2 regression can be told from a model change), 3 repeats each, logs `results/v0-g1-g3-20261222.log` and `results/v0-g4-20261222.log` (git-ignored).
 
+**Open questions answered (the user, 2026-12-22; V2.md §7):** N2 yes (a second container on the VM for PIA; Scout as autonomous as possible); F3 a published hash is enough; C5/C8 maximum image quality for the best accuracy (full-size screens, the reader on a GPU when possible, zoom kept for small targets); C6 recording available, off by default (it keeps what masking hides). Question 2 (sign-up list) stays open and blocks nothing.
+
 **Left for the user:** open question 2 of V2.md §7 (which sites go on the sign-up list; S5 builds the mechanism with `SCOUT_SIGNUP_DOMAINS` empty by default); S5's live check of the mailbox provider. Recorded gaps for later packages are below, under Q9 and group 2.
 
 ## Stage 1, group 1: Q1–Q4 (run control) — merged into `v2` on 2026-12-21 (`fa4c0d7`)
