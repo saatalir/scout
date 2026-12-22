@@ -74,7 +74,7 @@ def setup_fix(address: str) -> str:
     admin = f"<vm-admin>@{address}"
     return ("copy deploy/browser-vm/ to the VM and rerun its setup as an admin there (docs/SETUP.md §5.4; "
             f"<vm-admin> is an admin user on the VM): "
-            f"`{cmd('scp', '-r', 'deploy/browser-vm', '--', admin + ':/tmp/')}` "
+            f"`{cmd('scp', '-r', '--', 'deploy/browser-vm', admin + ':/tmp/')}` "
             f"then `{cmd('ssh', '-t', '--', admin, 'sudo bash /tmp/browser-vm/setup.sh')}`")
 
 # Where a command may be when it is not on PATH (the macOS Tailscale app keeps its command inside the bundle). A new
@@ -381,7 +381,7 @@ def _valid_url(v: str) -> bool:
     return url_problem(v) is None
 
 
-HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-:]{0,252}$")
+HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-:]{0,252}$")      # "_": an ssh_config alias may hold one
 
 
 def _valid_host(v: str) -> bool:
@@ -788,7 +788,7 @@ def vm(ctx: Context) -> VmCheck:
                 check.bad.append((h.name, h.address or "", var))
         if check.bad:
             return check
-        for alt in [None] + alts:
+        for n, alt in enumerate([None] + alts):
             cand_hosts = hosts
             if alt is not None:
                 cand_hosts = _ssh_hosts(browser_config(ctx, alt))
@@ -799,24 +799,26 @@ def vm(ctx: Context) -> VmCheck:
                     check.refused.append(alt)
                     continue
             tries = []
-            for h in cand_hosts:
+            for i, h in enumerate(cand_hosts):
                 left = ctx.vm_left()
                 if left is not None and left < 1:
                     why = (f"not tried: the startup check gives the browser host {ctx.vm_seconds:.0f}s in all, "
                            "and they were used")
                     tries.append(HostTry(alt, h, None, why, SshAnswer("not-tried", err=why)))
                     continue
-                resolved, why = _resolve(ctx, h.address, RESOLVE_SECONDS if left is None else min(RESOLVE_SECONDS,
-                                                                                                   left))
-                left = ctx.vm_left()
-                seconds = SSH_SECONDS if left is None else max(1.0, min(SSH_SECONDS, left))
+                # Under the startup cap each host still to be tried keeps an equal share of what is left, so a host
+                # that hangs never uses up the time of a good alternate.
+                share = None if left is None else max(1.0, left / (len(cand_hosts) - i + (len(alts) - n) * len(hosts)))
+                began = time.monotonic()
+                resolved, why = _resolve(ctx, h.address, min(RESOLVE_SECONDS, share or RESOLVE_SECONDS))
+                seconds = SSH_SECONDS if share is None else max(1.0, min(SSH_SECONDS, share - (time.monotonic() - began)))
                 tries.append(HostTry(alt, h, resolved, why, _ssh_version(ctx, h, seconds)))
             check.tries += tries
-            if any(t.ssh.kind == "not-tried" for t in tries):
-                return check
             changed = next((t for t in tries if CHANGED_KEY.search(t.ssh.err)), None)
             if changed:                           # a changed host key is never an alternative: it stops
                 check.stopped = changed
+                return check
+            if any(t.ssh.kind == "not-tried" for t in tries):
                 return check
             if all(t.passed for t in tries):
                 check.chosen, check.passed = alt, True

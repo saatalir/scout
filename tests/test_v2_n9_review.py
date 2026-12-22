@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -141,7 +142,7 @@ def test_paths_in_the_chmod_fixes_are_quoted(env, monkeypatch, tmp_path):
 def test_the_setup_command_quotes_its_values():
     fix = doctor.setup_fix("vm-a")
     scp, ssh = commands(fix)
-    assert shlex.split(scp) == ["scp", "-r", "deploy/browser-vm", "--", "<vm-admin>@vm-a:/tmp/"]
+    assert shlex.split(scp) == ["scp", "-r", "--", "deploy/browser-vm", "<vm-admin>@vm-a:/tmp/"]
     assert shlex.split(ssh) == ["ssh", "-t", "--", "<vm-admin>@vm-a", "sudo bash /tmp/browser-vm/setup.sh"]
 
 
@@ -544,3 +545,45 @@ def test_no_ssh_call_in_scout_is_made_without_scouts_options():
     assert bad == [] and seen >= 5          # run_helper, the browser tunnel, ssh_run, the Tor and desktop tunnels
     import inspect
     assert "*SSH_OPTS" in inspect.getsource(doctor._ssh_version)
+
+
+# -- second review -----------------------------------------------------------------------------------------------------
+
+def test_at_startup_a_hanging_vm_leaves_time_for_a_good_alternate(env, servers, monkeypatch):
+    monkeypatch.setattr(doctor, "STARTUP_VM_SECONDS", 6.0)
+    monkeypatch.setenv("STRATA_BASE_URL", servers().url)
+    monkeypatch.setenv("FAKE_SSH_SAY", "vm-a=hang")
+    monkeypatch.setenv("SCOUT_VM_HOST_ALTERNATES", "vm-b")
+    doctor.startup(ctx())
+    assert env.ssh_calls() == ["scout@vm-a", "scout@vm-b"] and os.environ["SCOUT_VM_HOST"] == "vm-b"
+
+
+def test_a_changed_key_is_told_with_its_fingerprints_even_when_the_time_ran_out(env, monkeypatch):
+    two_hosts(env)
+    monkeypatch.setenv("FAKE_SSH_SAY", "vm-a=hostkey-changed")
+    left = iter([5.0] + [0.5] * 20)                                    # the second host is not tried
+    monkeypatch.setattr(doctor.Context, "vm_left", lambda self: next(left))
+    c = ctx()
+    c.vm_seconds = 10.0
+    s = results(c)["vm-ssh"]
+    assert s.status == "FAIL" and "SHA256:" in s.detail and "{" not in s.detail + s.fix
+    assert env.ssh_calls() == ["scout@vm-a"]
+
+
+def test_an_ssh_alias_with_an_underscore_is_a_host(env):
+    assert doctor._valid_host("browser_vm") and not doctor._valid_host("_vm") and not doctor._valid_host("vm;id")
+
+
+def test_scp_takes_the_suggested_order(tmp_path):
+    """The real scp: "--" ends the options only before the first path."""
+    scp = shutil.which("scp")
+    if not scp:
+        pytest.skip("no scp here")
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "f").write_text("x")
+    (tmp_path / "dst").mkdir()
+    argv = shlex.split(commands(doctor.setup_fix("vm-a"))[0])
+    argv = [str(tmp_path / "src") if a == "deploy/browser-vm" else str(tmp_path / "dst") if a.startswith("<") else a
+            for a in argv]
+    assert subprocess.run([scp, *argv[1:]], capture_output=True).returncode == 0
+    assert (tmp_path / "dst" / "src" / "f").read_text() == "x"
