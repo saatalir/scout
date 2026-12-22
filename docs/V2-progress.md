@@ -134,7 +134,7 @@ In flight. The builders were started again at about 19:05 and continue the work 
 | What | Branch | Next step on restart |
 | --- | --- | --- |
 | C3 gate, C5 capture | `t3/v2-stage3-c3-c5-gate-capture-2` (from `0554046`) | Finished (one commit per package, reported): review (Gemini Neon), fixes, merge. Stopped: a new builder continues from the branch's last commit and any uncommitted work in its worktree, with docs/V2-brief-c3-c5.md. Never start over |
-| N9 environment drift | `t3/n9-environment-drift-doctor-2` (from `0554046`) | Same, with docs/V2-brief-n9.md |
+| N9 environment drift | built `193e273` and reviewed; fixes on `t3/n9-review-fixes` | Finished: a fresh review, then merge. Stopped: continue from the branch; the findings are in the Stage 3 table's row and the review thread |
 | Test stability | `t3/v2-test-stability-2` (from `dbba065`, then `0554046` merged in) | Same; the task: conditions instead of sleeps, one scalable browser timeout, ports, folders and state per test, no task folders left in `tasks/`, a `browser` marker; no check weakened |
 | V0 G4 repeat 3 | `results/v0-g4-r3b-20261222.log` (o05, o06, c01), from the detached worktree of `main` | Chunk a: 3/4 (o01 failed: `fact 'texas'`). All repeats so far: 16/18. When chunk b is in, record G4 and V0 is done |
 
@@ -150,7 +150,7 @@ Then Stage 3 group 3 (C4, the desktop helper on the VM) and on in the order of t
 | — | Test stability under load and a `browser` marker for quick runs (housekeeping: local-Chromium tests flake when several builders and evals run at once) | in the delegation message | `t3/v2-test-stability-2` (from `dbba065`) | Building (continues saved work) |
 
 | 2 | C3 gate, C5 capture | [V2-brief-c3-c5.md](V2-brief-c3-c5.md) | `t3/v2-stage3-c3-c5-gate-capture-2` (from `0554046`) | Building (continues saved work) |
-| — | N9 environment drift (`scout doctor`), brought forward beside Stage 3 | [V2-brief-n9.md](V2-brief-n9.md) | `t3/n9-environment-drift-doctor-2` (from `0554046`); built `193e273` (76 new tests). The orchestrator ran it against the real engine and VM: 0 failed in 2 s, one correct warning (the VM helper is older than the repository) | In review (Gemini Neon) |
+| — | N9 environment drift (`scout doctor`), brought forward beside Stage 3 | [V2-brief-n9.md](V2-brief-n9.md) | `t3/n9-environment-drift-doctor-2` (from `0554046`); built `193e273` (76 new tests). The orchestrator ran it against the real engine and VM: 0 failed in 2 s, one correct warning (the VM helper is older than the repository). Reviewed (1861 passed): 2 high, both checked and real (values put unquoted into suggested shell commands; a failed VM reported as working when an alternate connected but failed the helper check), 5 medium, 4 low; confirmed: `hosts.SSH_OPTS` lets an `accept-new` in ssh_config accept a new VM's key | Fixes building on `t3/n9-review-fixes` (from `193e273`), with `StrictHostKeyChecking=yes` for every ssh call |
 
 Order after group 1 (V2.md §6): C3 + C5, C4, C6 + C7 + C8, C10 + C9, C11, C12; N9 (environment drift) slotted in early.
 
