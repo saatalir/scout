@@ -558,6 +558,12 @@ class Shot:
     def scaled(self) -> bool:
         return (self.width, self.height) != self.source.size
 
+    @property
+    def capture(self) -> ev.Mapping:
+        """The backend capture's mapping (its full-resolution pixels ↔ the screen): what the element table's
+        rectangles are in."""
+        return self.source.frame.mapping
+
     def display_rect(self, rect: tuple[float, float, float, float]) -> tuple[int, int, int, int]:
         """A rectangle of the element table (the backend's full-resolution pixels) as it shows on this frame."""
         sw, sh = self.source.size
@@ -582,6 +588,7 @@ class Crop:
     frame_rect: tuple[int, int, int, int]
     source_rect: tuple[int, int, int, int]
     mapping: ev.Mapping
+    capture: ev.Mapping                 # the backend capture's mapping: a click found on the crop is judged there
 
 
 class FrameRing:
@@ -753,7 +760,8 @@ class Capturer:
         ux, uy = rw / src.width, rh / src.height            # event units per full-resolution pixel
         mapping = ev.Mapping(crop.width, crop.height, (rx + x0 * ux, ry + y0 * uy, cw * ux, ch * uy),
                              shot.source.frame.scale)
-        return Crop(encode(crop), crop.width, crop.height, zoom, (fx, fy, fw, fh), (x0, y0, cw, ch), mapping)
+        return Crop(encode(crop), crop.width, crop.height, zoom, (fx, fy, fw, fh), (x0, y0, cw, ch), mapping,
+                    shot.capture)
 
 
 def fit_width(width: int, height: int, max_width: int | None) -> tuple[int, int]:

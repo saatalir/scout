@@ -284,11 +284,15 @@ FOCUSED_PW = el(4, "password text", "Password", (100, 400, 200, 30), password=Tr
     ("press up", (TERM,), None),                      # moves in history: allowed, and the line becomes unknown
     ("press enter", (MESSAGE,), "return-sends"),
     ("press space", (el(9, "unknown thing", "x", focused=True),), "unknown-focus"),
-    (f"click {centre(NEXT)}", None, "unknown-target"),
+    (f"click {centre(NEXT)}", None, "unreadable"),
+    ("click 120 120", (el(10, "push button", "", (110, 110, 20, 20)),), "unknown-target"),
     ("type \"echo $'\\x73'\"", (TERM,), "escaped-text"),
+    ("hold mouse", (NEXT,), "no-pointer"),
+    ("hold a", (TERM,), "shell-keys"),
+    ('type "rm -rf src\\n"', (TERM,), "destructive-command"),
 ])
 def test_every_rule_is_reachable(line, elements, rule):
-    if elements is None or rule == "unreadable":
+    if elements is None or rule == "unreadable" and elements == (MESSAGE,):
         v = g.Gate().judge(turn(line, NEXT)[0], situation(readable=False))
     else:
         v = one(line, *elements)
@@ -304,9 +308,9 @@ def test_an_unchecked_command_is_reachable():
 
 
 def test_every_rule_in_the_table_is_tested_and_documented():
-    tested = {"shell-danger", "password", "unreadable", "typed-tab", "captcha", "cookie", "payment-identity",
-              "risky-target", "key-combo", "unchecked-command", "return-sends", "unknown-focus", "unknown-target",
-              "escaped-text"}
+    tested = {"shell-danger", "password", "unreadable", "no-pointer", "typed-tab", "shell-keys", "captcha",
+              "cookie", "payment-identity", "risky-target", "key-combo", "destructive-command", "unchecked-command",
+              "return-sends", "unknown-focus", "unknown-target", "escaped-text"}
     assert {r.name for r in g.GATE_RULES} == tested
     for r in g.GATE_RULES:
         assert r.doc and r.outcome in (g.DENIED, g.APPROVAL)
@@ -476,11 +480,11 @@ def test_a_typed_line_too_long_to_check_is_an_unchecked_command():
     driver = Driver(f, ApprovalPolicy("auto"), gate=gate, sleep=lambda s: None)
     for _ in range(3):
         assert drive('type "' + "a" * 1999 + '"', f, driver=driver).statuses == ["done"]
-    assert not gate.typed[(8, "terminal")].known
+    assert not gate.typed[("terminal", "")].known
     d = drive("press enter", f, driver=driver)
     assert d.rules == ["unchecked-command"] and d.statuses == ["refused"]
     # a known line of the same field is ordinary again after the Return
-    gate.typed[(8, "terminal")] = g.TypedLine()
+    gate.typed[("terminal", "")] = g.TypedLine()
     assert drive('type "ls\\n"', f, driver=driver).statuses == ["done"]
 
 
@@ -590,9 +594,13 @@ def test_a_captcha_is_denied():
 
 
 def test_a_frame_with_a_captcha_on_it_denies_every_action_on_it():
+    held = ev.Held(pointer=(440.0, 415.0))
     for line in (f"click {centre(NEXT)}", 'type "abc"', "press enter", f"drag 10 10 {centre(NEXT)}", "hold mouse"):
-        v = g.Gate().judge(turn(line, NEXT)[0], situation(NEXT, MESSAGE, captcha=True))
+        v = g.Gate().judge(turn(line, NEXT)[0], situation(NEXT, MESSAGE, captcha=True), held)
         assert v.rule == "captcha", line
+    # N22: letting a held button go acts where it is released (a drag split over lines)
+    holding = ev.Held(buttons=["left"], pointer=(440.0, 415.0))
+    assert g.Gate().judge(turn("release mouse")[0], situation(NEXT, captcha=True), holding).rule == "captcha"
     for line in ("move 10 10", "scroll 10 10 0 300", "wait 100", "inspect 0 0 10 10", 'open "https://example.org"'):
         assert g.Gate().judge(turn(line, NEXT)[0], situation(NEXT, captcha=True)).outcome == g.ALLOWED, line
     # the facts come from the caller line by line: a CAPTCHA reported after a line denies the next one
@@ -602,22 +610,33 @@ def test_a_frame_with_a_captcha_on_it_denies_every_action_on_it():
 
 
 # ====================================================================================== C3: fail closed
-def test_with_no_element_table_keys_and_line_breaks_fail_closed():
-    s = situation(readable=False)
-    for line, rule in (("press enter", "unchecked-command"), ("hold enter", "unchecked-command"),
-                       ("press space", "unreadable"), ('type "a b"', "unreadable"), ('type "abc"', "unreadable")):
-        assert g.Gate().judge(turn(line)[0], s).rule == rule, line
-    disposable = situation(readable=False, disposable=True)
-    assert g.Gate().judge(turn("press enter")[0], disposable).rule == "unknown-focus"
+UNREADABLE_LINES = ("press enter", "hold enter", "press space", 'type "a b"', 'type "abc"', "press tab",
+                    "press ctrl+c", "click 100 100", "double 100 100", "drag 1 1 100 100", "hold mouse",
+                    "press #5", "focus #5", 'type #5 "x"')
 
 
-def test_with_no_element_table_a_pointer_press_needs_approval():
-    s = situation(readable=False)
-    for line in ("click 100 100", "double 100 100", "drag 1 1 100 100"):
-        assert g.Gate().judge(turn(line)[0], s).rule == "unknown-target", line
+@pytest.mark.parametrize("disposable", [False, True])
+def test_with_no_element_table_every_line_that_presses_types_or_puts_a_key_down_is_refused(disposable):
+    """N5: refused in every mode (the table read twice first), never an unknown target that auto approves."""
+    s = situation(readable=False, disposable=disposable)
     held = ev.Held(pointer=(5.5, 5.5))
-    assert g.Gate().judge(turn("hold mouse")[0], s, held).rule == "unknown-target"
-    assert g.Gate().judge(turn("move 100 100")[0], s).outcome == g.ALLOWED
+    for line in UNREADABLE_LINES:
+        v = g.Gate().judge(turn(line, NEXT)[0], s, held)
+        assert (v.outcome, v.rule, v.gate) == (g.DENIED, "unreadable", None), line
+        assert "look again" in v.reason
+    for line in ("move 100 100", "scroll 10 10 0 100", "wait 10", "inspect 0 0 10 10", "release shift"):
+        assert g.Gate().judge(turn(line)[0], s).outcome == g.ALLOWED, line
+
+
+@pytest.mark.parametrize("mode", ["auto", "ask", "deny"])
+def test_an_unreadable_table_is_refused_through_the_driver_in_every_mode_after_a_second_read(mode):
+    f = fake(NEXT).fail("elements", times=2)
+    d = drive(f"click {centre(NEXT)}", f, mode=mode, yes=True)
+    assert d.statuses == ["refused"] and d.rules == ["unreadable"] and not d.asked
+    assert f.calls.count("elements") == 2 and not any(isinstance(e, ev.MouseDown) for e in f.posted)
+    f = fake(NEXT).fail("elements", times=1)                     # one failed read: the second one is used
+    d = drive(f"click {centre(NEXT)}", f, mode=mode)
+    assert d.statuses == ["done"] and d.rules == [g.ALLOWED]
 
 
 def test_an_unknown_focus_or_an_unknown_role_fails_closed():
@@ -744,14 +763,25 @@ def test_a_chord_that_opens_a_new_tab_or_a_terminal_is_seen_by_the_next_line():
     assert d.rules == [g.ALLOWED, "shell-danger"]
 
 
-def test_the_table_is_read_before_every_line_but_after_ones_that_cannot_change_the_screen():
+def test_the_table_is_read_before_every_line_but_after_ones_that_post_no_input():
     f = fake(NEXT, MESSAGE)
     drive(f"move 10 10\ninspect 0 0 100 100\nclick {centre(NEXT)}\nscroll 5 5 0 10\nwait 10", f)
-    # one read for move (reused by inspect and the click), then one before the scroll and one before the wait;
-    # the reads in between are the executor's own checks
-    reads_before_lines = f.calls.count("elements")
-    assert reads_before_lines == 3
-    assert {c.Move, c.Inspect, c.PointAt, c.Copy, c.Note, c.Done} == set(REUSES_TABLE)
+    # one read for move (reused by inspect), then one before the click (a move may open a menu), one before the
+    # scroll and one before the wait
+    assert f.calls.count("elements") == 4
+    assert {c.Inspect, c.PointAt, c.Copy, c.Note, c.Done} == set(REUSES_TABLE)
+
+
+def test_a_hover_that_opens_a_menu_is_seen_by_the_press_that_follows():
+    """N1: `move` posts input: a hover menu it opens is read before the click, and a drag made of lines too."""
+    pay = dataclasses.replace(PAY, id=33, name="Pay $999", rect=(420, 400, 120, 30))
+    f = fake(NEXT).then("post", lambda x: x.put(pay))
+    d = drive(f"move {UNDER[0]} {UNDER[1]}\nclick {UNDER[0]} {UNDER[1]}", f, mode="auto")
+    assert d.rules == [g.ALLOWED, "payment-identity"] and d.asked and d.statuses == ["done", "refused"]
+    assert not any(isinstance(e, ev.MouseDown) for e in f.posted)
+    f = fake(NEXT).then("post", lambda x: x.put(pay), after=1)
+    d = drive(f"move 10 10\nhold mouse\nmove {UNDER[0]} {UNDER[1]}\nrelease mouse", f, mode="auto")
+    assert d.rules[-1] == "payment-identity" and d.statuses[-1] == "refused" and d.asked
 
 
 def test_a_refusal_stops_the_turn_there_and_nothing_later_is_asked():

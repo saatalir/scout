@@ -367,6 +367,11 @@ class Executor:
         self._release_pending = False           # a let-go failed or was cut short: let go before anything runs
 
     # -- time
+    def credit(self, seconds: float) -> None:
+        """Time spent waiting for the person (an approval) does not count against the turn's limit."""
+        if ev.finite(seconds) and seconds > 0 and hasattr(self, "_deadline"):
+            self._deadline += seconds
+
     def _remaining(self) -> float:
         return self._deadline - self.clock()
 
@@ -460,8 +465,8 @@ class Executor:
         self._check(self.backend.act(shown, e.action, e.text, self._budget(f"acting on #{e.element_id}")))
 
     def _run_one(self, cmd: c.Command, events: list[ev.Event]) -> None:
-        if isinstance(cmd, c.Type) or (isinstance(cmd, c.Press) and keytable.enters_text(cmd.keys)) or (
-                isinstance(cmd, c.Hold) and keytable.enters_text([cmd.key, *self.held.keys])):
+        keys = [*cmd.keys] if isinstance(cmd, c.Press) else [cmd.key] if isinstance(cmd, c.Hold) else None
+        if isinstance(cmd, c.Type) or (keys is not None and keytable.enters_text([*keys, *self.held.keys])):
             self._type_check(cmd)
         batch: list[ev.Event] = []
         for e in events:
@@ -508,6 +513,9 @@ class Executor:
             r = self.backend.post([ev.MouseMove(*self.held.pressed_at)], RELEASE_TIMEOUT)
             if not r.ok:
                 back_error = r.error or "failed"
+                self.held.pointer = None                # where it went is not known
+            else:
+                self.held.pointer = self.held.pressed_at    # the move back is where the pointer is now
         r = self.backend.release_all(RELEASE_TIMEOUT)
         if r.ok:
             self.held.clear()
@@ -568,22 +576,24 @@ class Executor:
             if first.error:
                 results = [LineResult(x.line, _shown(x), "skipped", "keys or buttons from the last turn may still "
                                       f"be down and letting go failed again: {first.error}") for x in commands]
+                self.held.pointer = None
                 return TurnResult(results, first.released, first.error, first.back_error)
         failed = finished = False
         try:
             for i, cmd in enumerate(commands):
-                ran = True                      # it was tried: `after` hears of it (a refused line was not)
-                try:
+                ran = False                     # it counts as run (`after` hears of it) only once `before` let
+                try:                            # it through: an error in `before` fails the line, never reaches it
                     if self.stop.is_set():
                         raise _Abort("stopped", "the run was stopped")
                     refused = before(cmd) if before is not None else None
                     if refused is not None:
                         results.append(refused)
                         raise _Refused()
+                    ran = True
                     events = ev.plan(cmd, mapping)
                     self._run_one(cmd, events)
                 except _Refused:
-                    ran = False
+                    pass
                 except ev.PlanError as e:
                     results.append(LineResult(cmd.line, _shown(cmd), "failed", str(e)))
                 except _Abort as a:
@@ -606,6 +616,7 @@ class Executor:
             done = LetGo([], None, None)
             if failed or not finished or self._needs_let_go():      # not finished: an interrupt is on its way out
                 done = self._let_go()
+            self.held.pointer = None            # the next turn starts with no known pointer: it moves first
         backs = [b for b in (first.back_error, done.back_error) if b]
         return TurnResult(results, list(dict.fromkeys(first.released + done.released)), done.error,
                           "; ".join(backs) or None)

@@ -117,20 +117,25 @@ _REMOTE_SCRIPT = (
     rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
     rf"|{_INTERP_RUNS}"
 )
-_SEGMENT = r"[^\n;&|]"                 # within one command of a line (Scout's additions)
 _ROOTISH = r"(?:/\*?|~/?|\$HOME/?|\$\{HOME\}/?)(?=\s|$|[;&|)])"
-_SEGMENTS = re.compile(r"[^\n;&|]+")
-# A target of rm -r or chmod -R … that is the whole system or a whole home: /, /usr, ~, ~/Documents, $HOME, *, ..
+# Where one command of a line ends: a line break, ;, &, |, the start of a substitution ($( or a backquote) and
+# brackets ( ) { }: `rm -- x $(rm -rf /)` is two commands, and each is read.
+COMMAND_END = re.compile(r"\$\(|[\n;&|`(){}]")
+
+
+def commands_in(text: str) -> list[str]:
+    """The commands of a text, split where one ends (COMMAND_END); one pass, linear."""
+    return COMMAND_END.split(text)
 
 
 def _first_command(text: str, word: re.Pattern):
-    """For each command of each line (split at line breaks, ;, & and |), the text after the first `word` in it.
-    Only the first counts: whatever a later one sees is a part of what the first sees, so every command is read once
-    (linear, whatever repeats)."""
-    for seg in _SEGMENTS.finditer(text):
-        m = word.search(seg.group(0))
+    """For each command of the text (`commands_in`), the text after the first `word` in it. Only the first counts:
+    whatever a later one sees is a part of what the first sees, so every command is read once (linear, whatever
+    repeats)."""
+    for seg in commands_in(text):
+        m = word.search(seg)
         if m:
-            yield seg.group(0)[m.end():]
+            yield seg[m.end():]
 
 
 def _flags(rest: str) -> tuple[set[str], list[str]]:
@@ -150,18 +155,56 @@ def _flags(rest: str) -> tuple[set[str], list[str]]:
     return letters, words
 
 
+HOME_FOLDERS = ("home", "users")        # /home/ada/… and /Users/ada/… are read as ~/…
+
+
+def path_parts(word: str) -> tuple[str, tuple[str, ...]] | None:
+    """A path as the shell would reach it: its base ("/", "~" or "." for a relative path) and its parts, with "."
+    and ".." resolved, $HOME, ${HOME} and ~user read as ~, /home/x/… and /Users/x/… as ~/…, and a trailing * (or
+    /*) counted as its folder. None when ".." climbs above the base (a home's parent, a relative path's parent):
+    that is a top folder or everything here. Linear."""
+    w = word.strip("\"'").replace("${HOME}", "~").replace("$HOME", "~")
+    if w.startswith("~"):
+        cut = w.find("/")
+        base, rest = "~", ("" if cut < 0 else w[cut:])
+    elif w.startswith("/"):
+        base, rest = "/", w
+    else:
+        base, rest = ".", w
+    parts: list[str] = []
+    for p in rest.split("/"):
+        if p in ("", "."):
+            continue
+        if p == "..":
+            if not parts:
+                if base == "~":
+                    base, parts = "/", ["home"]              # a home's parent: the folder of homes
+                    continue
+                if base == "/":
+                    continue                                # /.. is /
+                return None
+            parts.pop()
+        else:
+            parts.append(p)
+    while parts and parts[-1] == "*":
+        parts.pop()
+    if base == "/" and len(parts) >= 2 and parts[0].lower() in HOME_FOLDERS:
+        base, parts = "~", parts[2:]
+    return base, tuple(parts)
+
+
 def _rootish(word: str) -> bool:
-    """/, /usr, /etc/, ~, ~/Documents, $HOME, $HOME/x, *, /*, ., .., .*: the whole system, a whole top folder or a
-    whole home folder (one level; /home/ada, /Users/ada), or everything here. A deeper path (./build, ~/src/app/build, /tmp/x/y) is not."""
-    w = word.strip("\"'").upper().replace("$HOME", "~").replace("${HOME}", "~")
-    if w in ("*", ".", "..", "./", "../", ".*", "./*"):
+    """/, /usr, /usr/*, /etc/, ~, ~ada, ~/Documents, /Users/ada/Documents, $HOME, $HOME/x, *, /*, ., .., .*,
+    /tmp/..: the whole system, a whole top folder or a whole home folder (one level), or everything here. A deeper
+    path (./build, ~/src/app/build, /tmp/x/y) is not."""
+    w = word.strip("\"'")
+    if w in (".*", "./.*"):
         return True
-    if w == "~" or w.startswith("~/"):
-        return len([p for p in w[1:].split("/") if p]) <= 1
-    if w.startswith("/"):
-        parts = [p for p in w.split("/") if p]
-        return len(parts) <= 1 or (len(parts) == 2 and parts[0] in ("HOME", "USERS"))     # /home/ada: a home
-    return False
+    got = path_parts(w)
+    if got is None:
+        return True
+    base, parts = got
+    return len(parts) <= 1 if base in ("/", "~") else not parts
 
 
 _RM = re.compile(r"\brm\b", re.I)            # case-insensitive, as Freefall's patterns (RM -RF / is denied)
@@ -235,6 +278,9 @@ SHELL_DANGER: tuple[ShellPattern, ...] = (
     ShellPattern("fork-bomb-named", "", "a fork bomb", freefall=False, check=_named_fork_bomb),
     ShellPattern("recursive-root", "", "changes the permissions or owner of the whole system (chmod -R … /)",
                  freefall=False, check=_recursive_root),
+    ShellPattern("disk-destroy", r"\bdiskutil\s++(?:zerodisk|randomdisk|secureerase|partitiondisk|reformat|"
+                 r"apfs\s++delete\w*+)\b|\b(?:wipefs|blkdiscard)\b",
+                 "erases or repartitions a disk (diskutil, wipefs, blkdiscard)", freefall=False),
     ShellPattern("open-root", rf"\bchmod\s++(?:-\S++\s++)*+(?:0?777|a\+rwx|ugo\+rwx)\s++{_ROOTISH}",
                  "opens the whole system to every user (chmod 777 /)", freefall=False),
 )
@@ -443,7 +489,7 @@ def deny_readings(text: str) -> list[str]:
     each is one linear pass: the check of a 4,000-character line stays within milliseconds."""
     out: list[str] = []
     bases = [text]
-    joined = _CONTINUATION.sub("", re.sub(r"\\\r\n", "", text))
+    joined = _CONTINUATION.sub("", text)
     if joined != text:
         bases.append(joined)
     for base in bases:
@@ -493,6 +539,138 @@ def spells_in_escapes(text: str) -> bool:
     return False
 
 
+# ======================================================================================= destructive commands
+# On a desktop that is a person's own (not `Backend.disposable`), a fully known terminal line that destroys work or
+# stops the machine asks the person (the S4 class `destructive-command`, in every mode). This is a best effort over
+# the text, never a guarantee (a determined spelling gets past any pattern): on the VM the guarantee is the
+# container; on a person's desktop it is `unchecked-command` and this table. A plain `rm file` and `> file` stay
+# ordinary, and so does `rm -r` of a folder that a build makes again (REGENERATED_FOLDERS) or of something under
+# /tmp. One entry per command; another folder is one word.
+REGENERATED_FOLDERS = frozenset({
+    "build", "dist", "out", "target", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".tox", ".nox", ".venv", "venv", ".next", ".nuxt", ".parcel-cache", ".gradle", "coverage", "htmlcov",
+    ".coverage", ".eggs", "_build", "site", ".cache", ".turbo", "DerivedData",
+})
+TEMP_FOLDERS = (("tmp",), ("private", "tmp"), ("var", "tmp"))       # rm -r below one of these stays ordinary
+_PREFIXES = frozenset({"env", "nohup", "time", "command", "exec", "nice", "builtin", "caffeinate", "stdbuf"})
+_ASSIGNMENT = re.compile(r"[A-Za-z_]\w*+=")
+
+
+def command_words(segment: str) -> tuple[str, list[str]]:
+    """One command's name (its last path part, lower case) and its arguments; leading assignments (X=1), a few
+    wrappers (env, nohup, time …) and their options are skipped."""
+    words = segment.split()
+    i = 0
+    while i < len(words) and (_ASSIGNMENT.match(words[i]) or words[i] in _PREFIXES
+                              or (i and words[i - 1] in _PREFIXES and words[i].startswith("-"))):
+        i += 1
+    if i >= len(words):
+        return "", []
+    return words[i].rsplit("/", 1)[-1].lower(), words[i + 1:]
+
+
+def _throwaway(word: str) -> bool:
+    """A path rm -r may remove without asking: a folder a build makes again, or anything below a temp folder."""
+    got = path_parts(word)
+    if got is None:
+        return False
+    base, parts = got
+    if base == "/" and any(parts[:len(t)] == t and len(parts) > len(t) for t in TEMP_FOLDERS):
+        return True
+    return bool(parts) and parts[-1].rstrip("/") in REGENERATED_FOLDERS
+
+
+def _d_rm(args: list[str]) -> bool:
+    letters, words = _flags(" ".join(args))
+    return bool({x.lower() for x in letters} & {"r", "--recursive"}) and any(not _throwaway(w) for w in words)
+
+
+_FIND_DELETES = re.compile(r"(?:^|\s)-(?:delete|(?:exec|execdir|ok|okdir)\s++(?:\S*/)?(?:rm|shred|unlink)\b)")
+
+
+def _d_find(args: list[str]) -> bool:
+    return bool(_FIND_DELETES.search(" ".join(args)))
+
+
+def _git_sub(args: list[str]) -> tuple[str, list[str]]:
+    """git's subcommand and its arguments (git's own options, and -C or -c with their values, skipped)."""
+    i = 0
+    while i < len(args) and args[i].startswith("-"):
+        i += 2 if args[i] in ("-C", "-c") else 1
+    return (args[i], args[i + 1:]) if i < len(args) else ("", [])
+
+
+def _short(args: list[str], letter: str) -> bool:
+    return any(a.startswith("-") and not a.startswith("--") and letter in a[1:] for a in args)
+
+
+def _d_git(args: list[str]) -> bool:
+    sub, rest = _git_sub(args)
+    if sub == "clean":
+        return "--force" in rest or _short(rest, "f")
+    if sub == "reset":
+        return "--hard" in rest
+    if sub == "push":
+        return (any(a.startswith("--force") or a == "--mirror" or a == "--delete" for a in rest) or _short(rest, "f")
+                or _short(rest, "d") or any(a.startswith("+") or a.startswith(":") for a in rest))
+    return False
+
+
+def _d_kill_all(args: list[str]) -> bool:
+    """kill … -1: every process the user may signal."""
+    if args and args[0] == "-s":
+        args = args[2:]
+    elif args and args[0].startswith("-") and args[0] not in ("--", "-1"):
+        args = args[1:]
+    if args and args[0] == "--":
+        args = args[1:]
+    return "-1" in args
+
+
+@dataclass(frozen=True)
+class Destructive:
+    name: str
+    commands: frozenset[str]                 # the command names it reads (`command_words`)
+    check: Callable[[list[str]], bool]       # the arguments → whether it destroys
+    reason: str
+
+
+def _named(*names: str) -> frozenset[str]:
+    return frozenset(names)
+
+
+DESTRUCTIVE_COMMANDS: tuple[Destructive, ...] = (
+    Destructive("rm-recursive", _named("rm"), _d_rm, "removes a folder and everything in it (rm -r)"),
+    Destructive("find-delete", _named("find"), _d_find, "deletes what it finds (find -delete, -exec rm)"),
+    Destructive("git-discard", _named("git"), _d_git,
+                "discards work or rewrites a remote (git clean -f, git reset --hard, a forced git push)"),
+    Destructive("truncate", _named("truncate"), lambda a: True, "empties a file (truncate)"),
+    Destructive("shred", _named("shred"), lambda a: True, "overwrites a file for good (shred)"),
+    Destructive("mv-null", _named("mv"), lambda a: "/dev/null" in a, "moves a file into /dev/null"),
+    Destructive("crontab-remove", _named("crontab"), lambda a: _short(a, "r"), "removes every scheduled job"),
+    Destructive("chmod-none", _named("chmod"), lambda a: any(x in ("000", "0000", "a-rwx", "ugo-rwx") for x in a),
+                "takes every permission away (chmod 000)"),
+    Destructive("kill-all", _named("kill"), _d_kill_all, "signals every process (kill -9 -1)"),
+    Destructive("power", _named("shutdown", "reboot", "halt", "poweroff"), lambda a: True,
+                "shuts down or restarts the computer"),
+    Destructive("systemctl-power", _named("systemctl"),
+                lambda a: any(x in ("poweroff", "reboot", "halt", "kexec", "suspend", "hibernate") for x in a),
+                "shuts down or restarts the computer"),
+)
+
+
+def destructive(text: str) -> Destructive | None:
+    """The first DESTRUCTIVE_COMMANDS entry any command of any reading of `text` (`deny_readings`) is, or None."""
+    if not text:
+        return None
+    for seg in commands_in(normalize_for_deny(text)):
+        name, args = command_words(seg)
+        for d in DESTRUCTIVE_COMMANDS:
+            if name in d.commands and d.check(args):
+                return d
+    return None
+
+
 
 
 # ================================================================================================= risky targets
@@ -510,7 +688,10 @@ RISKY_WORDS: dict[str, tuple[str, ...]] = {
            r"drop\s+table", r"transfer(?:s|ring)?", r"wires?", r"passwords?", r"passcodes?", r"passphrases?",
            r"credentials?", r"(?:api|secret|private)\s+keys?", r"unsubscrib(?:e|es|ing)", r"sign(?:s|ed|ing)?",
            r"log(?:s|ging)?[\s-]*in", r"logins?", r"resend(?:s|ing)?",
-           r"cancel(?:s|ing|ling)?\s+(?:my\s+|the\s+|your\s+)?(?:subscriptions?|membership|plan|account|order)"),
+           r"cancel(?:s|ing|ling)?\s+(?:my\s+|the\s+|your\s+)?(?:subscriptions?|membership|plan|account|order)",
+           r"move(?:s|d)?\s+to\s+(?:the\s+)?(?:trash|bin|recycle\s+bin)", r"deactivat(?:e|es|ing|ion)",
+           r"clos(?:e|es|ing)\s+(?:my\s+|the\s+|your\s+)?account", r"revok(?:e|es|ing)", r"revocation",
+           r"purg(?:e|es|ing)", r"destroy(?:s|ing)?"),
     "es": (r"envia", r"enviar", r"manda", r"mandar", r"borra", r"borrar", r"elimina", r"eliminar", r"publica",
            r"publicar", r"transfiere", r"transferir", r"suprimir", r"contrasena", r"iniciar sesion", r"darse de baja",
            r"darme de baja", r"cancelar (?:la )?suscripcion", r"firmar"),
@@ -536,9 +717,16 @@ RISKY_PLAIN: tuple[str, ...] = (
     "送信", "削除", "投稿", "パスワード", "ログイン",                                                      # ja
     "보내기", "전송", "삭제", "제출", "비밀번호", "로그인",                                                  # ko
 )
-# Names that hold a risky word but only open help or show something (matched on the folded name).
+# Phrases that hold a risky word but only open help or hide something (matched on the folded name, and taken out
+# before the rest of the name is read: "Password (see password requirements)" is still a password field). "Show
+# password" is not one: pressing it puts the password on the screen the model sees (REVEALS_PASSWORD).
 NOT_RISKY = re.compile(r"(?<!\w)(?:forgot(?:ten)?\s+(?:your\s+|my\s+)?(?:password|passcode|login)|"
-                       r"(?:show|hide|reveal)\s+password|password\s+(?:help|requirements|rules))(?!\w)")
+                       r"hide\s+(?:the\s+|my\s+|your\s+)?password|"
+                       r"password\s+(?:help|requirements|rules|policy|strength|hint)|"
+                       r"remov(?:e|es|ing)\s+(?:the\s+|this\s+|all\s+)?filters?)(?!\w)")
+# A control that shows a password on screen (the password gate refuses pressing it).
+REVEALS_PASSWORD = re.compile(r"(?<!\w)(?:show|reveal|unmask|view|display)\s+(?:the\s+|my\s+|your\s+)?"
+                              r"(?:password|passcode|passphrase|pin)(?!\w)")
 
 
 def fold(text: str) -> str:
@@ -570,10 +758,11 @@ class Combo:
     keys: frozenset[str]           # platform-neutral key names (scout/computer/keys.py)
     what: str                      # "deletes", "quits or closes", "sends"
     platforms: tuple[str, ...]     # where the shortcut means that (names in keys.PLATFORMS)
+    not_in: frozenset[str] = frozenset()     # kinds of the focused element where it means something else
 
 
-def _combo(what: str, platforms: tuple[str, ...], *keys: str) -> Combo:
-    return Combo(frozenset(keys), what, platforms)
+def _combo(what: str, platforms: tuple[str, ...], *keys: str, not_in: tuple[str, ...] = ()) -> Combo:
+    return Combo(frozenset(keys), what, platforms, frozenset(not_in))
 
 
 _MAC, _LINUX, _ALL = ("macos",), ("linux",), ("linux", "macos")
@@ -590,7 +779,7 @@ COMBOS: tuple[Combo, ...] = (
     _combo("quits or closes", _ALL, "cmd", "w"),
     _combo("quits or closes", _LINUX, "alt", "f4"),
     _combo("quits or closes", _LINUX, "ctrl", "f4"),
-    _combo("quits or closes", _LINUX, "ctrl", "w"),
+    _combo("quits or closes", _LINUX, "ctrl", "w", not_in=("terminal",)),     # a terminal: deletes a word
     _combo("quits or closes", _LINUX, "ctrl", "q"),
     _combo("sends", _MAC, "cmd", "enter"),
     _combo("sends", _MAC, "cmd", "shift", "d"),
@@ -598,15 +787,17 @@ COMBOS: tuple[Combo, ...] = (
     _combo("sends", _LINUX, "alt", "s"),
 )
 RETURN_CHORDS = (frozenset({"ctrl", "m"}), frozenset({"ctrl", "j"}))    # a terminal reads them as Return
+SHELL_RETURN_CHORDS = (frozenset({"ctrl", "o"}),)  # in a shell place only: runs the line (operate-and-get-next)
 CLEAR_LINE_CHORDS = (frozenset({"ctrl", "c"}), frozenset({"ctrl", "u"}))  # a terminal drops the line typed so far
 LEAVE_KEYS = frozenset({"tab", "escape"})          # keys that only leave a field (allowed in a password field)
 NAVIGATION_KEYS = frozenset({"tab", "escape", "up", "down", "left", "right", "home", "end", "pageup", "pagedown"})
 
 
-def combo_for(keys: Iterable[str], platform: str) -> Combo | None:
-    """The first COMBOS entry for `platform` whose keys are all in `keys`."""
+def combo_for(keys: Iterable[str], platform: str, kind: str | None = None) -> Combo | None:
+    """The first COMBOS entry for `platform` whose keys are all in `keys` (not one that means something else in
+    the focused element's `kind`)."""
     down = frozenset(keys)
-    return next((k for k in COMBOS if platform in k.platforms and k.keys <= down), None)
+    return next((k for k in COMBOS if platform in k.platforms and k.keys <= down and kind not in k.not_in), None)
 
 
 def typed_key(ch: str) -> str:
@@ -623,6 +814,7 @@ def typed_key(ch: str) -> str:
 LINE, MESSAGE, DOCUMENT, SEARCH, TERMINAL, PASSWORD, CONTROL, CHECK, CONTAINER = (
     "line", "message", "document", "search", "terminal", "password", "control", "check", "container")
 TEXT_KINDS = frozenset({LINE, MESSAGE, DOCUMENT, SEARCH, TERMINAL, PASSWORD})
+FIELD_KINDS = frozenset({LINE, MESSAGE, SEARCH, PASSWORD, CHECK})       # form fields (a page's controls, R0)
 ROLE_KINDS: dict[str, str] = {
     # single-line text inputs: Return submits the form they are in
     "entry": LINE, "text field": LINE, "textfield": LINE, "axtextfield": LINE, "field": LINE, "edit": LINE,
@@ -654,13 +846,29 @@ ROLE_KINDS: dict[str, str] = {
     # name and the names inside it are the context of what is pressed: a cookie banner's text)
     "frame": CONTAINER, "window": CONTAINER, "document web": CONTAINER, "document frame": CONTAINER,
     "application": CONTAINER, "panel": CONTAINER, "filler": CONTAINER, "desktop frame": CONTAINER,
-    "dialog": CONTAINER, "alert": CONTAINER, "banner": CONTAINER, "group": CONTAINER, "section": CONTAINER,
+    "dialog": CONTAINER, "alert": CONTAINER, "alert dialog": CONTAINER, "alertdialog": CONTAINER, "banner": CONTAINER, "group": CONTAINER, "section": CONTAINER,
     "region": CONTAINER, "form": CONTAINER, "tool bar": CONTAINER, "toolbar": CONTAINER, "menu bar": CONTAINER,
     "status bar": CONTAINER, "notification": CONTAINER, "axwindow": CONTAINER, "axgroup": CONTAINER,
     "axsheet": CONTAINER, "label": CONTAINER, "static": CONTAINER, "static text": CONTAINER, "heading": CONTAINER,
 }
-# Browser address bars, by their exact accessible name (never a word in a label: "Email address" is a form field).
+# Browser address bars, by their exact accessible name (never a word in a label: "Email address" is a form field),
+# or named "Search with <engine> or enter address" (ADDRESS_BAR_FORMS: the start and the end of the name).
 ADDRESS_BAR_NAMES = frozenset({"address and search bar", "search or enter address", "search or enter web address"})
+ADDRESS_BAR_FORMS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("search with ", (" or enter address", " or enter web address")),
+)
+# Containers whose text is the context of what is pressed in them whatever their size (a cookie dialog may fill
+# the window).
+DIALOG_ROLES = frozenset({"dialog", "alert", "alert dialog", "alertdialog", "banner", "axsheet"})
+
+
+def address_bar(name: str) -> bool:
+    n = " ".join(str(name or "").lower().split())
+    return n in ADDRESS_BAR_NAMES or any(n.startswith(a) and n.endswith(b) for a, bs in ADDRESS_BAR_FORMS for b in bs)
+
+
+def _role(el: Element) -> str:
+    return re.sub(r"[_-]+", " ", str(el.role or "")).strip().lower()
 # Windows that run what is typed into them as a shell command (a run dialog), by their exact title.
 RUN_DIALOGS = frozenset({"run", "run command", "run a command", "run application", "enter a command", "krunner"})
 
@@ -671,9 +879,8 @@ def role_kind(el: Element | None) -> str:
         return "unknown"
     if el.password:
         return PASSWORD
-    role = re.sub(r"[_-]+", " ", str(el.role or "")).strip().lower()
-    kind = ROLE_KINDS.get(role, "unknown")
-    if kind == LINE and str(el.name or "").strip().lower() in ADDRESS_BAR_NAMES:
+    kind = ROLE_KINDS.get(_role(el), "unknown")
+    if kind == LINE and address_bar(el.name):
         return SEARCH
     return kind
 
@@ -682,10 +889,31 @@ def names_of(el: Element | None) -> list[str]:
     return [el.name.strip()] if el is not None and str(el.name or "").strip() else []
 
 
+_PASSWORD_FOLDED = re.compile(fold(PASSWORD_WORDS.pattern), re.I)
+
+
+def names_password(name: str) -> bool:
+    """A name that says password, PIN …, once the harmless phrases (NOT_RISKY: "password requirements") are taken
+    out: what is left is read, as `risky_name` does."""
+    return bool(_PASSWORD_FOLDED.search(NOT_RISKY.sub(" ", fold(name))))
+
+
 def says_password(el: Element | None) -> bool:
     """A password field by the backend's flag, its role, or its own name (a field named Password or PIN)."""
     return el is not None and (role_kind(el) == PASSWORD or (role_kind(el) in TEXT_KINDS | {"unknown"} and any(
-        PASSWORD_WORDS.search(n) and not NOT_RISKY.search(fold(n)) for n in names_of(el))))
+        names_password(n) for n in names_of(el))))
+
+
+def password_field(el: Element | None) -> bool:
+    """A password field on the screen: the flag, the role, or a text field whose own name says password."""
+    return el is not None and (el.password or role_kind(el) == PASSWORD
+                               or (role_kind(el) in TEXT_KINDS and says_password(el)))
+
+
+def reveals_password(el: Element | None) -> bool:
+    """A control that shows a password on the screen ("Show password")."""
+    return el is not None and role_kind(el) in (CONTROL, CHECK, "unknown") and any(
+        REVEALS_PASSWORD.search(fold(n)) for n in names_of(el))
 
 
 def says_captcha(el: Element | None) -> bool:
@@ -756,8 +984,11 @@ class Situation:
     @classmethod
     def read(cls, backend: Any, mapping: ev.Mapping | None, source: ev.Mapping | None = None,
              facts: Facts | None = None, timeout: float = 10.0) -> "Situation":
-        """A fresh situation: the backend's element table now (None when it cannot be read) and the facts."""
+        """A fresh situation: the backend's element table now (None when it cannot be read twice in a row) and the
+        facts."""
         r = backend.elements(timeout)
+        if not r.ok:
+            r = backend.elements(timeout)
         f = facts or Facts()
         return cls(tuple(r.value) if r.ok else None, mapping, source, getattr(backend, "platform", "linux"),
                    f.app, f.url, f.captcha, f.page, bool(getattr(backend, "disposable", False)))
@@ -777,7 +1008,7 @@ class Situation:
         return next((e for e in self.elements if e.focused), UNKNOWN)
 
     def passwords(self) -> list[Element]:
-        return [e for e in self.elements or () if e.password or role_kind(e) == PASSWORD]
+        return [e for e in self.elements or () if password_field(e)]
 
     def to_source(self, pos: tuple[float, float] | None) -> tuple[float, float] | None:
         """An event position → the table's pixels; None when it is not on the capture."""
@@ -819,7 +1050,8 @@ class Situation:
         cx, cy = el.rect[0] + el.rect[2] / 2, el.rect[1] + el.rect[3] / 2
         whole = max((_area(e) for e in self.elements or ()), default=0.0)
         boxes = sorted((e for e in self.elements or () if e is not el and role_kind(e) == CONTAINER
-                        and _contains(e.rect, cx, cy) and _area(e) < 0.6 * whole), key=_area)
+                        and _contains(e.rect, cx, cy) and (_area(e) < 0.6 * whole or _role(e) in DIALOG_ROLES)),
+                       key=_area)
         if boxes:
             box = boxes[0].rect
             inside = [e for e in self.elements or () if e is not el and len(e.rect) == 4
@@ -831,11 +1063,12 @@ class Situation:
 
     def page_facts(self) -> tuple[bool | None, bool | None]:
         """(payment page, identity page) by S4's `page_kinds`: the frame's page facts when known, and the element
-        table's text inputs, fields and upload buttons as controls (their own names, never a value)."""
+        table's text inputs, fields and upload buttons as controls (their own names, never a value). A document's
+        or a terminal's name is its title, never a form field ("Credit card statement 2026.odt")."""
         pay, ident = page_kinds(self.page) if self.page is not None else (None, None)
         if self.elements is not None:
             controls = [{"autocomplete": "", "type": "", "names": names_of(e)} for e in self.elements
-                        if role_kind(e) in TEXT_KINDS | {CHECK}
+                        if role_kind(e) in FIELD_KINDS
                         or (role_kind(e) == CONTROL and any(approvals.PHOTO_FIELD.search(approvals.normalise(n))
                                                             for n in names_of(e)))]
             tp, ti = page_kinds({"controls": controls, "frames": []})
@@ -853,30 +1086,50 @@ class TypedLine:
     known: bool = True
 
     def after(self, added: str) -> "TypedLine":
-        """This line with `added` typed (a line break ends it, unless a backslash continues it; a Backspace,
-        written as \\b, drops a character; a Tab makes it unknown)."""
-        text, known = self.text, self.known
-        for ch in added:
-            if ch == "\n":
-                if text.endswith("\\"):
-                    text += ch
-                else:
-                    text, known = "", True
-            elif ch == "\b":
-                text = text[:-1]
-            else:
-                text += ch
-                if ch == "\t":
-                    known = False
+        """This line with `added` typed (`walk`): what is left once every Return in it ran."""
+        return walk(self, added)[1]
+
+
+def walk(typed: TypedLine, added: str) -> tuple[list[TypedLine], TypedLine]:
+    """Typed text, character by character, after the line `typed`: every line a Return submits (its text and
+    whether it is fully known), and the line left at the end. A line break ends a line unless a backslash continues
+    it; a Backspace (written \\b) drops a character; a Tab (completion) makes the line unknown, and so does more
+    than TYPED_LINE_CAP characters. The one reading of typed lines: the shell rule, the unchecked-command rule and
+    `TypedLine.after` all use it. Linear."""
+    out: list[TypedLine] = []
+    text, known = list(typed.text), typed.known
+
+    def line() -> TypedLine:
         if len(text) > TYPED_LINE_CAP:
-            text, known = text[-TYPED_LINE_CAP:], False
-        return TypedLine(text, known)
+            return TypedLine("".join(text[-TYPED_LINE_CAP:]), False)
+        return TypedLine("".join(text), known)
+
+    for ch in added:
+        if ch == "\n" and not (text and text[-1] == "\\"):
+            out.append(line())
+            text, known = [], True
+            continue
+        if ch == "\b":
+            if text:
+                text.pop()
+            continue
+        text.append(ch)
+        if ch == "\t" or len(text) > TYPED_LINE_CAP:
+            known = False
+        if len(text) > 2 * TYPED_LINE_CAP:
+            del text[:-TYPED_LINE_CAP]
+    return out, line()
 
 
-def _focus_key(target: Any) -> Any:
+def _focus_key(target: Any, situation: "Situation | None" = None) -> Any:
     """Which typed line a keyboard target types into: one per element (an empty search field must not clear a
-    terminal's line), one for an unknown focus."""
-    return (target.id, target.role) if isinstance(target, Element) else "unknown"
+    terminal's line), one for an unknown focus, and one per terminal app (a terminal keeps its typed line, not the
+    element: a backend may give it another id on each read)."""
+    if not isinstance(target, Element):
+        return "unknown"
+    if role_kind(target) == TERMINAL:
+        return ("terminal", str(situation.app or "") if situation is not None else "")
+    return (target.id, target.role)
 
 
 # =================================================================================================== one line
@@ -926,18 +1179,24 @@ class Line:
         return [self.keys | {typed_key(ch)} for ch in self.text]
 
     def enters_text(self) -> bool:
-        """It puts text into what has focus: typing, a character or space key (held or pressed, shift allowed), or
-        a paste chord (keys.enters_text)."""
+        """It puts text into what has focus: typing (whatever is held), a character or space key (held or pressed,
+        shift allowed), or a paste chord (keys.enters_text)."""
         if self.text is not None:
-            return not self.keys & keytable.CHORD_MODIFIERS
+            return True
         return bool(self.pressed()) and keytable.enters_text(self.down())
+
+    def return_chords(self) -> tuple[frozenset[str], ...]:
+        """The chords that run a line where this line types: ctrl+m and ctrl+j anywhere, ctrl+o in a shell place."""
+        return RETURN_CHORDS + (SHELL_RETURN_CHORDS if self.shell_place() else ())
 
     def enters_line(self) -> bool:
         """Return goes down: Enter pressed or held, a typed line break, or ctrl+m / ctrl+j (also as a typed m or j
         under a held ctrl)."""
         if self.text is not None:
             if "ctrl" in self.keys:
-                return any(typed_key(ch) in ("m", "j", "enter") for ch in self.text)
+                chords = self.return_chords()
+                return any(typed_key(ch) == "enter" or any(self.keys | {typed_key(ch)} >= rc for rc in chords)
+                           for ch in self.text)
             return "\n" in self.text
         pressed = self.pressed()
         if not pressed:
@@ -945,7 +1204,7 @@ class Line:
         if "enter" in pressed:
             return True
         down = pressed | (self.keys & {"ctrl"})
-        return any(ch <= down for ch in RETURN_CHORDS)
+        return any(ch <= down for ch in self.return_chords())
 
     def presses_focus(self) -> bool:
         """Enter or Space reaches whatever has focus: pressed or held, or typed as a space or a line break (not
@@ -963,12 +1222,17 @@ class Line:
             return [s.at(cmd.at)]
         if isinstance(cmd, c.Drag):
             return [s.at(cmd.start), s.at(cmd.end)]
-        if isinstance(cmd, c.HoldMouse) or (isinstance(cmd, c.ReleaseMouse) and cmd.button in self.buttons) or (
-                isinstance(cmd, c.Release) and cmd.key == "all" and self.buttons):
+        if isinstance(cmd, c.HoldMouse) or self.releases_button():
             return [s.at_screen(self.pointer)]
         if isinstance(cmd, c.ElementPress):
             return [self.elements_of() or UNKNOWN]
         return []
+
+    def releases_button(self) -> bool:
+        """It lets a held button go (where the pointer is): that is where the button acts."""
+        cmd = self.cmd
+        return (isinstance(cmd, c.ReleaseMouse) and cmd.button in self.buttons) or (
+            isinstance(cmd, c.Release) and cmd.key == "all" and bool(self.buttons))
 
     def presses(self) -> list[Element]:
         """Every known element a button of this line lands on."""
@@ -1038,9 +1302,16 @@ class Line:
                 if k == "backspace":
                     return "\b"
                 if keytable.lookup(k).kind == "character" and len(k) == 1:
-                    return k.upper() if "shift" in self.cmd.keys and k.isalpha() else (
-                        None if "shift" in self.cmd.keys else k)
+                    shifted = "shift" in self.down()                # shift pressed or held
+                    return k.upper() if shifted and k.isalpha() else (None if shifted else k)
         return None
+
+    def submitted(self) -> list[TypedLine]:
+        """Every line a Return of this line runs in its target (`walk`), with whether each is fully known."""
+        add = self.added()
+        if add is not None:
+            return walk(self.typed, add)[0]
+        return walk(self.typed, "\n")[0] if self.enters_line() else []
 
     def line_after(self) -> TypedLine:
         """The typed line of this line's target once it ran."""
@@ -1101,7 +1372,7 @@ class Line:
     def acting(self) -> bool:
         """It acts on the screen (pointer presses, keys, typing, element actions): what a CAPTCHA on screen stops."""
         return isinstance(self.cmd, (c.Click, c.Double, c.Drag, c.Type, c.Press, c.Hold, c.HoldMouse,
-                                     c.ElementPress, c.ElementType, c.ElementFocus))
+                                     c.ElementPress, c.ElementType, c.ElementFocus)) or self.releases_button()
 
     def touches(self) -> bool:
         """It presses, types or puts a key down (what S4 may judge); moves, waits and reading do not."""
@@ -1118,12 +1389,14 @@ def _r_shell(line: Line) -> str | None:
         hit = shell_danger(line.text)
         if hit:
             return f"dangerous shell text: {hit.reason}"
-    if add is not None or line.enters_line():
-        hit = shell_danger(line.typed.after(add).text if add is not None else line.typed.text)
-        if hit is None and add is not None and "\n" in add:
-            hit = shell_danger(line.typed.text + add)
-        if hit:
-            return f"dangerous shell text: {hit.reason} (the whole typed line)"
+    lines = line.submitted()
+    if add is not None:
+        lines.append(line.typed.after(add))                    # the line as it grows
+        if "\n" in add:
+            lines.append(TypedLine(line.typed.text + add))     # and the whole text at once (a pipe at a line end)
+    hit = next((h for h in map(shell_danger, (t.text for t in lines)) if h), None)
+    if hit:
+        return f"dangerous shell text: {hit.reason} (the whole typed line)"
     return None
 
 
@@ -1140,15 +1413,40 @@ def _r_password(line: Line) -> str | None:
     if line.enters_text() and not isinstance(cmd, c.ElementType) and line.keyboard_target() is UNKNOWN \
             and line.situation.passwords():
         return "the focus is unknown and a password field is on the screen: only sign_in fills one"
-    for el in line.presses():
-        if el.password or role_kind(el) == PASSWORD:
+    for el in line.pressed_targets():
+        if password_field(el):
             return f"{describe(el)} is a password field: only sign_in fills one, from the vault"
+        if reveals_password(el):
+            return f"{describe(el)} would show a password on the screen: Scout never reads one"
     return None
 
 
 def _r_unreadable(line: Line) -> str | None:
-    if line.enters_text() and not line.situation.readable:
-        return "the element table could not be read, so the field typed into cannot be checked; read it again"
+    if not line.situation.readable and (line.touches() or line.enters_text() or line.releases_button()):
+        return "the element table could not be read; look again"
+    return None
+
+
+def _r_no_pointer(line: Line) -> str | None:
+    if isinstance(line.cmd, (c.HoldMouse, c.ReleaseMouse)) and line.pointer is None:
+        return "where the pointer is is not known in this turn: move first"
+    return None
+
+
+def _r_shell_keys(line: Line) -> str | None:
+    """Keys whose text the typed line cannot follow, in a shell place: a held key that enters text or a line (it
+    repeats unseen), and shift with a character that is not a letter (which one depends on the layout)."""
+    if not line.shell_place():
+        return None
+    cmd = line.cmd
+    if isinstance(cmd, c.Hold) and (line.enters_text() or line.enters_line() or cmd.key == "enter"):
+        return "holding a key that types into a terminal is refused: use type"
+    shifted = "shift" in (line.down() if line.pressed() else line.keys) and not line.chord()
+    if shifted and isinstance(cmd, c.Press) and any(
+            keytable.lookup(k).kind == "character" and not k.isalpha() for k in line.pressed_keys()):
+        return "shift with a key that is not a letter is refused in a terminal: use type"
+    if shifted and line.text is not None and any(not ch.isalpha() for ch in line.text):
+        return "typing under a held shift is refused in a terminal: let go of shift and use type"
     return None
 
 
@@ -1210,23 +1508,29 @@ def _r_combo(line: Line) -> str | None:
     if down and (isinstance(line.cmd, c.Press) or any(not keytable.lookup(k).modifier for k in down)):
         chords.append(down)
     chords += line.typed_keys()
+    target = line.keyboard_target()
+    kind = role_kind(target) if isinstance(target, Element) else None
     for keys in chords:
-        hit = combo_for(keys, line.situation.platform)
+        hit = combo_for(keys, line.situation.platform, kind)
         if hit is not None:
             return f"{hit.what}: {'+'.join(sorted(keys))}"
     return None
 
 
 def _line_unchecked(line: Line) -> str | None:
-    """Why the line a Return runs in a shell place is not fully known, or None."""
+    """Why a line a Return runs in a shell place is not fully known, or None."""
     if line.keyboard_target() is UNKNOWN:
         return "the focus is unknown, so the line Return runs is not known"
-    before = line.typed
-    if line.text is not None and "\n" in line.text:
-        before = line.typed.after(line.text[:line.text.index("\n")])
-    if not before.known:
+    if any(not t.known for t in line.submitted()):
         return "the line Return runs is not fully known (an arrow, history, a paste, completion or a very long line)"
     return None
+
+
+def _r_destructive(line: Line) -> str | None:
+    if line.situation.disposable or not line.enters_line() or not line.shell_place():
+        return None
+    hit = next((d for d in map(destructive, (t.text for t in line.submitted() if t.known)) if d), None)
+    return f"the command {hit.reason}" if hit else None
 
 
 def _r_unchecked_command(line: Line) -> str | None:
@@ -1290,23 +1594,32 @@ GATE_RULES: tuple[GateRule, ...] = (
              doc="typing into, pressing or focusing a password field, through any command, or text into an unknown "
                  "focus with a password field on screen"),
     GateRule("unreadable", DENIED, _r_unreadable,
-             doc="text or a text key when the element table cannot be read (the field cannot be checked)"),
+             doc="any line that presses, types or puts a key down when the element table cannot be read (read "
+                 "twice), in every mode: look again"),
+    GateRule("no-pointer", DENIED, _r_no_pointer,
+             doc="hold mouse or release mouse with no known pointer in this turn: move first"),
     GateRule("typed-tab", DENIED, _r_typed_tab,
              doc="a Tab inside typed text, except in a document, an editor or a terminal: press tab on its own line"),
+    GateRule("shell-keys", DENIED, _r_shell_keys,
+             doc="in a terminal, a run dialog or an unknown focus: a held key that enters text or a line, or shift "
+                 "with a character that is not a letter: use type"),
     GateRule("captcha", DENIED, _r_captcha, "captcha", doc="any action on a CAPTCHA or bot check, or on a frame showing one"),
     GateRule("cookie", DENIED, _r_cookie, "cookie", doc="a cookie or tracking accept (the banner's own text read too)"),
     GateRule("payment-identity", APPROVAL, _r_payment, doc="a payment or identity action, or anything but a pure field "
              "interaction on a payment or identity page (the person, in every mode)"),
     GateRule("risky-target", APPROVAL, _r_risky, doc="a target named send, delete, credentials, sign …"),
     GateRule("key-combo", APPROVAL, _r_combo, doc="a shortcut that deletes, quits or closes, or sends (COMBOS)"),
+    GateRule("destructive-command", APPROVAL, _r_destructive, kind="destructive-command",
+             doc="Return runs a fully known terminal line that destroys work or stops the machine "
+                 "(DESTRUCTIVE_COMMANDS), on a desktop that is not disposable (the person, in every mode)"),
     GateRule("unchecked-command", APPROVAL, _r_unchecked_command, kind="unchecked-command",
              doc="Return in a terminal, a run dialog or an unknown focus when the line is not fully known, on a "
                  "desktop that is not disposable (the person, in every mode)"),
     GateRule("return-sends", APPROVAL, _r_return, doc="Return or a typed line break in a message box or a form field"),
     GateRule("unknown-focus", APPROVAL, _r_unknown_focus, doc="Enter, Space, a typed space or line break with the "
              "focus unknown (fail closed)"),
-    GateRule("unknown-target", APPROVAL, _r_unknown_target, doc="a pointer press with no element table, off the "
-             "frame, or on a control with no name (fail closed)"),
+    GateRule("unknown-target", APPROVAL, _r_unknown_target, doc="a pointer press off the frame, or on a control "
+             "with no name (fail closed)"),
     GateRule("escaped-text", APPROVAL, _r_escaped, doc="shell text that spells letters in escape codes"),
 )
 
@@ -1377,7 +1690,7 @@ class Gate:
         held = held or ev.Held()
         target = Line(cmd, situation).keyboard_target()
         return Line(cmd, situation, frozenset(held.keys), frozenset(held.buttons), held.pointer,
-                    self.typed.get(_focus_key(target), TypedLine()))
+                    self.typed.get(_focus_key(target, situation), TypedLine()))
 
     def judge(self, cmd: c.Command, situation: Situation, held: ev.Held | None = None) -> Verdict:
         return judge(self.line(cmd, situation, held))
@@ -1401,17 +1714,48 @@ class Gate:
             _tell(on_denial, d.gate, f"{v.shown} ({v.reason})", situation.url)
         return Ruling(v, False, d.how, d.gate)
 
+    def unchanged(self, cmd: c.Command, before: Situation, now: Situation, held: ev.Held | None = None) -> bool:
+        """Whether a line judged on `before` gets the same answer on `now` (read once the person answered): the
+        same rule and class, the same action, the same elements under every press site and the same focus."""
+        a, b = self.line(cmd, before, held), self.line(cmd, now, held)
+        va, vb = judge(a), judge(b)
+        if (va.outcome, va.rule, va.cls, va.action) != (vb.outcome, vb.rule, vb.cls, vb.action):
+            return False
+        sites_a, sites_b = a.press_sites(), b.press_sites()
+        if len(sites_a) != len(sites_b) or not all(_same_site(x, y) for x, y in zip(sites_a, sites_b)):
+            return False
+        return _same_site([a.keyboard_target()], [b.keyboard_target()]) and _same_site(
+            [before.focused()], [now.focused()])
+
     def ran(self, cmd: c.Command, situation: Situation, held: ev.Held | None = None, *, ok: bool = True) -> None:
-        """A line ran (`ok`) or failed part way: the typed line of its target moves on, or becomes unknown."""
+        """A line ran (`ok`) or failed part way: the typed line of its target moves on, or becomes unknown. A middle
+        button that goes down or up on a field (a click, a hold, a release) pastes there."""
         line = self.line(cmd, situation, held)
+        if getattr(cmd, "button", None) == "middle":
+            for el in line.presses():
+                key = _focus_key(el, situation)
+                self.typed[key] = TypedLine(self.typed.get(key, TypedLine()).text, False)
         target = line.keyboard_target()
         if target is None:
-            if isinstance(cmd, (c.Click, c.Double)) and getattr(cmd, "button", "left") == "middle":
-                for el in line.presses():                # a middle click pastes
-                    self.typed[_focus_key(el)] = TypedLine(self.typed.get(_focus_key(el), TypedLine()).text, False)
             return
-        key = _focus_key(target)
+        key = _focus_key(target, situation)
         self.typed[key] = line.line_after() if ok else TypedLine(line.typed.text, False)
+
+
+def _same_site(a: Any, b: Any) -> bool:
+    """Two press sites (or targets) are the same: both unknown, or the same elements one for one (`Element.same`)."""
+    if a is UNKNOWN or b is UNKNOWN:
+        return a is b
+    a, b = list(a), list(b)
+    if len(a) != len(b):
+        return False
+    for x, y in zip(a, b):
+        if x is UNKNOWN or y is UNKNOWN or x is None or y is None:
+            if x is not y:
+                return False
+        elif not (isinstance(x, Element) and isinstance(y, Element) and x.same(y) and x.focused == y.focused):
+            return False
+    return True
 
 
 def _with_app(ask_human: Callable[[str], bool], app: str | None) -> Callable[[str], bool]:

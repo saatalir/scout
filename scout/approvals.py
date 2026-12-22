@@ -19,6 +19,9 @@ an `Action` decides, and its rule says what happens under each mode:
                   person, in every mode
     unchecked-command  declared by the caller (V2 C3's gate): Return runs a terminal line Scout cannot fully
                   know, on a desktop that is a person's own: the person, in every mode (deny mode denies)
+    destructive-command  declared by the caller (V2 C3's gate): Return runs a fully known terminal line that
+                  destroys work or stops the machine (DESTRUCTIVE_COMMANDS), on a person's own desktop: as
+                  unchecked-command
     sign-in       declared by the caller (S3's sign_in, after its own domain check): no approval, in any mode
     sign-up       declared by the caller (S5's sign_up, after its own checks): like irreversible (auto approves
                   it within the domain limit, ask asks, deny denies)
@@ -461,6 +464,10 @@ def _unchecked_command(a: Action) -> bool:
     return a.kind == "unchecked-command"
 
 
+def _destructive_command(a: Action) -> bool:
+    return a.kind == "destructive-command"
+
+
 def _sign_in(a: Action) -> bool:
     return a.kind == "sign-in"
 
@@ -510,6 +517,7 @@ ACTION_CLASSES: tuple[ActionClass, ...] = (
     ActionClass("payment", _payment, {"auto": PERSON, "ask": PERSON, "deny": DENY}, "approval-payment"),
     ActionClass("identity", _identity, {"auto": PERSON, "ask": PERSON, "deny": DENY}, "approval-identity"),
     ActionClass("unchecked-command", _unchecked_command, {"auto": PERSON, "ask": PERSON, "deny": DENY}),
+    ActionClass("destructive-command", _destructive_command, {"auto": PERSON, "ask": PERSON, "deny": DENY}),
     ActionClass("sign-in", _sign_in, {"auto": ALLOW, "ask": ALLOW, "deny": ALLOW}),
     ActionClass("sign-up", _sign_up, {"auto": AUTO, "ask": PERSON, "deny": DENY}),
     ActionClass("no-change", _changes_nothing, {"auto": ALLOW, "ask": ALLOW, "deny": ALLOW}),
