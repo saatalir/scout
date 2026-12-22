@@ -26,6 +26,8 @@ On 2026-12-22 the user said to start Stage 2 (Strata comes later) and decided th
 
 Each group: one builder (Claude Opus, own worktree), a review by Gemini Neon, fixes, a fresh review after substantive fixes, the full suite, a merge commit into `v2`, push.
 
+**From the evening of 2026-12-22, reviews are deferred (the user):** the Gemini Neon reviewer's quota (Antigravity) ran out, so building goes on with Claude Opus alone and the reviews go on the backlog below. Each package is still checked by the orchestrator (its diff read, the brief's decisions verified, the full suite on the merge) before it merges into `v2`; what merges without the second model's review is listed in the review backlog, with the range to review, and is reviewed once a reviewer is available again. The reviewer stays Gemini Neon (no other model swapped in).
+
 On 2026-12-22 the user said to go through S3 and S5 without stopping, and that they will start Strata at some point so the engine checks (Q9's vision suite, V0) can run beside the build. The orchestrator runs nothing against the model server until the user says it is up.
 
 **Engine (2026-12-22):** the user started Strata with `qwen4-35b-a3b-ud-q5_k_xl` (1 slot, 1,048,576 context) on another host and port than `.env` names; `.env` still names the old address and model `qwen3.8-flash-next-unsloth-ud-q4_k_xl`, so the orchestrator runs evals with `STRATA_BASE_URL` and `STRATA_MODEL` set in the environment (`.env` untouched; the user updates it). **The model gate passed on it** (3 repeats, `results/v0-gate-20261222/`, git-ignored): tool calling 100 %, extraction 100 %, agent loop 100 %, speed pass (TTFT 0.5 s, 84 tok/s), and **vision 76 % (needs 70 %): Q9's grid convention lifts it from 67 %** — Q9's engine check is done. The 6 small-target cases kept apart: 100 %. Of the 5 vision misses, one is an answer in `{"x":…,"y":…}` form the parser refused (for C8). **Not yet run:** the lookup tasks G1–G3 and the thorough tasks G4, and the pin: the browser VM is running on the GPU host but its Tailscale is logged out, and logging it back in needs `sudo` on the VM.
@@ -133,8 +135,8 @@ In flight. The builders were started again at about 19:05 and continue the work 
 
 | What | Branch | Next step on restart |
 | --- | --- | --- |
-| C3 gate, C5 capture | `5dafafb` re-reviewed; it merges cleanly into `v2` (local branch `t3/v2-stage3-c3-c5-on-v2`). Second fix round: [V2-brief-c3-c5-fixes2.md](V2-brief-c3-c5-fixes2.md), branch `t3/v2-stage3-c3-c5-fixes2` | Check the fixes, one short review of the driver and the executor, then merge into `v2` |
-| C4 desktop helper | building beside it from `t3/v2-stage3-c3-c5-on-v2`, branch `t3/v2-stage3-c4-desktop-helper`; brief docs/V2-brief-c4.md; no `sudo` on the VM needed | Review, the live check on the VM (the orchestrator), merge after C3/C5 |
+| C3 gate, C5 capture | `5dafafb` re-reviewed; it merges cleanly into `v2` (local branch `t3/v2-stage3-c3-c5-on-v2`). Second fix round: [V2-brief-c3-c5-fixes2.md](V2-brief-c3-c5-fixes2.md), branch `t3/v2-stage3-c3-c5-fixes2` | Check the fixes (the orchestrator; the review is deferred to the backlog), the full suite, merge into `v2` |
+| C4 desktop helper | building beside it from `t3/v2-stage3-c3-c5-on-v2`, branch `t3/v2-stage3-c4-desktop-helper`; brief docs/V2-brief-c4.md; no `sudo` on the VM needed | The orchestrator's check and the live check on the VM, merge after C3/C5 (the review is deferred to the backlog) |
 | C6, C7, C8 the loop, typed questions, described points | brief ready: docs/V2-brief-c6-c8.md | Start once C3, C4 and C5 are merged and C4's live check passed |
 | V0 | **Done.** G4: repeat 1 7/7, repeat 2 6/7 (o04), repeat 3 6/7 (o01) = 19/21, 90 % (threshold 75 %; 95 % on the old model). Run in chunks because of the 2-hour limit; the VM went from 4 to 8 GB during repeat 2 | Nothing. V0's numbers are in V2.md |
 | Regression check: G1–G3 on `v2` code | **Done: 92 % (55/60), the same as Version 1.** Misses: r02 three times (over 30 steps: publishers refuse the downloads; Version 1 had it once, 39 steps) and d01 twice (the right dataset saved as its data file, the check wants the zip; also twice on Version 1) | For F2: look for a free copy (arXiv, Europe PMC `?pdf=render`, OpenAlex locations) before the publisher, and stop trying a host that keeps refusing |
@@ -142,6 +144,15 @@ In flight. The builders were started again at about 19:05 and continue the work 
 Before starting a builder, check that none is already running for the same package (T3 can resume a stopped one itself).
 
 Then Stage 3 group 3 (C4, the desktop helper on the VM) and on in the order of the Stage 3 table.
+
+## Review backlog (merged without the second model's review)
+
+Reviewed later by Gemini Neon, oldest first; each review is a fresh `delegate_task` with the range and the package's brief. A finding is fixed on a new branch from `v2` and merged as usual.
+
+| Package | Range to review | Brief | Merged | Reviewed |
+| --- | --- | --- | --- | --- |
+| C3/C5 second fix round | `5dafafb..` the fix round's last commit | [V2-brief-c3-c5-fixes2.md](V2-brief-c3-c5-fixes2.md) | not yet | no |
+| C4 desktop helper | `1f9b10c..` the builder's last commit | [V2-brief-c4.md](V2-brief-c4.md) | not yet | no |
 
 ## Stage 3
 

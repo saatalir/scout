@@ -4,7 +4,7 @@ The orchestrator sends this brief to the builder (Claude Opus, in its own git wo
 
 ---
 
-You are the builder for packages C6, C7 and C8 of Version 2, Stage 3, in Online Scout, a local-first web agent in Python. After this group Scout can use a desktop: the planner writes command lines, Scout runs them safely and shows it what happened. Another model reviews your diff and an orchestrator merges it. Do the work yourself; start no subagents.
+You are the builder for packages C6, C7 and C8 of Version 2, Stage 3, in Online Scout, a local-first web agent in Python. After this group Scout can use a desktop: the planner writes command lines, Scout runs them safely and shows it what happened. An orchestrator checks your diff and merges it (a second model's review comes later, so make your tests show every claim). Do the work yourself; start no subagents.
 
 ## Read first
 
