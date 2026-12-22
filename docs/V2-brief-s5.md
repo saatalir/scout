@@ -19,7 +19,7 @@ You are the builder for one work package of Version 2, Stage 2, in Online Scout,
 3. Read the code you build on before changing it:
    - `scout/vault.py` (S2);
    - the site profiles (S1);
-   - the `sign_in` tool (S3): its domain check, field finding, outcome rules, masking and attempt limit;
+   - the `sign_in` tool (S3, `scout/signin.py` and `Scout._sign_in` / `_sign_in_profile` / `_signed` / `_hand_over` in `scout/agent.py`): its domain check (`url_problem`, at every step: page, frames, form target), field finding (`FIELD_RULES`, `SUBMIT_RULES`), outcome rules (`OUTCOME_RULES`), masking (`data-scout-secret`, `secret_masks` / `masked_screenshot` in `scout/browser/agent_tools.py`) and attempt limit; reuse these, do not copy them;
    - `scout/approvals.py` (S4);
    - the hand-off contract (S6);
    - `scout/hints.py`;
@@ -40,7 +40,7 @@ You are the builder for one work package of Version 2, Stage 2, in Online Scout,
   - CAPTCHAs are never solved: a CAPTCHA on a sign-up page ends in a hand-off.
   - All HTTP goes through `scout.net.http_client(tor)`, the mailbox API included. With Tor on it leaves through Tor or not at all.
   - No account churning: one account per site, never a second account to get around a limit or a ban.
-  - Nothing site-specific ships: no site names, rules or domains in code, tests or docs. Tests use made-up `.test` domains.
+  - Nothing site-specific ships: no site names, rules or domains in code, tests or docs. Tests use made-up names under `.localhost` (always loopback, RFC 6761; mapped with `--host-resolver-rules` as S3's tests do), so the plain-http-only-on-loopback rule holds.
 - **Personal data:** do not put machine names, addresses, users, keys or real credentials into any file (rule 7), and do not read or edit `.env`.
 - **Scope:** S5 only. Note bugs outside your scope in your report and leave them.
 
