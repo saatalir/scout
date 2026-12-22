@@ -14,7 +14,7 @@ import pytest
 
 from scout.tools import web
 from test_phase1 import make_pdf
-from timing import SLOW
+from timing import SLOW, TEST_BROWSER_TIMEOUT
 
 
 @pytest.fixture(autouse=True)
@@ -536,7 +536,7 @@ def test_a_stalled_part_is_given_up_while_the_others_finish(monkeypatch):
     llm.release.set()
     for t in threading.enumerate():
         if t.name.startswith("scout-sub-"):
-            t.join(5)
+            t.join(TEST_BROWSER_TIMEOUT)
     after = TaskRecord.load(stalled["task_id"])
     assert after.status == "partial" and after.report == child.report and len(after.steps) == 1
     assert TaskRecord.load(parent.id).files == before.files and not (child.dir / liveness.FILE).exists()

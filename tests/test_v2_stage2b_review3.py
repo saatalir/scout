@@ -4,11 +4,11 @@ headless browser with routed pages (made-up hosts, served by the test), a fake v
 from __future__ import annotations
 
 import json
-import time
 from contextlib import contextmanager
 
 import httpx
 import pytest
+from timing import wait_for
 
 import scout.cli
 from scout import vision
@@ -123,11 +123,7 @@ def runner():
 
 
 def frames_loaded(runner, host: str) -> None:
-    for _ in range(100):
-        if any(host in (f.url or "") for f in runner.page.frames):
-            return
-        time.sleep(0.05)
-    raise AssertionError(f"no frame from {host}")
+    wait_for(lambda: any(host in (f.url or "") for f in runner.page.frames), what=f"a frame from {host}")
 
 
 # -- S1: page facts with the focus on the page itself ---------------------------------------------------------------

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from timing import TEST_BROWSER_TIMEOUT
 
 import scout.cli
 from scout import campaign, handoffs, liveness, vision
@@ -381,7 +382,7 @@ def test_the_task_lock_excludes_a_second_holder(tmp_path):
         t.start()
         time.sleep(0.3)
         assert not got.is_set()
-    t.join(5)
+    t.join(TEST_BROWSER_TIMEOUT)
     assert got.is_set()
 
 
