@@ -27,7 +27,9 @@ Each group: one builder (Claude Opus, own worktree), a review by Gemini Neon, fi
 
 On 2026-12-22 the user said to go through S3 and S5 without stopping, and that they will start Strata at some point so the engine checks (Q9's vision suite, V0) can run beside the build. The orchestrator runs nothing against the model server until the user says it is up.
 
-**Left for the user (unchanged):** the engine check of Q9 (`python -m evals.run --suites vision --repeats 3`) and the rest of V0 on the engine; open question 2 of V2.md §7 (which sites go on the sign-up list; S5 builds the mechanism with `SCOUT_SIGNUP_DOMAINS` empty by default); S5's live check of the mailbox provider. Recorded gaps for later packages are below, under Q9 and group 2.
+**Engine (2026-12-22):** the user started Strata with `qwen4-35b-a3b-ud-q5_k_xl` (1 slot, 1,048,576 context) on another host and port than `.env` names; `.env` still names the old address and model `qwen3.8-flash-next-unsloth-ud-q4_k_xl`, so the orchestrator runs evals with `STRATA_BASE_URL` and `STRATA_MODEL` set in the environment (`.env` untouched; the user updates it). **The model gate passed on it** (3 repeats, `results/v0-gate-20261222/`, git-ignored): tool calling 100 %, extraction 100 %, agent loop 100 %, speed pass (TTFT 0.5 s, 84 tok/s), and **vision 76 % (needs 70 %): Q9's grid convention lifts it from 67 %** — Q9's engine check is done. The 6 small-target cases kept apart: 100 %. Of the 5 vision misses, one is an answer in `{"x":…,"y":…}` form the parser refused (for C8). **Not yet run:** the lookup tasks G1–G3 and the thorough tasks G4, and the pin: the browser VM is running on the GPU host but its Tailscale is logged out, and logging it back in needs `sudo` on the VM.
+
+**Left for the user:** open question 2 of V2.md §7 (which sites go on the sign-up list; S5 builds the mechanism with `SCOUT_SIGNUP_DOMAINS` empty by default); S5's live check of the mailbox provider. Recorded gaps for later packages are below, under Q9 and group 2.
 
 ## Stage 1, group 1: Q1–Q4 (run control) — merged into `v2` on 2026-12-21 (`fa4c0d7`)
 
