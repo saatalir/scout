@@ -27,7 +27,7 @@ from .library import Item, find_existing, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
 from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_with_time_limit
-from . import campaign, evidence, hints, liveness, subtasks, sufficiency, trace
+from . import campaign, evidence, handoffs, hints, liveness, subtasks, sufficiency, trace
 from .subtasks import Part, PartStopped
 from .task import TaskRecord
 from .tools import academic, web
@@ -117,8 +117,10 @@ TOOLS = [
           "Ask the human to approve an irreversible action (submit, pay, send, accept terms). Returns approved/denied.",
           {"action_summary": {"type": "string"}}),
     _tool("hand_to_human",
-          "Stop and hand the task to the human: sign-ins, CAPTCHAs, two-factor prompts, or anything you must not do.",
-          {"reason": {"type": "string"}}),
+          "Stop and hand the task to the human: sign-ins, CAPTCHAs, two-factor prompts, or anything you must not do. "
+          "Say exactly what the person must do: the page, the clicks, the price if any, and the file to get if one "
+          "is needed (Scout checks and files it when the person drops it).",
+          handoffs.tool_properties(), ["reason"]),
     _tool("finish", "End the task with the final report for the user.",
           {"report": {"type": "string", "description": "Markdown. Cite saved items by title and DOI/arXiv id/URL."}}),
 ]
@@ -1195,7 +1197,7 @@ class Scout:
                 pass
         n = len(self.rec.files)
         return (f"\n\n_Task record: {n} item{'s' if n != 1 else ''} saved to the library by this task, "
-                f"{with_file} with a verified file._")
+                f"{with_file} with a verified file._") + handoffs.report_section(self.rec)
 
     # -- campaigns (RG8, RG9) ---------------------------------------------------------------------------
     def _used(self) -> int:
@@ -1337,11 +1339,18 @@ class Scout:
         if rec.status == "needs_human" and rec.state.get("handed_over"):
             # B4: the person did what was handed over (a sign-in, a CAPTCHA, a two-factor prompt); carry on.
             h = rec.state.pop("handed_over")
+            handoffs.close_on_resume(rec)            # S6: hand-offs that expect no file close by this resume
+            waiting = [x for x in handoffs.open_ones(rec) if handoffs.expects_file(x)]
             self._nudge(f"The person has finished what you handed over ({h['reason']}). Continue the task"
                         + (f": the browser was at {h['url']}; open it again with browser_open (the sign-in is kept "
                            "in the browser profile) and read the page." if h.get("url") else ".")
-                        + " If it still needs the person, hand over again.")
+                        + " If it still needs the person, hand over again."
+                        + "".join(f" The file of hand-off {x['id']} ({handoffs.expected_text(x)})"
+                                  " has not arrived in its drop folder." for x in waiting))
             self.notify("resumed after the hand-off to a person")
+        news = handoffs.news_for_model(rec)          # S6: files a person dropped, told once
+        if news:
+            self._nudge(news)
         self._show_hints()                                       # Q8: what the gates refused, once per run
         rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
         rec.save()
@@ -1513,13 +1522,18 @@ class Scout:
             if name == "hand_to_human":
                 reason = str(args.get("reason", "")).strip()
                 live = self._browser.live_view if self._browser is not None else None
-                st["handed_over"] = {"reason": reason, "url": st.get("browser_url"), "live_view": live}
+                h = handoffs.make(rec, args, browser_url=st.get("browser_url"))     # S6: structured, with an id
+                st["handed_over"] = {"reason": reason, "url": st.get("browser_url"), "live_view": live,
+                                     "handoff": h["id"]}
                 rec.status, rec.pause_reason = "needs_human", "handoff"
                 self._close_session("needs_human")
                 rec.report = reason + (f"\n\nTake over in the live view: {live}" if live else
                                        "\n\nTake over in the browser window on this machine." if self._browser is not None
                                        else "") + (
                     f"\nThe browser is at {st['browser_url']}." if st.get("browser_url") else "") + (
+                    "\n\n" + "\n".join(handoffs.describe(h))) + (
+                    "\nWhen the file is in the drop folder, run `python -m scout handoffs` (or resume the task): Scout "
+                    "checks it, files it and closes the hand-off." if h.get("drop") else "") + (
                     f"\nWhen done, run `python -m scout resume {rec.id}`: Scout continues from there.")
                 rec.log("hand_to_human", args, True, reason)
                 rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": "handed over"})

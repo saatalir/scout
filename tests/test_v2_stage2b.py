@@ -243,3 +243,219 @@ def test_place_order_asks_the_person_even_in_auto_mode():
     step = next(s for s in rec.steps if s.tool == "request_approval")
     assert "payment" in step.summary
     json.dumps(rec.state)                                                  # the record stays plain data
+
+
+# -- S6: the hand-off contract -----------------------------------------------------------------------------------
+
+from pathlib import Path                                         # noqa: E402
+
+from scout import campaign, handoffs, liveness                   # noqa: E402
+from scout.library import items_for_task, library_dir, read_front_matter   # noqa: E402
+from test_phase1 import FakeLLM, make_pdf, mock_client           # noqa: E402
+from test_v2_stage1b import lines_pdf                            # noqa: E402
+
+TITLE = "Seasonal Hydrogen Storage"
+HANDOFF = dict(reason="The PDF is behind a paywall: buy it and drop it here.", price="25 EUR",
+               steps=["Click 'Buy PDF'", "Pay with the saved card", "Download the PDF"],
+               expected_file={"kind": "pdf", "title": TITLE, "identifier": "10.1234/shs.2024", "edition": ""})
+
+
+def handed_over(**args) -> TaskRecord:
+    """A task that handed over with the given hand_to_human arguments (the browser was at a shop page)."""
+    rec = TaskRecord.create("Get the paper on seasonal hydrogen storage.", tor=False)
+    rec.state["browser_url"] = "https://shop.example.org/paper/42"
+    rec.save()
+    return Scout(rec, llm=FakeLLM([[call("hand_to_human", **args)]]), client_factory=mock_client).run()
+
+
+def test_a_hand_off_is_structured_and_kept_in_the_record():
+    rec = handed_over(**HANDOFF)
+    [h] = rec.handoffs
+    assert h["id"] == f"{rec.id}-h1" and h["status"] == "open" and h["closed"] is None
+    assert h["url"] == "https://shop.example.org/paper/42"             # filled from the browser
+    assert h["steps"] == HANDOFF["steps"] and h["price"] == "25 EUR"
+    assert h["expected_file"] == {"kind": "pdf", "title": TITLE, "identifier": "10.1234/shs.2024"}
+    drop = library_dir() / "human-drop" / h["id"]
+    assert drop.is_dir() and h["drop"] == str(drop)
+    for text in ("25 EUR", "Pay with the saved card", "https://shop.example.org/paper/42", str(drop), TITLE):
+        assert text in rec.report
+    assert rec.status == "needs_human" and rec.pause_reason == "handoff"
+    assert TaskRecord.load(rec.id).handoffs == rec.handoffs
+
+
+def test_a_hand_off_without_a_file_has_no_drop_folder_and_an_explicit_url_wins():
+    rec = handed_over(reason="Solve the CAPTCHA", url="https://other.example.org/check")
+    [h] = rec.handoffs
+    assert "drop" not in h and h["url"] == "https://other.example.org/check" and "expected_file" not in h
+    assert not (library_dir() / "human-drop" / h["id"]).exists()
+
+
+def test_malformed_fields_are_left_out_not_fatal():
+    rec = handed_over(reason="Sign in", url="javascript:alert(1)", steps=7, price=None, expected_file=False)
+    [h] = rec.handoffs
+    assert h["url"] == "https://shop.example.org/paper/42" and "steps" not in h and "price" not in h
+    assert not handoffs.expects_file(h)
+
+
+def test_a_dropped_correct_pdf_is_filed_closes_the_hand_off_and_the_task_resumes(capsys):
+    rec = handed_over(**HANDOFF)
+    h = rec.handoffs[0]
+    (Path(h["drop"]) / "My Download (1).pdf").write_bytes(make_pdf(TITLE))
+    assert scout.cli.main(["handoffs"]) == 0
+    out = capsys.readouterr().out
+    assert "passed verification" in out and "No open hand-offs." in out
+    after = TaskRecord.load(rec.id)
+    [h] = after.handoffs
+    assert h["status"] == "closed" and h["closed_by"] == "file" and h["closed"]
+    assert after.status == "paused" and after.pause_reason is None and "handed_over" not in after.state
+    [md] = after.files
+    assert h["saved"] == [md]
+    meta = read_front_matter(Path(md))
+    assert meta["title"] == TITLE and meta["doi"] == "10.1234/shs.2024" and meta["handoff"] == h["id"]
+    assert (Path(md).parent / meta["file"]).read_bytes() == make_pdf(TITLE)
+    assert [e["path"] for e in items_for_task(rec.id)] == [str(Path(md).relative_to(library_dir()))]
+    assert not any(Path(h["drop"]).iterdir())                          # it left the drop folder
+    assert campaign.blocked_reason(after) is None                       # an unattended run no longer skips it
+    # the next run is told once which file arrived, before its first turn
+    llm = FakeLLM([[call("finish", report="[done] the paper is filed")]])
+    done = Scout(after, llm=llm, client_factory=mock_client, verify=False).run()
+    first = [m["content"] for m in llm.seen[0] if m["role"] == "user"]
+    assert any("passed verification" in m and "Do not fetch it again" in m for m in first)
+    assert "handoff_news" not in done.state and done.status == "done"
+    assert "Hand-off " in done.report and "Closed" in done.report        # the report shows the hand-off
+
+
+@pytest.mark.parametrize("name, body, why", [
+    ("paper.pdf", b"<!doctype html><html><head><title>Sign in</title></head><body>" + b"x" * 400 + b"</body></html>",
+     "HTML"),
+    ("paper.pdf", make_pdf("Something else entirely about tides"), "expected title not found"),
+])
+def test_a_wrong_file_is_refused_moved_aside_and_the_hand_off_stays_open(capsys, name, body, why):
+    rec = handed_over(**HANDOFF)
+    h = rec.handoffs[0]
+    (Path(h["drop"]) / name).write_bytes(body)
+    assert scout.cli.main(["handoffs", rec.id]) == 0
+    out = capsys.readouterr().out
+    assert "refused" in out and "1 open hand-off(s)." in out
+    after = TaskRecord.load(rec.id)
+    [h] = after.handoffs
+    assert h["status"] == "open" and after.status == "needs_human" and not after.files
+    [r] = h["refused"]
+    assert why in r["reason"] and r["file"] == name
+    refused = Path(h["drop"]) / "refused"
+    assert (refused / name).read_bytes() == body                       # moved, never deleted
+    assert why in (refused / f"{name}.reason.txt").read_text()
+    assert [p.name for p in Path(h["drop"]).iterdir()] == ["refused"]
+
+
+def test_the_edition_is_checked_against_the_files_own_text(tmp_path):
+    rec = handed_over(reason="Buy the book", expected_file={"kind": "pdf", "edition": "second"})
+    h = rec.handoffs[0]
+    lines_pdf(Path(h["drop"]) / "book.pdf", "Hydrogen Engineering", "Third Edition")
+    [ev] = handoffs.check(rec)
+    assert not ev["ok"] and "3rd edition, not the 2nd" in ev["reason"]
+    lines_pdf(Path(h["drop"]) / "book.pdf", "Hydrogen Engineering", "Second Edition")
+    [ev] = handoffs.check(rec)
+    assert ev["ok"] and rec.handoffs[0]["closed_by"] == "file"
+
+
+def test_a_file_named_with_the_hand_off_id_in_the_drop_root_counts():
+    rec = handed_over(**HANDOFF)
+    h = rec.handoffs[0]
+    root = library_dir() / "human-drop"
+    (root / f"{h['id']}0-other.pdf").write_bytes(make_pdf(TITLE))          # -h10, not -h1: not this hand-off
+    (root / f"{h['id']} paper.pdf").write_bytes(make_pdf(TITLE))
+    [ev] = handoffs.check(rec)
+    assert ev["ok"] and ev["file"] == f"{h['id']} paper.pdf"
+    assert (root / f"{h['id']}0-other.pdf").exists() and not (root / f"{h['id']} paper.pdf").exists()
+
+
+def test_an_unsafe_file_name_never_reaches_a_path(tmp_path):
+    rec = handed_over(**HANDOFF)
+    h = rec.handoffs[0]
+    bad = Path(h["drop"]) / "escape%2F..%2F..; rm -rf *.pdf"
+    bad.write_bytes(b"<html>" + b"x" * 400 + b"</html>")
+    [ev] = handoffs.check(rec)
+    moved = Path(ev["moved_to"])
+    assert moved.parent == Path(h["drop"]) / "refused" and "/" not in moved.name and " " not in moved.name
+
+
+def test_two_open_hand_offs_keep_the_task_waiting_until_both_are_closed():
+    rec = handed_over(**HANDOFF)
+    other = {**HANDOFF, "expected_file": {"kind": "pdf", "title": "Underground Salt Caverns"}}
+    handoffs.make(rec, other)
+    rec.save()
+    first, second = rec.handoffs
+    (Path(first["drop"]) / "a.pdf").write_bytes(make_pdf(TITLE))
+    handoffs.check(rec)
+    assert first["status"] == "closed" and second["status"] == "open" and rec.status == "needs_human"
+    (Path(second["drop"]) / "b.pdf").write_bytes(make_pdf("Underground Salt Caverns"))
+    handoffs.check(rec)
+    assert second["status"] == "closed" and rec.status == "paused"
+    assert len(rec.files) == 2 and TaskRecord.load(rec.id).status == "paused"
+
+
+def test_a_hand_off_without_a_file_closes_by_a_persons_resume_and_one_with_a_file_stays_open():
+    rec = handed_over(reason="Solve the CAPTCHA on the shop page")
+    handoffs.make(rec, HANDOFF)                    # an earlier file hand-off still open (made here directly)
+    rec.save()
+    captcha, paper = rec.handoffs
+    llm = FakeLLM([[call("finish", report="[partial] waiting for the PDF")]])
+    out = Scout(TaskRecord.load(rec.id), llm=llm, client_factory=mock_client, verify=False).run()
+    captcha, paper = out.handoffs
+    assert captcha["status"] == "closed" and captcha["closed_by"] == "resume"
+    assert paper["status"] == "open"
+    told = " ".join(m["content"] for m in llm.seen[0] if m["role"] == "user")
+    assert "has not arrived" in told and paper["id"] in told
+
+
+def test_scout_handoffs_leaves_a_live_task_alone(monkeypatch, capsys):
+    rec = handed_over(**HANDOFF)
+    h = rec.handoffs[0]
+    (Path(h["drop"]) / "paper.pdf").write_bytes(make_pdf(TITLE))
+    monkeypatch.setattr(liveness, "classify", lambda r: (liveness.LIVE, "pid 4242 on this host"))
+    before = (rec.dir / "task.json").read_bytes()
+    assert scout.cli.main(["handoffs"]) == 0
+    out = capsys.readouterr().out
+    assert "is live" in out and "left alone" in out and "1 open hand-off(s)." in out
+    assert (rec.dir / "task.json").read_bytes() == before and (Path(h["drop"]) / "paper.pdf").exists()
+
+
+def test_scout_handoffs_lists_the_open_ones(capsys):
+    rec = handed_over(**HANDOFF)
+    handed_over(reason="Solve the CAPTCHA")
+    assert scout.cli.main(["handoffs"]) == 0
+    out = capsys.readouterr().out
+    for text in (rec.handoffs[0]["id"], "25 EUR", "Click 'Buy PDF' -> Pay with the saved card",
+                 "https://shop.example.org/paper/42", rec.handoffs[0]["drop"], f'PDF "{TITLE}"',
+                 "Solve the CAPTCHA", "2 open hand-off(s)."):
+        assert text in out
+    assert scout.cli.main(["list"]) == 0 and "[1 open hand-off]" in capsys.readouterr().out
+    assert scout.cli.main(["show", rec.id]) == 0 and "Hand-offs (1):" in capsys.readouterr().out
+
+
+def test_resume_checks_the_tasks_own_drop_folder_first(stub_scout, capsys):  # noqa: F811
+    rec = handed_over(**HANDOFF)
+    (Path(rec.handoffs[0]["drop"]) / "paper.pdf").write_bytes(make_pdf(TITLE))
+    assert scout.cli.main(["resume", rec.id, "--unattended"]) == 0      # no longer waits for a person: it runs
+    assert "passed verification" in capsys.readouterr().out and stub_scout.made
+
+
+def test_old_records_without_hand_offs_load(tmp_path):
+    rec = TaskRecord.create("q", tor=False)
+    raw = json.loads((rec.dir / "task.json").read_text())
+    del raw["handoffs"]
+    (rec.dir / "task.json").write_text(json.dumps(raw))
+    old = TaskRecord.load(rec.id)
+    assert old.handoffs == [] and handoffs.check(old) == [] and handoffs.report_section(old) == ""
+
+
+def test_the_tables_are_one_entry_per_case():
+    assert [f.name for f in handoffs.FIELDS] == ["url", "steps", "price", "expected_file"]
+    assert set(handoffs.CLOSINGS) == {"file", "resume"}
+    props = handoffs.tool_properties()
+    assert list(props) == ["reason", "url", "steps", "price", "expected_file"]
+    with pytest.raises(ValueError):
+        handoffs.close({"id": "x", "expected_file": {}}, "resume")       # a file hand-off closes only by a file
+    with pytest.raises(ValueError):
+        handoffs.close({"id": "x"}, "magic")

@@ -70,6 +70,7 @@ class TaskRecord:
     approvals: str | None = None                         # who approves (ask/auto/deny), fixed when the task starts
     pause_reason: str | None = None                      # Q2: one of PAUSE_REASONS when the task stopped short
     denial_hints: list[dict] = field(default_factory=list)   # Q8: what safety gates refused (scout/hints.py)
+    handoffs: list[dict] = field(default_factory=list)       # S6: hand-offs to a person (scout/handoffs.py)
     report: str = ""
     messages: list[dict] = field(default_factory=list)   # model conversation, for resuming
     state: dict = field(default_factory=dict)            # loop bookkeeping (call counts, challenges), survives resume

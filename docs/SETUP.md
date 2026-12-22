@@ -608,12 +608,36 @@ record, except while another run of it is live: that run owns the record). Only 
 | Reason | Status | What happened | Next |
 | --- | --- | --- | --- |
 | `model-timeout` | `waiting` | The model did not answer: a timed-out turn is retried in place 3 times (waits of 30, 60, 120 s; after the time box only a closing turn, once), an unreachable server for up to 10 minutes. The two do not add up: a timeout is retried on that one schedule only | `resume`; `resume --unattended` also resumes it |
-| `handoff` | `needs_human` | Scout handed the task to a person (sign-in, CAPTCHA) | Do what it asked, then `resume` by hand; `--unattended` never resumes it |
+| `handoff` | `needs_human` | Scout handed the task to a person (sign-in, CAPTCHA, a file to get) | Do what it asked, then `resume` by hand; `--unattended` never resumes it. A hand-off that expects a file closes when the file is dropped and passes (below): the task is then `paused` and any resume carries on |
 | `step-cap` / `wall` | `partial` or `failed` | The step or time budget ran out; the report says what is done | `resume` for more steps |
 | `approval` | `paused` | Stopped (Ctrl-C) while an action waited at the approval gate | `resume` asks again |
 | `session-end` | `paused` | A campaign session's time box ended | The next session: `resume --session …` |
 
 The reason is cleared when the task runs again.
+
+**Hand-offs (S6).** `hand_to_human` is structured: beside the reason, the exact URL (from the browser when the
+model gives none), the click path, the price if any, and the file expected (kind, title, an identifier such as a
+DOI, arXiv id or ISBN, and the edition, each optional). Each hand-off has an id, `<task id>-h<n>`, and is kept in
+the record (`handoffs`: open or closed, when made and closed, how it closed, what was saved); the report, `show`
+and `list` show them.
+
+A hand-off that expects a file gets a drop folder at once: `<library inbox>/human-drop/<hand-off id>/` (a file put
+directly in `human-drop/` whose name begins with the hand-off id counts too). Put the file there, then run:
+
+```bash
+python -m scout handoffs            # checks the drop folders of open hand-offs, then lists those still open
+python -m scout handoffs <id>       # one task
+```
+
+`resume` checks the task's own drop folders before anything else. Nothing watches the folders in the background,
+and a task that runs live is left alone (`handoffs` says so). A dropped file passes the same checks as a download
+(kind, size, a PDF's structure and its title; the named edition against the file's own text). One that passes is
+filed in the library (deduplicated), leaves the drop folder, joins the task's items and closes the hand-off as
+`file`; when no other hand-off of the task is open, a task that waited for a person becomes `paused`, its next run
+is told once which file arrived, and an unattended campaign no longer skips it. One that fails is moved to
+`human-drop/<hand-off id>/refused/` with a `.reason.txt` beside it, never deleted, and the hand-off stays open.
+Hidden files and downloads still being written (`.crdownload`, `.part`) are left alone. A hand-off that expects
+no file (a sign-in, a CAPTCHA) closes as `resume` when the person resumes the task.
 
 **Is it running?** A run writes `run.json` in its task folder (pid, the process's start time, host, command) and
 removes it when it ends, also on an error or Ctrl-C. A live pid whose start time differs is a reused pid, not the

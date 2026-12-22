@@ -1,0 +1,409 @@
+"""S6: the hand-off contract. When Scout hands a task to a person (`hand_to_human`), the hand-off is structured: the
+reason, the exact URL, the click path, the price if any, and the file expected. Each hand-off has an id
+(`<task id>-h<n>`) and is kept in the record (`TaskRecord.handoffs`) with its status, when it was made and closed,
+how it was closed, and what was saved.
+
+A hand-off that expects a file gets a drop folder, `<library inbox>/human-drop/<hand-off id>/`, made at once. A file
+placed directly in `human-drop/` whose name begins with the hand-off id counts too. The drop folders are checked by
+`scout handoffs` and by `scout resume` before the first turn; never in the background (Scout never schedules
+itself), and never while the task runs live elsewhere.
+
+A dropped file passes the same checks as a download (`web.verify_bytes`, with the expected kind and title; the
+edition check of Q6 against the file's own text when an edition is named). A file that passes is saved through
+`library.save_item` (deduplicated, front matter unchanged) and leaves the drop folder; it joins the task's items and
+the hand-off closes as `file`. When no other hand-off of the task is open, a task that waits for a person
+(`needs_human`) becomes `paused`, so a resume carries on, and its next run is told once which file arrived. A file
+that fails is moved to `human-drop/<hand-off id>/refused/` with a short `.reason.txt` beside it, never deleted; the
+hand-off stays open. A hand-off that expects no file (a sign-in, a CAPTCHA) is closed by a person's resume.
+
+The parts that vary are tables: FIELDS (the structured fields beside the reason) and CLOSINGS (the ways a hand-off
+closes). A new field or a new way of closing is one entry.
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from . import filecheck, liveness
+from .library import Item, find_existing, library_dir, read_front_matter, save_item
+from .tools import web
+
+DROP = "human-drop"
+REFUSED = "refused"
+KEPT = "kept"                          # a passing file whose item the library already held with another file
+SKIP_SUFFIXES = (".crdownload", ".part", ".partial", ".download", ".tmp")   # a download still being written
+MAX_STEPS = 20
+
+
+# -- the fields ---------------------------------------------------------------------------------------------------
+
+def _text(limit: int) -> Callable[[Any], str | None]:
+    def clean(v: Any) -> str | None:
+        s = re.sub(r"\s+", " ", str(v)).strip() if v is not None else ""
+        return s[:limit] or None
+    return clean
+
+
+def _url(v: Any) -> str | None:
+    s = str(v or "").strip()
+    return s[:2000] if s.startswith(("http://", "https://")) else None
+
+
+def _steps(v: Any) -> list[str] | None:
+    if isinstance(v, str):
+        v = [line for line in re.split(r"\n|\s*(?:->|→|>)\s*", v)]
+    if not isinstance(v, (list, tuple)):
+        return None
+    out = [re.sub(r"^\s*(\d+[.)]|[-*•])\s*", "", re.sub(r"\s+", " ", str(s))).strip()[:200] for s in v]
+    return [s for s in out if s][:MAX_STEPS] or None
+
+
+EXPECTED_PARTS = ("kind", "title", "identifier", "edition")
+
+
+def _expected_file(v: Any) -> dict | None:
+    """kind, title, identifier (a DOI, arXiv id or ISBN), edition: each optional. Given at all, a file is expected."""
+    if v is None or v is False or v == "":
+        return None
+    if isinstance(v, str):
+        v = {"title": v}
+    if not isinstance(v, dict):
+        return {}
+    out = {k: re.sub(r"\s+", " ", str(v[k])).strip()[:300] for k in EXPECTED_PARTS if v.get(k) not in (None, "")}
+    if out.get("kind"):
+        out["kind"] = out["kind"].lower().lstrip(".")
+    return {k: x for k, x in out.items() if x}
+
+
+def _show_expected(e: dict) -> str:
+    if not e:
+        return "a file"
+    parts = [e.get("kind", "file").upper() if e.get("kind") else "file"]
+    if e.get("title"):
+        parts.append(f'"{e["title"]}"')
+    if e.get("edition"):
+        parts.append(f"{e['edition']} edition" if "edition" not in e["edition"].lower() else e["edition"])
+    if e.get("identifier"):
+        parts.append(f"({e['identifier']})")
+    return " ".join(parts)
+
+
+@dataclass(frozen=True)
+class Field:
+    """One structured field of a hand-off, beside its reason."""
+    name: str
+    schema: dict                              # its JSON schema in the hand_to_human tool
+    clean: Callable[[Any], Any]               # the model's value -> the stored value (None: left out)
+    show: Callable[[Any], str]                # one line for the report and `scout handoffs`
+    label: str
+
+
+FIELDS: tuple[Field, ...] = (
+    Field("url", {"type": "string", "description": "The exact page where the person must act (filled from the "
+                                                   "browser when left out)."},
+          _url, str, "URL"),
+    Field("steps", {"type": "array", "items": {"type": "string"},
+                    "description": "The click path from that page, one short step each."},
+          _steps, lambda v: " -> ".join(v), "Steps"),
+    Field("price", {"type": "string", "description": "The price, if the person has to pay."},
+          _text(100), str, "Price"),
+    Field("expected_file", {"type": "object", "description": "The file the person should get, if any: Scout checks "
+                                                             "and files it when it is dropped.",
+                            "properties": {"kind": {"type": "string", "description": "pdf, epub, zip, csv…"},
+                                           "title": {"type": "string"},
+                                           "identifier": {"type": "string",
+                                                          "description": "A DOI, arXiv id or ISBN."},
+                                           "edition": {"type": "string"}}},
+          _expected_file, _show_expected, "Expected file"),
+)
+
+
+def tool_properties() -> dict:
+    """The hand_to_human tool's parameters: the reason, then FIELDS (all optional)."""
+    return {"reason": {"type": "string"}, **{f.name: f.schema for f in FIELDS}}
+
+
+# -- the ways a hand-off closes -----------------------------------------------------------------------------------
+
+def expects_file(h: dict) -> bool:
+    return h.get("expected_file") is not None
+
+
+@dataclass(frozen=True)
+class Closing:
+    name: str
+    meaning: str
+    applies: Callable[[dict], bool]          # which hand-offs it can close
+
+
+CLOSINGS: dict[str, Closing] = {c.name: c for c in (
+    Closing("file", "a file the person dropped passed verification and was filed", expects_file),
+    Closing("resume", "a person resumed the task by hand after doing what it asked", lambda h: not expects_file(h)),
+)}
+
+
+def close(h: dict, how: str, **details: Any) -> dict:
+    """Close one hand-off in one of the CLOSINGS ways."""
+    c = CLOSINGS.get(how)
+    if c is None:
+        raise ValueError(f"unknown way to close a hand-off {how!r}; add it to scout.handoffs.CLOSINGS")
+    if not c.applies(h):
+        raise ValueError(f"hand-off {h.get('id')} cannot be closed by {how!r}")
+    h.update({"status": "closed", "closed": round(time.time(), 3), "closed_by": how, **details})
+    return h
+
+
+def expected_text(h: dict) -> str:
+    return _show_expected(h.get("expected_file") or {})
+
+
+def open_ones(rec: Any) -> list[dict]:
+    return [h for h in getattr(rec, "handoffs", None) or [] if h.get("status") == "open"]
+
+
+# -- making one ---------------------------------------------------------------------------------------------------
+
+def drop_root() -> Path:
+    return library_dir() / DROP
+
+
+def drop_folder(hid: str) -> Path:
+    return drop_root() / hid                  # Scout's own id: never the person's file name
+
+
+def make(rec: Any, args: dict, *, browser_url: str | None = None, step: int | None = None) -> dict:
+    """A new hand-off from hand_to_human's arguments, kept in the record (the caller saves it). Its drop folder is
+    made at once when it expects a file."""
+    hid = f"{rec.id}-h{len(rec.handoffs) + 1}"
+    h: dict[str, Any] = {"id": hid, "status": "open", "reason": str(args.get("reason") or "").strip()[:1000],
+                         "made": round(time.time(), 3), "step": step if step is not None else len(rec.steps) + 1}
+    for f in FIELDS:
+        try:
+            v = f.clean(args.get(f.name))
+        except Exception:  # noqa: BLE001 - a malformed field is left out, never fails the hand-off
+            v = None
+        if v is not None:
+            h[f.name] = v
+    if not h.get("url") and _url(browser_url):
+        h["url"] = browser_url
+    if expects_file(h):
+        d = drop_folder(hid)
+        d.mkdir(parents=True, exist_ok=True)
+        h["drop"] = str(d)
+    h.update({"closed": None, "closed_by": None, "saved": [], "refused": []})
+    rec.handoffs.append(h)
+    return h
+
+
+def describe(h: dict) -> list[str]:
+    """The hand-off's lines for the report, `scout show` and `scout handoffs`."""
+    lines = [f"Hand-off {h['id']} ({h.get('status')}): {h.get('reason') or '(no reason given)'}"]
+    for f in FIELDS:
+        if h.get(f.name) is not None:
+            lines.append(f"  {f.label}: {f.show(h[f.name])}")
+    if h.get("drop"):
+        lines.append(f"  Drop the file in: {h['drop']}/ (or in {Path(h['drop']).parent}/ with a name that begins "
+                     f"with {h['id']})")
+    for r in h.get("refused") or []:
+        lines.append(f"  Refused: {r.get('file')}: {r.get('reason')}")
+    if h.get("status") == "closed":
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(h.get("closed") or 0))
+        lines.append(f"  Closed {when} by {h.get('closed_by')}"
+                     + (f"; saved: {', '.join(Path(s).name for s in h['saved'])}" if h.get("saved") else ""))
+    return lines
+
+
+def report_section(rec: Any) -> str:
+    """Every hand-off of the task, for its report."""
+    hs = getattr(rec, "handoffs", None) or []
+    if not hs:
+        return ""
+    return "\n\n_Hand-offs:_\n" + "\n".join("\n".join(describe(h)) for h in hs)
+
+
+# -- checking dropped files ---------------------------------------------------------------------------------------
+
+def _belongs(name: str, hid: str) -> bool:
+    """A file in human-drop/ itself whose name begins with the hand-off id (…-h1 is not …-h12)."""
+    return name.startswith(hid) and not name[len(hid):len(hid) + 1].isdigit()
+
+
+def candidates(h: dict) -> list[Path]:
+    """Files the person dropped for this hand-off, oldest first. Hidden files and downloads still being written
+    are left alone."""
+    found: list[Path] = []
+    d = Path(h["drop"]) if h.get("drop") else drop_folder(h["id"])
+    places = [(d, lambda n: True), (d.parent, lambda n: _belongs(n, h["id"]))]
+    for folder, wanted in places:
+        if not folder.is_dir():
+            continue
+        for p in folder.iterdir():
+            if p.name.startswith(".") or p.name.lower().endswith(SKIP_SUFFIXES) or not wanted(p.name):
+                continue
+            if p.is_symlink() or p.is_file():
+                found.append(p)
+    return sorted(found, key=lambda p: (p.lstat().st_mtime, p.name))
+
+
+def _unique(folder: Path, name: str) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    path, n = folder / name, 2
+    while path.exists() or (folder / f"{path.name}.reason.txt").exists():
+        path = folder / f"{Path(name).stem}-{n}{Path(name).suffix}"
+        n += 1
+    return path
+
+
+def _set_aside(src: Path, folder: Path, reason: str) -> Path:
+    """Move a dropped file into `folder` under a safe name, with `<name>.reason.txt` beside it. Never deletes it."""
+    dest = _unique(folder, web.safe_name(src.name, "binary"))     # made safe, its own ending kept
+    src.rename(dest)
+    (dest.parent / f"{dest.name}.reason.txt").write_text(reason.strip() + "\n")
+    return dest
+
+
+def _ids(identifier: str | None) -> dict:
+    """A DOI, arXiv id or ISBN from the expected file's identifier."""
+    s = (identifier or "").strip()
+    if not s:
+        return {}
+    m = re.search(r"\b10\.\d{4,9}/\S+", s)
+    if m:
+        return {"doi": m.group(0).rstrip(".,;")}
+    m = re.search(r"(?:arxiv[:\s/]*|abs/)?(\d{4}\.\d{4,5}(?:v\d+)?|[a-z\-]+(?:\.[A-Z]{2})?/\d{7})", s, re.I)
+    if m and ("arxiv" in s.lower() or re.fullmatch(r"\d{4}\.\d{4,5}(v\d+)?", s)):
+        return {"arxiv": m.group(1)}
+    digits = re.sub(r"[^0-9Xx]", "", s)
+    if len(digits) in (10, 13) and ("isbn" in s.lower() or re.fullmatch(r"[0-9Xx\- ]+", s)):
+        return {"isbn": digits.upper()}
+    return {"identifier": s}
+
+
+def _refuse(h: dict, src: Path, reason: str) -> dict:
+    """A dropped file that fails: moved to refused/ with its reason beside it; the reason kept in the hand-off."""
+    name = src.name
+    dest = _set_aside(src, Path(h["drop"]) / REFUSED, f"refused for hand-off {h['id']}: {reason}")
+    h["refused"].append({"file": name[:200], "reason": reason[:500], "at": round(time.time(), 3),
+                         "moved_to": str(dest)})
+    return {"ok": False, "file": name, "reason": reason, "moved_to": str(dest)}
+
+
+def check_file(rec: Any, h: dict, src: Path) -> dict:
+    """One dropped file against its hand-off: verified and filed (the hand-off closes), or refused (moved to
+    refused/ with its reason). Returns what happened."""
+    e = h.get("expected_file") or {}
+    if src.is_symlink():
+        return _refuse(h, src, "a link, not a file: drop the file itself")
+    if src.stat().st_size > web.MAX_BYTES:
+        return _refuse(h, src, f"too large: over {web.MAX_BYTES} bytes")
+    data = src.read_bytes()
+    kind = web.sniff_kind(data[:4096], "")
+    work = rec.scratch / "handoffs"
+    dl = web.verify_bytes(data, f"{DROP}:{h['id']}/{web.safe_name(src.name, kind)}", "",
+                          web.safe_name(src.name, kind), work, kind=kind, expected_kind=e.get("kind") or "any",
+                          expected_title=e.get("title"), names=[src.name])
+    problems = list(dl.problems)
+    if dl.verified and e.get("edition") and dl.path:
+        p = Path(dl.path)
+        problem = filecheck.check_edition({"edition": e["edition"]},
+                                          filecheck.Holding(md=p, origin="task", file=p, file_exists=True))
+        if problem:
+            problems.append(problem)
+    if problems:
+        if dl.path:
+            Path(dl.path).unlink(missing_ok=True)
+        return _refuse(h, src, "; ".join(problems))
+
+    ids = _ids(e.get("identifier"))
+    extra = {"handoff": h["id"], **{k: ids[k] for k in ("isbn", "identifier") if k in ids}}
+    if e.get("edition"):
+        extra["edition"] = e["edition"]
+    title = e.get("title") or dl.pdf_title or Path(src.name).stem
+    item = Item(title=title, source_url=h.get("url"), doi=ids.get("doi"), arxiv=ids.get("arxiv"),
+                kind="paper" if ids.get("doi") or ids.get("arxiv") else "other", source="web", extra=extra)
+    path = Path(dl.path)
+    was_there = find_existing(sha256=dl.sha256) is not None
+    md, created = save_item(item, task_id=rec.id, file=path,
+                            body=f"Received from a person for hand-off {h['id']}: {h.get('reason', '')}")
+    path.unlink(missing_ok=True)
+    meta = read_front_matter(md)
+    in_library = meta.get("sha256") == dl.sha256 or find_existing(sha256=dl.sha256) is not None
+    note = None
+    if in_library:
+        src.unlink()                                       # it is in the library now: it leaves the drop folder
+        if (created or not was_there) and str(md) not in rec.files and meta.get("sha256") == dl.sha256:
+            rec.files.append(str(md))
+        if was_there:
+            note = "the library already held this file"
+    else:                                                  # the library holds this item with another file
+        dest = _set_aside(src, Path(h["drop"]) / KEPT,
+                          f"kept for hand-off {h['id']}: it passed verification, but the library already holds "
+                          f"this item ({md.name}) with another file")
+        note = f"the library already held this item with another file; the dropped file is kept in {dest}"
+    close(h, "file", saved=[str(md)], **({"note": note} if note else {}))
+    return {"ok": True, "file": src.name, "item": str(md), "note": note}
+
+
+def check(rec: Any) -> list[dict]:
+    """Check the drop folders of the task's open hand-offs that expect a file. Files that pass are filed and close
+    their hand-off; files that fail are refused. When a task that waited for a person has no hand-off left open, it
+    becomes `paused` (no pause reason) and its next run is told what arrived. Saves the record when anything
+    happened. The caller makes sure the task is not running live."""
+    events: list[dict] = []
+    for h in open_ones(rec):
+        if not expects_file(h):
+            continue
+        for src in candidates(h):
+            try:
+                ev = check_file(rec, h, src)
+            except OSError as e:                          # a file that cannot be read now is tried next time
+                ev = {"ok": False, "file": src.name, "reason": f"could not read it: {e}"[:300], "kept": True}
+            events.append({"handoff": h["id"], **ev})
+            if h["status"] == "closed":
+                rec.state.setdefault("handoff_news", []).append(
+                    {"handoff": h["id"], "reason": h.get("reason"), "file": ev["file"], "item": ev.get("item"),
+                     "note": ev.get("note"), "url": h.get("url")})
+                break
+    if events:
+        if rec.status == "needs_human" and not open_ones(rec) and any(e["ok"] for e in events):
+            rec.status, rec.pause_reason = "paused", None
+            rec.state.pop("handed_over", None)            # the person's part is done: a resume carries on
+        rec.save()
+    return events
+
+
+def check_task(rec: Any) -> tuple[list[dict], str | None]:
+    """`scout handoffs` and `scout resume`: check a task's drop folders unless it runs live (or cannot be checked
+    from this host); then its record is left alone and the reason returned."""
+    if not any(expects_file(h) for h in open_ones(rec)):
+        return [], None
+    kind, detail = liveness.classify(rec)
+    if kind in (liveness.LIVE, liveness.UNKNOWN):
+        return [], f"task {rec.id} is {kind} ({detail}): its hand-offs are checked when it is not running"
+    return check(rec), None
+
+
+def news_for_model(rec: Any) -> str | None:
+    """Once, before the next run's first turn: which files arrived (and the state entry is consumed)."""
+    news = rec.state.pop("handoff_news", None)
+    if not news:
+        return None
+    lines = ["[Scout] While the task waited, the person dropped the file it handed over, and Scout checked and filed it:"]
+    for n in news:
+        lines.append(f"- hand-off {n['handoff']} ({n.get('reason')}): {n['file']} passed verification and is in the "
+                     f"library as {Path(n['item']).name if n.get('item') else 'an item'}"
+                     + (f" ({n['note']})" if n.get("note") else "") + ".")
+    lines.append("Do not fetch it again. Continue the task from there.")
+    return "\n".join(lines)
+
+
+def close_on_resume(rec: Any) -> list[dict]:
+    """A person's resume closes the open hand-offs that expect no file (a sign-in, a CAPTCHA). Those that expect a
+    file stay open until a file passes."""
+    closed = [close(h, "resume") for h in open_ones(rec) if CLOSINGS["resume"].applies(h)]
+    return closed
+

@@ -13,6 +13,7 @@
     python -m scout status [<task id>]       # live, finished, died on launch, died mid-step, unknown (Q3)
     python -m scout status --live            # exit 0 when a run is live on this host (use it, not pgrep)
     python -m scout status <task id> --fix   # a stale `running` record becomes `paused`
+    python -m scout handoffs [<task id>]     # check the drop folders, then list the open hand-offs (S6)
 
 Tor (SCOUT_TOR): "ask" asks once at the start of the task; "on"/"off" decide;
 --tor/--no-tor override. The Tor choice and the approval mode are stored in the record: on `resume`,
@@ -188,6 +189,44 @@ def _status(a) -> int:
     return 0
 
 
+def _print_drops(events: list[dict]) -> None:
+    for e in events:
+        if e["ok"]:
+            print(f"{e['handoff']}: {e['file']} passed verification and was filed as {e.get('item')}"
+                  + (f" ({e['note']})" if e.get("note") else "") + "; the hand-off is closed.")
+        else:
+            print(f"{e['handoff']}: {e['file']} refused: {e['reason']}"
+                  + (f" (moved to {e['moved_to']})" if e.get("moved_to") else "") + "; the hand-off stays open.")
+
+
+def _handoffs(a) -> int:
+    """S6: check the drop folders of open hand-offs (never of a task running live), then list those still open."""
+    from . import handoffs
+    from .task import tasks_dir
+    try:
+        ids = [a.task_id] if a.task_id else TaskRecord.list_ids()
+        recs = [TaskRecord.load(i) for i in ids]
+    except FileNotFoundError:
+        print(f"error: no task {a.task_id!r} in {tasks_dir()}", file=sys.stderr)
+        return 2
+    shown = 0
+    for r in recs:
+        if not handoffs.open_ones(r):
+            continue
+        events, why = handoffs.check_task(r)
+        if why:
+            print(f"note: {why}; its record is left alone.")
+        _print_drops(events)
+        if events and r.status == "paused" and not handoffs.open_ones(r):
+            print(f"Task {r.id} no longer waits for a person: continue with `python -m scout resume {r.id}`.")
+        for h in handoffs.open_ones(r):
+            shown += 1
+            print(f"\nTask {r.id} ({r.status}): {r.objective[:80]}")
+            print("\n".join(handoffs.describe(h)))
+    print(f"\n{shown} open hand-off(s)." if shown else "No open hand-offs.")
+    return 0
+
+
 def _is_campaign(rec: TaskRecord, session: int | None) -> bool:
     return bool(session or rec.state.get("campaign", {}).get("session_minutes"))
 
@@ -291,6 +330,8 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("task_id", nargs="?")
     st.add_argument("--live", action="store_true", help="exit 0 when a run is live on this host (prints the ids)")
     st.add_argument("--fix", action="store_true", help="correct a stale `running` record so it can be resumed")
+    hof = sub.add_parser("handoffs", help="check the drop folders of open hand-offs, then list them (S6)")
+    hof.add_argument("task_id", nargs="?")
     show = sub.add_parser("show", help="print a task record")
     show.add_argument("task_id")
     sub.add_parser("list", help="list tasks")
@@ -317,6 +358,9 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "status":
         return _status(a)
 
+    if a.cmd == "handoffs":
+        return _handoffs(a)
+
     if a.cmd == "list":
         from . import liveness
         for tid in TaskRecord.list_ids():
@@ -326,6 +370,9 @@ def main(argv: list[str] | None = None) -> int:
                 kind, _ = liveness.classify(r)
                 mark = "" if kind == liveness.LIVE else f"  [{kind}: no live process]" if kind != liveness.UNKNOWN \
                     else "  [other host: cannot check]"
+            n_open = sum(h.get("status") == "open" for h in r.handoffs)
+            if n_open:
+                mark += f"  [{n_open} open hand-off{'s' if n_open != 1 else ''}]"
             print(f"{tid}  {r.status:<11}  {len(r.steps):>3} steps  {r.objective[:60]}{mark}")
         return 0
     if a.cmd == "show":
@@ -333,6 +380,10 @@ def main(argv: list[str] | None = None) -> int:
         for s in r.steps:
             print(f"[{s.n:>2}] {s.tool:<16} {'ok ' if s.ok else 'ERR'} {s.seconds:>5.1f}s  {s.summary[:110]}")
         _print_result(r)
+        if r.handoffs:                                     # S6
+            from .handoffs import describe
+            print(f"\nHand-offs ({len(r.handoffs)}):")
+            print("\n".join(line for h in r.handoffs for line in describe(h)))
         if r.denial_hints:                                 # Q8
             from .hints import for_show
             print(f"\nRefused by safety gates ({len(r.denial_hints)}):")
@@ -405,6 +456,11 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             print(f"error: task {rec.id}: {why}", file=sys.stderr)
             return 1
+        # S6: files a person dropped for this task's hand-offs, checked before anything else of the run; a task
+        # whose last hand-off closes this way is paused, so even an unattended run may carry on.
+        from . import handoffs
+        drops, _ = handoffs.check_task(rec)
+        _print_drops(drops)
         given_settings(rec)
         if unattended:
             # Q2 and rule 18: unattended, a task goes on after a model-timeout pause and never after a hand-off.
