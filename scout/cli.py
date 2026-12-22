@@ -609,6 +609,21 @@ def main(argv: list[str] | None = None) -> int:
                     why = _live_why(fresh)
                     if why:
                         return _not_now(fresh, why, unattended)
+                    # S7: another process may have fixed the task's values meanwhile (a run of an older record that
+                    # took --approvals or the setting): the flags are checked again against the record on disk, and a
+                    # mode it holds decides; it is never overwritten.
+                    again = _resume_flags(fresh, a)
+                    if again.errors:
+                        for e in again.errors:
+                            print(e, file=sys.stderr)
+                        return 2
+                    if fresh.approvals:
+                        task_mode = fresh.approvals
+                        try:
+                            policy = ApprovalPolicy.from_env(task_mode)
+                        except ValueError as e:
+                            print(f"error: {e}", file=sys.stderr)
+                            return 2
                     drops, why = handoffs.check_locked(fresh)
                     _print_drops(drops)
                     if why:

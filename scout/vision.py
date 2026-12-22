@@ -20,8 +20,8 @@ Gates, enforced here in code for every screen:
   enclosing form's names, fields and action URL); denied → nothing is clicked. So does any click, Enter, Space or
   typed line break whose texts speak of paying or of an identity document (`approvals.needs_person`), submit-like
   or not, and any on a payment or identity page (the page's facts, R0) that is not a pure field interaction: those
-  always reach the person. Space on a focused submit button, or with a focus the screen cannot name, is gated like
-  a click; a line break in any form too.
+  always reach the person. Space on a focused submit button, or with a focus the screen cannot name (none, or the
+  page itself: its facts still count), is gated like a click; a line break in any form too.
 - Typing is refused for passwords: when the target mentions a password/PIN, or the focused element after the
   click is a password field (the browser can tell; a desktop cannot, so the description rule applies there).
 - CAPTCHAs and bot checks are never solved: a target that names one is refused, and when the vision role reports
@@ -376,6 +376,12 @@ class VisionTools:
         return any(self._accepts_cookies(target, n, context) for n in (label or (seen[0] if seen else ""), *seen))
 
     @staticmethod
+    def _blank(el: dict | None) -> bool:
+        """S1: the screen found no element (the point or the focus is on the page itself, body or html). Not a known
+        element, but its page facts count."""
+        return isinstance(el, dict) and el.get("tag") in ("body", "html")
+
+    @staticmethod
     def _passive(el: dict | None) -> bool:
         """A pure field interaction: the screen says the element is a field (editable, or a checkbox, a radio, a
         dropdown), not a submit, and that it carries no script of its own (R9). A screen that cannot tell: no."""
@@ -458,6 +464,9 @@ class VisionTools:
             if "missing" in where:
                 return {"error": f"could not find {target!r} on screen: {where['missing']}"}
             el = scr.at(where["x"], where["y"])
+            page_only = None
+            if self._blank(el):         # no element at the point: as unknown as before, but the page's facts count
+                page_only, el = {"page": el.get("page")}, None
             seen = self._names(el or {})
             said = [n for n in (where.get("label", ""), *seen) if n]
             if (el or {}).get("captcha") or any(CAPTCHA_WORDS.search(n) for n in said):
@@ -488,15 +497,16 @@ class VisionTools:
             if el is None or el.get("editable") is not True:
                 summary = (f'Click "{label or target}" to type into it on {scr.state().get("url", scr.name)}'
                            + self._reads(label or target, seen))
-                action = self._action(scr, summary, target, label, *seen, el=el)
+                action = self._action(scr, summary, target, label, *seen, el=el or page_only)
                 if SUBMIT_WORDS.search(" ".join(said + [target])) or needs_person(action):
                     if not self.approve(action):
                         return {"decision": "denied", "note": "The human did not approve; nothing was clicked or typed."}
             scr.click(where["x"], where["y"])
         focus = scr.focused()
-        if focus is None and not target:
+        blank = self._blank(focus)      # the focus is on the page itself: no field has it
+        if (focus is None or blank) and not target:
             return {"error": "on this screen Scout cannot tell which field has focus: describe the field (target)."}
-        focus = focus or {}
+        focus = {"page": focus.get("page")} if blank else (focus or {})
         names = self._names(focus)
         if focus.get("password") or any(PASSWORD_WORDS.search(n) for n in names):
             self._denied("password", f'type into "{target or "the focused field"}" (a password field)', scr)
@@ -533,6 +543,7 @@ class VisionTools:
         before = scr.shot()
         if k in ("enter", "space"):     # Enter can submit a form, Space presses a focused button: gated as a click
             el = scr.focused()
+            unknown = el is None or self._blank(el)     # S1: the focus on the page itself is no known element
             if k == "enter" and (el or {}).get("password"):
                 self._denied("password", "press Enter in a password field", scr)
                 return {"error": "the focused field is a password field: Scout does not sign in. Use hand_to_human."}
@@ -543,10 +554,10 @@ class VisionTools:
                 f'Press Space on "{names[0] if names else "the focused element"}" on {where}'))
             action = self._action(scr, summary, *names, el=el)
             if k == "enter":            # a screen that cannot tell (el None): ask; inside any form: ask
-                gated = el is None or bool(el.get("in_form") or el.get("has_form") or el.get("submit_like"))
+                gated = unknown or bool(el.get("in_form") or el.get("has_form") or el.get("submit_like"))
                 judged = action
             else:                       # Space presses a focused button; a screen that cannot tell (el None): ask.
-                gated = el is None or bool(el.get("submit_like"))       # R5
+                gated = unknown or bool(el.get("submit_like"))          # R5
                 # Space on a field with no script of its own (a checkbox) commits nothing: its own names count
                 judged = passive(action) if self._passive(el) else action
             if gated or needs_person(judged):

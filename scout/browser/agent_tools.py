@@ -38,8 +38,10 @@ import re
 import threading
 import time
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
 
 from playwright.async_api import Error as PWError
 from playwright.async_api import TimeoutError as PWTimeout
@@ -73,20 +75,50 @@ FORM_JS = r"""
 const _attr = (n, a) => Element.prototype.getAttribute.call(n, a);
 const _has = (n, a) => Element.prototype.hasAttribute.call(n, a);
 const _text = (s) => ((s || '') + '').replace(/\s+/g, ' ').trim();
-const _buttonInput = (n) => n.tagName === 'INPUT' &&
-                            ['submit', 'button', 'reset', 'image'].includes((_attr(n, 'type') || '').trim().toLowerCase());
+const _inputType = (n) => (_attr(n, 'type') || '').trim().toLowerCase();
+const _buttonInput = (n) => n.tagName === 'INPUT' && ['submit', 'button', 'reset', 'image'].includes(_inputType(n));
 // A field whose content is typed or chosen: its value (and a text area's or an editable area's text) is never read.
 const _isField = (n) => (n.tagName === 'INPUT' && !_buttonInput(n)) || ['TEXTAREA', 'SELECT'].includes(n.tagName) ||
                         !!n.isContentEditable;
-const _byIds = (n) => (_attr(n, 'aria-labelledby') || '').split(/\s+/).filter(Boolean)
-                      .map(id => document.getElementById(id)).filter(x => x && !_isField(x)).map(x => _text(x.innerText));
-// Every name an element goes by: aria-label, aria-labelledby, title, alt, a button's caption, the text and the
-// pictures' alt of anything that is not a field. Never a field's value.
+// The visible text of an element (a label, a button, the target of aria-labelledby) from its own text nodes, never
+// from inside a field: an input, a text area, a select or an editable area is skipped with all it holds (S5).
+const _ownText = (root) => {
+  const out = [];
+  const walk = (n) => {
+    for (const c of n.childNodes) {
+      if (c.nodeType === Node.TEXT_NODE) { out.push(c.nodeValue); continue; }
+      if (c.nodeType !== Node.ELEMENT_NODE) continue;
+      if (['INPUT', 'TEXTAREA', 'SELECT', 'SCRIPT', 'STYLE', 'TEMPLATE'].includes(c.tagName) || c.isContentEditable) continue;
+      let display = 'inline';
+      try { display = getComputedStyle(c).display || 'inline'; } catch (e) {}
+      if (display === 'none') continue;
+      const block = !display.startsWith('inline');
+      if (block) out.push(' ');
+      walk(c);
+      if (block) out.push(' ');
+    }
+  };
+  if (root && !_isField(root)) walk(root);
+  return _text(out.join(''));
+};
+// aria-labelledby ids are looked up in the element's own root (its shadow root or its frame's document); a field
+// among the targets is skipped, and a target's text never comes from a field inside it (S3, S5).
+const _byIds = (n) => {
+  let root = null;
+  try { root = n.getRootNode ? n.getRootNode() : null; } catch (e) { root = null; }
+  const get = (id) => (root && typeof root.getElementById === 'function') ? root.getElementById(id) :
+                      document.getElementById(id);
+  return (_attr(n, 'aria-labelledby') || '').split(/\s+/).filter(Boolean)
+         .map(get).filter(x => x && !_isField(x)).map(_ownText);
+};
+// Every name an element goes by: aria-label, aria-labelledby, title, alt, a button's caption (input submit, button,
+// reset; an image button by its alt), the text and the pictures' alt of anything that is not a field. Never a
+// field's value.
 const ownNames = (n) => {
   const names = [_attr(n, 'aria-label'), ..._byIds(n), _attr(n, 'title'), _attr(n, 'alt')];
-  if (_buttonInput(n)) names.push(_attr(n, 'value'));
-  else if (!_isField(n)) {
-    names.push(n.innerText);
+  if (n.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes(_inputType(n))) names.push(_attr(n, 'value'));
+  else if (!_isField(n) && !_buttonInput(n)) {
+    names.push(_ownText(n));
     names.push(...[...Element.prototype.querySelectorAll.call(n, 'img[alt]')].map(i => _attr(i, 'alt')));
   }
   return [...new Set(names.map(_text).filter(Boolean))];
@@ -120,7 +152,7 @@ const pageFacts = () => {
     for (const c of root.querySelectorAll('input, select, textarea, [contenteditable]:not([contenteditable=false])')) {
       const type = c.tagName === 'INPUT' ? (_attr(c, 'type') || 'text').trim().toLowerCase() : c.tagName.toLowerCase();
       if (['hidden', 'submit', 'button', 'reset', 'image'].includes(type)) continue;
-      const labels = c.labels ? [...c.labels].map(l => _text(l.innerText)) : [];
+      const labels = c.labels ? [...c.labels].map(_ownText) : [];
       const names = [...new Set([...labels, _attr(c, 'name'), _attr(c, 'id'), _attr(c, 'placeholder'),
                                  _attr(c, 'aria-label'), ..._byIds(c), _attr(c, 'title')]
                                 .map(x => _text(x).slice(0, 200)).filter(Boolean))];
@@ -131,7 +163,7 @@ const pageFacts = () => {
       controls.push({type, autocomplete, names});
     }
     for (const f of root.querySelectorAll('iframe, frame')) {
-      try { frames.push(new URL(_attr(f, 'src') || '', document.baseURI).hostname); } catch (e) {}
+      try { frames.push(new URL(_attr(f, 'src') || '', root.baseURI || document.baseURI).hostname); } catch (e) {}
       if (depth < 3) { try { if (f.contentDocument) visit(f.contentDocument, depth + 1); } catch (e) {} }
     }
     for (const n of root.querySelectorAll('*')) { if (n.shadowRoot) visit(n.shadowRoot, depth); }
@@ -174,7 +206,7 @@ const formFacts = (el) => {
     const ctag = c.tagName.toLowerCase();
     types.push(ctag === 'input' ? ((_attr(c, 'type') || 'text').trim().toLowerCase()) :
                ctag === 'button' ? 'button-' + ((_attr(c, 'type') || 'submit').trim().toLowerCase()) : ctag);
-    const labels = c.labels ? [...c.labels].map(l => _text(l.innerText)) : [];
+    const labels = c.labels ? [...c.labels].map(_ownText) : [];
     fields.push(...labels, _text(_attr(c, 'name')), _text(_attr(c, 'id')), _text(_attr(c, 'placeholder')),
                 _text(_attr(c, 'autocomplete')), _text(_attr(c, 'aria-label')));
   }
@@ -247,6 +279,38 @@ def is_field(tag: str | None, type_: str | None, role: str | None = None) -> boo
     if tag == "input":
         return type_ not in FIELD_INPUTS
     return (role or "").lower() in FIELD_ROLES
+
+
+def frame_hosts(page: Any) -> list[str]:
+    """S2: the host of every frame of the page but the page itself, at any depth and at the URL each is on now (after
+    redirects), as the browser knows them: what the page's own JS cannot see (a cross-origin frame's own frames, a
+    frame whose src redirected to a payment provider)."""
+    hosts: list[str] = []
+    try:
+        main, frames = page.main_frame, list(page.frames)
+    except Exception:  # noqa: BLE001 - a page that went away: no frames known
+        return hosts
+    for f in frames:
+        if f is main:
+            continue
+        try:
+            host = urlparse(f.url or "").hostname
+        except (ValueError, PWError):
+            host = None
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def with_frames(facts: Any, page: Any) -> dict:
+    """S2: the facts the page's JS read, with the browser's own frame list merged into `page.frames` (a `page` entry
+    made when the JS gave none)."""
+    out = dict(facts) if isinstance(facts, dict) else {}
+    pf = dict(out["page"]) if isinstance(out.get("page"), dict) else {}
+    seen = [str(h) for h in pf.get("frames") or [] if h] if isinstance(pf.get("frames"), list) else []
+    pf["frames"] = list(dict.fromkeys([*seen, *frame_hosts(page)]))
+    out["page"] = pf
+    return out
 
 
 def form_facts(f: Any) -> FormFacts | None:
@@ -532,9 +596,10 @@ class BrowserRunner:
         try:
             if await loc.count() == 0:
                 return {}
-            return await loc.first.evaluate(FORM_FACTS_JS) or {}
+            facts = await loc.first.evaluate(FORM_FACTS_JS) or {}
         except PWError:
-            return {}
+            facts = {}
+        return with_frames(facts, page)                 # S2: every frame the browser knows of
 
     def current_url(self) -> str | None:
         """The page the browser is on now (R11): the live page's URL while it is open, else the last page read."""
@@ -560,7 +625,7 @@ class BrowserRunner:
         return page_action(action, facts.get("page"))
 
     def _gated_click(self, eid: str, el: Any, verb: str) -> tuple[Action, bool]:
-        """browser_click and browser_download: the action, and whether it must go through the gate. A payment or an
+        """browser_click, browser_download and browser_select: the action, and whether it must go through the gate. A payment or an
         identity action does (`needs_person`), submit-like or not. A pure field interaction (a checkbox, a radio, a
         text box, a dropdown, carrying no script of its own: R9) is judged by its own names only, not its form's or
         its page's (ticking "Mushrooms" in an order form is not a payment; "I authorise the payment" is)."""
@@ -628,6 +693,23 @@ class BrowserRunner:
                     option = close[0]
                 else:
                     return {"error": f"option {option!r} not in {el.options[:15]}"}
+            # S4: choosing is a field interaction, free when the dropdown carries no script of its own; one whose
+            # change runs a script (onchange, oninput, htmx: it may submit its form) is judged like a click, with
+            # its form and its page. The gate is decided without the option's text (choosing "Credit card" in a
+            # plain dropdown commits nothing); the person is shown it.
+            action, gated = self._gated_click(eid, el, "Choose an option in")
+            if gated:
+                action = replace(action, summary=f'Choose "{option}" in "{el.name}" on {self.current_url()}')
+                if not approve(action):
+                    return {"decision": "denied", "note": "The human did not approve; nothing was chosen."}
+                self.accept_confirms = True
+                try:
+                    out = self.run(self._act(eid, lambda loc: loc.select_option(label=option, timeout=15000)))
+                finally:
+                    self.accept_confirms = False
+                if isinstance(out, dict) and "error" not in out:
+                    out["decision"] = "approved"
+                return out
             return self.run(self._act(eid, lambda loc: loc.select_option(label=option, timeout=15000)))
         if name == "browser_download":
             if self.is_submit_like(eid):
@@ -753,7 +835,12 @@ class BrowserRunner:
 
 AT_POINT_JS = "([x, y, focused]) => {" + FORM_JS + r"""
   let el = focused ? document.activeElement : document.elementFromPoint(x, y);
-  if (!el || el === document.body || el === document.documentElement) return null;
+  // S1: no element (or the page itself) still has its page facts: a payment page stays one with the focus on body.
+  if (!el || el === document.body || el === document.documentElement) {
+    return {tag: el === document.documentElement ? 'html' : 'body', type: null, label: '', labels: [], editable: false,
+            password: false, submit_like: false, in_form: null, has_form: false, form_names: [], form_fields: [],
+            action_url: null, scripted: null, page: pageFacts()};
+  }
   const tag = el.tagName.toLowerCase();
   if (tag === 'iframe') {
     const src = el.src || '';
@@ -765,19 +852,18 @@ AT_POINT_JS = "([x, y, focused]) => {" + FORM_JS + r"""
   const type = t === 'input' ? (hit.type || 'text') : null;
   // Every name the element goes by, as the page model reads them (scout/browser/page.py): never a value typed into
   // a field (a password above all), only a button's own value.
+  // S5: label and labelled-by texts from _ownText and _byIds (FORM_JS), which never read inside a field.
   const text = (s) => ((s || '') + '').replace(/\s+/g, ' ').trim().slice(0, 100);
-  const names = [hit.getAttribute('aria-label')];
-  const by = hit.getAttribute('aria-labelledby');
-  if (by) names.push(by.split(/\s+/).map(id => document.getElementById(id)).filter(Boolean).map(n => n.innerText).join(' '));
+  const names = [_attr(hit, 'aria-label'), ..._byIds(hit)];
   const control = ['input', 'select', 'textarea'].includes(t);
   if (control || hit.isContentEditable) {                                 // a field: never its content
-    if (control && hit.id) { const l = document.querySelector(`label[for="${CSS.escape(hit.id)}"]`); if (l) names.push(l.innerText); }
-    const wrap = control && hit.closest('label'); if (wrap) names.push(wrap.innerText);
-    if (t === 'input' && ['submit', 'button', 'reset'].includes(type)) names.push(hit.value);
-    if (t === 'input' && type === 'image') names.push(hit.alt);
-    names.push(hit.placeholder, hit.title);
+    if (control && hit.labels) names.push(...[...hit.labels].map(_ownText));
+    if (t === 'input' && ['submit', 'button', 'reset'].includes(type)) names.push(_attr(hit, 'value'));
+    if (t === 'input' && type === 'image') names.push(_attr(hit, 'alt'));
+    names.push(_attr(hit, 'placeholder'), _attr(hit, 'title'));
   } else {
-    names.push(hit.innerText, hit.title, hit.alt, ...[...hit.querySelectorAll('img[alt]')].map(i => i.alt));
+    names.push(_ownText(hit), _attr(hit, 'title'), _attr(hit, 'alt'),
+               ...[...hit.querySelectorAll('img[alt]')].map(i => _attr(i, 'alt')));
   }
   const labels = [...new Set(names.map(text).filter(Boolean))];
   const label = labels[0] || '';
@@ -856,10 +942,12 @@ class BrowserScreen:
 
     def _probe(self, x: int, y: int, focused: bool) -> dict | None:
         async def go():
+            page = await self._page()
             try:
-                return await (await self._page()).evaluate(AT_POINT_JS, [x, y, focused])
+                found = await page.evaluate(AT_POINT_JS, [x, y, focused])
             except PWError:
                 return None
+            return with_frames(found, page) if isinstance(found, dict) else None    # S2: every frame
         return self.r.run(go())
 
     def at(self, x: int, y: int) -> dict | None:

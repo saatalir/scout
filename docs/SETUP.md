@@ -576,7 +576,7 @@ another mode. What an action is decides before the mode:
 | `payment` | pay, buy, checkout, order, PayPal, bank transfer, donate, billing, card data (`cc-*` fields, card number, security code, expiry), an amount on the button ("Confirm €49.00"); German, French, Spanish, Italian, Greek, Portuguese and Dutch words too (in the summary, the element's names, the form's names or fields); and anything but a pure field interaction on a payment page (see below) | the person | the person | denied |
 | `identity` | a passport, an identity card or government ID, a driving licence, a residence permit, a tax id, a national insurance or social security number, biometrics, a selfie, "verify your identity" (and the same in the languages above); and anything but a pure field interaction on an identity page | the person | the person | denied |
 | `sign-in` | signing in on a vaulted site (declared by the `sign_in` tool) | no approval | no approval | no approval |
-| `no-change` | the submit button of a form whose method attribute says `get` (on the button's `formmethod` or the form; an absent attribute is not enough), with no script (inline, set as a DOM property, or htmx) and no `javascript:` action, no password, file, text area or editable area, submitting to the page's own origin (scheme, host and port), and no name of the button or form, and nothing in the action URL's path and query, that says send, post, delete, apply, submit, register, confirm, log out or the like, in any of the languages above | no approval | no approval | no approval |
+| `no-change` | the submit button of a form whose method attribute says `get` (on the button's `formmethod` or the form; an absent attribute is not enough), with no script (inline, set as a DOM property, or htmx) and no `javascript:` action, no password, file, text area or editable area, submitting to the page's own origin (scheme, host and port), and no name of the button or form, and nothing in the action URL's path and query, that says send, post, delete, apply, submit, register, confirm, log out or the like, in any of the languages above ("order" in the query sorts: `order=asc`, `orderby`, `sort_order` do not count; in the path it does) | no approval | no approval | no approval |
 | `irreversible` | everything else | Scout approves (within `SCOUT_AUTO_APPROVE_DOMAINS`) | the person | denied |
 
 "The person" is asked on the terminal; without one (an unattended run) the action is denied. Words are matched
@@ -587,16 +587,22 @@ its method, so nothing they do counts as changing nothing. A payment or identity
 is clicked: `browser_click` on a plain button ("Complete payment" outside any form), `browser_download`, a vision
 click, Enter, Space or a typed line break.
 The words are not the only line: a page that holds a card field anywhere (a `cc-*` autocomplete, a card number,
-security code, expiry, IBAN or card holder field), an identity-document field (a passport, ID or document number, a
-national id; a date of birth beside one; a photo or file upload of an ID; a selfie) or a frame of a payment provider
-(Stripe, PayPal, Adyen, Braintree, Square, Klarna, Checkout.com, Mollie) is a payment or identity page, and there
-every click, submit, Enter, Space or line break goes to the person, whatever the button says ("Continue", "Next").
+security code, expiry, IBAN or card holder field), an identity-document field (a passport or ID number, a national
+id; a date of birth beside an identity-document field; a photo or file upload named as an identity document, such
+as "Upload your passport" or "Proof of identity"; a selfie) or a frame of a payment provider (Stripe, PayPal, Adyen,
+Braintree, Square, Klarna, Checkout.com, Mollie) is a payment or identity page, and there every click, submit,
+Enter, Space or line break goes to the person, whatever the button says ("Continue", "Next"), also with the focus
+on the page itself (no field focused). A bare "document number" (a patent office's search, an invoice) and a plain
+"Upload document" are not identity fields. Fields are found in open shadow roots and same-origin frames too (with
+their `aria-labelledby` targets), and frames at any depth, as the browser loads them (a frame whose address
+redirects to a payment provider, or one inside another site's frame, counts).
 Only the page's controls and frames count, never its text: an article about payments is no payment page.
 A field (a checkbox, a radio, a text box, a dropdown) that carries no script of its own commits nothing when
 clicked, so it is judged by its own names only, on any page: ticking "Mushrooms" in an order form needs no
 approval, a box labelled "I authorise the payment" asks. A field with its own script (an `onchange` that submits
-the form, htmx) is judged like a button, with its form and its page. Scout never reads a field's value for any of
-this: only names, labels and a button's own caption. A playbook step whose click is denied stops the playbook.
+the form, htmx) is judged like a button, with its form and its page; so is choosing in a dropdown with such a
+script (`browser_select`). Scout never reads a field's value for any of this: only names, labels (never the text
+of a field or an editable area inside a label) and a button's own caption (an image button by its alt text). A playbook step whose click is denied stops the playbook.
 With `SCOUT_AUTO_APPROVE_DOMAINS`, an auto approval needs both the page and the site the form submits to on the
 list (for the vision tools too). `request_approval` names the page the browser is on now (not on the desktop). Every decision is in the record
 (`state.approvals`: the action, the URL, approved or not, by whom, the class) and logged as a `request_approval`

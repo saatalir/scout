@@ -204,10 +204,11 @@ CARD_FIELD_WORDS: dict[str, tuple[str, ...]] = {
     "nl": (r"kaartnummer", r"kaarthouder", r"vervaldatum"),
 }
 CARD_FIELD = _table(CARD_FIELD_WORDS)
-# An identity-document field: on its own enough.
+# An identity-document field: on its own enough. A bare "document number" is not one (a patent, an invoice, a
+# court file have document numbers too): the document must be named as an identity document (W1).
 ID_FIELD_WORDS: dict[str, tuple[str, ...]] = {
     "en": (r"passport( number| no| nr| expiry| issue\w*)?", r"(id|identity|identification) (card )?(number|no|nr)",
-           r"national (id|identity|identification)\w*( number| no)?", r"document (number|no|nr)", r"ssn",
+           r"national (id|identity|identification)\w*( number| no)?", r"ssn",
            r"social security( number| no)?", r"national insurance( number| no)?", r"tax (id|identification)\w*",
            r"driver'?s? licen[cs]e( number| no)?", r"driving licen[cs]e( number| no)?", r"id document", r"id card",
            r"identity (card|document)", r"selfie", r"kyc"),
@@ -215,21 +216,34 @@ ID_FIELD_WORDS: dict[str, tuple[str, ...]] = {
            r"steuer ?id", r"steueridentifikationsnummer", r"fuhrerschein\w*", r"fuehrerschein\w*"),
     "fr": (r"numero de passeport", r"passeport", r"carte d'identite", r"piece d'identite", r"numero fiscal",
            r"permis de conduire"),
-    "es": (r"dni", r"pasaporte", r"numero de documento", r"documento (de identidad|nacional)",
+    "es": (r"dni", r"pasaporte", r"documento (de identidad|nacional)",
            r"carnet de conducir"),
-    "it": (r"passaporto", r"carta d'identita", r"codice fiscale", r"patente di guida", r"numero (del )?documento"),
+    "it": (r"passaporto", r"carta d'identita", r"codice fiscale", r"patente di guida",
+           r"documento (d'identita|di identita)"),
     "el": (r"διαβατηρι\w*", r"αριθμος ταυτοτητας", r"ταυτοτητ\w*", r"αφμ", r"αμκα"),
-    "pt": (r"passaporte", r"numero do documento", r"cartao de cidadao", r"bilhete de identidade", r"cpf"),
-    "nl": (r"paspoort\w*", r"identiteitskaart", r"identiteitsbewijs", r"bsn", r"documentnummer", r"rijbewijs\w*"),
+    "pt": (r"passaporte", r"documento de identi\w*", r"cartao de cidadao", r"bilhete de identidade", r"cpf"),
+    "nl": (r"paspoort\w*", r"identiteitskaart", r"identiteitsbewijs", r"bsn", r"rijbewijs\w*"),
 }
 ID_FIELD = _table(ID_FIELD_WORDS)
-# A date of birth counts only beside a field that names an identity document; a photo or scan only with an id word.
+# A date of birth counts only beside a field that names an identity document (ID_HINT: a bare "document" is enough
+# there); a photo, scan or file upload only with an explicit identity word in its own names (ID_DOC_HINT: "Upload
+# document" is no identity upload, "Upload your passport" is).
 BIRTH_FIELD = re.compile(r"(?<!\w)(date of birth|birth ?date|dob|bday|birthday|geburtsdatum|date de naissance|"
                          r"fecha de nacimiento|data di nascita|ημερομηνια γεννησης|data de nascimento|"
                          r"geboortedatum)(?!\w)")
-ID_HINT = re.compile(r"(?<!\w)(identity|identification|passport|document|(your|my|an?|the|photo|national) id|"
-                     r"id (card|document|number|no|nr)|ausweis\w*|identite|identidad|identita|ταυτοτητα|"
-                     r"διαβατηριο|paspoort|documento)(?!\w)")
+ID_DOC_WORDS: dict[str, tuple[str, ...]] = {
+    "en": (r"identity", r"identification", r"passports?", r"(your|my|photo|national|government) id",
+           r"id (card|document|number|no|nr)", r"driver'?s? licen[cs]e", r"driving licen[cs]e", r"selfie"),
+    "de": (r"ausweis\w*", r"personalausweis\w*", r"reisepass\w*", r"identitat\w*", r"fuhrerschein\w*"),
+    "fr": (r"identite", r"passeport", r"carte d'identite", r"piece d'identite", r"permis de conduire"),
+    "es": (r"identidad", r"pasaporte", r"dni", r"documento (de identidad|nacional)"),
+    "it": (r"identita", r"passaporto", r"carta d'identita", r"patente di guida"),
+    "el": (r"ταυτοτητα\w*", r"διαβατηριο\w*"),
+    "pt": (r"identidade", r"passaporte", r"cartao de cidadao"),
+    "nl": (r"paspoort\w*", r"identiteitskaart", r"identiteitsbewijs", r"rijbewijs\w*"),
+}
+ID_DOC_HINT = _table(ID_DOC_WORDS)
+ID_HINT = re.compile(ID_DOC_HINT.pattern + r"|(?<!\w)(document|documento|(an?|the) id)(?!\w)")
 PHOTO_FIELD = re.compile(r"(?<!\w)(photo|picture|image|scan|upload|foto|bild|imagen|immagine|φωτογραφια)(?!\w)")
 # Payment providers whose embedded frame takes card data: a frame from one of these hosts (or a subdomain) makes the
 # page a payment page. One entry per provider (its domains); another provider is one line.
@@ -253,10 +267,14 @@ def payment_frame(host: str | None) -> bool:
 
 def page_kinds(facts: Any) -> tuple[bool | None, bool | None]:
     """(payment page, identity page) from what PAGE_JS read: `controls` (each a dict of `autocomplete`, `type` and
-    `names`, the control's own names, never its value) and `frames` (hosts). (None, None) when the page could not be
-    read: unknown, and then only the words decide."""
-    if not isinstance(facts, dict) or not isinstance(facts.get("controls"), list):
+    `names`, the control's own names, never its value) and `frames` (hosts: the JS's and the browser's own frame
+    list, S2). (None, None) when the page could not be read: unknown, and then only the words decide; with the
+    controls unknown, a payment provider's frame still makes a payment page."""
+    if not isinstance(facts, dict):
         return None, None
+    frame = any(payment_frame(str(h)) for h in facts.get("frames") or ())
+    if not isinstance(facts.get("controls"), list):           # controls unknown: a payment frame still counts
+        return (True if frame else None), None
     payment = identity = False
     birth = id_hint = False
     for c in facts["controls"]:
@@ -272,14 +290,13 @@ def page_kinds(facts: Any) -> tuple[bool | None, bool | None]:
             birth = True
         if any(ID_HINT.search(n) for n in names):
             id_hint = True
+        if any(ID_DOC_HINT.search(n) for n in names):
             kind = str(c.get("type") or "").lower()
             if kind == "file" or any(PHOTO_FIELD.search(n) for n in names):
                 identity = True                         # a photo or scan of an identity document
     if birth and id_hint:
         identity = True
-    if any(payment_frame(str(h)) for h in facts.get("frames") or ()):
-        payment = True
-    return payment, identity
+    return payment or frame, identity
 
 
 def payment_text(text: str, *, amounts: bool = False) -> bool:
@@ -316,13 +333,19 @@ def same_origin(a: str | None, b: str | None) -> bool:
     return oa is not None and oa == _origin(b)
 
 
+# In a query string, "order" sorts (order=asc, orderby=date, sort_order=desc): it is no change word there (W2). In
+# the path (/order, /orders/confirm) it still is.
+QUERY_NOT_CHANGE = re.compile(r"(?<!\w)(?<!place )order(?!\w)")
+
+
 def url_words(url: str | None) -> str:
-    """The path and query of a URL, as text the word tables can read (the host is left out)."""
+    """The path and query of a URL, as text the word tables can read (the host is left out; in the query, the
+    words of QUERY_NOT_CHANGE are left out)."""
     try:
         p = urlparse(url or "")
     except ValueError:
         return url or ""
-    return f"{p.path} {p.query}"
+    return f"{p.path} {QUERY_NOT_CHANGE.sub(' ', normalise(p.query))}"
 
 
 @dataclass(frozen=True)
