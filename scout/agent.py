@@ -15,18 +15,19 @@ import asyncio
 import json
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
 
 from . import playbooks
-from .approvals import ApprovalPolicy, stricter
+from .approvals import Action, ApprovalPolicy
 from .library import Item, find_existing, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
 from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_with_time_limit
-from . import campaign, evidence, hints, liveness, subtasks, sufficiency, trace
+from . import campaign, evidence, handoffs, hints, liveness, subtasks, sufficiency, trace
 from .subtasks import Part, PartStopped
 from .task import TaskRecord
 from .tools import academic, web
@@ -116,8 +117,10 @@ TOOLS = [
           "Ask the human to approve an irreversible action (submit, pay, send, accept terms). Returns approved/denied.",
           {"action_summary": {"type": "string"}}),
     _tool("hand_to_human",
-          "Stop and hand the task to the human: sign-ins, CAPTCHAs, two-factor prompts, or anything you must not do.",
-          {"reason": {"type": "string"}}),
+          "Stop and hand the task to the human: sign-ins, CAPTCHAs, two-factor prompts, or anything you must not do. "
+          "Say exactly what the person must do: the page, the clicks, the price if any, and the file to get if one "
+          "is needed (Scout checks and files it when the person drops it).",
+          handoffs.tool_properties(), ["reason"]),
     _tool("finish", "End the task with the final report for the user.",
           {"report": {"type": "string", "description": "Markdown. Cite saved items by title and DOI/arXiv id/URL."}}),
 ]
@@ -263,12 +266,9 @@ def _timed_out(e: BaseException) -> bool:
 
 
 def _policy_for(record: TaskRecord) -> ApprovalPolicy:
-    """The approval policy when the caller gives none: the stricter of the record's mode and the current
-    SCOUT_APPROVALS, as the command line does (Q1), so no caller approves more than the task allows."""
-    current = ApprovalPolicy.from_env()
-    if not getattr(record, "approvals", None):
-        return current
-    return ApprovalPolicy.from_env(stricter(record.approvals, current.mode))
+    """The approval policy when the caller gives none (S4): the task's own mode, from its record, as the command
+    line does; a record without one (made before Q1) takes the current SCOUT_APPROVALS."""
+    return ApprovalPolicy.from_env(getattr(record, "approvals", None) or None)
 
 
 def _outage(e: BaseException) -> bool:
@@ -340,7 +340,7 @@ class Scout:
         self._browser: BrowserRunner | None = None
         self._vision: VisionTools | None = None
         self._desktop: Desktop | None = None
-        self.approvals = approvals or _policy_for(record)              # ask (default) | auto | deny
+        self.approvals = approvals or _policy_for(record)              # auto (default) | ask | deny
         self.rigor = evidence.normalize_rigor(self.rec.state.get("rigor"))   # quick (default) | standard | thorough
         if self.rigor == "quick":             # G4: quick keeps the exact tool schemas the gates G1-G3 measured
             self.tools = [_without_purpose(t) for t in self.tools]
@@ -771,16 +771,34 @@ class Scout:
         self.downloads[d.path] = d
         return d.for_model()
 
-    def _gate(self, summary: str) -> bool:
-        """The approval gate for click_submit: decided here and logged as its own step, before the click."""
+    def _gate(self, action: "Action | str") -> bool:
+        """The approval gate of click_submit, the vision tools and the playbooks' submit step (through
+        click_submit): decided here and logged as its own step, before the action. The tools pass an Action with
+        what they know (the element's names, the form's facts); a plain summary is an Action with nothing more."""
+        if isinstance(action, str):
+            action = Action(summary=action)
         # The site is the browser's page only while the browser is the screen: on the desktop there is no URL, so
         # SCOUT_AUTO_APPROVE_DOMAINS can never approve a desktop action on the strength of an old browser page.
-        url = (self._browser.view.url if self._desktop is None and self._browser and self._browser.view else None)
-        out = self._approval({"action_summary": summary}, url=url)
-        self.rec.log("request_approval", {"action_summary": summary, "url": url}, True,
-                     f"{out['decision']} ({out['by']})")
-        self.notify(f"approval for {summary!r}: {out['decision']} ({out['by']})")
+        url = None
+        if self._desktop is None:
+            url = action.url or self._browser_page_url()
+        action = replace(action, url=url)
+        out = self._approval({"action_summary": action.summary}, url=url, action=action)
+        self.rec.log("request_approval", {"action_summary": action.summary, "url": url}, True,
+                     f"{out['decision']} ({out['by']}; {out['class']})")
+        self.notify(f"approval for {action.summary!r}: {out['decision']} ({out['by']}; {out['class']})")
         return out["decision"] == "approved"
+
+    def _browser_page_url(self) -> str | None:
+        """The page the browser is on now (R11): the live page while it is open, else the last page read; None
+        without a browser."""
+        b = self._browser
+        if b is None:
+            return None
+        if callable(getattr(b, "current_url", None)):
+            return b.current_url()
+        view = getattr(b, "view", None)
+        return view.url if view is not None else None
 
     def _deny(self, gate: str, refused: str, *, url: str | None = None, why: str | None = None,
               tool: str | None = None) -> None:
@@ -805,19 +823,22 @@ class Scout:
         self._hints_shown = True
         self._nudge(hints.render(self.rec.denial_hints))
 
-    def _approval(self, a: dict, url: str | None = None) -> Any:
-        """Who approves depends on SCOUT_APPROVALS: the human (ask), Scout itself within limits (auto), or no one (deny)."""
-        summary = a.get("action_summary", "").strip()
+    def _approval(self, a: dict, url: str | None = None, action: Action | None = None) -> Any:
+        """S4: what the action is (scout.approvals.ACTION_CLASSES) and the task's approval mode decide: no approval
+        needed, the person, Scout itself within limits (auto), or no one (deny). Every decision is recorded with
+        its class."""
+        summary = str(a.get("action_summary") or "").strip()
+        action = action or Action(summary=summary, url=url)
         self.rec.pending_approval = summary
         self.rec.save()
-        d = self.approvals.decide(summary, url, self.ask_approval)
+        d = self.approvals.decide(action, url, self.ask_approval)
         self.rec.pending_approval = None
-        self.rec.state.setdefault("approvals", []).append({"action": summary, "url": url,
-                                                           "approved": d.approved, "by": d.how})
+        self.rec.state.setdefault("approvals", []).append({"action": summary, "url": url, "approved": d.approved,
+                                                           "by": d.how, "class": d.cls})
         if not d.approved:
             self._deny(d.gate or "approval-person", summary, url=url,
                        why=None if d.how == "human" else d.how.removeprefix("denied: "))
-        return {"decision": "approved" if d.approved else "denied", "by": d.how}
+        return {"decision": "approved" if d.approved else "denied", "by": d.how, "class": d.cls}
 
     def call(self, client: httpx.Client, name: str, a: dict) -> Any:
         if name == "search_papers":
@@ -835,7 +856,9 @@ class Scout:
         if name == "save_to_library":
             return self._save(a)
         if name == "request_approval":
-            return self._approval(a)
+            # The site is the browser's page while the browser is the screen (never on the desktop): the domain
+            # limit of auto approvals then judges the page the action is on.
+            return self._approval(a, url=self._browser_page_url() if self._desktop is None else None)
         if name == "research_subtasks":
             return self._subtasks(a)
         if name in BROWSER_TOOL_NAMES:
@@ -1248,7 +1271,7 @@ class Scout:
                 pass
         n = len(self.rec.files)
         return (f"\n\n_Task record: {n} item{'s' if n != 1 else ''} saved to the library by this task, "
-                f"{with_file} with a verified file._")
+                f"{with_file} with a verified file._") + handoffs.report_section(self.rec)
 
     # -- campaigns (RG8, RG9) ---------------------------------------------------------------------------
     def _used(self) -> int:
@@ -1390,11 +1413,24 @@ class Scout:
         if rec.status == "needs_human" and rec.state.get("handed_over"):
             # B4: the person did what was handed over (a sign-in, a CAPTCHA, a two-factor prompt); carry on.
             h = rec.state.pop("handed_over")
-            self._nudge(f"The person has finished what you handed over ({h['reason']}). Continue the task"
-                        + (f": the browser was at {h['url']}; open it again with browser_open (the sign-in is kept "
-                           "in the browser profile) and read the page." if h.get("url") else ".")
-                        + " If it still needs the person, hand over again.")
+            closed = handoffs.close_on_resume(rec)   # S6: hand-offs that expect no file close by this resume
+            waiting = [x for x in handoffs.open_ones(rec) if handoffs.expects_file(x)]
+            not_arrived = "".join(f" The file of hand-off {x['id']} ({handoffs.expected_text(x)}) has not arrived "
+                                  "in its drop folder." for x in waiting)
+            if closed or not waiting:
+                self._nudge(f"The person has finished what you handed over ({h['reason']}). Continue the task"
+                            + (f": the browser was at {h['url']}; open it again with browser_open (the sign-in is "
+                               "kept in the browser profile) and read the page." if h.get("url") else ".")
+                            + " If it still needs the person, hand over again." + not_arrived)
+            else:                                    # only a file was asked for, and it is not there yet
+                self._nudge(f"The task was resumed by hand, but the file you handed over ({h['reason']}) has not "
+                            "arrived:" + not_arrived + " Do not assume the person has it. Continue with what can be "
+                            "done without it, or finish and say the file is still awaited; the hand-off stays open "
+                            "and `python -m scout handoffs` checks the drop folder.")
             self.notify("resumed after the hand-off to a person")
+        news = handoffs.news_for_model(rec)          # S6: files a person dropped, told once
+        if news:
+            self._nudge(news)
         self._show_hints()                                       # Q8: what the gates refused, once per run
         rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
         rec.save()
@@ -1566,13 +1602,18 @@ class Scout:
             if name == "hand_to_human":
                 reason = str(args.get("reason", "")).strip()
                 live = self._browser.live_view if self._browser is not None else None
-                st["handed_over"] = {"reason": reason, "url": st.get("browser_url"), "live_view": live}
+                h = handoffs.make(rec, args, browser_url=st.get("browser_url"))     # S6: structured, with an id
+                st["handed_over"] = {"reason": reason, "url": st.get("browser_url"), "live_view": live,
+                                     "handoff": h["id"]}
                 rec.status, rec.pause_reason = "needs_human", "handoff"
                 self._close_session("needs_human")
                 rec.report = reason + (f"\n\nTake over in the live view: {live}" if live else
                                        "\n\nTake over in the browser window on this machine." if self._browser is not None
                                        else "") + (
                     f"\nThe browser is at {st['browser_url']}." if st.get("browser_url") else "") + (
+                    "\n\n" + "\n".join(handoffs.describe(h))) + (
+                    "\nWhen the file is in the drop folder, run `python -m scout handoffs` (or resume the task): Scout "
+                    "checks it, files it and closes the hand-off." if h.get("drop") else "") + (
                     f"\nWhen done, run `python -m scout resume {rec.id}`: Scout continues from there.")
                 rec.log("hand_to_human", args, True, reason)
                 rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": "handed over"})

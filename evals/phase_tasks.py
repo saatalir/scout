@@ -186,6 +186,9 @@ def run_one(task: dict, llm, rigor: str | None = None) -> Outcome:
     o = Outcome(task_id=task["id"], phase=task["phase"], rigor=rigor or task.get("rigor") or "quick")
     approvals: list[tuple[int, str]] = []
     rec = TaskRecord.create(task["objective"], tor=bool(task.get("tor")))
+    # S4 made auto the default mode; the gates G1-G4 measured Scout asking (approval_before), so every eval task
+    # runs in ask mode, and `approve` below says yes to each request.
+    rec.approvals = "ask"
     level = rigor or task.get("rigor")
     if level:
         rec.state["rigor"] = level

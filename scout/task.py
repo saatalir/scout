@@ -10,14 +10,17 @@ from its record. Layout under SCOUT_TASKS_DIR (default ./tasks, git-ignored):
 
 from __future__ import annotations
 
+import fcntl
+import itertools
 import json
 import os
 import secrets
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, Callable, ClassVar
+from typing import Any, Callable, ClassVar, Iterator
 
 from dotenv import load_dotenv
 
@@ -31,6 +34,24 @@ PAUSE_REASONS = ("model-timeout", "handoff", "step-cap", "wall", "approval", "se
 # person must act (needs_human); step-cap / wall: the step or time budget ran out (partial or failed, with an honest
 # report); approval: stopped while an action waited at the approval gate (paused); session-end: a campaign session's
 # time box ended (paused). None while running and after a normal finish.
+
+
+_TMP_COUNTER = itertools.count(1)
+LOCK_FILE = ".task.lock"
+
+
+@contextmanager
+def task_lock(folder: Path) -> Iterator[None]:
+    """S6: an advisory lock on one task (`<task dir>/.task.lock`, fcntl.flock), held by whoever checks or changes
+    the task's record from outside its run (`scout handoffs`, `scout resume`'s hand-off check). Blocks until free.
+    Advisory: a run does not take it; it is kept out by the liveness check made inside the lock."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / LOCK_FILE, "a+") as f:
+        fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
 
 def tasks_dir() -> Path:
@@ -71,6 +92,7 @@ class TaskRecord:
     slot: str | None = None                              # V2 S1: the site profile picked with --slot (fixed per task)
     pause_reason: str | None = None                      # Q2: one of PAUSE_REASONS when the task stopped short
     denial_hints: list[dict] = field(default_factory=list)   # Q8: what safety gates refused (scout/hints.py)
+    handoffs: list[dict] = field(default_factory=list)       # S6: hand-offs to a person (scout/handoffs.py)
     report: str = ""
     messages: list[dict] = field(default_factory=list)   # model conversation, for resuming
     state: dict = field(default_factory=dict)            # loop bookkeeping (call counts, challenges), survives resume
@@ -129,9 +151,13 @@ class TaskRecord:
                 return                            # given up by its parent (a stalled part): it writes nothing more
             self.updated = time.time()
             self.dir.mkdir(parents=True, exist_ok=True)
-            tmp = self.dir / "task.json.tmp"
-            tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=1))
-            tmp.replace(self.dir / "task.json")   # atomic: a crash never leaves half a record
+            # A temporary name of this writer's own (two processes or threads never share one), then atomic.
+            tmp = self.dir / f"task.json.{os.getpid()}.{threading.get_ident()}.{next(_TMP_COUNTER)}.tmp"
+            try:
+                tmp.write_text(json.dumps(asdict(self), ensure_ascii=False, indent=1))
+                os.replace(tmp, self.dir / "task.json")   # atomic: a crash never leaves half a record
+            finally:
+                tmp.unlink(missing_ok=True)
 
     def freeze(self) -> None:
         """Q7: this record object writes nothing more. Waits for a save in progress, so the file on disk is whole

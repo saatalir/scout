@@ -203,7 +203,7 @@ def test_a_label_mismatch_clicks_nothing_and_names_both():
     asked = []
     scr = FakeScreen(element={"label": "Delete account", "submit_like": True})
     eyes = Eyes(where={"x": 500, "y": 500, "label": "Next page"})
-    out = tools(eyes, scr, coords="grid", approve=lambda s: asked.append(s) or True).call(
+    out = tools(eyes, scr, coords="grid", approve=lambda s: asked.append(s.summary) or True).call(
         "vision_click", {"target": "the Next page link"})
     assert "'Next page'" in out["error"] and "'Delete account'" in out["error"] and "(640, 400)" in out["error"]
     assert out["mismatch"] == {"label": "Next page", "element": "Delete account", "x": 640, "y": 400}
@@ -254,7 +254,7 @@ def test_the_gates_check_the_point_that_is_clicked():
     asked = []
     scr = FakeScreen(element={"label": "Place order", "submit_like": True})
     vt = tools(Eyes(where={"x": 250, "y": 750, "label": "Place order"}), scr, coords="grid",
-               approve=lambda s: asked.append(s) or True)
+               approve=lambda s: asked.append(s.summary) or True)
     out = vt.call("vision_click", {"target": "the Place order button"})
     assert out["decision"] == "approved" and len(asked) == 1
     assert scr.points == scr.clicks == [(round(250 * 1279 / 1000), round(750 * 799 / 1000))]
@@ -478,7 +478,7 @@ def test_every_gate_reads_every_name_of_the_element():
     asked = []
     scr = FakeScreen(element={"label": "Continue", "labels": ["Continue", "Place order"]})
     out = tools(Eyes(where={"x": 10, "y": 10, "label": "Continue"}), scr, coords="pixels",
-                approve=lambda s: asked.append(s) or False).call("vision_click", {"target": "the Continue button"})
+                approve=lambda s: asked.append(s.summary) or False).call("vision_click", {"target": "the Continue button"})
     assert out["decision"] == "denied" and not scr.clicks
     assert "Place order" in asked[0]                         # the person is shown what the button really says
     scr = FakeScreen(element={"label": "Cookie notice", "labels": ["Cookie notice", "Continue"]})
@@ -495,7 +495,7 @@ def test_the_person_is_shown_what_the_element_really_reads():
     asked = []
     scr = FakeScreen(element={"label": "Submit application", "submit_like": True})
     tools(Eyes(where={"x": 10, "y": 10, "label": "Submit"}), scr, coords="pixels",
-          approve=lambda s: asked.append(s) or True).call("vision_click", {"target": "the submit button"})
+          approve=lambda s: asked.append(s.summary) or True).call("vision_click", {"target": "the submit button"})
     assert asked and asked[0].startswith('Click "Submit" on ')
     assert asked[0].endswith('(the element there reads "Submit application")')
 
@@ -532,7 +532,7 @@ def test_on_a_screen_that_cannot_tell_typing_at_a_button_is_gated():
     asked = []
     scr = FakeScreen(element=None)
     out = tools(Eyes(where={"x": 10, "y": 10, "label": "Place order"}, answer="no"), scr, coords="pixels",
-                approve=lambda s: asked.append(s) or False).call("vision_type", {"target": "the box", "text": "x"})
+                approve=lambda s: asked.append(s.summary) or False).call("vision_type", {"target": "the box", "text": "x"})
     assert out["decision"] == "denied" and "Place order" in asked[0] and not scr.clicks and not scr.typed
     out = tools(Eyes(where={"x": 10, "y": 10, "label": "Accept all cookies"}, answer="no"), scr, coords="pixels").call(
         "vision_type", {"target": "the box", "text": "x"})
@@ -559,16 +559,16 @@ def test_typing_into_a_focused_button_is_refused():
 def test_a_line_break_that_may_submit_is_approved_first():
     asked = []
     scr = FakeScreen(element=None, focused={"label": "Name", "editable": True, "in_form": True})
-    out = tools(Eyes(), scr, coords="pixels", approve=lambda s: asked.append(s) or False).call(
+    out = tools(Eyes(), scr, coords="pixels", approve=lambda s: asked.append(s.summary) or False).call(
         "vision_type", {"target": "", "text": "Alice\n"})
     assert out["decision"] == "denied" and asked and not scr.typed
     asked = []
     scr = FakeScreen(element=None, focused={"label": "Notes", "editable": True, "in_form": False})
-    tools(Eyes(), scr, coords="pixels", approve=lambda s: asked.append(s) or False).call(
+    tools(Eyes(), scr, coords="pixels", approve=lambda s: asked.append(s.summary) or False).call(
         "vision_type", {"target": "", "text": "line one\nline two"})
     assert scr.typed == ["line one\nline two"] and not asked             # a text area: a line break is text
     scr = FakeScreen(element=None, focused={"label": "Name"})               # a screen that does not say
-    out = tools(Eyes(), scr, coords="pixels", approve=lambda s: asked.append(s) or False).call(
+    out = tools(Eyes(), scr, coords="pixels", approve=lambda s: asked.append(s.summary) or False).call(
         "vision_type", {"target": "", "text": "Alice\n"})
     assert out["decision"] == "denied" and 'into "Name"' in asked[-1] and not scr.typed
 
@@ -594,7 +594,7 @@ def test_a_planner_summary_still_shows_what_the_element_reads():
     asked = []
     scr = FakeScreen(element={"label": "Continue", "labels": ["Continue", "Place order"], "submit_like": True})
     tools(Eyes(where={"x": 10, "y": 10, "label": "Continue"}), scr, coords="pixels",
-          approve=lambda s: asked.append(s) or False).call(
+          approve=lambda s: asked.append(s.summary) or False).call(
         "vision_click", {"target": "the Continue button", "action_summary": "Continue to the next page"})
     assert asked[0].startswith("Continue to the next page") and "Place order" in asked[0]
 
@@ -625,7 +625,7 @@ def test_vision_type_approval_lists_the_element_names():
     asked = []
     scr = FakeScreen(element={"label": "Box", "labels": ["Box", "Reference"]})      # not known to be a field
     tools(Eyes(where={"x": 10, "y": 10, "label": "Box"}), scr, coords="pixels",
-          approve=lambda s: asked.append(s) or False).call("vision_type", {"target": "the order box", "text": "x"})
+          approve=lambda s: asked.append(s.summary) or False).call("vision_type", {"target": "the order box", "text": "x"})
     assert asked and "Reference" in asked[0] and not scr.typed and not scr.clicks
 
 

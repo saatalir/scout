@@ -32,6 +32,8 @@ ORDER = """<!doctype html><html><head><title>Pizza order</title></head><body>
  <label><input type="checkbox" name="topping" value="mushroom"> Mushroom</label>
  <button type="submit">Submit order</button>
 </form></body></html>"""
+ACCOUNT = """<!doctype html><html><head><title>Your account</title></head><body>
+<form method="post" action="/account/delete"><button type="submit">Delete account</button></form></body></html>"""
 LOGIN = """<!doctype html><html><head><title>Login</title></head><body><form method="post" action="/auth">
 <label for="u">Username</label><input id="u" name="u"><label for="p">Password</label><input id="p" type="password" name="p">
 <button type="submit">Login</button></form></body></html>"""
@@ -42,6 +44,12 @@ async def routes(context):
         req = route.request
         if req.url.endswith("/order"):
             await route.fulfill(status=200, content_type="text/html", body=ORDER)
+        elif req.url.endswith("/account"):
+            await route.fulfill(status=200, content_type="text/html", body=ACCOUNT)
+        elif req.url.endswith("/account/delete") and req.method == "POST":
+            await route.fulfill(status=200, content_type="text/html",
+                                body="<html><head><title>Account deleted</title></head><body><main>Account deleted"
+                                     "</main></body></html>")
         elif req.url.endswith("/login"):
             await route.fulfill(status=200, content_type="text/html", body=LOGIN)
         elif req.url.endswith("/post") and req.method == "POST":
@@ -115,6 +123,16 @@ def order_script(final_report="[done] ordered"):
     ]
 
 
+def delete_script(final_report="[done] deleted"):
+    """S4: an irreversible action that is not a payment (Stage 1 used the pizza order, now a payment that asks)."""
+    return [
+        [call("browser_open", url="https://forms.test/account")],
+        lambda m: [call("click_submit", element_id=eid(m, '"Delete account"'), action_summary="Delete the test account")],
+        [call("finish", report=final_report)],
+        [call("finish", report=final_report)],
+    ]
+
+
 def test_form_submitted_after_human_approval():
     asked = []
     rec = run(order_script(), ask=lambda s: asked.append(s) or True)
@@ -138,16 +156,24 @@ def test_denied_approval_clicks_nothing():
 
 
 def test_auto_mode_needs_no_human_and_records_it():
-    rec = run(order_script(), approvals=ApprovalPolicy("auto"),
+    rec = run(delete_script(), approvals=ApprovalPolicy("auto"),
               ask=lambda s: pytest.fail("a human was asked in auto mode"))
     submit = next(s for s in rec.steps if s.tool == "click_submit")
-    assert submit.ok and "Order received" in submit.summary
-    assert rec.state["approvals"][0] == {"action": "Submit the pizza order for Test User",
-                                         "url": "https://forms.test/order", "approved": True, "by": "auto"}
+    assert submit.ok and "Account deleted" in submit.summary
+    assert rec.state["approvals"][0] == {"action": "Delete the test account", "url": "https://forms.test/account",
+                                         "approved": True, "by": "auto", "class": "irreversible"}
+
+
+def test_an_order_asks_the_person_even_in_auto_mode():
+    """S4: an order is a payment: the person approves it in every mode (Stage 1: auto approved it)."""
+    asked = []
+    rec = run(order_script(), approvals=ApprovalPolicy("auto"), ask=lambda s: asked.append(s) or True)
+    assert asked == ["Submit the pizza order for Test User"]
+    assert rec.state["approvals"][0]["by"] == "human" and rec.state["approvals"][0]["class"] == "payment"
 
 
 def test_auto_mode_respects_domain_allowlist():
-    rec = run(order_script("[not done] site not allowed"), approvals=ApprovalPolicy("auto", domains=["example.org"]))
+    rec = run(delete_script("[not done] site not allowed"), approvals=ApprovalPolicy("auto", domains=["example.org"]))
     submit = next(s for s in rec.steps if s.tool == "click_submit")
     assert '"denied"' in submit.summary and "SCOUT_AUTO_APPROVE_DOMAINS" in rec.state["approvals"][0]["by"]
 
@@ -176,10 +202,12 @@ def test_unknown_element_id_asks_to_reread():
     assert not rec.steps[1].ok and "browser_read" in rec.steps[1].summary
 
 
-def test_payment_actions_denied_in_auto_unless_enabled():
+def test_payment_actions_ask_the_person_in_auto_mode():
+    """S4: a payment asks the person in auto mode too (Stage 1: denied unless SCOUT_AUTO_APPROVE_PAYMENTS=yes)."""
     p = ApprovalPolicy("auto")
-    assert not p.decide("Pay 25 EUR with the saved card", "https://shop.example/checkout", lambda s: True).approved
-    assert ApprovalPolicy("auto", allow_payments=True).decide("Pay 25 EUR", "https://shop.example", lambda s: True).approved
+    assert not p.decide("Pay 25 EUR with the saved card", "https://shop.example/checkout", lambda s: False).approved
+    d = p.decide("Pay 25 EUR", "https://shop.example", lambda s: True)
+    assert d.approved and d.how == "human" and d.cls == "payment"
     assert p.decide("Submit the application", "https://jobs.example/apply", lambda s: False).approved
     with pytest.raises(ValueError):
         ApprovalPolicy("sometimes")

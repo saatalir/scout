@@ -7,8 +7,13 @@ call there.
 
 Gates (B4), enforced here, never left to the prompt:
 - `click_submit` is the only way to submit a form or press an irreversible
-  button. It always asks the human first (logged as its own request_approval
-  step); `browser_click` refuses submit-like elements and points to it.
+  button. It always goes through the approval gate first (logged as its own
+  request_approval step), telling it the element's names and its form's facts
+  (scout/approvals.py decides: a GET search needs no approval, a payment always
+  asks the person); `browser_click` refuses submit-like elements and points to it,
+  and sends any other click that speaks of paying or of an identity document,
+  or any click but a pure field interaction on a payment or identity page (R0),
+  through the same gate (`approvals.needs_person`); so does `browser_download`.
 - `browser_type` refuses password fields: sign-ins go to the human.
 Resilience (B3): navigation is retried on timeouts and network errors; after a
 click the page is re-read; a stale or unknown element id gets a clear "re-read
@@ -33,12 +38,15 @@ import re
 import threading
 import time
 from contextlib import AsyncExitStack
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable
+from urllib.parse import urlparse
 
 from playwright.async_api import Error as PWError
 from playwright.async_api import TimeoutError as PWTimeout
 
+from ..approvals import Action, FormFacts, needs_person, page_action, passive
 from ..tools import web
 from . import hosts
 from .config import BrowserConfig, load_browser_config
@@ -56,6 +64,163 @@ NO_SAFE_CHOICE = ("A consent banner is open and offers no reject or necessary-on
                   "(fetch_page, another source) or hand_to_human.")
 CONSENT_WAIT_S = 3.0          # after browser_open: how long to wait for a consent banner to be injected
                               # (SCOUT_CONSENT_WAIT overrides; the offline tests set 0)
+# S4: what the approval gate is told about an element, its form and its page, read from the live page just before
+# the gate. Names and labels only: no field's value is ever read (a button's own caption is the one value read: input
+# types submit, button, reset, image). Attributes are read with getAttribute and the form's properties through the
+# prototypes, so a control named "method", "action", "elements", "getAttribute" or "onsubmit" cannot stand in for
+# them. FORM_JS is shared by FORM_FACTS_JS (the browser tools) and AT_POINT_JS (vision): `formFacts(el)`,
+# `pageFacts()` (R0: every control of the document by its own names, every frame's host; approvals.page_kinds
+# decides), `elScripted(el)` (the element carries its own script) and `ownNames(el)`.
+FORM_JS = r"""
+const _attr = (n, a) => Element.prototype.getAttribute.call(n, a);
+const _has = (n, a) => Element.prototype.hasAttribute.call(n, a);
+const _text = (s) => ((s || '') + '').replace(/\s+/g, ' ').trim();
+const _inputType = (n) => (_attr(n, 'type') || '').trim().toLowerCase();
+const _buttonInput = (n) => n.tagName === 'INPUT' && ['submit', 'button', 'reset', 'image'].includes(_inputType(n));
+// A field whose content is typed or chosen: its value (and a text area's or an editable area's text) is never read.
+const _isField = (n) => (n.tagName === 'INPUT' && !_buttonInput(n)) || ['TEXTAREA', 'SELECT'].includes(n.tagName) ||
+                        !!n.isContentEditable;
+// The visible text of an element (a label, a button, the target of aria-labelledby) from its own text nodes, never
+// from inside a field: an input, a text area, a select or an editable area is skipped with all it holds (S5).
+const _ownText = (root) => {
+  const out = [];
+  const walk = (n) => {
+    for (const c of n.childNodes) {
+      if (c.nodeType === Node.TEXT_NODE) { out.push(c.nodeValue); continue; }
+      if (c.nodeType !== Node.ELEMENT_NODE) continue;
+      if (['INPUT', 'TEXTAREA', 'SELECT', 'SCRIPT', 'STYLE', 'TEMPLATE'].includes(c.tagName) || c.isContentEditable) continue;
+      let display = 'inline';
+      try { display = getComputedStyle(c).display || 'inline'; } catch (e) {}
+      if (display === 'none') continue;
+      const block = !display.startsWith('inline');
+      if (block) out.push(' ');
+      walk(c);
+      if (block) out.push(' ');
+    }
+  };
+  if (root && !_isField(root)) walk(root);
+  return _text(out.join(''));
+};
+// aria-labelledby ids are looked up in the element's own root (its shadow root or its frame's document); a field
+// among the targets is skipped, and a target's text never comes from a field inside it (S3, S5).
+const _byIds = (n) => {
+  let root = null;
+  try { root = n.getRootNode ? n.getRootNode() : null; } catch (e) { root = null; }
+  const get = (id) => (root && typeof root.getElementById === 'function') ? root.getElementById(id) :
+                      document.getElementById(id);
+  return (_attr(n, 'aria-labelledby') || '').split(/\s+/).filter(Boolean)
+         .map(get).filter(x => x && !_isField(x)).map(_ownText);
+};
+// Every name an element goes by: aria-label, aria-labelledby, title, alt, a button's caption (input submit, button,
+// reset; an image button by its alt), the text and the pictures' alt of anything that is not a field. Never a
+// field's value.
+const ownNames = (n) => {
+  const names = [_attr(n, 'aria-label'), ..._byIds(n), _attr(n, 'title'), _attr(n, 'alt')];
+  if (n.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes(_inputType(n))) names.push(_attr(n, 'value'));
+  else if (!_isField(n) && !_buttonInput(n)) {
+    names.push(_ownText(n));
+    names.push(...[...Element.prototype.querySelectorAll.call(n, 'img[alt]')].map(i => _attr(i, 'alt')));
+  }
+  return [...new Set(names.map(_text).filter(Boolean))];
+};
+// Handlers, read through the prototype's property getters: an inline attribute sets them too, and a control named
+// "onclick" cannot hide them.
+const _HANDLERS = ['onclick', 'onchange', 'oninput', 'onmousedown', 'onmouseup', 'onpointerdown', 'onpointerup',
+                   'onkeydown', 'onkeyup', 'onkeypress'];
+const _handler = (n, h) => {
+  const d = Object.getOwnPropertyDescriptor(HTMLElement.prototype, h);
+  try { return !!(d && d.get && d.get.call(n)); } catch (e) { return true; }
+};
+const _htmx = (n) => [...Element.prototype.getAttributeNames.call(n)].some(a => /^(data-)?hx-/.test(a));
+// The element carries its own script: a handler on it or on an ancestor up to its form (a form that submits on
+// change), or htmx attributes. Listeners added with addEventListener cannot be seen; the page facts cover those
+// pages that matter most (R0).
+const elScripted = (el) => {
+  let n = el;
+  while (n && n !== document.body && n !== document.documentElement) {
+    if (_HANDLERS.some(h => _handler(n, h)) || _htmx(n)) return true;
+    if (n.tagName === 'FORM') break;
+    n = n.parentElement;
+  }
+  return false;
+};
+// R0: every control of the document (all forms, outside forms too, open shadow roots and same-origin frames), by
+// its own names, deduplicated, no cap; and the host of every frame. Never a value.
+const pageFacts = () => {
+  const controls = [], frames = [], seen = new Set();
+  const visit = (root, depth) => {
+    for (const c of root.querySelectorAll('input, select, textarea, [contenteditable]:not([contenteditable=false])')) {
+      const type = c.tagName === 'INPUT' ? (_attr(c, 'type') || 'text').trim().toLowerCase() : c.tagName.toLowerCase();
+      if (['hidden', 'submit', 'button', 'reset', 'image'].includes(type)) continue;
+      const labels = c.labels ? [...c.labels].map(_ownText) : [];
+      const names = [...new Set([...labels, _attr(c, 'name'), _attr(c, 'id'), _attr(c, 'placeholder'),
+                                 _attr(c, 'aria-label'), ..._byIds(c), _attr(c, 'title')]
+                                .map(x => _text(x).slice(0, 200)).filter(Boolean))];
+      const autocomplete = _text(_attr(c, 'autocomplete')).toLowerCase();
+      const key = type + '|' + autocomplete + '|' + names.join('|');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      controls.push({type, autocomplete, names});
+    }
+    for (const f of root.querySelectorAll('iframe, frame')) {
+      try { frames.push(new URL(_attr(f, 'src') || '', root.baseURI || document.baseURI).hostname); } catch (e) {}
+      if (depth < 3) { try { if (f.contentDocument) visit(f.contentDocument, depth + 1); } catch (e) {} }
+    }
+    for (const n of root.querySelectorAll('*')) { if (n.shadowRoot) visit(n.shadowRoot, depth); }
+  };
+  try { visit(document, 0); } catch (e) { return null; }
+  return {controls, frames: [...new Set(frames.filter(Boolean))]};
+};
+const _formOf = (el) => {
+  const f = ('form' in el && el.form instanceof HTMLFormElement) ? el.form : null;
+  return f || Element.prototype.closest.call(el, 'form');
+};
+const formFacts = (el) => {
+  const form = _formOf(el);
+  if (!form) return null;
+  const tag = el.tagName.toLowerCase();
+  const typeAttr = (_attr(el, 'type') || '').toLowerCase();
+  const submitter = (tag === 'button' && (typeAttr === '' || typeAttr === 'submit') && !_has(el, 'disabled')) ||
+                    (tag === 'input' && ['submit', 'image'].includes(typeAttr));
+  const pick = (a) => (submitter && _has(el, 'form' + a)) ? _attr(el, 'form' + a) : (_has(form, a) ? _attr(form, a) : null);
+  const methodAttr = pick('method');
+  const method = methodAttr === null ? null : methodAttr.trim().toLowerCase();
+  const actionAttr = pick('action');
+  let actionUrl = document.URL;
+  if (actionAttr !== null && actionAttr.trim() !== '') {
+    try { actionUrl = new URL(actionAttr.trim(), document.baseURI).href; } catch (e) { actionUrl = null; }
+  }
+  const scriptAttrs = ['onsubmit', 'onclick', 'hx-post', 'hx-put', 'hx-patch', 'hx-delete', 'data-hx-post',
+                       'data-hx-put', 'data-hx-patch', 'data-hx-delete'];
+  const scripted = scriptAttrs.some(a => _has(form, a) || _has(el, a)) ||
+                   ['onsubmit', 'onclick'].some(h => _handler(form, h) || _handler(el, h)) ||
+                   /^\s*javascript:/i.test(actionAttr || '') || actionUrl === null ||
+                   (actionUrl || '').toLowerCase().startsWith('javascript:');
+  const qsa = (sel) => [...Element.prototype.querySelectorAll.call(form, sel)];
+  const names = [_attr(form, 'aria-label'), _attr(form, 'name'), _attr(form, 'id'), _attr(form, 'title'),
+                 actionAttr, ..._byIds(form)].map(_text).filter(Boolean);
+  const controls = [...Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements').get.call(form)];
+  const fields = [];
+  const types = [];
+  for (const c of controls) {
+    const ctag = c.tagName.toLowerCase();
+    types.push(ctag === 'input' ? ((_attr(c, 'type') || 'text').trim().toLowerCase()) :
+               ctag === 'button' ? 'button-' + ((_attr(c, 'type') || 'submit').trim().toLowerCase()) : ctag);
+    const labels = c.labels ? [...c.labels].map(_ownText) : [];
+    fields.push(...labels, _text(_attr(c, 'name')), _text(_attr(c, 'id')), _text(_attr(c, 'placeholder')),
+                _text(_attr(c, 'autocomplete')), _text(_attr(c, 'aria-label')));
+  }
+  if (qsa('[contenteditable]:not([contenteditable=false])').length) types.push('contenteditable');
+  const search = (_attr(form, 'role') || '') === 'search' || !!Element.prototype.closest.call(form, '[role=search], search') ||
+                 qsa('input[type=search]').length > 0;
+  return {method, search, submitter, action_url: actionUrl, scripted, input_types: types, names,
+          fields: [...new Set(fields.filter(Boolean))]};
+};
+"""
+FORM_FACTS_JS = "(el) => {" + FORM_JS + r"""
+  return {names: ownNames(el), form: formFacts(el), scripted: elScripted(el), page: pageFacts()};
+}
+"""
 REMOTE_DOWNLOADS = "/tmp/scout-downloads"     # on the VM; one folder per profile, emptied after each copy
 MAX_DOWNLOAD_BYTES = 200_000_000
 
@@ -97,6 +262,67 @@ BROWSER_TOOLS = [
           "human; you cannot see images).", {}, []),
 ]
 BROWSER_TOOL_NAMES = {t["function"]["name"] for t in BROWSER_TOOLS}
+
+
+FIELD_INPUTS = ("submit", "button", "image", "reset")      # input types that are buttons, not fields
+# Roles of custom fields. Not "switch" or "option": those toggle or choose through the page's own script, so they
+# are judged like buttons (R9).
+FIELD_ROLES = ("checkbox", "radio", "textbox", "combobox", "listbox", "slider", "spinbutton", "searchbox",
+               "menuitemcheckbox", "menuitemradio")
+
+
+def is_field(tag: str | None, type_: str | None, role: str | None = None) -> bool:
+    """A form field (checkbox, radio, text box, dropdown…): clicking it commits nothing by itself."""
+    tag, type_ = (tag or "").lower(), (type_ or "").lower()
+    if tag in ("select", "textarea", "option"):
+        return True
+    if tag == "input":
+        return type_ not in FIELD_INPUTS
+    return (role or "").lower() in FIELD_ROLES
+
+
+def frame_hosts(page: Any) -> list[str]:
+    """S2: the host of every frame of the page but the page itself, at any depth and at the URL each is on now (after
+    redirects), as the browser knows them: what the page's own JS cannot see (a cross-origin frame's own frames, a
+    frame whose src redirected to a payment provider)."""
+    hosts: list[str] = []
+    try:
+        main, frames = page.main_frame, list(page.frames)
+    except Exception:  # noqa: BLE001 - a page that went away: no frames known
+        return hosts
+    for f in frames:
+        if f is main:
+            continue
+        try:
+            host = urlparse(f.url or "").hostname
+        except (ValueError, PWError):
+            host = None
+        if host and host not in hosts:
+            hosts.append(host)
+    return hosts
+
+
+def with_frames(facts: Any, page: Any) -> dict:
+    """S2: the facts the page's JS read, with the browser's own frame list merged into `page.frames` (a `page` entry
+    made when the JS gave none)."""
+    out = dict(facts) if isinstance(facts, dict) else {}
+    pf = dict(out["page"]) if isinstance(out.get("page"), dict) else {}
+    seen = [str(h) for h in pf.get("frames") or [] if h] if isinstance(pf.get("frames"), list) else []
+    pf["frames"] = list(dict.fromkeys([*seen, *frame_hosts(page)]))
+    out["page"] = pf
+    return out
+
+
+def form_facts(f: Any) -> FormFacts | None:
+    """FormFacts from what FORM_JS read (None when there is no form or it could not be read). A fact the page did
+    not give stays None: unknown, never a default."""
+    if not isinstance(f, dict):
+        return None
+    types = f.get("input_types")
+    return FormFacts(method=f.get("method"), search=f.get("search"),
+                     input_types=tuple(str(t) for t in types) if isinstance(types, list) else None,
+                     names=tuple(str(n) for n in f.get("names") or ()), fields=tuple(str(n) for n in f.get("fields") or ()),
+                     scripted=f.get("scripted"), submitter=f.get("submitter"), action_url=f.get("action_url"))
 
 
 class BrowserRunner:
@@ -362,7 +588,53 @@ class BrowserRunner:
         return bool(SUBMIT_WORDS.search(el.name or ""))
 
     # -- tool entry points (sync) ------------------------------------------------------------------
-    def call(self, name: str, a: dict, approve: Callable[[str], bool]) -> Any:
+    async def _form_facts(self, eid: str) -> dict:
+        """S4: the element's names and its form's facts, from the live page; {} when they cannot be read (then the
+        gate knows only the summary, and nothing counts as changing nothing)."""
+        page = await self._ensure()
+        loc = locator_for(page, eid)
+        try:
+            if await loc.count() == 0:
+                return {}
+            facts = await loc.first.evaluate(FORM_FACTS_JS) or {}
+        except PWError:
+            facts = {}
+        return with_frames(facts, page)                 # S2: every frame the browser knows of
+
+    def current_url(self) -> str | None:
+        """The page the browser is on now (R11): the live page's URL while it is open, else the last page read."""
+        try:
+            if self.page is not None and not self.page.is_closed() and self.page.url:
+                return self.page.url
+        except Exception:  # noqa: BLE001 - a page that went away: the last page read
+            pass
+        return self.view.url if self.view else None
+
+    def _facts(self, eid: str) -> dict:
+        try:
+            return self.run(self._form_facts(eid), timeout=20)
+        except Exception:  # noqa: BLE001 - unknown facts only make the gate stricter
+            return {}
+
+    def _action(self, eid: str, el: Any, summary: str, facts: dict | None = None) -> Action:
+        """What the approval gate is told: the summary, the page, every name of the element and, when they could be
+        read, its form's facts and whether the page is a payment or identity page (R0)."""
+        facts = self._facts(eid) if facts is None else facts
+        names = tuple(dict.fromkeys(n for n in (el.name, *(facts.get("names") or [])) if n))
+        action = Action(summary=summary, url=self.current_url(), names=names, form=form_facts(facts.get("form")))
+        return page_action(action, facts.get("page"))
+
+    def _gated_click(self, eid: str, el: Any, verb: str) -> tuple[Action, bool]:
+        """browser_click, browser_download and browser_select: the action, and whether it must go through the gate. A payment or an
+        identity action does (`needs_person`), submit-like or not. A pure field interaction (a checkbox, a radio, a
+        text box, a dropdown, carrying no script of its own: R9) is judged by its own names only, not its form's or
+        its page's (ticking "Mushrooms" in an order form is not a payment; "I authorise the payment" is)."""
+        facts = self._facts(eid)
+        action = self._action(eid, el, f'{verb} "{el.name}" on {self.current_url()}', facts)
+        field = is_field(el.tag, el.type, el.role) and facts.get("scripted") is False
+        return action, needs_person(passive(action) if field else action)
+
+    def call(self, name: str, a: dict, approve: Callable[[Action], bool]) -> Any:
         el = self.view.element(str(a.get("element_id", "")).strip()) if self.view and "element_id" in a else None
         out = self._call(name, a, approve)
         ok = not (isinstance(out, dict) and (out.get("error") or out.get("decision") == "denied"))
@@ -371,7 +643,7 @@ class BrowserRunner:
                                  "kind": (el.type or el.role) if el else None})
         return out
 
-    def _call(self, name: str, a: dict, approve: Callable[[str], bool]) -> Any:
+    def _call(self, name: str, a: dict, approve: Callable[[Action], bool]) -> Any:
         if name == "browser_open":
             return self.run(self._goto(a["url"]))
         if name == "browser_read":
@@ -391,6 +663,21 @@ class BrowserRunner:
             if self.is_submit_like(eid):
                 return {"error": f'"{el.name}" looks like it submits or commits something: use click_submit, '
                                  "which asks the human first"}
+            # S4: a click that speaks of paying or of an identity document, or any click but a pure field
+            # interaction on a payment or identity page (R0), goes through the gate, submit-like or not (a "Complete
+            # payment" button outside any form): the person decides, in every mode.
+            action, gated = self._gated_click(eid, el, "Click")
+            if gated:
+                if not approve(action):
+                    return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
+                self.accept_confirms = True
+                try:
+                    out = self.run(self._act(eid, lambda loc: loc.click(timeout=15000)))
+                finally:
+                    self.accept_confirms = False
+                if isinstance(out, dict) and "error" not in out:
+                    out["decision"] = "approved"
+                return out
             return self.run(self._act(eid, lambda loc: loc.click(timeout=15000)))
         if name == "browser_type":
             if el.type == "password":
@@ -406,14 +693,38 @@ class BrowserRunner:
                     option = close[0]
                 else:
                     return {"error": f"option {option!r} not in {el.options[:15]}"}
+            # S4: choosing is a field interaction, free when the dropdown carries no script of its own; one whose
+            # change runs a script (onchange, oninput, htmx: it may submit its form) is judged like a click, with
+            # its form and its page. The gate is decided without the option's text (choosing "Credit card" in a
+            # plain dropdown commits nothing); the person is shown it.
+            action, gated = self._gated_click(eid, el, "Choose an option in")
+            if gated:
+                action = replace(action, summary=f'Choose "{option}" in "{el.name}" on {self.current_url()}')
+                if not approve(action):
+                    return {"decision": "denied", "note": "The human did not approve; nothing was chosen."}
+                self.accept_confirms = True
+                try:
+                    out = self.run(self._act(eid, lambda loc: loc.select_option(label=option, timeout=15000)))
+                finally:
+                    self.accept_confirms = False
+                if isinstance(out, dict) and "error" not in out:
+                    out["decision"] = "approved"
+                return out
             return self.run(self._act(eid, lambda loc: loc.select_option(label=option, timeout=15000)))
         if name == "browser_download":
             if self.is_submit_like(eid):
                 return {"error": f'"{el.name}" looks like it submits or commits something: use click_submit'}
-            return self.run(self._download(eid, a), timeout=240)
+            # R1: the click that starts a download is a click: the same gate as browser_click ("Buy and download").
+            action, gated = self._gated_click(eid, el, "Click to download")
+            if gated and not approve(action):
+                return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
+            out = self.run(self._download(eid, a), timeout=240)
+            if gated and isinstance(out, dict) and "error" not in out:
+                out["decision"] = "approved"
+            return out
         if name == "click_submit":
-            summary = str(a.get("action_summary") or f'Click "{el.name}" on {self.view.url}')
-            if not approve(summary):
+            summary = str(a.get("action_summary") or f'Click "{el.name}" on {self.current_url()}')
+            if not approve(self._action(eid, el, summary)):
                 return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
             self.accept_confirms = True                # the approved action's own "are you sure?" dialog
             try:
@@ -540,14 +851,18 @@ class BrowserRunner:
 
 # -- D2: the browser page as a screen for the vision loop (scout/vision.py) --------------------------------------
 
-AT_POINT_JS = r"""
-([x, y, focused]) => {
+AT_POINT_JS = "([x, y, focused]) => {" + FORM_JS + r"""
   let el = focused ? document.activeElement : document.elementFromPoint(x, y);
-  if (!el || el === document.body || el === document.documentElement) return null;
+  // S1: no element (or the page itself) still has its page facts: a payment page stays one with the focus on body.
+  if (!el || el === document.body || el === document.documentElement) {
+    return {tag: el === document.documentElement ? 'html' : 'body', type: null, label: '', labels: [], editable: false,
+            password: false, submit_like: false, in_form: null, has_form: false, form_names: [], form_fields: [],
+            action_url: null, scripted: null, page: pageFacts()};
+  }
   const tag = el.tagName.toLowerCase();
   if (tag === 'iframe') {
     const src = el.src || '';
-    return {tag, label: el.title || src.slice(0, 80),
+    return {tag, label: el.title || src.slice(0, 80), page: pageFacts(), scripted: null,
             captcha: /recaptcha|hcaptcha|turnstile|challenges\.cloudflare|captcha/i.test(src + ' ' + (el.title || ''))};
   }
   const hit = el.closest('a[href], button, input, select, textarea, [role=button], [role=link], [contenteditable]') || el;
@@ -555,19 +870,18 @@ AT_POINT_JS = r"""
   const type = t === 'input' ? (hit.type || 'text') : null;
   // Every name the element goes by, as the page model reads them (scout/browser/page.py): never a value typed into
   // a field (a password above all), only a button's own value.
+  // S5: label and labelled-by texts from _ownText and _byIds (FORM_JS), which never read inside a field.
   const text = (s) => ((s || '') + '').replace(/\s+/g, ' ').trim().slice(0, 100);
-  const names = [hit.getAttribute('aria-label')];
-  const by = hit.getAttribute('aria-labelledby');
-  if (by) names.push(by.split(/\s+/).map(id => document.getElementById(id)).filter(Boolean).map(n => n.innerText).join(' '));
+  const names = [_attr(hit, 'aria-label'), ..._byIds(hit)];
   const control = ['input', 'select', 'textarea'].includes(t);
   if (control || hit.isContentEditable) {                                 // a field: never its content
-    if (control && hit.id) { const l = document.querySelector(`label[for="${CSS.escape(hit.id)}"]`); if (l) names.push(l.innerText); }
-    const wrap = control && hit.closest('label'); if (wrap) names.push(wrap.innerText);
-    if (t === 'input' && ['submit', 'button', 'reset'].includes(type)) names.push(hit.value);
-    if (t === 'input' && type === 'image') names.push(hit.alt);
-    names.push(hit.placeholder, hit.title);
+    if (control && hit.labels) names.push(...[...hit.labels].map(_ownText));
+    if (t === 'input' && ['submit', 'button', 'reset'].includes(type)) names.push(_attr(hit, 'value'));
+    if (t === 'input' && type === 'image') names.push(_attr(hit, 'alt'));
+    names.push(_attr(hit, 'placeholder'), _attr(hit, 'title'));
   } else {
-    names.push(hit.innerText, hit.title, hit.alt, ...[...hit.querySelectorAll('img[alt]')].map(i => i.alt));
+    names.push(_ownText(hit), _attr(hit, 'title'), _attr(hit, 'alt'),
+               ...[...hit.querySelectorAll('img[alt]')].map(i => _attr(i, 'alt')));
   }
   const labels = [...new Set(names.map(text).filter(Boolean))];
   const label = labels[0] || '';
@@ -577,8 +891,17 @@ AT_POINT_JS = r"""
   const editable = t === 'textarea' || t === 'select' || !!hit.isContentEditable ||
                    (t === 'input' && !['submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'file', 'range',
                                        'color'].includes(type));
+  // S4: the enclosing form's names, field descriptors and action URL (never values), so a payment or identity form
+  // is known to vision too and SCOUT_AUTO_APPROVE_DOMAINS judges where it submits; vision is never told the form's
+  // method, so nothing it does counts as changing nothing. R0: the page's own facts; R9: the element's own script.
+  let ff = null;
+  try { ff = form ? formFacts(hit) : null; } catch (e) { ff = null; }
+  let scripted = null;
+  try { scripted = elScripted(hit); } catch (e) { scripted = null; }
   return {tag: t, type, label, labels, editable, password: type === 'password', submit_like: !!submit,
-          in_form: !!form && (t === 'input' && !['checkbox', 'radio', 'button'].includes(type))};
+          in_form: !!form && (t === 'input' && !['checkbox', 'radio', 'button'].includes(type)), has_form: !!form,
+          form_names: ff ? ff.names : [], form_fields: ff ? ff.fields : [], action_url: ff ? ff.action_url : null,
+          scripted, page: pageFacts()};
 }
 """
 PW_KEYS = {"enter": "Enter", "tab": "Tab", "escape": "Escape", "backspace": "Backspace", "delete": "Delete",
@@ -637,10 +960,12 @@ class BrowserScreen:
 
     def _probe(self, x: int, y: int, focused: bool) -> dict | None:
         async def go():
+            page = await self._page()
             try:
-                return await (await self._page()).evaluate(AT_POINT_JS, [x, y, focused])
+                found = await page.evaluate(AT_POINT_JS, [x, y, focused])
             except PWError:
                 return None
+            return with_frames(found, page) if isinstance(found, dict) else None    # S2: every frame
         return self.r.run(go())
 
     def at(self, x: int, y: int) -> dict | None:

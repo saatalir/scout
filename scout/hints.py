@@ -2,10 +2,10 @@
 why, what would unlock it), so a resumed task, the next session of a campaign, or a new task that completes this
 one (package N5, `scout complete`) starts knowing what not to retry.
 
-A gate denial is a refusal made in code: an approval denied (by the person, by deny mode, by the payment rule, by
-the domain limit), a password field refused, a CAPTCHA or bot check refused, a cookie banner Scout would not accept,
-the desktop refused while Tor is on, a site profile not used because its route differs from the task's Tor choice
-(V2 S1), `save_to_library` refusing an unverified download. A tool-usage correction
+A gate denial is a refusal made in code: an approval denied (by the person, by deny mode, by the payment or identity
+rule when no person approved it, by the domain limit), a password field refused, a CAPTCHA or bot check refused, a
+cookie banner Scout would not accept, the desktop refused while Tor is on, a site profile not used because its route
+differs from the task's Tor choice (V2 S1), `save_to_library` refusing an unverified download. A tool-usage correction
 (`browser_click` pointing to `click_submit`) is not one.
 
 "What would unlock it" names only what the person can do or set: approve it when asked, one of the user's settings,
@@ -28,19 +28,25 @@ class Gate:
 
 GATES: dict[str, Gate] = {
     "approval-person": Gate(
-        "the person did not approve it (or no person was there to ask)",
-        "The person approves it when Scout asks: run the task attended, with SCOUT_APPROVALS=ask."),
+        "the person did not approve it (or no person was there to ask: the task's approval mode is ask)",
+        "The person approves it when Scout asks: resume the task from a terminal. A new task with --approvals auto "
+        "approves such actions itself."),
     "approval-deny-mode": Gate(
-        "approvals are off: SCOUT_APPROVALS=deny (a dry run; nothing irreversible happens)",
-        "The user sets SCOUT_APPROVALS=ask (and approves it when asked) or auto. A resumed task keeps the stricter "
-        "of its own mode and the setting, so this needs a new task."),
+        "the task's approval mode is deny (a dry run; nothing irreversible happens)",
+        "A task keeps its approval mode from its first run to its last: start a new task with --approvals auto or "
+        "--approvals ask."),
     "approval-payment": Gate(
-        "a payment-like action is never approved automatically",
-        "The user sets SCOUT_AUTO_APPROVE_PAYMENTS=yes, or runs with SCOUT_APPROVALS=ask and approves it when asked."),
+        "a payment is never approved automatically: the person approves it, in every approval mode, and did not "
+        "(or no person was there to ask)",
+        "The person approves it when Scout asks: resume the task from a terminal and approve it there."),
+    "approval-identity": Gate(
+        "an identity document or identity check is never approved automatically: the person approves it, in every "
+        "approval mode, and did not (or no person was there to ask)",
+        "The person approves it when Scout asks: resume the task from a terminal and approve it there."),
     "approval-domain": Gate(
         "automatic approval is limited to the sites in SCOUT_AUTO_APPROVE_DOMAINS",
-        "The user adds the site to SCOUT_AUTO_APPROVE_DOMAINS, or runs with SCOUT_APPROVALS=ask and approves it "
-        "when asked."),
+        "The user adds the site to SCOUT_AUTO_APPROVE_DOMAINS, or a new task runs with --approvals ask and the person "
+        "approves it when asked."),
     "password": Gate(
         "Scout never enters passwords",
         "A person signs in (hand_to_human); the sign-in is kept in the browser profile for the next run."),

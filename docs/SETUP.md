@@ -670,16 +670,52 @@ python -m scout resume <id> --no-tor                # a flag equal to the record
                                                     # a different value exits with status 2 and names the record's value
 ```
 
-**The approval mode of a resumed task.** The record keeps the mode the task started with (`--approvals`, else
-`SCOUT_APPROVALS`), and a flag on `resume` cannot change it. Each run then uses the stricter of that mode and the
-current `SCOUT_APPROVALS` (`deny` over `ask` over `auto`), and prints a note when the setting is the stricter one.
-So tightening `SCOUT_APPROVALS` reaches tasks that were already started, and loosening it does not: start a new
-task for that.
+**Approvals (S4).** A task's approval mode is its own, from its first run to its last: `--approvals` on `run`,
+else `SCOUT_APPROVALS`, else `auto`. The record keeps it, a flag on `resume` cannot change it, and changing
+`SCOUT_APPROVALS` later changes nothing for a task already started (attended or unattended): start a new task for
+another mode. What an action is decides before the mode:
+
+| Class | What it is | `auto` | `ask` | `deny` |
+| --- | --- | --- | --- | --- |
+| `payment` | pay, buy, checkout, order, PayPal, bank transfer, donate, billing, card data (`cc-*` fields, card number, security code, expiry), an amount on the button ("Confirm €49.00"); German, French, Spanish, Italian, Greek, Portuguese and Dutch words too (in the summary, the element's names, the form's names or fields); and anything but a pure field interaction on a payment page (see below) | the person | the person | denied |
+| `identity` | a passport, an identity card or government ID, a driving licence, a residence permit, a tax id, a national insurance or social security number, biometrics, a selfie, "verify your identity" (and the same in the languages above); and anything but a pure field interaction on an identity page | the person | the person | denied |
+| `sign-in` | signing in on a vaulted site (declared by the `sign_in` tool) | no approval | no approval | no approval |
+| `no-change` | the submit button of a form whose method attribute says `get` (on the button's `formmethod` or the form; an absent attribute is not enough), with no script (inline, set as a DOM property, or htmx) and no `javascript:` action, no password, file, text area or editable area, submitting to the page's own origin (scheme, host and port), and no name of the button or form, and nothing in the action URL's path and query, that says send, post, delete, apply, submit, register, confirm, log out or the like, in any of the languages above ("order" in the query sorts: `order=asc`, `orderby`, `sort_order` do not count; in the path it does) | no approval | no approval | no approval |
+| `irreversible` | everything else | Scout approves (within `SCOUT_AUTO_APPROVE_DOMAINS`) | the person | denied |
+
+"The person" is asked on the terminal; without one (an unattended run) the action is denied. Words are matched
+after normalising (camelCase split, `_ - / .` as spaces, accents folded), so `cardNumber`, `billing_address` and
+`/api/delete_account` count. `click_submit` reads the button's names and its form's facts from the page itself;
+the vision tools pass every name of the target and the enclosing form's names, fields and action URL, but never
+its method, so nothing they do counts as changing nothing. A payment or identity action reaches the person whatever
+is clicked: `browser_click` on a plain button ("Complete payment" outside any form), `browser_download`, a vision
+click, Enter, Space or a typed line break.
+The words are not the only line: a page that holds a card field anywhere (a `cc-*` autocomplete, a card number,
+security code, expiry, IBAN or card holder field), an identity-document field (a passport or ID number, a national
+id; a date of birth beside an identity-document field; a photo or file upload named as an identity document, such
+as "Upload your passport" or "Proof of identity"; a selfie) or a frame of a payment provider (Stripe, PayPal, Adyen,
+Braintree, Square, Klarna, Checkout.com, Mollie) is a payment or identity page, and there every click, submit,
+Enter, Space or line break goes to the person, whatever the button says ("Continue", "Next"), also with the focus
+on the page itself (no field focused). A bare "document number" (a patent office's search, an invoice) and a plain
+"Upload document" are not identity fields. Fields are found in open shadow roots and same-origin frames too (with
+their `aria-labelledby` targets), and frames at any depth, as the browser loads them (a frame whose address
+redirects to a payment provider, or one inside another site's frame, counts).
+Only the page's controls and frames count, never its text: an article about payments is no payment page.
+A field (a checkbox, a radio, a text box, a dropdown) that carries no script of its own commits nothing when
+clicked, so it is judged by its own names only, on any page: ticking "Mushrooms" in an order form needs no
+approval, a box labelled "I authorise the payment" asks. A field with its own script (an `onchange` that submits
+the form, htmx) is judged like a button, with its form and its page; so is choosing in a dropdown with such a
+script (`browser_select`). Scout never reads a field's value for any of this: only names, labels (never the text
+of a field or an editable area inside a label) and a button's own caption (an image button by its alt text). A playbook step whose click is denied stops the playbook.
+With `SCOUT_AUTO_APPROVE_DOMAINS`, an auto approval needs both the page and the site the form submits to on the
+list (for the vision tools too). `request_approval` names the page the browser is on now (not on the desktop). Every decision is in the record
+(`state.approvals`: the action, the URL, approved or not, by whom, the class) and logged as a `request_approval`
+step. `SCOUT_AUTO_APPROVE_PAYMENTS` is retired: when it is still set, `run` and `resume` print a note.
 A record made before Version 2 stored these values has none: `--tor`/`--no-tor` and `--approvals` on `resume` then
 set them, but only when the run starts, so a run that is refused or skipped fixes nothing. Such a task with no Tor
 choice is always skipped by `resume --unattended`: run it once by hand, and Scout asks the Tor question (or takes
 `--tor`/`--no-tor`) before anything is written. Calling `Scout` directly without a policy
-follows the same rule: the stricter of the record's mode and `SCOUT_APPROVALS`.
+follows the same rule: the record's mode, else (an older record) `SCOUT_APPROVALS`.
 
 **Startup check.** Before the first step, `run` and `resume` (also `--unattended`) ask the model server for its
 model list. It must answer and list `STRATA_MODEL` (with `STRATA_MODEL=auto` it only has to answer; with
@@ -699,12 +735,48 @@ record, except while another run of it is live: that run owns the record). Only 
 | Reason | Status | What happened | Next |
 | --- | --- | --- | --- |
 | `model-timeout` | `waiting` | The model did not answer: a timed-out turn is retried in place 3 times (waits of 30, 60, 120 s; after the time box only a closing turn, once), an unreachable server for up to 10 minutes. The two do not add up: a timeout is retried on that one schedule only | `resume`; `resume --unattended` also resumes it |
-| `handoff` | `needs_human` | Scout handed the task to a person (sign-in, CAPTCHA) | Do what it asked, then `resume` by hand; `--unattended` never resumes it |
+| `handoff` | `needs_human` | Scout handed the task to a person (sign-in, CAPTCHA, a file to get) | Do what it asked, then `resume` by hand; `--unattended` never resumes it. A hand-off that expects a file closes when the file is dropped and passes (below): the task is then `paused` and any resume carries on |
 | `step-cap` / `wall` | `partial` or `failed` | The step or time budget ran out; the report says what is done | `resume` for more steps |
 | `approval` | `paused` | Stopped (Ctrl-C) while an action waited at the approval gate | `resume` asks again |
 | `session-end` | `paused` | A campaign session's time box ended | The next session: `resume --session …` |
 
 The reason is cleared when the task runs again.
+
+**Hand-offs (S6).** `hand_to_human` is structured: beside the reason, the exact URL (from the browser when the
+model gives none), the click path, the price if any, and the file expected (kind, title, an identifier such as a
+DOI, arXiv id or ISBN, and the edition, each optional). Each hand-off has an id, `<task id>-h<n>`, and is kept in
+the record (`handoffs`: open or closed, when made and closed, how it closed, what was saved); the report, `show`
+and `list` show them.
+
+A hand-off that expects a file gets a drop folder at once: `<library inbox>/human-drop/<hand-off id>/` (a file put
+directly in `human-drop/` whose name begins with the hand-off id counts too). Put the file there, then run:
+
+```bash
+python -m scout handoffs            # checks the drop folders of open hand-offs, then lists those still open
+python -m scout handoffs <id>       # one task
+python -m scout handoffs <id>-h2    # one hand-off
+```
+
+`resume` checks the task's own drop folders before its run starts (a campaign session first takes its session
+lock). The check holds a per-task lock (`<task folder>/.task.lock`), asks again inside it whether the task runs,
+and reads the record again, so two checks never file one file twice or write back an old record. `resume` holds
+the same lock while it makes the task live: it asks the model server (and the Tor question) first, then, inside
+the lock, reads the record again, checks the drop folders once more, saves the record and writes `run.json`. So a
+hand-off that `scout handoffs` closed meanwhile stays closed, and a check that comes later sees the run and leaves
+the record alone; a resume that finds the task running stops. Nothing watches the folders in the background,
+and a task that runs live is left alone (`handoffs` says so). A dropped file passes the same checks as a download
+(kind, size, a PDF's structure and its title; the named edition against the file's own text). One that passes is
+filed in the library (deduplicated), leaves the drop folder, joins the task's items and closes the hand-off as
+`file`; when no other hand-off of the task is open, a task that waited for a person becomes `paused`, its next run
+is told once which file arrived, and an unattended campaign no longer skips it. One that fails is moved to
+`human-drop/<hand-off id>/refused/` with a `.reason.txt` beside it, never deleted, and the hand-off stays open.
+Hidden files and downloads still being written (`.crdownload`, `.part`) are left alone. An e-book or office file
+is checked as the ZIP archive it is (`.epub`, `.docx`… keep their names), and a long file name keeps its extension.
+When the hand-off's page is already another item's source in the library (one shop page, two books), the new item
+keeps that page as `handoff_url` instead of `source_url`, so it is not taken for the other item (also with one
+title, when the ISBN or the edition differs). A hand-off that
+expects no file (a sign-in, a CAPTCHA) closes as `resume` when the person resumes the task; a resume while only a
+file is awaited tells the run the file has not arrived.
 
 **Is it running?** A run writes `run.json` in its task folder (pid, the process's start time, host, command) and
 removes it when it ends, also on an error or Ctrl-C. A live pid whose start time differs is a reused pid, not the
@@ -744,12 +816,13 @@ that saved nothing is asked about only when its report has a word of saving, fil
 languages, accents ignored); the record line at the end of every report shows the count of items saved in any case.
 
 **Denial hints.** Every refusal by a safety gate is kept in the record (`denial_hints`): an approval denied (by
-the person, by `SCOUT_APPROVALS=deny`, by the payment rule, by `SCOUT_AUTO_APPROVE_DOMAINS`), a password field, a
+the person, by the task's `deny` mode, a payment or identity action no person approved, by
+`SCOUT_AUTO_APPROVE_DOMAINS`), a password field, a
 CAPTCHA or a bot check on every search engine, a cookie banner Scout would not accept, the desktop while Tor is on,
 and `save_to_library` refusing an unverified download. Each hint says when, the step, the tool, what was refused
 (the action, never a typed value), the site, why, and what would unlock it: only something the person does or sets
-(approve it when asked, a setting such as `SCOUT_APPROVALS`, `SCOUT_AUTO_APPROVE_DOMAINS`,
-`SCOUT_AUTO_APPROVE_PAYMENTS`, the Tor choice, or a hand-off for a sign-in or a CAPTCHA). When the task runs again,
+(approve it when asked, a new task with another approval mode, `SCOUT_AUTO_APPROVE_DOMAINS`, the Tor choice,
+or a hand-off for a sign-in or a CAPTCHA). When the task runs again,
 the model is told them once, before its first turn, with the instruction not to retry them as they are; a
 campaign's next session gets them in its compacted transcript. `python -m scout show <id>` prints them.
 

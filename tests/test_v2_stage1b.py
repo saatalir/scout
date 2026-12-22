@@ -596,7 +596,7 @@ def scout_with_gates(script, **kw):
 
 
 def test_a_denied_approval_a_password_field_and_a_captcha_are_in_the_record():
-    s = scout_with_gates([[call("request_approval", action_summary="Place the order for 1 book")],
+    s = scout_with_gates([[call("request_approval", action_summary="Submit the review of the book")],
                           [call("browser_type", element_id="e1", text="hunter2")],
                           [call("vision_click", target="the CAPTCHA checkbox")],
                           [call("vision_type", target="the password box", text="hunter2")],
@@ -606,7 +606,7 @@ def test_a_denied_approval_a_password_field_and_a_captcha_are_in_the_record():
     by_gate = {h["gate"]: h for h in reversed(rec.denial_hints)}      # the first of each gate
     assert set(by_gate) == {"approval-person", "password", "captcha"}
     a = by_gate["approval-person"]
-    assert (a["tool"], a["step"], a["refused"]) == ("request_approval", 1, "Place the order for 1 book")
+    assert (a["tool"], a["step"], a["refused"]) == ("request_approval", 1, "Submit the review of the book")
     assert "approves it when Scout asks" in a["unlock"]
     p = by_gate["password"]
     assert p["tool"] == "browser_type" and p["site"] == "example.co.uk" and "sign" in p["unlock"]
@@ -619,8 +619,10 @@ def test_a_denied_approval_a_password_field_and_a_captcha_are_in_the_record():
 
 
 @pytest.mark.parametrize("policy, summary, gate, unlock", [
-    (ApprovalPolicy(mode="deny"), "Submit the form", "approval-deny-mode", "SCOUT_APPROVALS=ask"),
-    (ApprovalPolicy(mode="auto"), "Pay for the order", "approval-payment", "SCOUT_AUTO_APPROVE_PAYMENTS=yes"),
+    (ApprovalPolicy(mode="deny"), "Submit the form", "approval-deny-mode", "new task with --approvals"),
+    (ApprovalPolicy(mode="auto"), "Pay for the order", "approval-payment", "resume the task from a terminal"),
+    (ApprovalPolicy(mode="auto"), "Upload a photo of your passport", "approval-identity",
+     "resume the task from a terminal"),
     (ApprovalPolicy(mode="auto", domains=["other.example"]), "Submit the form", "approval-domain",
      "SCOUT_AUTO_APPROVE_DOMAINS"),
 ])

@@ -27,12 +27,34 @@ SNAPSHOT_JS = r"""
     return s.visibility !== 'hidden' && s.display !== 'none' && parseFloat(s.opacity || '1') > 0.05;
   };
   const text = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  // A label's (or a labelled-by target's) text from its own text nodes, never from inside a field: an input, a text
+  // area, a select or an editable area in it is skipped with all it holds (as _ownText in agent_tools.FORM_JS).
+  const ownText = (root) => {
+    const out = [];
+    const walk = (n) => {
+      for (const c of n.childNodes) {
+        if (c.nodeType === Node.TEXT_NODE) { out.push(c.nodeValue); continue; }
+        if (c.nodeType !== Node.ELEMENT_NODE) continue;
+        if (['INPUT', 'TEXTAREA', 'SELECT', 'SCRIPT', 'STYLE', 'TEMPLATE'].includes(c.tagName) || c.isContentEditable) continue;
+        const display = getComputedStyle(c).display || 'inline';
+        if (display === 'none') continue;
+        const block = !display.startsWith('inline');
+        if (block) out.push(' ');
+        walk(c);
+        if (block) out.push(' ');
+      }
+    };
+    if (root && !root.isContentEditable && !['INPUT', 'TEXTAREA', 'SELECT'].includes(root.tagName)) walk(root);
+    return text(out.join(''));
+  };
   const labelFor = (el) => {
     const aria = el.getAttribute('aria-label'); if (aria) return text(aria);
     const by = el.getAttribute('aria-labelledby');
-    if (by) { const t = by.split(/\s+/).map(id => document.getElementById(id)).filter(Boolean).map(n => n.innerText).join(' '); if (text(t)) return text(t); }
-    if (el.id) { const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`); if (l && text(l.innerText)) return text(l.innerText); }
-    const wrap = el.closest('label'); if (wrap && text(wrap.innerText)) return text(wrap.innerText);
+    if (by) { const r = el.getRootNode(); const get = (id) => (r && r.getElementById) ? r.getElementById(id) : document.getElementById(id);
+              const t = by.split(/\s+/).map(get).filter(Boolean).map(ownText).join(' '); if (text(t)) return text(t); }
+    const own = el.labels ? [...el.labels].map(ownText).filter(Boolean) : [];
+    if (own.length) return text(own[0]);
+    const wrap = el.closest('label'); if (wrap && ownText(wrap)) return ownText(wrap);
     if (el.placeholder) return text(el.placeholder);
     if (el.title) return text(el.title);
     if (el.tagName === 'INPUT' && ['submit', 'button', 'reset'].includes(el.type)) return text(el.value);
@@ -59,14 +81,16 @@ SNAPSHOT_JS = r"""
     if (tag === 'a') item.href = el.href;
     if (type === 'password') item.value = el.value ? '(filled)' : '';
     else if (tag === 'input' && ['checkbox', 'radio'].includes(type)) item.checked = el.checked;
-    else if (tag === 'input' || tag === 'textarea') item.value = (el.value || '').slice(0, 200);
+    else if ((tag === 'input' && type !== 'image') || tag === 'textarea') item.value = (el.value || '').slice(0, 200);
     if (tag === 'select') {
       item.options = [...el.options].slice(0, 40).map(o => text(o.text));
       item.value = el.selectedIndex >= 0 ? text(el.options[el.selectedIndex].text) : '';
     }
     if (el.required) item.required = true;
     const form = el.form || el.closest('form');
-    if (form) { if (!form.hasAttribute('data-scout-form')) form.setAttribute('data-scout-form', 'f' + (document.querySelectorAll('form[data-scout-form]').length + 1)); item.form = form.getAttribute('data-scout-form'); }
+    // A form's own methods and properties can be shadowed by its controls' names (<input name="method">):
+    // read them through the prototypes.
+    if (form) { const E = Element.prototype; if (!E.hasAttribute.call(form, 'data-scout-form')) E.setAttribute.call(form, 'data-scout-form', 'f' + (document.querySelectorAll('form[data-scout-form]').length + 1)); item.form = E.getAttribute.call(form, 'data-scout-form'); }
     elements.push(item);
   }
   document.documentElement.setAttribute('data-scout-next', String(next));
@@ -88,8 +112,11 @@ SNAPSHOT_JS = r"""
   }
   return {url: location.href, title: document.title, elements,
           text: text(main ? main.innerText : '').slice(0, 6000),
-          forms: [...document.querySelectorAll('form[data-scout-form]')].map(f => ({id: f.getAttribute('data-scout-form'),
-                  action: f.action || null, method: (f.method || 'get').toLowerCase()})),
+          forms: [...document.querySelectorAll('form[data-scout-form]')].map(f => {
+                  const attr = (a) => Element.prototype.getAttribute.call(f, a);
+                  let action = null;
+                  try { action = new URL(attr('action') || '', document.baseURI).href; } catch (e) { action = null; }
+                  return {id: attr('data-scout-form'), action, method: (attr('method') || 'get').toLowerCase()}; }),
           cookie_banner: banner, dialog_open: dialog, truncated: elements.length >= maxElements, visual};
 }
 """
