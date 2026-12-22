@@ -813,11 +813,12 @@ def test_the_client_retries_once_unless_the_caller_retries_itself():
     llm = timing_out_llm(requests)
     with pytest.raises(openai.APITimeoutError):
         llm.chat("planner", [{"role": "user", "content": "hi"}])
-    assert len(requests) == 2                                   # the client's own retry, for roles nobody else retries
+    chats = lambda: [p for p in requests if p.endswith("/chat/completions")]     # noqa: E731 - not the info GETs
+    assert len(chats()) == 2                                    # the client's own retry, for roles nobody else retries
     requests.clear()
     with pytest.raises(openai.APITimeoutError):
         llm.chat("planner", [{"role": "user", "content": "hi"}], max_retries=0)
-    assert len(requests) == 1
+    assert len(chats()) == 1
 
 
 def test_a_timed_out_turn_sends_one_request_per_attempt(monkeypatch):
@@ -828,7 +829,8 @@ def test_a_timed_out_turn_sends_one_request_per_attempt(monkeypatch):
     rec = TaskRecord.create("Find papers on hydrogen.", tor=False)
     rec = Scout(rec, llm=timing_out_llm(requests), client_factory=mock_client, model_policy=policy).run()
     assert (rec.status, rec.pause_reason) == ("waiting", "model-timeout")
-    assert sleeps == [30, 60, 120] and len(requests) == 4
+    chats = [p for p in requests if p.endswith("/chat/completions")]       # not the budget's one-time info GETs
+    assert sleeps == [30, 60, 120] and len(chats) == 4
 
 
 def test_a_key_that_begins_another_leaves_nothing_of_the_longer_one():

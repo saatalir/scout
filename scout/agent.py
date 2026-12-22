@@ -27,7 +27,7 @@ from .library import Item, find_existing, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
 from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_with_time_limit
-from . import campaign, evidence, handoffs, hints, liveness, redact, signin, subtasks, sufficiency, trace
+from . import budgets, campaign, evidence, handoffs, hints, liveness, redact, signin, subtasks, sufficiency, trace
 from .subtasks import Part, PartStopped
 from .task import TaskRecord
 from .tools import academic, web
@@ -1246,13 +1246,16 @@ class Scout:
     def _model_turn(self, tools: list[dict] | None = None, tool_choice: Any = None, *, final: bool = False) -> Any:
         """One planner turn. Outages are retried patiently by the policy (R6). A turn that timed out (a slow
         model, Q2) is not the policy's to retry: it is retried here, in place, MODEL_TIMEOUT_RETRIES more times
-        with growing waits, and then the task pauses (model-timeout). A turn cut off by the length limit is
-        retried with a bigger budget, since this model reasons before it answers. A final turn (the closing
-        report or the session notes) is a long answer: it starts with the bigger budget. After the deadline has
-        passed, a research turn that was cut off goes straight to the closing report and one that timed out
-        pauses the task; a final turn that timed out is retried once (each retry is another full turn past the
-        time box)."""
-        budget = 4096 if final else 2048
+        with growing waits, and then the task pauses (model-timeout). The budget is the table's (scout/budgets.py:
+        "planner-turn", "final-turn" for the closing report or the session notes), by default the model's own
+        maximum. A turn cut off by the length limit stays an empty answer (AGENTS.md §3 rule 2); it is retried
+        with a bigger budget only while the budget is below the ceiling (a number in the table under the
+        setting), doubling up to the ceiling; at the ceiling it is returned as it is, never retried. After the
+        deadline has passed, a research turn that was cut off goes straight to the closing report and one that
+        timed out pauses the task; a final turn that timed out is retried once (each retry is another full
+        turn past the time box)."""
+        budget = budgets.tokens("final-turn" if final else "planner-turn", self.llm)
+        top = budgets.ceiling(self.llm, "planner")
         cuts = timeouts = 0
         while True:
             self._check_stop()
@@ -1291,9 +1294,10 @@ class Scout:
                     self.notify("model answer cut off after the time budget ended; closing instead of retrying")
                     return r
                 cuts += 1
-                if cuts >= 3:
+                if cuts >= 3 or budget >= top:          # at the maximum: a bigger budget does not exist
+                    self.notify(f"model answer cut off at max_tokens={budget}; not retried")
                     return r
-                budget = min(budget * 2, 8192)
+                budget = min(budget * 2, top)
                 self.notify(f"model answer cut off; retrying with max_tokens={budget}")
                 continue
             return r

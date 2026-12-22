@@ -40,7 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
-from . import vision_coords
+from . import budgets, vision_coords
 from .approvals import Action, FormFacts, needs_person, page_action, passive
 from .browser.agent_tools import SUBMIT_WORDS, is_field   # one rule for what counts as submitting
 from .config import vision_coords_setting
@@ -67,7 +67,6 @@ CONSENT_IN_TEXT = re.compile(
 ACCEPT_ALL = re.compile(r"\b(accept|allow|agree)\b.{0,12}\b(all|cookies|tracking)\b", re.I)
 KEYS = {"enter", "tab", "escape", "backspace", "delete", "space", "pageup", "pagedown", "home", "end",
         "arrowup", "arrowdown", "arrowleft", "arrowright"}
-LOOK_TOKENS = 2048        # the model reasons before answering (AGENTS.md §3 rule 2: never below 512)
 
 LOOK_SYSTEM = ("You read screenshots for a web research agent. Answer only from what is visible. If a CAPTCHA or "
                "bot check is on screen, say so and do not try to solve it. Never reveal or guess passwords.")
@@ -123,7 +122,7 @@ def _image_message(png: bytes, prompt: str) -> list[dict]:
 
 def look(llm, png: bytes, question: str) -> str:
     """Ask the vision role a question about a screenshot."""
-    r = llm.chat("vision", _image_message(png, question), max_tokens=LOOK_TOKENS)
+    r = llm.chat("vision", _image_message(png, question), max_tokens=budgets.tokens("vision-look", llm))
     answer = _strip(r.text)
     if not answer:
         raise RuntimeError("the vision model returned an empty answer")
@@ -147,7 +146,7 @@ def locate(llm, png: bytes, target: str, coords: str | None = None) -> dict:
               f'Reply with only a JSON object: {{"x": {conv.number}, "y": {conv.number}, "label": "<the visible text '
               'of what you chose>"}; or {"missing": "<why>"} if it is not visible; or {"captcha": true} if a CAPTCHA '
               'or bot check is showing.')
-    r = llm.chat("vision", _image_message(png, prompt), max_tokens=LOOK_TOKENS)
+    r = llm.chat("vision", _image_message(png, prompt), max_tokens=budgets.tokens("vision-locate", llm))
     got = parse_json(r.text)
     if not isinstance(got, dict):
         return {"missing": f"the vision model gave no usable position ({_strip(r.text)[:120]!r})"}

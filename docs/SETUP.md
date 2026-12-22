@@ -124,7 +124,7 @@ Scout needs only Strata's **OpenAI-compatible endpoint**, reachable from the wor
 
 | Behaviour | Consequence | How Scout handles it |
 | --- | --- | --- |
-| The model reasons before it answers (`reasoning_content`). | A small `max_tokens` can be used up entirely by reasoning, giving an empty answer with `finish_reason=length`. | Checks use at least 512 tokens and treat an empty answer as a failure. The eval runner counts truncated calls (`truncated_calls`). |
+| The model reasons before it answers (`reasoning_content`). | A small `max_tokens` can be used up entirely by reasoning, giving an empty answer with `finish_reason=length`. | Scout's own calls get the model's maximum answer length by default (`SCOUT_MAX_TOKENS`, §4.2); never less than 512. An empty answer is a failure. The eval runner counts truncated calls (`truncated_calls`). |
 | The first request after a restart is slow (expert-cache warm-up). | First calls can take minutes. | `SCOUT_REQUEST_TIMEOUT=300`. |
 | Strong prompt caching. | A repeated identical long prompt starts in about 0.3 s; a new 24k-token prompt takes about 22 s to start. | Agents should keep their context lean and keep repeated prefixes unchanged. |
 
@@ -166,6 +166,7 @@ cp .env.example .env
 | `SCOUT_SCRUB_PLACES` | `Springfield,Ohio` | Place names to remove from captured search pages (§8 step 6). |
 | `SCOUT_SCRUB_REGIONS` | `US` | ISO country codes to remove from captured pages. |
 | `SCOUT_VISION_COORDS` | `grid` | How the vision role gives a position on a screenshot: `grid` or `pixels` (below). |
+| `SCOUT_MAX_TOKENS` | `max` | How long a model answer may be: `max` (the model's own maximum) or a number of at least 512 (below). |
 | `SCOUT_HOME` | `~/.online-scout` | Scout's own folder for personal files: the vault and the site profiles (§4.5, §6.1). Never inside the repository. |
 | `SCOUT_VAULT_FILE` | (empty) | The vault file; empty = `$SCOUT_HOME/vault`. |
 | `SCOUT_VAULT_KEY` | (empty) | Only on a host with no OS keyring: the vault key (§4.5). |
@@ -174,6 +175,8 @@ cp .env.example .env
 `config/browsers.yaml` reads these with `${VAR:-default}`, so the committed config holds no machine details. `.env` is in `.gitignore`; never commit it.
 
 **Vision coordinates (`SCOUT_VISION_COORDS`).** When a vision tool clicks or types, the vision role says where the target is. With `grid` (the default) Scout asks for the centre on a 0–1000 grid on both axes ((0, 0) top left, (1000, 1000) bottom right), does not state the screenshot's size, and converts the answer to pixels itself (`px = round(x · (width − 1) / 1000)`, the same for y). With `pixels` Scout states the size and reads the answer as pixels. A value outside the range is a miss and nothing is clicked. Many vision models (Qwen-VL builds among them) are trained on the grid and answer on it even when asked for pixels, which is why `grid` is the default. Switch to `pixels` only for a model that answers in pixels: run `python -m evals.run --suites vision --repeats 3` with each value and keep the one whose point cases pass. In the browser, when the element under the converted point and the model's answer both carry a label, they must agree (one of the element's names; opposite words such as accept/reject never agree), or the action is a miss (`scout/vision.py`, `labels_agree`). Any other value is refused when Scout starts.
+
+**Answer length (`SCOUT_MAX_TOKENS`).** Answers are not capped by default: with `max` every model call may use the model's own maximum output, read once per run from what the server reports for the served model (the `/v1/models` entry, llama.cpp-style `/props` and `/health`, LiteLLM's `/model/info`: the largest output it allows, never more than its context length). A server that reports nothing gets `DEFAULT_MAX_TOKENS` (65536), and the startup check of `run` and `resume` says so. To cap answers, set a number, e.g. `SCOUT_MAX_TOKENS=16384`: every call then gets at most that (and never more than the server allows). Below 512 is refused (the model reasons first, rule 2). A server that refuses a budget is asked once more with the largest value its error states (for a context-length error, the room the prompt leaves), else with half; the startup check prints the value that works. Per call kind, the budgets are one table, `BUDGETS` in `scout/budgets.py`.
 
 ### 4.3 Scout's SSH key
 

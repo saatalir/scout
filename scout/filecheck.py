@@ -21,13 +21,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from . import budgets
 from .library import find_existing, index_entries, library_dir, norm_arxiv, norm_doi, norm_url, read_front_matter, sha256_file
 from .tools.web import pdf_text, title_in_text
 
 EDITION_PAGES = 8              # PDF pages read for an edition: the title page and the copyright page are early
 TEXT_CHARS = 40000             # of a plain-text file
 MAX_CLAIMS = 30
-CLAIMS_TOKENS = 2048           # one short answer; never below 512 (AGENTS.md §3 rule 2)
 
 # When the task saved nothing, a report is still asked about if it has any of these words (accents folded): it may
 # claim a save that did not happen. A task that saved anything is always asked about. The record line every report
@@ -322,7 +322,7 @@ def _parse(text: str) -> list[dict]:
 
 def list_claims(llm: Any, report: str) -> list[dict]:
     r = llm.chat("extractor", [{"role": "user", "content": PROMPT % report[:6000]}],
-                 max_tokens=CLAIMS_TOKENS, temperature=0.0, think=False)
+                 max_tokens=budgets.tokens("filecheck-claims", llm), temperature=0.0, think=False)
     return _parse(r.text)
 
 

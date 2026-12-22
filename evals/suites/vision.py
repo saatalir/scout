@@ -5,7 +5,7 @@ bounding boxes are known exactly and grounding answers can be scored.
 
 The cases go through Scout's own vision code (V2 Q9): text cases through
 `scout.vision.look`, point cases through `scout.vision.locate`, so the suite
-measures the prompt, the parser, the token budget (`LOOK_TOKENS`) and the
+measures the prompt, the parser, the token budget (`scout/budgets.py`) and the
 coordinate conversion the agent uses. Point cases run under the convention of
 `SCOUT_VISION_COORDS` (the model client's settings), recorded in each result.
 

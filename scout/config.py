@@ -8,6 +8,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+from .budgets import setting as max_tokens_setting
 from .vision_coords import CONVENTIONS as VISION_CONVENTIONS, DEFAULT as VISION_COORDS_DEFAULT
 
 ROLES = ("planner", "browser", "vision", "extractor")
@@ -25,6 +26,7 @@ class Settings:
     litellm_api_key: str
     request_timeout: float
     vision_coords: str = VISION_COORDS_DEFAULT  # how the vision role gives positions (scout/vision_coords.py)
+    max_tokens: int | None = None               # SCOUT_MAX_TOKENS: None = the model's own maximum (scout/budgets.py)
 
     @property
     def base_url(self) -> str:
@@ -96,4 +98,5 @@ def load_settings(env_file: str | os.PathLike | None = None) -> Settings:
         litellm_api_key=os.getenv("LITELLM_API_KEY", "sk-scout-local"),
         request_timeout=float(os.getenv("SCOUT_REQUEST_TIMEOUT", "300")),
         vision_coords=vision_coords_setting(),
+        max_tokens=max_tokens_setting(),
     )

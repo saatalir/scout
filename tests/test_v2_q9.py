@@ -20,7 +20,7 @@ from evals import core as eval_core
 from evals import run as eval_run
 from evals.suites import SUITES
 from evals.suites import vision as vision_suite
-from scout import config, vision, vision_coords
+from scout import budgets, config, vision, vision_coords
 from scout.llm import LLM
 from test_smoke import _env, mock_url  # noqa: F401  (the mock server fixture)
 
@@ -348,7 +348,8 @@ class Budgets:
 
     def chat(self, role, messages, **kw):
         default = inspect.signature(LLM.chat).parameters["max_tokens"].default
-        self.seen.append((role, kw.get("max_tokens", default)))
+        n = kw.get("max_tokens", default)
+        self.seen.append((role, budgets.ceiling(self, role) if n is None else n))   # None: the ceiling
         return SimpleNamespace(text='{"x": 500, "y": 500, "label": ""}', tool_calls=[], latency_s=0.0, raw=None,
                                prompt_tokens=1, completion_tokens=1,
                                message=SimpleNamespace(content="ok", tool_calls=None))
@@ -365,7 +366,7 @@ def test_no_eval_suite_asks_for_fewer_than_512_tokens():
             if isinstance(node, ast.keyword) and node.arg == "max_tokens" and isinstance(node.value, ast.Constant):
                 assert node.value.value >= 512, f"{path.name}:{node.value.lineno} max_tokens={node.value.value}"
     # At run time: every call every suite makes, whatever the budget is computed from.
-    assert vision.LOOK_TOKENS >= 512
+    assert all(budgets.tokens(kind, Budgets()) >= 512 for kind in budgets.BUDGETS)
     for name, suite in SUITES.items():
         llm = Budgets()
         suite.run(llm, 1)
@@ -378,7 +379,7 @@ def test_the_vision_suite_goes_through_locate_and_look():
     llm = Budgets()
     results = {r.case: r for r in vision_suite.run(llm, 1)}
     assert set(results) == {c.name for c in vision_suite.CASES}
-    assert all(n == vision.LOOK_TOKENS for _, n in llm.seen)            # one budget: Scout's own
+    assert {n for _, n in llm.seen} == {budgets.tokens("vision-locate", llm), budgets.tokens("vision-look", llm)}
     for case in vision_suite.CASES:
         r = results[case.name]
         assert r.gated is case.gated
