@@ -27,7 +27,7 @@ from .library import Item, find_existing, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
 from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_with_time_limit
-from . import campaign, evidence, handoffs, hints, liveness, signin, subtasks, sufficiency, trace
+from . import campaign, evidence, handoffs, hints, liveness, redact, signin, subtasks, sufficiency, trace
 from .subtasks import Part, PartStopped
 from .task import TaskRecord
 from .tools import academic, web
@@ -322,7 +322,8 @@ class Scout:
         user_notify = notify or (lambda msg: None)
 
         def notify_and_trace(msg: str) -> None:          # X2: what the user is told goes into the trace too
-            trace.event(record.dir, "note", text=str(msg)[:500])
+            msg = redact.scrub(record.dir, str(msg))       # S3: never a secret sign_in used
+            trace.event(record.dir, "note", text=msg[:500])
             user_notify(msg)
         self.notify = notify_and_trace
         self.max_steps = max_steps
@@ -341,6 +342,7 @@ class Scout:
         self.desktop_profile = desktop_profile        # whose host runs the desktop (default: the search profile's)
         self.site_moves = site_moves                  # S1: the browser moves to a site profile (not sub-agents)
         self._browser: BrowserRunner | None = None
+        self._secret_domains: tuple[str, ...] = ()     # S3: the domains sign_in used in this task (_hide_on)
         self._vision: VisionTools | None = None
         self._desktop: Desktop | None = None
         self.approvals = approvals or _policy_for(record)              # auto (default) | ask | deny
@@ -565,6 +567,7 @@ class Scout:
             self._browser.screens_dir = self.rec.dir / "screenshots"
             self._browser.scratch_dir = self.rec.scratch       # Q4: temporary files stay in the task folder
             self._browser.on_denial = self._denied_by_tool     # Q8: its gates record denial hints
+            self._browser.secret_domains = self._secret_domains   # S3: wider hiding where sign_in was used
         return self._browser
 
     def _resumed_profile(self, cfg, default: str) -> str:
@@ -666,7 +669,8 @@ class Scout:
         stay = self._sign_in_profile(entry, url)
         if stay is not None:
             return self._signed(site, stay, url=url)
-        result = signin.SignIn(self.browser, entry, approve=self._gate).run()
+        result = signin.SignIn(self.browser, entry, approve=self._gate, secrets=redact.for_task(self.rec.dir)).run()
+        self._hide_on(entry.domains)
         try:                                               # the browser tools act on the page as it is now
             self.browser.run(self.browser._read(), timeout=60)
         except Exception:  # noqa: BLE001 - the next browser_read reads it
@@ -692,21 +696,26 @@ class Scout:
             here = cfg.profiles.get(current)
             base = (here.base if here is not None and here.base else current)
             if site_profiles.routes_through_tor(cfg, base) != bool(self.rec.tor):
-                self._deny("site-profile-tor", f"make a site profile for {entry.site} based on {base}", url=url)
                 return signin.refused(f"the task's browser profile {base} does not go the way of this task's Tor "
                                       "choice, so no site profile is made from it", gate="site-profile-tor")
+            # only the entry's domains no site profile of this route has yet (one site profile per site and route)
+            tor = site_profiles.routes_through_tor(cfg, base)
+            owned = {d for p in site_profiles.site_profiles(cfg) if site_profiles.routes_through_tor(cfg, p.name) == tor
+                     for d in p.sites}
+            free = [d for d in entry.domains if d not in owned]
             name = _profile_name(entry.site, cfg)
             try:
-                sp = site_profiles.add(name, list(entry.domains), base=base)
+                sp = site_profiles.add(name, free, base=base) if free else None
             except (site_profiles.SiteProfileError, ValueError, OSError) as e:
                 return signin.refused(f"no site profile could be made for {entry.site}: {str(e)[:300]}")
-            made = {"at": round(time.time(), 3), "step": len(self.rec.steps) + 1, "profile": sp.name,
-                    "site": entry.site, "base": base}
-            with self._files_lock:
-                self.rec.state.setdefault("site_profiles_made", []).append(made)
-            trace.event(self.rec.dir, "site_profile_made", **{k: v for k, v in made.items() if k != "at"})
-            self.notify(f"made the site profile {sp.name} for {entry.site} (based on {base}), so the sign-in "
-                        "is kept for later tasks")
+            if sp is not None:                       # none left: the existing owner is where the browser moves
+                made = {"at": round(time.time(), 3), "step": len(self.rec.steps) + 1, "profile": sp.name,
+                        "site": entry.site, "base": base}
+                with self._files_lock:
+                    self.rec.state.setdefault("site_profiles_made", []).append(made)
+                trace.event(self.rec.dir, "site_profile_made", **{k: v for k, v in made.items() if k != "at"})
+                self.notify(f"made the site profile {sp.name} for {entry.site} (based on {base}), so the sign-in "
+                            "is kept for later tasks")
         moved = self._site_move(url)
         m = site_profiles.move_for(load_browser_config(), url, current=self.browser.profile, tor=bool(self.rec.tor))
         if m is not None:
@@ -719,6 +728,34 @@ class Scout:
                                       "sign-in page, then sign_in")
         return None
 
+    def _hide_on(self, domains: Any) -> None:
+        """S3: from now on, on these domains, the browser hides the values of e-mail, user-name and code fields too
+        in page listings and screenshots (BrowserRunner.secret_domains: page.snapshot, agent_tools.secret_masks)."""
+        self._secret_domains = tuple(dict.fromkeys((*self._secret_domains, *domains)))
+        if self._browser is not None:
+            self._browser.secret_domains = self._secret_domains
+
+    def _rearm_secrets(self) -> None:
+        """S3: a resumed task scrubs again what its earlier runs' sign-ins used (scout/redact.py keeps them in memory
+        only): the user names, passwords and seeds of the vault entries it signed in with. A vault that cannot be read
+        now leaves it at that (the record on disk was scrubbed when it was written)."""
+        sites = {str(x.get("site")) for x in self.rec.state.get("sign_ins") or [] if x.get("site")}
+        if not sites:
+            return
+        try:
+            from . import vault
+            store = vault.Vault()
+            secrets = redact.for_task(self.rec.dir)
+            for site in sites:
+                e = store.get(site)
+                if e is not None:
+                    secrets.add(e.username, "username")
+                    secrets.add(e.password, "password")
+                    secrets.add(e.otp_seed, "seed")
+                    self._hide_on(e.domains)
+        except Exception:  # noqa: BLE001 - never stops a resume
+            pass
+
     def _signed(self, site: str, r: "signin.Result", url: str | None = None) -> dict:
         """Record one sign_in: the site, the outcome and the reason (never a value), a hint for a refusal by a gate
         or a failure, a trace event; the model's answer (with the hand-off, when there is one)."""
@@ -726,10 +763,10 @@ class Scout:
                  "outcome": r.outcome, "reason": r.reason[:300], "submitted": r.submitted}
         with self._files_lock:
             self.rec.state.setdefault("sign_ins", []).append(entry)
+        if r.gate:
+            self._deny(r.gate, f"sign in to {site or 'a site'}", url=url, why=r.reason)
         if r.outcome == "failed":
             self._deny("sign-in-failed", f"sign in to {site}", url=url, why=r.reason)
-        elif r.gate:
-            self._deny(r.gate, f"sign in to {site or 'a site'}", url=url, why=r.reason)
         elif r.outcome == "handed-off" and r.handoff and "CAPTCHA" in r.handoff.get("reason", ""):
             self._deny("captcha", f"sign in to {site} (a CAPTCHA or bot check is on the page)", url=url)
         trace.event(self.rec.dir, "sign_in", site=site or None, outcome=r.outcome, reason=r.reason[:300])
@@ -896,7 +933,8 @@ class Scout:
         url = None
         if self._desktop is None:
             url = action.url or self._browser_page_url()
-        action = replace(action, url=url)
+        # S3: what the person is asked and what is recorded never carries a secret sign_in used
+        action = replace(action, url=url, summary=redact.scrub(self.rec.dir, action.summary))
         out = self._approval({"action_summary": action.summary}, url=url, action=action)
         self.rec.log("request_approval", {"action_summary": action.summary, "url": url}, True,
                      f"{out['decision']} ({out['by']}; {out['class']})")
@@ -1181,6 +1219,7 @@ class Scout:
         cuts = timeouts = 0
         while True:
             self._check_stop()
+            redact.scrub_obj(self.rec.dir, self.rec.messages)     # S3: the model never sees a secret sign_in used
             t0 = time.perf_counter()
             try:
                 r = self.model_policy.call(
@@ -1522,6 +1561,7 @@ class Scout:
                         + ". Start with run_playbook, giving the params from the objective. If it stops, continue "
                           "by hand from where it stopped.")})
         self._repair_transcript()
+        self._rearm_secrets()
         rec.pending_approval = None      # an approval an earlier run died at is asked again, not still "pending";
                                          # cleared before a campaign can end in _begin_session (and save)
         if self.session_minutes and self._begin_session():
@@ -1741,6 +1781,9 @@ class Scout:
                 if name == "sign_in" and isinstance(result, dict):
                     handoff = result.pop("_handoff", None)
                     ok = bool(result.get("signed_in"))
+                # S3: the choke point of every tool result: no secret sign_in used is logged or shown to the model
+                result = redact.scrub_obj(rec.dir, result)
+                handoff = redact.scrub_obj(rec.dir, handoff)
                 step = rec.log(name, args, ok, _short(result, 500), time.perf_counter() - t0, call_id=c.id)
             self._progress()
             trace.event(rec.dir, "tool", n=step.n, name=name, ok=ok, seconds=step.seconds, summary=step.summary[:300])

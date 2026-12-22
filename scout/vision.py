@@ -546,7 +546,8 @@ class VisionTools:
             unknown = el is None or self._blank(el)     # S1: the focus on the page itself is no known element
             if k == "enter" and (el or {}).get("password"):
                 self._denied("password", "press Enter in a password field", scr)
-                return {"error": "the focused field is a password field: Scout does not sign in. Use hand_to_human."}
+                return {"error": "the focused field is a password field: Scout does not sign in here. For a site in the "
+                                 "vault use sign_in; otherwise hand_to_human."}
             where = scr.state().get("url", scr.name)
             names = self._names(el or {})
             summary = str(a.get("action_summary") or (

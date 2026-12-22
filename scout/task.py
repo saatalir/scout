@@ -150,6 +150,11 @@ class TaskRecord:
             if self.__dict__.get("_frozen"):
                 return                            # given up by its parent (a stalled part): it writes nothing more
             self.updated = time.time()
+            # S3: the secrets sign_in used in this task never reach the file, nor stay in memory (scout/redact.py)
+            from .redact import lookup
+            secrets = lookup(self.dir)
+            if secrets is not None:
+                secrets.scrub_obj(self)
             self.dir.mkdir(parents=True, exist_ok=True)
             # A temporary name of this writer's own (two processes or threads never share one), then atomic.
             tmp = self.dir / f"task.json.{os.getpid()}.{threading.get_ident()}.{next(_TMP_COUNTER)}.tmp"

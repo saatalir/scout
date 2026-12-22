@@ -20,7 +20,10 @@ _lock = threading.Lock()
 
 
 def event(folder: Path, kind: str, **fields: Any) -> None:
-    line = json.dumps({"t": round(time.time(), 3), "kind": kind, **fields}, ensure_ascii=False, default=str)
+    from .redact import scrub, scrub_obj           # S3: no secret sign_in used reaches the trace
+    fields = scrub_obj(folder, dict(fields))
+    line = scrub(folder, json.dumps({"t": round(time.time(), 3), "kind": kind, **fields}, ensure_ascii=False,
+                                    default=str))
     try:
         with _lock:
             folder.mkdir(parents=True, exist_ok=True)

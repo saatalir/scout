@@ -30,7 +30,8 @@ class StepLog:
                 f"{args} -> {summary}")
 
     def __call__(self, rec, step) -> None:
-        self._f.write(self.line(rec, step) + "\n")
+        from .redact import scrub                       # S3: never a secret sign_in used
+        self._f.write(scrub(rec.dir, self.line(rec, step)) + "\n")
         self._f.flush()
         try:
             os.fsync(self._f.fileno())          # on disk before the next step starts

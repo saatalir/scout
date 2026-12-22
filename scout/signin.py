@@ -9,7 +9,11 @@ What happens, in code, in this order:
    subdomain of one, by scout/sitematch.py's rule (never a registrable-domain guess); over https, or plain http only
    on a loopback host (`PLAIN_HTTP_OK`: a loopback address, `localhost`, a name under `.localhost`). Every step checks
    it again, and also every frame whose fields are used and the URL the form submits to. Refused: the Q8 gate
-   `sign-in-domain`; nothing is typed.
+   `sign-in-domain`; nothing is typed. And again at the moment of use (`SignIn._checked`): immediately before every
+   fill and every submit, the page, the frame, the element's own document and the live form target (`LIVE_JS`); the
+   element by its handle, bound to its document. A password or code goes only into a form whose method is an
+   explicit post (or no form: a script sends it). A request guard on the browser context aborts, for the whole
+   sign-in, any request that carries a secret to a host off the entry's domains (`SignIn._guard`).
 3. The site profile (the agent, `Scout._sign_in_profile`): the browser moves to the entry's site profile so the
    sign-in persists; none for the site: one is made from the profile of the task's route. Never across the Tor choice.
 4. The fields (FIELD_RULES, one ordered table), the submit control (SUBMIT_RULES), steps (user name, then Next, then
@@ -24,8 +28,11 @@ The secret never leaves the vault and the page. Values are filled by Playwright'
 through no agent tool, into no log. The page JS here reads attributes and label texts, never a field's value. A
 filled field is marked `data-scout-secret`, so a page snapshot never reads it, and every screenshot masks it (with
 every password and one-time-code field: `agent_tools.secret_masks`). Errors carry a fixed text, never an exception's.
-The model gets `{signed_in: true}` or `{signed_in: false, reason, next}`; the record keeps the site, the outcome and
-the reason.
+Before anything is typed, the user name, the password and the seed (and each code when it is computed) go to the
+task's scrubber (scout/redact.py): whatever the site echoes back is replaced wherever text is recorded or shown to
+the model. The model gets `{signed_in: true}` or `{signed_in: false, reason, next}`; the record keeps the site, the
+outcome and the reason. Anything that ends a sign-in after a submit is a failed attempt (it counts toward
+ATTEMPT_LIMIT).
 """
 
 from __future__ import annotations
@@ -33,6 +40,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import re
+import secrets
 from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import urlsplit
@@ -202,7 +210,7 @@ def pick(fields: list[Field], *, after_secret: bool) -> Picked:
         for f in fields:
             if f.type == "password":
                 every[f.form] = every.get(f.form, 0) + 1
-        if any(every[f.form] > 1 for f in pws if f.form[1] >= 0):
+        if any(every[f.form] > 1 for f in pws):          # in one form, or outside forms in one frame
             return Picked(problem="a form has several password fields (a sign-up or a password change), not a sign-in")
         if len(pws) == 1:
             out.password = pws[0]
@@ -288,6 +296,7 @@ class Facts:
     secret_sent: bool           # a password or a one-time code was submitted in this sign-in
     password_field: bool        # a password field is still (or again) on the page
     error_text: bool            # error words appeared that were not on the page before the submit
+    otp_field: bool             # a one-time-code field is still (or again) on the page
     path_changed: bool          # the page moved to another path ...
     same_site: bool             # ... on the entry's domains
 
@@ -306,11 +315,13 @@ OUTCOME_RULES: tuple[OutcomeRule, ...] = (
                 lambda f: f.password_field and f.error_text),
     OutcomeRule(False, "the site showed an error (such as incorrect or invalid) after the submit",
                 lambda f: f.error_text),
-    OutcomeRule(True, "the password field is gone and no error shows",
-                lambda f: not f.password_field and not f.error_text),
-    OutcomeRule(True, "the page moved to another path on the same site, with no password field",
-                lambda f: f.path_changed and f.same_site and not f.password_field),
+    OutcomeRule(True, "the page moved to another path on the same site, with no password or code field",
+                lambda f: f.path_changed and f.same_site and not f.password_field and not f.otp_field),
+    OutcomeRule(True, "the password and code fields are gone and no error shows",
+                lambda f: f.same_site and not f.password_field and not f.otp_field),
 )
+# Each rule is the first match for some facts (test_every_outcome_rule_is_reachable). Anything else, such as a code
+# field shown again with words Scout does not know, is UNCLEAR: a failure.
 UNCLEAR = "could not confirm the sign-in"
 
 
@@ -342,13 +353,15 @@ def limit_reached(state: dict, site: str) -> dict | None:
 
 
 # -- the page JS ---------------------------------------------------------------------------------------------------
-# Runs in one frame. Tags each visible field and button with data-scout-cand, returns their attributes and label
-# texts (FORM_JS's helpers: never a field's value; a button's own caption is its name), where each form submits (the
-# action attribute, resolved), the strings of the frames (src and title) and CAPTCHA widgets, and the page's text.
+# Runs in one frame. Tags each visible field and button with data-scout-cand (the survey's own random nonce and a
+# number: a page Scout did not survey, such as one a script navigated to, cannot carry a tag that matches), returns
+# their attributes and label texts (FORM_JS's helpers: never a field's value; a button's own caption is its name),
+# where each form submits (the action attribute, resolved), the strings of the frames (src and title) and CAPTCHA
+# widgets, and the page's text.
 
 def _survey_js() -> str:
     from .browser.agent_tools import FORM_JS
-    return "() => {" + FORM_JS + r"""
+    return "(nonce) => {" + FORM_JS + r"""
   const vis = (el) => {
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
@@ -357,11 +370,10 @@ def _survey_js() -> str:
   };
   const forms = [...document.querySelectorAll('form')];
   const fIdx = (el) => { const f = _formOf(el); return f ? forms.indexOf(f) : -1; };
-  const D = document.documentElement;
-  let next = Number(_attr(D, 'data-scout-cand-next') || '1');
+  let next = 1;
   const tag = (el) => {
-    let k = _attr(el, 'data-scout-cand');
-    if (!k) { k = 's' + next++; Element.prototype.setAttribute.call(el, 'data-scout-cand', k); }
+    const k = nonce + '-' + next++;
+    Element.prototype.setAttribute.call(el, 'data-scout-cand', k);
     return k;
   };
   const resolve = (a) => {
@@ -390,7 +402,6 @@ def _survey_js() -> str:
                             (_has(f, 'action') ? _attr(f, 'action') : null));
     buttons.push({k: tag(el), names: ownNames(el), submitter, form: fIdx(el), action});
   }
-  D.setAttribute('data-scout-cand-next', String(next));
   const formActions = forms.map(f => resolve(_has(f, 'action') ? _attr(f, 'action') : null));
   const frames = [...document.querySelectorAll('iframe, frame')].map(f => (_attr(f, 'src') || '') + ' ' + (_attr(f, 'title') || ''));
   let widgets = 0;
@@ -407,6 +418,46 @@ def _survey_js() -> str:
 SURVEY_JS = _survey_js()
 
 
+def _live_js() -> str:
+    """Read at the moment of typing or submitting, on the element itself (its own document): the document's URL,
+    whether the element is still in it, and where and how its form submits now (the submitter's formaction and
+    formmethod, else the form's action and method, by getAttribute; a script may have changed them since the
+    survey). Never a value."""
+    from .browser.agent_tools import FORM_JS
+    return "(el, btn) => {" + FORM_JS + r"""
+  const doc = el.ownerDocument;
+  const out = {doc: doc ? doc.URL : null, connected: !!el.isConnected, form: false, action: null, method: null};
+  const form = _formOf(el);
+  if (!form) return out;
+  out.form = true;
+  let sub = null;
+  if (btn) {
+    const t = btn.tagName.toLowerCase(), ty = (_attr(btn, 'type') || '').trim().toLowerCase();
+    if (((t === 'button' && (ty === '' || ty === 'submit')) || (t === 'input' && ['submit', 'image'].includes(ty)))
+        && _formOf(btn) === form) sub = btn;
+  }
+  const pick = (a) => (sub && _has(sub, 'form' + a)) ? _attr(sub, 'form' + a) : (_has(form, a) ? _attr(form, a) : null);
+  const m = pick('method');
+  out.method = m === null ? null : m.trim().toLowerCase();
+  const a = pick('action');
+  if (a === null || a.trim() === '') out.action = doc.URL;
+  else { try { out.action = new URL(a.trim(), doc.baseURI).href; } catch (e) { out.action = 'invalid:'; } }
+  return out;
+}
+"""
+
+
+LIVE_JS = _live_js()
+
+
+def _page_facts_js() -> str:
+    from .browser.agent_tools import FORM_JS
+    return "() => {" + FORM_JS + "\n  return pageFacts();\n}"
+
+
+PAGE_FACTS_JS = _page_facts_js()
+
+
 def captcha_seen(raw_text: str, title: str, frame_strings: list[str], widgets: int) -> bool:
     """A CAPTCHA or bot check (the detection the vision tools and the search engines use): a widget, a frame that
     names one, or challenge wording on the page."""
@@ -418,7 +469,9 @@ def captcha_seen(raw_text: str, title: str, frame_strings: list[str], widgets: i
 
 async def survey(page: Any, domains: tuple[str, ...], *, after_secret: bool = False) -> Survey:
     """The page as sign_in sees it. The main frame's URL must pass the domain check; another frame's fields count only
-    when its own URL passes it too; a form whose target (or a button whose formaction) fails it is a problem."""
+    when its own URL passes it too; a form whose target (or a button whose formaction) fails it is a problem. The
+    elements are tagged with a fresh random nonce."""
+    nonce = "c" + secrets.token_hex(8)
     out = Survey(url=page.url)
     out.problem = url_problem(page.url, domains)
     if out.problem:
@@ -431,7 +484,7 @@ async def survey(page: Any, domains: tuple[str, ...], *, after_secret: bool = Fa
             if CAPTCHA_WORDS.search(fr.url or ""):
                 out.captcha = True
         try:
-            raw = await fr.evaluate(SURVEY_JS)
+            raw = await fr.evaluate(SURVEY_JS, nonce)
         except Exception:  # noqa: BLE001 - a frame that went away or refuses scripts: its fields do not count
             continue
         if not isinstance(raw, dict):
@@ -482,6 +535,10 @@ NEXT_FAILED = ("Do not try again in this task. The person checks the vault entry
                "--replace`) or signs in by hand-off: hand_to_human.")
 
 
+BLOCKED = ("the page tried to send the credentials to another site during the sign-in; Scout blocked the request "
+           "and stopped")
+
+
 def refused(reason: str, next_: str = NEXT_HAND_OFF, gate: str | None = None) -> Result:
     return Result(False, "refused", reason, next_, gate=gate)
 
@@ -496,16 +553,66 @@ class Stop(Exception):
 
 class SignIn:
     """One sign-in on the browser's current page with one vault entry. Runs the browser steps on the runner's loop
-    and the approval gate (`approve`, the agent's `_gate`) on the caller's thread."""
+    and the approval gate (`approve`, the agent's `_gate`) on the caller's thread.
+
+    Time of check and time of use: the survey's findings are not trusted at the moment of typing. Immediately before
+    every fill and every submit, on the browser's loop and in the same step as the action, the page's URL, the
+    target frame's URL and the element's own document's URL pass the domain check again, and where and how the form
+    submits is read again from the live page (a script may change them, even from the user-name field's input
+    handler). The element is used by its handle, which is bound to the document it was found in: a page a script
+    navigated to (even one that copies the tags) is never typed into. A sign-in form that sends a password or a code
+    by GET (an absent method is GET) is refused. And for the whole sign-in, a request guard on the browser context
+    aborts any request that carries one of the secrets to a host off the entry's domains."""
 
     def __init__(self, runner: Any, entry: Any, approve: Callable[[Action], bool], *,
-                 otp: Callable[[Any], str] | None = None):
-        from . import vault
+                 otp: Callable[[Any], str] | None = None, secrets: Any = None):
+        from . import redact, vault
         self.r, self.entry, self.approve = runner, entry, approve
         self.otp = otp or vault.otp_now
         self.domains = tuple(entry.domains)
+        self.secrets = secrets if secrets is not None else redact.Secrets()
         self.secret_sent = False
         self.submitted = False
+        self.blocked = False                 # the request guard stopped a request carrying a secret elsewhere
+        self._filled: list[Any] = []         # the handles filled in the current step (cleared on a failure)
+        self._context: Any = None
+
+    def _remember(self) -> None:
+        """The secrets this sign-in may use, known to the task's scrubber (scout/redact.py) before anything is typed."""
+        self.secrets.add(self.entry.username, "username")
+        self.secrets.add(self.entry.password, "password")
+        self.secrets.add(self.entry.otp_seed, "seed")
+
+    # the request guard (on the runner's loop)
+    async def _guard(self, route: Any, request: Any) -> None:
+        try:
+            try:
+                body = request.post_data_buffer
+                text = body.decode("utf-8", "replace") if body else ""
+            except Exception:  # noqa: BLE001 - a body that cannot be read may carry anything
+                text = None
+            carried = self.secrets.contains(request.url) or text is None or self.secrets.contains(text)
+            if carried and url_problem(request.url, self.domains):
+                self.blocked = True
+                await route.abort()
+                return
+        except Exception:  # noqa: BLE001 - fall through to the other handlers
+            pass
+        try:
+            await route.fallback()
+        except Exception:  # noqa: BLE001 - the request was already handled or the page went away
+            pass
+
+    def _watch(self, on: bool) -> None:
+        async def go():
+            if on:
+                page = await self.r._ensure()
+                self._context = page.context
+                await self._context.route("**/*", self._guard)
+            elif self._context is not None:
+                ctx, self._context = self._context, None
+                await ctx.unroute("**/*", self._guard)
+        self.r.run(go(), timeout=30)
 
     # browser pieces (on the runner's loop)
     def _survey(self) -> Survey:
@@ -514,51 +621,131 @@ class SignIn:
             return await survey(page, self.domains, after_secret=self.secret_sent)
         return self.r.run(go(), timeout=60)
 
-    def _fill(self, f: Field, value: str, what: str) -> None:
+    def _live_problem(self, live: Any, secret_step: bool) -> Result | None:
+        """What the element's own document and its form say at the moment of use."""
+        if not isinstance(live, dict) or not live.get("connected"):
+            return refused("the sign-in page changed while Scout was filling it", "browser_read, then sign_in again "
+                           "or hand_to_human")
+        why = url_problem(live.get("doc"), self.domains)
+        if why:
+            return refused(f"the page changed while Scout was filling it: {why}", gate="sign-in-domain")
+        if live.get("form"):
+            why = url_problem(live.get("action"), self.domains)
+            if why:
+                return refused(f"the sign-in form submits to another place: {why}", gate="sign-in-domain")
+            if secret_step and live.get("method") != "post":
+                return refused("the sign-in form sends with GET (no method=\"post\"): the password or code would "
+                               "go into the address, where histories and logs keep it", "hand_to_human")
+        return None
+
+    async def _checked(self, target: Field, button: Button | None, *, secret_step: bool) -> tuple[Any, Any]:
+        """At the moment of use: the page's and the frame's URL pass the domain check, the request guard blocked
+        nothing, the element is found in its frame (by this survey's tag) and its own document and form pass
+        `_live_problem`. Returns the element's handle and the button's (bound to their documents)."""
+        page = await self.r._ensure()
+        for u in (page.url, target.frame.url):
+            why = url_problem(u, self.domains)
+            if why:
+                raise Stop(refused(f"the page changed while Scout was signing in: {why}", gate="sign-in-domain"))
+        if self.blocked:
+            raise Stop(refused(BLOCKED, gate="sign-in-domain"))
+        h = await target.frame.query_selector(f'[data-scout-cand="{target.k}"]')
+        bh = None
+        if button is not None:
+            bh = await button.frame.query_selector(f'[data-scout-cand="{button.k}"]')
+        if h is None or (button is not None and bh is None):
+            raise Stop(refused("the sign-in page changed while Scout was filling it", "browser_read, then sign_in "
+                               "again or hand_to_human"))
+        problem = self._live_problem(await h.evaluate(LIVE_JS, bh), secret_step)
+        if problem is None and bh is not None:
+            here = await bh.evaluate("(el) => ({doc: el.ownerDocument ? el.ownerDocument.URL : null, "
+                                     "connected: !!el.isConnected, form: false})")
+            problem = self._live_problem(here, False)
+        if problem is not None:
+            raise Stop(problem)
+        return h, bh
+
+    def _fill(self, f: Field, value: Callable[[], str], what: str, button: Button | None, secret_step: bool) -> None:
         async def go():
-            loc = f.frame.locator(f'[data-scout-cand="{f.k}"]').first
-            await loc.evaluate("el => Element.prototype.setAttribute.call(el, 'data-scout-secret', '1')")
-            await loc.fill(value, timeout=FILL_TIMEOUT_MS)
+            h, _ = await self._checked(f, button, secret_step=secret_step)
+            await h.evaluate("el => Element.prototype.setAttribute.call(el, 'data-scout-secret', '1')")
+            self._filled.append(h)
+            await h.fill(value(), timeout=FILL_TIMEOUT_MS)
         try:
             self.r.run(go(), timeout=30)
+        except Stop:
+            raise
         except Exception:  # noqa: BLE001 - never an exception's text: it could quote what was typed
             raise Stop(refused(f"could not fill the {what} field", NEXT_HAND_OFF)) from None
 
-    def _clear(self, fields: list[Field]) -> None:
+    def _clear(self) -> None:
+        """Empty the fields filled in this step, by their handles (never a page a script navigated to)."""
+        handles, self._filled = self._filled, []
+
         async def go():
-            for f in fields:
+            for h in handles:
                 try:
-                    await f.frame.locator(f'[data-scout-cand="{f.k}"]').first.fill("", timeout=FILL_TIMEOUT_MS)
-                except Exception:  # noqa: BLE001 - best effort: the page is left as it is
+                    await h.fill("", timeout=2000)
+                except Exception:  # noqa: BLE001 - best effort: a page that went away keeps nothing of ours
                     pass
         try:
             self.r.run(go(), timeout=30)
         except Exception:  # noqa: BLE001
             pass
 
-    def _facts(self, target: Field | Button) -> dict:
+    def _facts(self, target: Field | Button) -> dict | None:
+        """What the approval gate is told: the element's names and form (FORM_FACTS_JS) and the page's facts from
+        every frame (R0: a card field in the main page counts when the sign-in form is in a frame). None when the
+        element's or any live frame's facts could not be read: the caller refuses (fail closed)."""
         from .browser.agent_tools import FORM_FACTS_JS, with_frames
 
-        async def go():
-            page = await self.r._ensure()
-            try:
-                facts = await target.frame.locator(f'[data-scout-cand="{target.k}"]').first.evaluate(FORM_FACTS_JS)
-            except Exception:  # noqa: BLE001 - unknown facts only make the gate stricter
-                facts = {}
-            return with_frames(facts or {}, page)
-        try:
-            return self.r.run(go(), timeout=30)
-        except Exception:  # noqa: BLE001
-            return {}
+        async def page_facts(fr: Any) -> dict | None:
+            for attempt in (1, 2):
+                try:
+                    pf = await fr.evaluate(PAGE_FACTS_JS)
+                    if isinstance(pf, dict) and isinstance(pf.get("controls"), list):
+                        return pf
+                except Exception:  # noqa: BLE001 - tried again once (a frame between two documents)
+                    pass
+                if fr.is_detached():
+                    return {"controls": [], "frames": []}       # gone: nothing of it is on the page
+                await asyncio.sleep(0.3)
+            return None
 
-    def _press(self, button: Button | None, anchor: Field) -> None:
         async def go():
             page = await self.r._ensure()
-            if button is not None:
-                await button.frame.locator(f'[data-scout-cand="{button.k}"]').first.click(timeout=LOAD_TIMEOUT_MS)
+            h = await target.frame.query_selector(f'[data-scout-cand="{target.k}"]')
+            if h is None:
+                return None
+            facts = await h.evaluate(FORM_FACTS_JS)
+            if not isinstance(facts, dict) or not isinstance(facts.get("page"), dict) or \
+                    not isinstance(facts["page"].get("controls"), list):
+                return None
+            controls, hosts = list(facts["page"]["controls"]), list(facts["page"].get("frames") or [])
+            for fr in list(page.frames):
+                if fr is target.frame:
+                    continue
+                pf = await page_facts(fr)
+                if pf is None:
+                    return None
+                controls += pf["controls"]
+                hosts += [x for x in pf.get("frames") or [] if x]
+            facts["page"] = {"controls": controls, "frames": list(dict.fromkeys(hosts))}
+            return with_frames(facts, page)
+        try:
+            return self.r.run(go(), timeout=60)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _press(self, button: Button | None, anchor: Field, secret_step: bool) -> None:
+        async def go():
+            page = await self.r._ensure()
+            h, bh = await self._checked(anchor, button, secret_step=secret_step)
+            self.submitted = True                     # from here on, the attempt counts (ATTEMPT_LIMIT)
+            if bh is not None:
+                await bh.click(timeout=LOAD_TIMEOUT_MS)
             else:
-                await anchor.frame.locator(f'[data-scout-cand="{anchor.k}"]').first.press("Enter",
-                                                                                       timeout=LOAD_TIMEOUT_MS)
+                await h.press("Enter", timeout=LOAD_TIMEOUT_MS)
             for state in ("domcontentloaded", "load"):
                 try:
                     await page.wait_for_load_state(state, timeout=LOAD_TIMEOUT_MS)
@@ -567,18 +754,23 @@ class SignIn:
             await asyncio.sleep(SETTLE_SECONDS)
         try:
             self.r.run(go(), timeout=60)
+        except Stop:
+            raise
         except Exception:  # noqa: BLE001
             raise Stop(refused("could not submit the sign-in form", NEXT_HAND_OFF)) from None
 
     # the steps
-    def _gate(self, s: Survey, anchor: Field, button: Button | None, filled: list[Field]) -> None:
+    def _gate(self, s: Survey, anchor: Field, button: Button | None) -> None:
         """The submit's own checks: where the form submits passes the domain check, and the approval gate approves
-        it as a sign-in (a payment or identity page still goes to the person)."""
+        it as a sign-in (a payment or identity page still goes to the person). Facts that cannot be read: refused."""
         target = button.action if button is not None else s.form_actions.get(anchor.form)
         if target is not None and url_problem(target, self.domains):
             raise Stop(refused(f"the sign-in form submits to another place: {url_problem(target, self.domains)}",
                                gate="sign-in-domain"))
         facts = self._facts(button or anchor)
+        if facts is None:
+            raise Stop(refused("Scout could not read the page's facts (whether it is a payment or identity page), "
+                               "so it does not sign in on it", "hand_to_human"))
         names = tuple(dict.fromkeys(n for n in ((*button.names,) if button else ()) + tuple(facts.get("names") or ())
                                     if n))
         from .browser.agent_tools import form_facts
@@ -601,52 +793,76 @@ class SignIn:
                              ["Open the URL in the live view or the browser window", "Solve the check",
                               "Sign in", "Resume the task"])
 
+    def _code(self) -> str:
+        code = self.otp(self.entry)
+        self.secrets.add(code, "code")
+        return code
+
     def _step(self, s: Survey, p: Picked) -> str:
         """Fill and submit one step; returns what was sent (user | password | otp)."""
+        entry = self.entry
         if p.password is not None:
-            fill = ([(p.username, self.entry.username, "user name")] if p.username is not None else []) + \
-                   [(p.password, self.entry.password, "password")]
+            fill = ([(p.username, lambda: entry.username, "user name")] if p.username is not None else []) + \
+                   [(p.password, lambda: entry.password, "password")]
             sent = "password"
         elif p.otp is not None:
-            if not self.entry.otp_seed:
-                raise self._handoff(s, f"Sign-in to {self.entry.site}: the site asks for a one-time code, and the "
+            if not entry.otp_seed:
+                raise self._handoff(s, f"Sign-in to {entry.site}: the site asks for a one-time code, and the "
                                        "vault entry has no seed for one. Enter the code sent to you.",
                                     ["Open the URL in the live view or the browser window",
                                      "Enter the code sent to you (by app, text or mail)", "Submit it",
                                      "Resume the task"])
-            fill = [(p.otp, None, "one-time code")]
+            fill = [(p.otp, self._code, "one-time code")]
             sent = "otp"
         else:
-            fill = [(p.username, self.entry.username, "user name")]
+            fill = [(p.username, lambda: entry.username, "user name")]
             sent = "user"
+        secret_step = sent != "user"
         anchor = fill[-1][0]
-        button, problem = submit_for(anchor, s.buttons, secret_step=sent != "user")
+        button, problem = submit_for(anchor, s.buttons, secret_step=secret_step)
         if problem:
             raise Stop(refused(problem, "hand_to_human"))
-        self._gate(s, anchor, button, [f for f, _, _ in fill])
+        self._gate(s, anchor, button)
+        self._filled = []
         try:
-            for f, value, what in fill:
-                self._fill(f, value if value is not None else self.otp(self.entry), what)
+            for f, value, what in fill:           # each fill checks the page again (a script may have moved it)
+                self._fill(f, value, what, button, secret_step)
+            self._press(button, anchor, secret_step)
         except Stop:
-            self._clear([f for f, _, _ in fill])
+            self._clear()
             raise
-        self.submitted = True
-        self._press(button, anchor)
+        self._filled = []
         if sent in ("password", "otp"):
             self.secret_sent = True
         return sent
 
     def run(self) -> Result:
+        self._remember()
         try:
-            return self._run()
+            self._watch(True)
+        except Exception:  # noqa: BLE001 - without the guard, nothing is typed
+            return refused("Scout could not watch the page's requests during the sign-in, so it does not sign in",
+                           "hand_to_human")
+        try:
+            r = self._run()
         except Stop as e:
-            e.result.submitted = e.result.submitted or self.submitted
-            return e.result
+            r = e.result
         except Exception:  # noqa: BLE001 - never an exception's text; a submitted attempt counts as failed
+            r = refused("the browser failed before anything was submitted", "browser_read, then sign_in again or "
+                        "hand_to_human")
             if self.submitted:
-                return Result(False, "failed", "the browser failed during the sign-in", NEXT_FAILED, submitted=True)
-            return refused("the browser failed before anything was submitted", "browser_read, then sign_in again "
-                           "or hand_to_human")
+                r = Result(False, "failed", "the browser failed during the sign-in", NEXT_FAILED)
+        finally:
+            try:
+                self._watch(False)
+            except Exception:  # noqa: BLE001
+                pass
+        if self.blocked:                      # the page tried to send a secret elsewhere: never a success
+            r = refused(BLOCKED, gate="sign-in-domain")
+        r.submitted = r.submitted or self.submitted
+        if r.submitted and r.outcome == "refused":     # anything that ends a sign-in after a submit is a failure
+            r.outcome, r.next = "failed", NEXT_FAILED
+        return r
 
     def _run(self) -> Result:
         sent: list[str] = []
@@ -682,6 +898,7 @@ class SignIn:
     def _outcome(self, before: Survey, after: Survey, errors: bool) -> Result:
         same = url_problem(after.url, self.domains) is None
         facts = Facts(secret_sent=self.secret_sent, password_field=bool(after.passwords()), error_text=errors,
+                      otp_field=bool(fields_for("otp", after.fields, after_secret=True)),
                       path_changed=urlsplit(after.url).path != urlsplit(before.url).path, same_site=same)
         ok, why = outcome(facts)
         if ok:

@@ -10,7 +10,9 @@ whether a cookie/consent banner or a dialog seems to be open.
 Safety: password fields are listed (the agent must know they exist so it can
 use sign_in or hand sign-ins to the human) but their values are never read; nor
 are the values of one-time-code and sign-in user-name fields, or of any field
-sign_in filled (S3).
+sign_in filled (S3); on a sign-in page (a password field on it, or a site
+sign_in used: `wide_secrets`) nor those of e-mail, user, login, code, 2fa and
+verification fields.
 """
 
 from __future__ import annotations
@@ -21,7 +23,7 @@ from typing import Any
 from playwright.async_api import Page
 
 SNAPSHOT_JS = r"""
-(maxElements) => {
+(maxElements, wideSecrets) => {
   const isVisible = (el) => {
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
@@ -69,6 +71,8 @@ SNAPSHOT_JS = r"""
   const sel = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], ' +
               '[role=checkbox], [role=radio], [role=tab], [role=menuitem], [role=option], [role=switch], ' +
               '[contenteditable=""], [contenteditable=true], [onclick]';
+  const WIDE = /user|login|e-?mail|otp|code|2fa|verif/i;
+  const signInPage = !!wideSecrets || !!document.querySelector('input[type=password i]');
   let next = Number(document.documentElement.getAttribute('data-scout-next') || '1');
   const elements = [];
   for (const el of document.querySelectorAll(sel)) {
@@ -83,9 +87,13 @@ SNAPSHOT_JS = r"""
     if (tag === 'a') item.href = el.href;
     // S3: a password, a one-time code, a sign-in user name or any field sign_in filled (data-scout-secret): only
     // whether it is filled, never its value.
+    // On a sign-in page (a password field on it, or a page of a site sign_in used in this task: wideSecrets), also
+    // e-mail fields and fields whose name, id or autocomplete says user, login, email, otp, code, 2fa or verif.
     const ac = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
+    const said = [el.getAttribute('name'), el.getAttribute('id'), el.getAttribute('autocomplete')].join(' ');
     const secret = type === 'password' || el.hasAttribute('data-scout-secret') ||
-                   ['username', 'one-time-code', 'current-password', 'new-password'].some(t => ac.includes(t));
+                   ['username', 'one-time-code', 'current-password', 'new-password'].some(t => ac.includes(t)) ||
+                   (signInPage && tag === 'input' && (type === 'email' || WIDE.test(said)));
     if (secret) item.value = el.value ? '(filled)' : '';
     else if (tag === 'input' && ['checkbox', 'radio'].includes(type)) item.checked = el.checked;
     else if ((tag === 'input' && type !== 'image') || tag === 'textarea') item.value = (el.value || '').slice(0, 200);
@@ -206,8 +214,10 @@ class PageView:
         return out
 
 
-async def snapshot(page: Page, max_elements: int = 150) -> PageView:
-    raw = await page.evaluate(SNAPSHOT_JS, max_elements)
+async def snapshot(page: Page, max_elements: int = 150, wide_secrets: bool = False) -> PageView:
+    """The page model. `wide_secrets` (S3): the page belongs to a site sign_in used in this task, so e-mail,
+    user-name and code fields show only whether they are filled (as on any page with a password field)."""
+    raw = await page.evaluate(f"(a) => ({SNAPSHOT_JS.strip()})(a[0], a[1])", [max_elements, bool(wide_secrets)])
     els = [Element(**{k: v for k, v in e.items() if k in Element.__dataclass_fields__}) for e in raw["elements"]]
     return PageView(url=raw["url"], title=raw["title"], elements=els, text=raw["text"], forms=raw["forms"],
                     cookie_banner=raw["cookie_banner"], dialog_open=raw["dialog_open"], truncated=raw["truncated"],

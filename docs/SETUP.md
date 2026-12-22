@@ -272,7 +272,12 @@ the one-time code or the notes.
    subdomain of one (the vault's rule, §4.5), over `https`; plain `http` only on a loopback host (`127.0.0.1`,
    `localhost`, a name under `.localhost`). The same holds for a frame that holds the form and for the address the
    form submits to. A look-alike, another site, a frame of another site or a form that posts elsewhere is refused
-   before anything is typed, and kept as a denial hint (`sign-in-domain`).
+   before anything is typed, and kept as a denial hint (`sign-in-domain`). The check is made again at the moment of
+   typing and of submitting, on the live page: just before each field is filled and before the submit, the page's
+   address, the frame's address and where and how the form submits are read again (a page's own script can change
+   them while Scout types, even from the user-name field), and each field is filled in the very page where Scout
+   found it (a page a script navigated to is never typed into). For the whole sign-in, a request from the browser
+   that carries the password, the user name or a code to any other site is blocked, and the sign-in stops.
 2. **The site profile.** The browser moves to the site profile for the site (§6.1), so the sign-in is kept for
    later tasks. When there is none, Scout makes one for the entry's domains, named after the entry, based on the
    profile the task runs in, and says so (`state.site_profiles_made`). A task never leaves its Tor choice: when the
@@ -281,24 +286,50 @@ the one-time code or the notes.
 3. **The fields and steps.** Scout finds the user-name field, the password field and the form's submit button
    (`FIELD_RULES`, `SUBMIT_RULES` in `scout/signin.py`), and follows a sign-in in several steps (user name, Next,
    password; a one-time code), up to four submits. A form with two password fields or a "new password" field
-   (sign-up, password change) is not a sign-in and is refused.
+   (sign-up, password change), or two password fields outside any form, is not a sign-in and is refused. A sign-in
+   form that would send the password or code by GET (no `method="post"`: the password would land in the address,
+   where histories and logs keep it) is refused before anything is typed; a page whose script signs in without a
+   form is fine.
 4. **One-time codes.** With a seed in the entry (`vault add --otp`), Scout computes the current code and enters
    it. Without one, the task stops in a hand-off: *enter the code sent to you* (`python -m scout handoffs`, §12 "Running tasks"),
    with the page where to enter it; resume the task when done.
 5. **CAPTCHAs and bot checks** are never solved: a page that shows one, before or during the sign-in, ends the task
    in a hand-off to you, at that page.
 6. **Approvals.** The submit goes through the approval gate as a sign-in, which needs no approval in any mode. A
-   sign-in form on a payment or identity page still asks you.
-7. **The outcome.** Signed in: the password field is gone and no error shows. Not signed in: the page shows an
-   error (such as "incorrect password"), or Scout cannot confirm it. A failed sign-in is not retried in the same
-   task: the next `sign_in` for that site is refused with the first reason, and `scout show` lists the hint (check
-   the entry with `python -m scout vault add <site> --replace`, or sign in yourself through a hand-off).
+   sign-in form on a payment or identity page still asks you: a card or identity field anywhere on the page counts,
+   in the page itself or in any of its frames (a sign-in form in a frame of a checkout page asks you). When Scout
+   cannot read what is on the page, it does not sign in there. A vault entry whose name reads like a payment word
+   (for example one with "pay" in it, as in `paypal`) makes every sign-in with it ask you as well: the approval
+   gate reads the summary, which names the entry, and a payment word there means the person decides. That is on
+   purpose (it fails closed); in `deny` mode or with no terminal such a sign-in is refused. Give such an entry
+   another name (`vault add` under a new name, then `vault remove` the old one) if you want it to sign in
+   unattended.
+7. **The outcome.** Signed in: the password and one-time-code fields are gone and no error shows. Not signed in:
+   the page shows an error (such as "incorrect password"), or Scout cannot confirm it (a code field shown again in
+   words Scout does not know is not a success). A failed sign-in is not retried in the same task: the next
+   `sign_in` for that site is refused with the first reason, and `scout show` lists the hint (check the entry with
+   `python -m scout vault add <site> --replace`, or sign in yourself through a hand-off). Anything that stops a
+   sign-in after something was submitted (the page moved off the site, a later field could not be filled, the click
+   failed) counts as that one failed attempt.
 
 **What you see.** A note for each step on the terminal (`sign-in to mybank: signed-in`, a site profile made, a
 move), and in the record only the site, the outcome and the reason (`state.sign_ins`). The credentials never enter
 the task record, `events.jsonl`, the evidence, a page listing or a screenshot: every screenshot masks password,
-one-time-code and user-name fields, and any field Scout filled. They do reach the browser profile like any sign-in
-(the site's own cookies, and whatever the browser itself keeps); keep site profiles on the VM or under `SCOUT_HOME`.
+one-time-code and user-name fields, and any field Scout filled; on a sign-in page (one with a password field, or a
+page of a site `sign_in` used in the task) also e-mail fields and fields named for a user, login, e-mail, code,
+2FA or verification, and the page listing shows only whether they are filled.
+
+A site may still show them again by itself: the user name in a greeting, the password in the address it redirects
+to, the code in a field. So the task keeps the secrets it used (the user name, the password, every code it
+computed, the seed) in memory only, and every place that records text or shows it to the model replaces them with
+`[secret]`: the task record (each time it is saved), the trace, the evidence files, every tool result, the
+messages the model reads, the hand-off and the report, the approval question and the terminal notes. A resumed task
+reads them again from the vault for the sites it signed in to. A user name shorter than four characters is not
+replaced (it would blot out ordinary words), and a user name is replaced only as a whole word. Text a page draws is
+still in its pixels: a screenshot of a page that prints your password in its text shows it there.
+
+They do reach the browser profile like any sign-in (the site's own cookies, and whatever the browser itself keeps);
+keep site profiles on the VM or under `SCOUT_HOME`.
 
 ## 5. The browser VM
 

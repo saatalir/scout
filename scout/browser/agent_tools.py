@@ -236,8 +236,41 @@ SECRET_FIELDS = ", ".join((
 ))
 
 
-def secret_masks(page: Any) -> list:
-    """S3: a locator of the secret fields in every frame of the page, for `screenshot(mask=…)`."""
+# On a sign-in page (a password field in any frame, or a page of a site sign_in used in this task) a screenshot also
+# masks e-mail fields and fields whose name, id or autocomplete says user, login, email, otp, code, 2fa or verif: a
+# site may show the user name or a code again in a field of its own. Only there, so ordinary pages (a search box
+# named "q", a promo code on a shop page) are shown as they are.
+WIDE_SECRET_FIELDS = ", ".join((
+    "input[type=email i]",
+    *(f"input[{a}*='{w}' i]" for a in ("name", "id", "autocomplete")
+      for w in ("user", "login", "email", "otp", "code", "2fa", "verif")),
+))
+
+
+def is_secret_page(url: str | None, domains: Any) -> bool:
+    """S3: the page belongs to one of the domains sign_in used in this task (sitematch's rule)."""
+    from .. import sitematch
+    return bool(url) and any(sitematch.url_matches(url, d) for d in domains or ())
+
+
+async def has_password_field(page: Any) -> bool:
+    try:
+        frames = list(page.frames)
+    except Exception:  # noqa: BLE001
+        frames = [page.main_frame]
+    for f in frames:
+        try:
+            if await f.locator("input[type=password i]").count():
+                return True
+        except Exception:  # noqa: BLE001 - a frame that went away
+            continue
+    return False
+
+
+def secret_masks(page: Any, wide: bool = False) -> list:
+    """S3: a locator of the secret fields in every frame of the page, for `screenshot(mask=…)`; `wide`: a sign-in
+    page (WIDE_SECRET_FIELDS too)."""
+    sel = SECRET_FIELDS + (", " + WIDE_SECRET_FIELDS if wide else "")
     out = []
     try:
         frames = list(page.frames)
@@ -245,15 +278,17 @@ def secret_masks(page: Any) -> list:
         frames = [page.main_frame]
     for f in frames:
         try:
-            out.append(f.locator(SECRET_FIELDS))
+            out.append(f.locator(sel))
         except Exception:  # noqa: BLE001
             continue
     return out
 
 
-async def masked_screenshot(page: Any, **kw: Any) -> bytes:
-    """Every screenshot of a browser page: with the secret fields masked (SECRET_FIELDS)."""
-    return await page.screenshot(mask=secret_masks(page), **kw)
+async def masked_screenshot(page: Any, domains: Any = (), **kw: Any) -> bytes:
+    """Every screenshot of a browser page: with the secret fields masked (SECRET_FIELDS; on a sign-in page, the
+    domains sign_in used or a page with a password field, WIDE_SECRET_FIELDS too)."""
+    wide = is_secret_page(getattr(page, "url", None), domains) or await has_password_field(page)
+    return await page.screenshot(mask=secret_masks(page, wide), **kw)
 
 
 REMOTE_DOWNLOADS = "/tmp/scout-downloads"     # on the VM; one folder per profile, emptied after each copy
@@ -388,6 +423,7 @@ class BrowserRunner:
         self._remote_order: list[str] = []
         self._consent_tried: set[str] = set()        # page URLs where a banner was already handled (B6)
         self.on_denial: Callable[..., None] | None = None   # Q8: set by the agent; told when a gate here refuses
+        self.secret_domains: tuple[str, ...] = ()    # S3: set by the agent: the domains sign_in used in this task
 
     def _denied(self, gate: str, refused: str, url: str | None = None) -> None:
         """Q8: a gate here refused: the agent keeps a denial hint (never a value that was to be typed)."""
@@ -515,14 +551,14 @@ class BrowserRunner:
             await page.wait_for_load_state("domcontentloaded", timeout=10000)
         except PWTimeout:
             pass
-        self.view = await snapshot(page)
+        self.view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
         if opened and not self.view.cookie_banner:
             from . import consent
             t0 = time.monotonic()                      # consent banners are often injected after the page loads
             wait = float(os.environ.get("SCOUT_CONSENT_WAIT", CONSENT_WAIT_S))
             while time.monotonic() - t0 < wait and not await consent.banner_present(page):
                 await asyncio.sleep(0.5)
-            self.view = await snapshot(page)
+            self.view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
         consent_note = None
         if self.view.url not in self._consent_tried and self.view.url.startswith("http"):
             from . import consent
@@ -564,7 +600,7 @@ class BrowserRunner:
             if again:
                 done = {**again, "via_settings": True}
         await asyncio.sleep(0.3)
-        self.view = await snapshot(page)
+        self.view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
         return (f"Declined non-essential cookies ({done.get('platform')}: \"{done.get('clicked', '')}\")"
                 + ("" if done.get("closed") else "; the banner may still be open"))
 
@@ -843,7 +879,7 @@ class BrowserRunner:
         d = self.screens_dir or self.downloads_dir or Path(".")
         d.mkdir(parents=True, exist_ok=True)
         path = d / f"screenshot-{len(list(d.glob('screenshot-*.png'))) + 1}.png"
-        await masked_screenshot(page, path=str(path))         # S3: secret fields masked
+        await masked_screenshot(page, self.secret_domains, path=str(path))         # S3: secret fields masked
         return {"screenshot": str(path), "url": page.url}
 
     async def _scroll(self, sign: int) -> dict:
@@ -967,7 +1003,7 @@ class BrowserScreen:
 
     def shot(self) -> bytes:
         async def go():
-            return await masked_screenshot(await self._page(), scale="css")     # S3: secret fields masked
+            return await masked_screenshot(await self._page(), getattr(self.r, "secret_domains", ()), scale="css")   # S3: masked
         return self.r.run(go())
 
     def click(self, x: int, y: int) -> None:
