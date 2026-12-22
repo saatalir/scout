@@ -18,8 +18,8 @@ On 2026-12-22 the user said to start Stage 2 (Strata comes later) and decided th
 
 | Group | Packages | Brief | Builder branch | State |
 | --- | --- | --- | --- | --- |
-| A | S2 vault, S1 site profiles | [V2-brief-s1-s2.md](V2-brief-s1-s2.md) | (set when it starts) | Starting |
-| B | S4 approvals (with the user's decision), S6 hand-off contract | [V2-brief-s4-s6.md](V2-brief-s4-s6.md) | (set when it starts) | Starting |
+| A | S2 vault, S1 site profiles | [V2-brief-s1-s2.md](V2-brief-s1-s2.md) | `t3/stage2-vault-site-profiles` (from `c92dd5f`) | Building |
+| B | S4 approvals (with the user's decision), S6 hand-off contract | [V2-brief-s4-s6.md](V2-brief-s4-s6.md) | `t3/s4-approvals-s6-handoff` (from `c92dd5f`) | Building |
 | C | S3 `sign_in` | to be written after A and B merge | — | Waits for A, B |
 | D | S5 sign-up | to be written after C merges | — | Waits for C |
 
