@@ -400,7 +400,10 @@ SCOUT_SIGNUP_EXCLUDE=bank.example,mail.example.org     # in .env; their subdomai
 
 An excluded site is refused before anything is typed and before any mailbox is made, whether it is the site named
 or the page the browser is on (`sign_up("bank.example")` on `accounts.bank.example` is refused when
-`accounts.bank.example` is listed), and so is a form that submits to one. A value that is not a domain stops every
+`accounts.bank.example` is listed), and so is a form, or any of its submit buttons (hidden or not), that submits
+to one. An excluded subdomain of the site is never reached later either: a page that moved there (a redirect, the
+page after the submit), a confirmation link on it or one that redirects there, and any request carrying the new
+password or the link's token to it (a 307 redirect, a script) is aborted by the request guard. A value that is not a domain stops every
 sign-up with the setting and the fix. `scout show` lists the hint ("remove the site from `SCOUT_SIGNUP_EXCLUDE`").
 `SCOUT_SIGNUP_DOMAINS`, the earlier allowlist, is retired: when it is still set, `run` and `resume` print a note
 that it has no effect.
@@ -455,8 +458,12 @@ with its outcome and date: `confirmed`, `rejected-address`, `captcha`, `needs-pe
 any register entry but a failure before anything was submitted, and never makes a second account to get around a
 rejection, a limit or a ban. For this rule a site is broad: two domains are one site when one is the other or a
 subdomain of it, or when they share a registrable domain (`www.example.org` and `accounts.example.org`), and every
-entry of the site counts (any one that blocks, blocks). Credentials keep the exact rule of §4.6. Scout never clears
-the register:
+entry of the site counts (any one that blocks, blocks). Under a hosting suffix where every subdomain has its own
+owner (`MULTI_LABEL_SUFFIXES` in `scout/independence.py`: a blog platform's `alice.blogspot.com` and
+`bob.blogspot.com`, `*.github.io` and the like), each subdomain is a separate site: an account on one never blocks
+another. Your own mailbox's vault entry counts as well: Scout does not sign up on a site that shares its
+registrable domain (with `mail.example.org` marked, `forum.example.org` is refused; the refusal says why and does
+not point to `sign_in`). Credentials keep the exact rule of §4.6. Scout never clears the register:
 
 ```bash
 python -m scout signups list                 # every site, its outcome and date

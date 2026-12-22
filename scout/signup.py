@@ -623,6 +623,7 @@ class OwnMailbox(Provider):
     is never used with Tor on (its PROVIDERS entry says tor_ok=False)."""
     name = "own"
     imap_factory: Callable[..., Any] = imaplib.IMAP4_SSL
+    exists: int | None = None             # the message count the last SELECT reported (None: not said)
 
     def __init__(self, ctx: ProviderContext):
         super().__init__(ctx)
@@ -651,9 +652,12 @@ class OwnMailbox(Provider):
         try:
             try:
                 m.login(self.entry.username, self.entry.password)
-                typ, _ = m.select("INBOX", readonly=True)
+                typ, data = m.select("INBOX", readonly=True)
                 if typ != "OK":
                     raise imaplib.IMAP4.error("select")
+                raw = next((x for x in data or [] if x), None)        # the SELECT's EXISTS: how many messages
+                count = raw.decode() if isinstance(raw, bytes) else str(raw or "")
+                self.exists = int(count) if count.strip().isdigit() else None
             except (OSError, ssl.SSLError, imaplib.IMAP4.error) as e:
                 raise MailboxError(f"the mailbox of {self.entry.site} could not be opened ({type(e).__name__}: the "
                                    "sign-in or INBOX was refused). Fix: check the vault entry's user name and "
@@ -686,8 +690,9 @@ class OwnMailbox(Provider):
         return sorted(set(out))
 
     def _last_uid(self, m: Any) -> int:
-        """The highest UID in INBOX now: UIDNEXT - 1 from the SELECT's answer, else `UID SEARCH *` (the last
-        message), never a search of every message."""
+        """The highest UID in INBOX now: UIDNEXT - 1 from the SELECT's answer; else 0 when the SELECT said the
+        INBOX is empty (`UID SEARCH *` on an empty mailbox is an error on some servers); else `UID SEARCH *` (the
+        last message), never a search of every message."""
         try:
             _, data = m.response("UIDNEXT")
         except Exception:  # noqa: BLE001 - a server or library without it: the search below
@@ -696,6 +701,8 @@ class OwnMailbox(Provider):
         text = raw.decode() if isinstance(raw, bytes) else str(raw or "")
         if text.strip().isdigit() and int(text) > 0:
             return int(text) - 1
+        if self.exists == 0:
+            return 0
         return max(self._uids(m, "*"), default=0)
 
     def create(self, client: Any) -> Mailbox:
@@ -819,15 +826,19 @@ def links_in(msg: Message) -> list[tuple[str, tuple[str, ...]]]:
     return [(u, tuple(t)) for u, t in texts.items()]
 
 
-def confirmation_link(msg: Message, domains: tuple[str, ...] | list[str]) -> str | None:
+def confirmation_link(msg: Message, domains: tuple[str, ...] | list[str],
+                      excluded: tuple[str, ...] | list[str] = ()) -> str | None:
     """The message's confirmation link, or None. Only a link that passes signin.url_problem for the site's domains
-    counts (http(s), the host is one of them or a subdomain, https, plain http only on a loopback host); links
-    elsewhere are ignored. A link any of whose anchor texts, or whose address, says unsubscribe, not me, cancel,
+    counts (http(s), the host is one of them or a subdomain, https, plain http only on a loopback host) and whose
+    host is not one of `excluded` (SCOUT_SIGNUP_EXCLUDE) or a subdomain of one; links elsewhere are ignored. A link any of whose anchor texts, or whose address, says unsubscribe, not me, cancel,
     delete and the like is never chosen. Among the rest: one whose text or address says confirm, verify or
     activate; else, when exactly one site link is left and the message itself speaks of confirming, that one."""
     site = []
     for u, texts in links_in(msg):
         if signin.url_problem(u, tuple(domains)) is not None:
+            continue
+        host = sitematch.host_of(u)
+        if any(sitematch.host_matches(host, x) for x in excluded):
             continue
         parts = urlsplit(u)
         where = normalise(f"{parts.path} {parts.query}")
@@ -1161,6 +1172,7 @@ def refused(reason: str, next_: str = "hand_to_human, or report it", gate: str |
     return Result(False, "refused", reason, next_, gate=gate)
 
 
+EXCLUDED_NEXT = "report it, or hand_to_human if a person may sign up there"
 ONCE_FIX = ("use sign_in with the site's vault entry if it has one; if Scout has no account there, the user removes "
             "the register entry (python -m scout signups remove SITE)")
 
@@ -1201,8 +1213,7 @@ def check(site: str, url: str | None, *, tor: bool, state: dict, store: Any, reg
     if hit:
         what = domain if sitematch.host_matches(domain, hit) else f"the page ({sitematch.host_of(url)})"
         return domain, refused(f"{what} is excluded from sign-ups: SCOUT_SIGNUP_EXCLUDE lists {hit} (and so its "
-                               "subdomains)", "report it, or hand_to_human if a person may sign up there",
-                               gate="signup-excluded"), None
+                               "subdomains)", EXCLUDED_NEXT, gate="signup-excluded"), None
     why = signin.url_problem(url, (domain,))
     if why:
         return domain, refused(f"the browser's page is not on {domain}: {why}", f"browser_open the sign-up page of "
@@ -1221,6 +1232,13 @@ def check(site: str, url: str | None, *, tor: bool, state: dict, store: Any, reg
                                gate="signup-setup"), None
     for e in entries.values():
         if any(same_site(d, domain) or same_site_url(url, d) for d in e.domains):
+            exact = any(sitematch.overlap(d, domain) or (url and sitematch.url_matches(url, d)) for d in e.domains)
+            if getattr(e, "is_mailbox", False) and not exact:
+                return domain, refused(f"{domain} shares a registrable domain with your own mailbox (vault entry "
+                                       f"{e.site}, {', '.join(e.domains)}), and for the one-account rule Scout counts "
+                                       "them as one site; Scout makes one account per site",
+                                       "report it, or hand_to_human if a person may sign up there",
+                                       gate="signup-once"), None
             if e.signup == "pending":
                 why = f"a sign-up on {domain} is not confirmed yet (vault entry {e.site})"
             elif e.signup == "failed":
@@ -1302,14 +1320,15 @@ class SignUp(signin.SignIn):
         return None
 
     def _live_problem(self, live: Any, secret_step: bool) -> signin.Result | None:
-        """S3's checks at the moment of use, and the element's document and its form's target off the excluded
-        sites."""
+        """S3's checks at the moment of use, and the element's document, its form's target and every submitter's
+        target (hidden or not, as S3 reads them) off the excluded sites."""
         problem = super()._live_problem(live, secret_step)
         if problem is None and isinstance(live, dict):
-            why = self._excluded_url(live.get("doc"), live.get("action") if live.get("form") else None)
+            subs = live.get("submitters") if live.get("form") else None
+            actions = [b.get("action") for b in subs if isinstance(b, dict)] if isinstance(subs, list) else []
+            why = self._excluded_url(live.get("doc"), live.get("action") if live.get("form") else None, *actions)
             if why:
-                problem = signin.refused(why, "report it, or hand_to_human if a person may sign up there",
-                                         gate="signup-excluded")
+                problem = signin.refused(why, EXCLUDED_NEXT, gate="signup-excluded")
         return problem
 
     def _from_sign_in(self, r: signin.Result) -> Result:
@@ -1363,6 +1382,9 @@ class SignUp(signin.SignIn):
         s = self._survey()
         if s.problem:
             return Result(False, "failed", s.problem, NO_FORM, gate="signup-domain")
+        why = self._excluded_url(s.url)       # the page as it is now (a redirect after the site-profile move)
+        if why:
+            return Result(False, "failed", why, EXCLUDED_NEXT, gate="signup-excluded")
         if s.captcha:
             return self._hand("captcha", s, f"Sign-up on {self.domain}: the page shows a CAPTCHA or bot check, which "
                               "Scout never solves. A person signs up, or decides not to.",
@@ -1375,8 +1397,7 @@ class SignUp(signin.SignIn):
         frame = getattr(p.anchor.frame, "url", None) if p.anchor.frame is not None else None
         why = self._excluded_url(s.url, frame, s.form_actions.get(p.anchor.form))
         if why:
-            return Result(False, "failed", why, "report it, or hand_to_human if a person may sign up there",
-                          gate="signup-excluded")
+            return Result(False, "failed", why, EXCLUDED_NEXT, gate="signup-excluded")
         if p.asked or p.terms_blocked:
             asked = list(p.asked) + (["accept the site's terms"] if p.terms_blocked else [])
             why = ("Scout never invents personal data" if p.asked else "") + \
@@ -1404,8 +1425,7 @@ class SignUp(signin.SignIn):
             return Result(False, "failed", why, "hand_to_human")
         why = self._excluded_url(button.action if button is not None else None)
         if why:
-            return Result(False, "failed", why, "report it, or hand_to_human if a person may sign up there",
-                          gate="signup-excluded")
+            return Result(False, "failed", why, EXCLUDED_NEXT, gate="signup-excluded")
         self._gate(s, p.anchor, button)                      # the approval gate (raises signin.Stop when denied)
         self._account(p)
         self._filled = []
@@ -1479,6 +1499,10 @@ class SignUp(signin.SignIn):
 
     def _after(self, before: Any) -> Result:
         s = self._survey()
+        why = self._excluded_url(s.url)
+        if why:                               # the submit led to an excluded subdomain: Scout goes no further
+            return Result(False, "failed", f"after the submit the page moved to an excluded site: {why}",
+                          NEXT_NO_RETRY, gate="signup-excluded", submitted=True)
         same = not s.problem
         left = bool(s.passwords())
         facts = AfterFacts(
@@ -1543,6 +1567,11 @@ class SignUp(signin.SignIn):
         page = self._survey()
         if page.problem:
             return self._unconfirmed(page, "the confirmation link led off the site")
+        why = self._excluded_url(page.url)
+        if why:                               # a redirect to an excluded subdomain: never taken as a confirmation
+            r = self._unconfirmed(page, f"the confirmation link led to an excluded site ({why})")
+            r.gate = "signup-excluded"
+            return r
         if page.captcha:
             return self._hand("captcha", page, f"Sign-up on {self.domain}: the confirmation page shows a CAPTCHA or "
                               "bot check, which Scout never solves.",
@@ -1552,6 +1581,9 @@ class SignUp(signin.SignIn):
                 signin.sign_in_errors(signin.Survey(), page, fields_left=bool(page.passwords())):
             return Result(False, "failed", "the site did not accept the confirmation link (the page shows an "
                           "error)", NEXT_NO_RETRY, submitted=True)
+        if signin.new_errors("", page.class_alerts):     # an error box (informational ones are none)
+            return self._unconfirmed(page, "the confirmation page shows an error box; Scout cannot tell whether the "
+                                     "account is confirmed")
         if signin.code_fields(page.fields):
             return self._unconfirmed(page, "the confirmation page asks for a code; Scout follows confirmation "
                                      "links only")
@@ -1565,12 +1597,13 @@ class SignUp(signin.SignIn):
         with self.client_factory(self.tor) as client:
             for mid in self.provider.wait(client, self.box, seen=set(), deadline=deadline, interval=POLL_SECONDS):
                 got += 1
-                link = confirmation_link(self.provider.read(client, self.box, mid), self.entry.domains)
+                link = confirmation_link(self.provider.read(client, self.box, mid), self.entry.domains,
+                                         self.excluded)
                 if link:
                     return link, ""
         if got:
             return None, (f"{got} message(s) came, but none held a confirmation link on {self.domain} (links to "
-                          "other sites are never opened)")
+                          "other sites and to excluded ones are never opened)")
         return None, f"no message came within {CONFIRM_SECONDS // 60 or 1} minute(s)"
 
     def _settle(self, r: Result) -> None:

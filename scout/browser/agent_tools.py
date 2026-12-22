@@ -593,10 +593,9 @@ class BrowserRunner:
             pass
 
     def _off_guards(self, url: str) -> bool:
-        """The URL is off the domains of a guard (or cannot be checked)."""
-        from ..signin import url_problem
+        """The URL is off the domains of a guard, or on one it excludes (or cannot be checked)."""
         try:
-            return any(url_problem(url, g.domains) is not None for g in list(self.guards))
+            return any(g.off_site(url) for g in list(self.guards))     # an excluded subdomain too (S5)
         except Exception:  # noqa: BLE001
             return True
 

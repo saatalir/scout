@@ -736,13 +736,27 @@ class Scout:
                                       "sign-in page, then sign_in")
         return None
 
-    def _guard_for(self, entry: Any) -> "signin.RequestGuard":
+    def _guard_for(self, entry: Any, excluded: Any = ()) -> "signin.RequestGuard":
         """S3: the request guard of a vault entry for this task (made once; it stays on the browser for the rest of
-        the task, on every context it opens)."""
+        the task, on every context it opens). S5: `excluded` (SCOUT_SIGNUP_EXCLUDE) are hosts it treats as other
+        sites even when they are subdomains of the entry's domains."""
         g = self._guards.get(entry.site)
         if g is None:
             g = self._guards[entry.site] = signin.RequestGuard(entry.site, tuple(entry.domains))
+        if excluded:
+            g.excluded = tuple(dict.fromkeys((*g.excluded, *excluded)))
         return g
+
+    def _own_mailbox_guard(self, own: Any) -> None:
+        """S5: the user's own mailbox's password is guarded on the mailbox entry's own domains (its own guard, on
+        the browser for the rest of the task), never by the guard of the site signed up on."""
+        g = self._guard_for(own)
+        for value, kind in signup.secrets_of(own):
+            self._secrets.add(value, kind)
+            if kind != "username":
+                g.add(value, "password")
+        if self._browser is not None:
+            self._browser.add_guard(g)
 
     def _guard_hints(self, tool: str | None = None) -> None:
         """S3: requests the guards aborted outside a sign-in become denial hints (sign-in-domain)."""
@@ -773,18 +787,24 @@ class Scout:
             from . import vault
             store = vault.Vault()
             secrets = self._secrets
+            try:
+                excluded = signup.excluded_domains()
+            except signup.SignUpError:                 # a broken setting: sign_up itself refuses and says so
+                excluded = ()
             for name in made:                          # S5: the accounts sign_up made, and their mailboxes
                 e = store.get(name)
                 if e is not None:
-                    g = self._guard_for(e)
-                    own = store.get(str(e.mail.get("entry"))) if e.mail.get("provider") == "own" else None
-                    for value, kind in signup.secrets_of(e) + (signup.secrets_of(own) if own else []):
-                        secrets.add(value, kind)       # ... and the user's own mailbox it was read from
+                    g = self._guard_for(e, excluded)
+                    for value, kind in signup.secrets_of(e):
+                        secrets.add(value, kind)
                         if kind != "username":
                             g.add(value, "password")
                     if self._browser is not None:
                         self._browser.add_guard(g)
                     self._hide_on(e.domains)
+                    own = store.get(str(e.mail.get("entry"))) if e.mail.get("provider") == "own" else None
+                    if own is not None:                # ... and the user's own mailbox, on its own domains
+                        self._own_mailbox_guard(own)
             for site in sites:
                 e = store.get(site)
                 if e is not None:
@@ -840,20 +860,21 @@ class Scout:
             return self._signed_up(site, signup.refused(f"the vault and the sign-up register cannot be found: "
                                                         f"{str(e)[:300]}", "report it: the user fixes SCOUT_HOME",
                                                         gate="signup-setup"))
-        holder: dict = {"early": []}
+        holder: dict = {}
 
         def remember(value: str, kind: str) -> None:       # secrets the mailbox makes, the moment they exist
             if isinstance(value, str) and value:
                 self._secrets.add(value, kind)
-                if kind != "username":                     # the guard is made below: what came first waits for it
-                    if "guard" in holder:
-                        holder["guard"].add(value, "password")
-                    else:
-                        holder["early"].append(value)
+                if kind != "username" and "guard" in holder:   # a throwaway mailbox's (mail.tm): the site's guard
+                    holder["guard"].add(value, "password")
         domain, refusal, provider = signup.check(site, url, tor=bool(self.rec.tor), state=self.rec.state,
                                                  store=store, register=register, remember=remember)
         if refusal is not None:
             return self._signed_up(domain or site, refusal, url=url)
+        own = getattr(provider, "entry", None) if isinstance(provider, signup.OwnMailbox) else None
+        if own is not None:                                # the user's own mailbox: guarded on its own domains
+            self._own_mailbox_guard(own)
+        excluded = signup.excluded_domains()               # check() read it a moment ago
         try:
             taken = set(store.entries())
         except Exception:  # noqa: BLE001 - check() read it a moment ago
@@ -861,10 +882,8 @@ class Scout:
         account = vault.Entry(site=signup.entry_name(domain, taken), domains=(domain,), username="",
                               password=signup.make_password())
         self._secrets.add(account.password, "password")
-        holder["guard"] = guard = self._guard_for(account)
+        holder["guard"] = guard = self._guard_for(account, excluded)   # an excluded subdomain is another site
         guard.add(account.password, "password")
-        for value in holder.pop("early"):                  # the own mailbox's password, from check()
-            guard.add(value, "password")
         stay = self._sign_in_profile(account, url)
         if stay is not None:
             return self._signed_up(domain, signup.from_refusal(stay), url=url)
@@ -878,8 +897,7 @@ class Scout:
         self._hide_on(account.domains)                     # wide hiding before anything is typed
         result = signup.SignUp(self.browser, account, approve=self._gate, provider=provider, tor=bool(self.rec.tor),
                                secrets=self._secrets, guard=guard, register=register, store=store,
-                               task_id=self.rec.id, terms_ok=signup.terms_allowed(),
-                               excluded=signup.excluded_domains()).run()
+                               task_id=self.rec.id, terms_ok=signup.terms_allowed(), excluded=excluded).run()
         try:                                               # the browser tools act on the page as it is now
             self.browser.run(self.browser._read(), timeout=60)
         except Exception:  # noqa: BLE001 - the next browser_read reads it
