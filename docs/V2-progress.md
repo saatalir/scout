@@ -19,7 +19,7 @@ On 2026-12-22 the user said to start Stage 2 (Strata comes later) and decided th
 | Group | Packages | Brief | Builder branch | State |
 | --- | --- | --- | --- | --- |
 | A | S2 vault, S1 site profiles | [V2-brief-s1-s2.md](V2-brief-s1-s2.md) | `t3/stage2-vault-site-profiles` (from `c92dd5f`); builder done: `a086053` S2, `45df26f` S1, 862 tests | Reviewed (13 findings); fixes building on `t3/stage2a-review-fixes` from `45df26f` |
-| B | S4 approvals (with the user's decision), S6 hand-off contract | [V2-brief-s4-s6.md](V2-brief-s4-s6.md) | `t3/s4-approvals-s6-handoff` (from `c92dd5f`); builder done: `ee0b19b` S4, `b78c4e0` S6, 882 tests | In review (Gemini Neon, `c92dd5f..b78c4e0`, detached) |
+| B | S4 approvals (with the user's decision), S6 hand-off contract | [V2-brief-s4-s6.md](V2-brief-s4-s6.md) | `t3/s4-approvals-s6-handoff` (from `c92dd5f`); builder done: `ee0b19b` S4, `b78c4e0` S6, 882 tests | Reviewed (14 findings); fixes building on `t3/stage2b-review-fixes` from `b78c4e0` |
 | C | S3 `sign_in` | [V2-brief-s3.md](V2-brief-s3.md) (drafted; checked against what A and B built before it is sent) | — | Waits for A, B |
 | D | S5 sign-up | [V2-brief-s5.md](V2-brief-s5.md) (drafted; checked against S3 before it is sent) | — | Waits for C |
 
@@ -138,3 +138,22 @@ See the State section above; each group gets its own section here when it starts
 | F13 | Improvements: note before a refused `--slot`; malformed decrypted JSON; a transient keyring read error could lead to a key overwrite; campaign preflight ignores `--slot`; test gaps | **All taken** |
 
 - **Fixes:** delegated to a Claude Opus fix builder on `t3/stage2a-review-fixes` (from `45df26f`), then a fresh review.
+
+### Group B: S4 approvals, S6 hand-off contract
+
+- **Builder** (Claude Opus): `ee0b19b` S4 (`ACTION_CLASSES` payment → identity → sign-in → no-change → irreversible; default `auto`; the record's mode alone on every run; `SCOUT_AUTO_APPROVE_PAYMENTS` retired; eval records set to `ask` in `evals/phase_tasks.py` so G1–G4 stay comparable, no check changed), `b78c4e0` S6 (`scout/handoffs.py`: structured hand-offs with ids, drop folders, verified filing, `scout handoffs`). 882 tests pass.
+- **Review** (Gemini Neon, `c92dd5f..b78c4e0`, 882 passed), each checked by the orchestrator:
+
+| Id | Finding | Decision |
+| --- | --- | --- |
+| F1 | High: in `auto` (now the default) a payment form clicked through vision was auto-approved (vision passes no form facts); a non-form "Complete payment" / "Verify your identity" button was clicked with no gate at all | **Real.** Vision passes the form's names and fields; any click whose texts read as payment or identity goes to the person, through one shared helper |
+| F2 | High: payment, identity and change words missed `card_number`, `cardNumber`, `cc-name`, PayPal, amounts, other languages ("Jetzt bezahlen", "Personalausweis"), `/api/delete_account` | **Real.** One normaliser (camelCase, separators, accents) and wider word tables per language |
+| F3 | High: `no-change` taken from DOM defaults: an SPA form with no method (DOM says get), `formmethod=post` in a search form, a cross-origin action, a `type=button`, a `javascript:` action; a cross-origin POST passed the domain limit | **Real.** `no-change` only with an explicit GET method attribute, a real submitter, no script, same host; the domain limit checks the action URL too |
+| F4 | High: `scout handoffs` and `resume` (or two `handoffs`) could overwrite a live record or reopen a closed hand-off; fixed temporary file name in `TaskRecord.save` | **Real.** A per-task lock, reload inside it, save only on change; unique temporary names |
+| F5 | Medium: a valid `.epub` (and other zip-based files) refused when the hand-off names that kind | **Real** |
+| F6 | Medium: `safe_name` cut the extension off names over 120 characters (older, in `web.py`) | **Real** |
+| F7 | Medium: two hand-offs on the same page URL deduplicated into one library item | **Real.** The hand-off URL goes in its own field when it would collide |
+| F8–F11 | Low: `h["drop"]` KeyError; `request_approval` without the page URL; clobberable form properties; symlink and malformed `expected_file` edge cases | **Real**, fixed |
+| F12–F14 | Improvements: note order, resume nudge wording, hand-off id in `scout handoffs`, test gaps | **Taken** |
+
+- **Fixes:** delegated to a Claude Opus fix builder on `t3/stage2b-review-fixes` (from `b78c4e0`), then a fresh review.
