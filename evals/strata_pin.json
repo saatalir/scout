@@ -1,7 +1,7 @@
 {
  "fingerprint": {
-  "model": "qwen3.8-flash-next-unsloth-ud-q4_k_xl",
-  "n_ctx": 262144,
+  "model": "qwen4-35b-a3b-ud-q5_k_xl",
+  "n_ctx": 1048576,
   "sampling": {
    "n_predict": -1,
    "temperature": 1.0,
@@ -9,10 +9,10 @@
    "top_p": 0.95
   },
   "service": "strata",
-  "slots": 2,
-  "template_sha256": "12827f24b742ea4e80cdc12dbcf9622227056b9f797252a3149263d4f9aaadce",
+  "slots": 1,
+  "template_sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
   "version": null
  },
- "gate": "phase 4 tasks, 2026-11-25",
- "id": "f560d67bfef7"
+ "gate": "phase 3 tasks, 2026-12-22",
+ "id": "d8d5efa0224d"
 }
