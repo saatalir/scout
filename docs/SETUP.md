@@ -166,6 +166,10 @@ cp .env.example .env
 | `SCOUT_SCRUB_PLACES` | `Springfield,Ohio` | Place names to remove from captured search pages (§8 step 6). |
 | `SCOUT_SCRUB_REGIONS` | `US` | ISO country codes to remove from captured pages. |
 | `SCOUT_VISION_COORDS` | `grid` | How the vision role gives a position on a screenshot: `grid` or `pixels` (below). |
+| `SCOUT_HOME` | `~/.online-scout` | Scout's own folder for personal files: the vault and the site profiles (§4.5, §6.1). Never inside the repository. |
+| `SCOUT_VAULT_FILE` | (empty) | The vault file; empty = `$SCOUT_HOME/vault`. |
+| `SCOUT_VAULT_KEY` | (empty) | Only on a host with no OS keyring: the vault key (§4.5). |
+| `SCOUT_SITE_PROFILES_FILE` | (empty) | The site profiles; empty = `$SCOUT_HOME/site-profiles.yaml` (§6.1). |
 
 `config/browsers.yaml` reads these with `${VAR:-default}`, so the committed config holds no machine details. `.env` is in `.gitignore`; never commit it.
 
@@ -206,6 +210,56 @@ DuckDuckGo search through `local-research` passed; an agent task with `--where l
 python.org pages in the local Brave, downloaded and verified a 12 MB zip and saved two library items (done in 8
 steps, 14 claims verified); `desktop_open` refuses with the local-mode message. Tor through a local tor service
 was not tried (no tor installed here).
+
+### 4.5 The vault (site credentials)
+
+Scout keeps the credentials of the sites it may sign in to in one encrypted file on this machine, the vault
+(`$SCOUT_HOME/vault`, or `SCOUT_VAULT_FILE`; `SCOUT_HOME` defaults to `~/.online-scout`, mode 0700). Only the
+`sign_in` tool (V2 S3) will read it, and it types the password itself: the model never sees it.
+
+**Add a site.** The password is asked twice, without echo; with `--otp` the one-time-code seed is asked too (the
+base32 key a site shows under "can't scan the code? enter it by hand"). A secret is never given as an argument or
+an environment variable.
+
+```bash
+python -m scout vault add mybank --domain mybank.example --user me@mail.example [--otp] [--notes "…"]
+python -m scout vault add mybank --domain mybank.example --domain mybank-login.example --user me --replace
+python -m scout vault list            # site names and their domains only
+python -m scout vault remove mybank
+```
+
+Each domain is kept as you type it (lower case, without a trailing dot; an international name such as
+`münchen.example` in its ASCII form `xn--mnchen-3ya.example`), never widened. A page matches an entry when its host
+is one of the entry's domains or a subdomain of one: `--domain mybank.example` covers `www.mybank.example` and
+`accounts.mybank.example`; `--domain accounts.mybank.example` covers only that host and its subdomains. Only `http`
+and `https` pages match, and never an address with a user name or a backslash before the host
+(`https://evil.example\@mybank.example/`). A look-alike (`mybank.example.evil.net`, `myb4nk.example`) or a
+neighbour under the same suffix (`evil.com.uy` for `mybank.com.uy`) never matches. Refused as domains: a single
+label (except `localhost`), a public suffix by itself (`com`, `co.uk`, `github.io`), an IP address other than a
+loopback one. A domain belongs to one entry only; a subdomain of it may have its own entry, which is then the
+more specific match. Adding a site that is already there asks first; `--replace` skips the question.
+
+**Where the key lives.** The file is AES-256-GCM with a random 32-byte key. The key comes from the first of these
+that has one:
+
+1. `SCOUT_VAULT_KEY`: the key as URL-safe base64, exactly as printed below (for a host with no keyring);
+2. the OS keyring (macOS Keychain, Secret Service on Linux): service `online-scout`, account `vault-key`.
+
+The first `vault add` makes the key and stores it in the OS keyring. Keep a copy somewhere safe (a password
+manager): without the key the vault cannot be opened. Scout fails closed: when the vault file exists and no key is
+found, or the key does not match, or the file was changed, it stops with an error and reads and writes nothing. It
+never makes a new key for an existing file.
+
+**A host with no OS keyring** (a headless Linux box): make a key and put it in `.env` (git-ignored), then add
+sites as usual:
+
+```bash
+python -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())"
+# .env:  SCOUT_VAULT_KEY=<the printed key>
+```
+
+Anyone who can read `.env` can then open the vault, so keep `.env` private (mode 0600). To move the vault to
+another machine, copy the file and supply the same key there (keyring entry or `SCOUT_VAULT_KEY`).
 
 ## 5. The browser VM
 
@@ -344,6 +398,55 @@ search: {profile: research, tor_profile: research-tor, tor: "${SCOUT_TOR:-ask}",
 1. Run `python scripts/browser_check.py <profile>`. The profile keeps running afterwards.
 2. Open `https://<browser-vm>.<tailnet>/vnc.html`, find that profile's Brave window, and sign in as usual.
 3. The session is saved in `/home/scout/profiles/<profile>` on the VM.
+
+### 6.1 Site profiles
+
+A site profile is a persistent browser profile for the sites you sign in to (V2 S1): a sign-in made in one task is
+still there in the next, and sites with their own profile do not share cookies. Site profiles are personal, so
+they are not in `config/browsers.yaml`: they live in `$SCOUT_HOME/site-profiles.yaml`
+(`SCOUT_SITE_PROFILES_FILE` overrides it). `load_browser_config()` merges them in, so they work like any profile.
+
+```bash
+python -m scout profile add mybank --site mybank.example [--site mybank-login.example] [--base research]
+python -m scout profile list
+python -m scout profile remove mybank        # removes the entry; prints where the browser data is (kept)
+```
+
+- A site profile is a copy of its **base** profile (proxy, flags, locale, host…) with its own name, its own port
+  (the first free one from 9400 on that host) and its own data. The base defaults to the non-Tor profile of the
+  current `where` pair (`research`, or `local-research` with `SCOUT_WHERE=local`). A site profile based on a Tor
+  profile (`--base research-tor`) goes through Tor.
+- **Data:** on the VM the helper keeps it in `~/profiles/<name>` (one folder per profile, as for every profile);
+  on this machine in `$SCOUT_HOME/site-profiles/<name>` (mode 0700), never in the repository. A site profile based
+  on `local-test` stops its browser at the end of a task and keeps its data.
+- **Sites** are kept as typed and matched as the vault matches its domains (§4.5): a page belongs to a site profile
+  when its host is one of its sites or a subdomain of one, over `http` or `https`; the most specific site wins. A
+  site belongs to one site profile per route: one that goes through Tor and one that does not may share it, so a
+  task of either Tor choice has one to move to.
+- The site-profiles file is checked when it is read (names, sites, base, ports 1024–65535): a mistake stops with
+  an error that names the file and the profile.
+
+**When a task uses one.**
+
+- **Automatically:** when a task opens a page (`browser_open`) on a site of a site profile, its browser moves to
+  that profile: Scout's tabs in the previous profile are closed (your own tabs are left alone), the tool result
+  says so, and the record notes the move (`state.profile_moves`, an event `profile_move` in `events.jsonl`).
+  It moves only to a site profile on the same host as the task's browser (a task never changes where its browser
+  runs). Sub-agents do not move: they use the parent's profile (its slot, or where it has moved). A resumed task
+  opens its browser in the site profile it last moved to, while that still exists and goes its route; otherwise in
+  the default profile, with a note.
+- **By hand:** `python -m scout run --slot mybank "…"` uses that site profile for the whole task. The slot is fixed
+  per task, like the Tor choice: on `resume`, `--slot` equal to the record is ignored with a note, a different one
+  is an error, and an older record without one takes it.
+- **Tor:** a task never leaves its route. A task with Tor on moves only to a site profile that goes through Tor,
+  and a task with Tor off only to one that does not. When the only site profiles for a page go the other way, the
+  task stays where it is (the tool result says why, and the refusal is kept as a denial hint); adding a site profile
+  for the site based on the profile of its route (`--base research-tor`) unlocks it. A `--slot` that contradicts the task's Tor choice, or names no site
+  profile, is refused before the task starts.
+
+**Signing in once:** start the site profile and sign in through the live view (on the VM) or the browser window
+(local), as for any profile: `python scripts/browser_check.py mybank`. Or let a task hand the sign-in to you: the
+task is then already in the site profile, and the sign-in stays there for the next task.
 
 ---
 
@@ -487,6 +590,7 @@ An earlier run, before a vision update on Strata, scored 86% on vision and took 
 | VNC `:5900` / noVNC `:6080` | VM loopback only | Published by `tailscale serve` to the tailnet, over HTTPS. **VNC has no password**, so anyone on the tailnet can see and use the browsers. Keep the tailnet to your own devices, or restrict the VM with Tailscale ACLs. |
 | SSH to the VM | Tailnet (and the libvirt NAT network) | Key-only for `scout`. Scout's key is used for nothing else. |
 | Tor SOCKS `:9050` | VM loopback only | Only the VM's own processes can use it. |
+| The vault (`$SCOUT_HOME/vault`) | This machine only, outside the repository | AES-256-GCM, mode 0600; the key in the OS keyring (or `SCOUT_VAULT_KEY` in the private `.env`). Nothing prints a secret; `vault list` shows site names and domains only (§4.5). |
 | Committed test fixtures | Public, with the repository | Scrubbed: no scripts, session tokens, coordinates, IP addresses, or configured place names and region codes. A test enforces this. |
 
 **Choices made on purpose:**

@@ -4,7 +4,8 @@ one (package N5, `scout complete`) starts knowing what not to retry.
 
 A gate denial is a refusal made in code: an approval denied (by the person, by deny mode, by the payment rule, by
 the domain limit), a password field refused, a CAPTCHA or bot check refused, a cookie banner Scout would not accept,
-the desktop refused while Tor is on, `save_to_library` refusing an unverified download. A tool-usage correction
+the desktop refused while Tor is on, a site profile not used because its route differs from the task's Tor choice
+(V2 S1), `save_to_library` refusing an unverified download. A tool-usage correction
 (`browser_click` pointing to `click_submit`) is not one.
 
 "What would unlock it" names only what the person can do or set: approve it when asked, one of the user's settings,
@@ -55,6 +56,10 @@ GATES: dict[str, Gate] = {
     "desktop-tor": Gate(
         "the desktop has no Tor route and this task's Tor choice is on",
         "The user chooses Tor off for a new task (the Tor choice is fixed per task)."),
+    "site-profile-tor": Gate(
+        "a site profile whose route (through Tor or not) differs from the task's Tor choice is never used",
+        "The user adds a site profile for the site based on the profile of this task's route (`python -m scout "
+        "profile add NAME --site SITE --base PROFILE`), or starts a new task with the other Tor choice."),
     "unverified-download": Gate(
         "nothing reaches the library unverified",
         "A person gets the right file and checks it; Scout saves only a download that passes verification."),

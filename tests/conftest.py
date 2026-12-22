@@ -1,5 +1,8 @@
-"""Shared test setup: tests never depend on the developer's own .env choices for approvals or Tor."""
+"""Shared test setup: tests never depend on the developer's own .env choices for approvals or Tor, and never reach
+the user's own Scout folder, vault or OS keyring."""
 
+import keyring.backend
+import keyring.core
 import pytest
 
 
@@ -18,3 +21,36 @@ def _model_server_answers(monkeypatch):
     itself call scout.startup.model_server_problem directly, or put it back with monkeypatch."""
     import scout.cli
     monkeypatch.setattr(scout.cli, "startup_check", lambda: None)
+
+
+class FakeKeyring(keyring.backend.KeyringBackend):
+    """An in-memory OS keyring. `scout_test_backend` is what scout.vault checks under pytest: any other backend
+    (the real one) is refused there."""
+    priority = 1
+    scout_test_backend = True
+
+    def __init__(self):
+        super().__init__()
+        self.store: dict[tuple[str, str], str] = {}
+
+    def get_password(self, service, username):
+        return self.store.get((service, username))
+
+    def set_password(self, service, username, password):
+        self.store[(service, username)] = password
+
+    def delete_password(self, service, username):
+        self.store.pop((service, username), None)
+
+
+@pytest.fixture(autouse=True)
+def _private_scout_home(tmp_path, monkeypatch):
+    """V2 S2/S1: SCOUT_HOME is a temporary folder, the vault and site-profile files are its defaults (set empty, so
+    .env cannot fill them in: python-dotenv never overrides a variable that is set), no vault key comes from the
+    environment, and the OS keyring is an in-memory fake. Returns the fake keyring."""
+    monkeypatch.setenv("SCOUT_HOME", str(tmp_path / "scout-home"))
+    for var in ("SCOUT_VAULT_FILE", "SCOUT_VAULT_KEY", "SCOUT_SITE_PROFILES_FILE"):
+        monkeypatch.setenv(var, "")
+    fake = FakeKeyring()
+    monkeypatch.setattr(keyring.core, "_keyring_backend", fake)
+    return fake
