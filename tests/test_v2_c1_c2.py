@@ -1,15 +1,24 @@
 """V2 C1 (command lines) and C2 (planned events and the backend seam), ported from Freefall's design.
 
 C1: every verb parses into its typed command, every limit holds at its edge, every rejection names the line and what
-was expected, and a turn with a malformed line runs nothing. Offline; nothing here posts an OS event."""
+was expected, and a turn with a malformed line runs nothing. C2: every command planned and run against the fake
+backend, a dry run posts nothing, whatever is held is let go on every failure path, the mapping round-trips.
+Offline; nothing here posts a real OS event (only the fake backend is used)."""
 
 from __future__ import annotations
 
+import dataclasses
+import threading
+
 import pytest
 
-from scout import vision_coords
+from scout import hints, vision_coords
+from scout.computer import backend as be
 from scout.computer import commands as c
+from scout.computer import events as ev
 from scout.computer import keys
+from scout.computer.fake import FakeBackend, blank_png
+from scout.vision import png_size
 
 W, H = 1280, 800
 
@@ -331,3 +340,406 @@ def test_chords_and_unknown_keys():
     assert "one key" in refused("release a b")
     assert "unknown key" in refused("hold hyperdrive")
     assert "mouse button" in refused("hold mouse sideways")
+
+
+# =============================================================================================================== C2
+# Every command planned and run against the fake backend; a dry run posts nothing; whatever is held is let go on
+# every failure path; the mapping round-trips. Nothing posts a real OS event: only the fake backend is used.
+
+
+FIELD = be.Element(3, "text", "Search", value="old", rect=(100, 100, 200, 30))
+BUTTON = be.Element(12, "button", "Send", rect=(400, 100, 80, 30))
+OFF = be.Element(4, "button", "Off", enabled=False, rect=(500, 100, 80, 30))
+SECRET = be.Element(7, "password", "Password", value="hunter2", rect=(100, 200, 200, 30), password=True)
+ELEMENTS = [FIELD, BUTTON, OFF, SECRET]
+
+
+def fake(**kw) -> FakeBackend:
+    kw.setdefault("elements", list(ELEMENTS))
+    return FakeBackend(W, H, **kw)
+
+
+def turn(text: str, f: FakeBackend, coords: str = "pixels") -> list[c.Command]:
+    t = c.parse(text, coords=coords, size=(f.frame.width, f.frame.height), elements=be.table(f.table.values()))
+    assert t.ok, t.reasons()
+    return t.runnable
+
+
+def run(text: str, f: FakeBackend | None = None, coords: str = "pixels", **kw) -> tuple[be.TurnResult, FakeBackend]:
+    f = f or fake()
+    kw.setdefault("sleep", lambda s: None)
+    result = be.Executor(f, **kw).run(turn(text, f, coords), f.frame.mapping)
+    return result, f
+
+
+def kinds(events) -> list[str]:
+    return [e.describe() for e in events]
+
+
+# --------------------------------------------------------------------------------------------- mapping (C2)
+def test_the_mapping_round_trips_for_every_pixel_including_retina_and_offset_screens():
+    cases = [ev.Mapping.identity(W, H),
+             ev.Mapping(1280, 800, (0, 0, 2560, 1600)),                     # a downscaled screenshot
+             ev.Mapping(1440, 900, (0, 0, 1440, 900), scale=2.0),           # Retina: points, 2 device pixels each
+             ev.Mapping(1440, 900, (-1920, -200, 2880, 1800), scale=1.0),   # a secondary display left of the main
+             ev.Mapping(997, 613, (13.5, 7.25, 2003, 1187))]
+    for m in cases:
+        for px in list(range(0, m.shot_w, 37)) + [m.shot_w - 1]:
+            for py in list(range(0, m.shot_h, 41)) + [m.shot_h - 1]:
+                sx, sy = m.to_screen(px, py)
+                assert m.to_shot(sx, sy) == (px, py), (m, px, py)
+                assert m.from_device(*m.to_device(sx, sy)) == pytest.approx((sx, sy))
+        assert m.to_shot(m.region[0] - 1, m.region[1]) is None
+        assert m.to_shot(m.region[0] + m.region[2], m.region[1]) is None
+    retina = cases[2]
+    assert retina.to_screen(0, 0) == (0.5, 0.5) and retina.to_device(0.5, 0.5) == (1.0, 1.0)
+    assert cases[1].to_screen(0, 0) == (1.0, 1.0) and cases[1].to_screen(1279, 799) == (2559.0, 1599.0)
+    with pytest.raises(ev.PlanError):
+        cases[0].to_screen(W, 0)
+    with pytest.raises(ev.PlanError):
+        cases[0].to_screen(-1, 0)
+    for bad in ((0, 800, (0, 0, 1, 1)), (W, H, (0, 0, 0, 5)), (True, H, (0, 0, 1, 1))):
+        with pytest.raises(ValueError):
+            ev.Mapping(*bad)
+
+
+def test_the_convention_is_read_through_vision_coords():
+    m = ev.Mapping(W, H, (0, 0, 2 * W, 2 * H))
+    grid = c.Point(1000, 1000, "grid")
+    assert m.shot_pixels(grid) == vision_coords.to_pixels("grid", 1000, 1000, W, H) == (W - 1, H - 1)
+    assert m.point(c.Point(500, 500, "grid")) == m.to_screen(*vision_coords.to_pixels("grid", 500, 500, W, H))
+    assert m.point(c.Point(10, 20, "pixels")) == (21.0, 41.0)
+    with pytest.raises(ev.PlanError):
+        m.shot_pixels(c.Point(W, 5, "pixels"))
+    assert m.shot_rect(c.Rect(0, 0, 1000, 1000, "grid")) == (0, 0, W - 1, H - 1)
+    assert m.shot_rect(c.Rect(1200, 700, 500, 500, "pixels")) == (1200, 700, 80, 100)    # clipped (C5)
+
+
+# --------------------------------------------------------------------------------------------- planning (C2)
+def test_every_command_plans_its_events_as_a_pure_function():
+    m = ev.Mapping(W, H, (0, 0, 2 * W, 2 * H))        # screen pixels are twice the screenshot's
+    one_ = lambda line: ev.plan(one(line, coords="pixels", size=(W, H)), m)            # noqa: E731
+    assert kinds(one_("move 10 20")) == ["mouse_move 21.0 41.0"]
+    assert kinds(one_("click 10 20")) == ["mouse_move 21.0 41.0", "mouse_down left", "mouse_up left"]
+    assert kinds(one_("click 10 20 right x2")) == ["mouse_move 21.0 41.0"] + ["mouse_down right", "mouse_up right"] * 2
+    assert kinds(one_("double 10 20")) == ["mouse_move 21.0 41.0"] + ["mouse_down left", "mouse_up left"] * 2
+    drag = one_("drag 0 0 100 0")
+    assert kinds(drag[:3]) == ["mouse_move 1.0 1.0", "mouse_down left", "wait 50"]
+    assert len(drag) == 3 + ev.DRAG_STEPS + 1 and drag[-2] == ev.MouseMove(201.0, 1.0) and drag[-1] == ev.MouseUp()
+    assert kinds(one_("scroll 10 20 0 360")) == ["mouse_move 21.0 41.0", "scroll 0 -9"]
+    assert kinds(one_("scroll 10 20 120 -5")) == ["mouse_move 21.0 41.0", "scroll -3 1"]
+    assert [ev.scroll_lines(p) for p in (0, 1, -1, 59, -60, 100, -100)] == [0, -1, 1, -1, 2, -2, 2]
+    typed = one_('type "secret words"')
+    assert typed == [ev.Text("secret words")] and kinds(typed) == ["text 12 chars"]      # never the text itself
+    assert "secret" not in repr(typed)
+    assert kinds(one_("press ctrl+shift+t")) == ["key_down ctrl", "key_down shift", "key_down t", "key_up t",
+                                                "key_up shift", "key_up ctrl"]
+    assert kinds(one_("hold shift")) == ["key_down shift"]
+    assert kinds(one_("release shift")) == ["key_up shift"]
+    assert one_("release all") == [ev.ReleaseAll()]
+    assert kinds(one_("hold mouse right")) == ["mouse_down right"]
+    assert kinds(one_("release mouse")) == ["mouse_up left"]
+    assert kinds(one_("wait 300")) == ["wait 300"]
+    assert kinds(one_('open "Firefox"')) == ['open "Firefox"']
+    assert kinds(one_("press #3")) == ["element press #3"]
+    assert kinds(one_("focus #3")) == ["element focus #3"]
+    assert kinds(one_('type #3 "abc"')) == ["element type #3 (3 chars)"]
+    for line in ("inspect 1 1 5 5", "copy 1 1 8 8", 'point "the button"', "done", 'note "n"'):
+        assert one_(line) == [], line
+    grid = ev.plan(one("click 500 500"), ev.Mapping.identity(W, H))
+    assert grid[0] == ev.MouseMove(*ev.Mapping.identity(W, H).to_screen(640, 400))       # 0–1000 → pixel 640, 400
+    with pytest.raises(ev.PlanError, match="mapping"):
+        ev.plan(one("click 1 1"), None)
+    assert ev.plan(one('type "x"'), None) == [ev.Text("x")]          # only pointer lines need the mapping
+
+
+def test_every_event_kind_is_listed_and_described():
+    assert {e.kind for e in ev.EVENTS} == {"mouse_move", "mouse_down", "mouse_up", "key_down", "key_up", "text",
+                                           "scroll", "wait", "element", "open", "release_all"}
+    for cls in ev.EVENTS:
+        assert cls.kind and isinstance(cls.posts_input, bool)
+
+
+def test_held_state_lets_go_where_the_button_went_down():
+    h = ev.Held()
+    for e in (ev.MouseMove(10, 72), ev.MouseDown(), ev.MouseMove(70, 74), ev.KeyDown("ctrl"), ev.KeyDown("shift")):
+        h.apply(e)
+    assert h.names() == ["ctrl", "shift", "mouse_left"]
+    assert h.let_go_events() == [ev.MouseMove(10, 72), ev.MouseUp(), ev.KeyUp("shift"), ev.KeyUp("ctrl")]
+    assert h.release_events() == [ev.MouseUp(), ev.KeyUp("shift"), ev.KeyUp("ctrl")]
+    h.apply(ev.MouseUp())
+    assert h.let_go_events() == [ev.KeyUp("shift"), ev.KeyUp("ctrl")]
+    h.clear()
+    assert h.empty and h.let_go_events() == []
+
+
+# ---------------------------------------------------------------------------------------------- dry run (C2)
+def test_a_dry_run_prints_the_planned_events_and_posts_nothing():
+    f = fake()
+    out: list[str] = []
+    cmds = turn('click 10 20\ntype "hunter2 is not here!"\npress #12\nhold shift\nopen "Firefox"\nwait 50', f)
+    result = be.Executor(f).run(cmds, f.frame.mapping, dry=True, write=out.append)
+    assert f.posted == [] and f.calls == [] and f.acted == [] and f.opened == [] and f.released == []
+    assert [r.status for r in result.lines] == ["planned"] * 6
+    assert out[0] == "line 1: click 10 20 left → mouse_move 10.5 20.5; mouse_down left; mouse_up left"
+    assert out[1] == "line 2: type (20 chars) → text 20 chars"
+    assert "hunter2" not in "\n".join(out)
+    assert out[2] == "line 3: press #12 → element press #12"
+    printed: list[str] = []
+    be.dry_run(turn("click 1 1", f), f.frame.mapping, write=printed.append)
+    assert printed and f.calls == []
+    assert be.dry_run(turn("click 1 1", f), None, write=None).lines[0].status == "failed"
+
+
+# ------------------------------------------------------------------------------- every command on the fake (C2)
+def test_every_command_runs_against_the_fake():
+    result, f = run('move 10 20\nclick 10 20\ndouble 30 40\nscroll 50 60 0 120\ntype "hi"\npress ctrl+a')
+    assert result.ok and [r.status for r in result.lines] == ["done"] * 6
+    assert kinds(f.posted) == ["mouse_move 10.5 20.5", "mouse_move 10.5 20.5", "mouse_down left", "mouse_up left",
+                               "mouse_move 30.5 40.5", "mouse_down left", "mouse_up left", "mouse_down left",
+                               "mouse_up left", "mouse_move 50.5 60.5", "scroll 0 -3", "text 2 chars",
+                               "key_down ctrl", "key_down a", "key_up a", "key_up ctrl"]
+    assert f.state.empty and result.released == []
+
+    slept: list[float] = []
+    result, f = run("drag 0 0 100 0\nwait 250\nhold mouse\nmove 5 5\nrelease mouse", sleep=slept.append)
+    assert result.ok and slept == [0.05, 0.25]
+    assert f.posted[-1] == ev.MouseUp() and f.state.empty
+
+    result, f = run('press #12\nfocus #3\ntype #3 "abc"\nopen "Firefox"\nopen "https://example.org"\ndone "ok"')
+    assert result.ok
+    assert f.acted == [("press", 12, None), ("focus", 3, None), ("type", 3, "abc")]
+    assert f.opened == ["Firefox", "https://example.org"]
+    assert f.table[3].value == "oldabc" and f.table[3].focused
+    assert [r.status for r in result.lines][-1] == "no-input"
+
+    result, f = run('inspect 1 1 5 5\ncopy 1 1 8 8\npoint "the Send button"\nnote "slow"\ndone')
+    assert result.ok and {r.status for r in result.lines} == {"no-input"} and f.posted == []
+
+    result, f = run("click 500 500", coords="grid")
+    assert f.posted[0] == ev.MouseMove(*f.frame.mapping.to_screen(640, 400))
+
+
+def test_hold_and_release_within_a_turn_and_release_all():
+    result, f = run("hold shift\nclick 10 10\nrelease shift")
+    assert result.ok and kinds(f.posted)[0] == "key_down shift" and kinds(f.posted)[-1] == "key_up shift"
+    assert f.released == [] and result.released == []
+    result, f = run("hold ctrl\nhold mouse right\nrelease all\nclick 1 1")
+    assert result.ok and f.released == [["ctrl", "mouse_right"]] and f.state.empty
+
+
+def test_nothing_stays_held_between_turns():
+    result, f = run("move 10 10\nhold shift\nhold mouse\nmove 50 50")
+    assert result.ok
+    assert result.released == ["shift", "mouse_left"] and f.state.empty
+    assert f.posted[-3:] == [ev.MouseMove(10.5, 10.5), ev.MouseUp(), ev.KeyUp("shift")]
+    result, f = run("hold shift\nrelease shift")
+    assert result.released == [] and f.released == []        # nothing held: nothing to let go
+
+
+# ------------------------------------------------------------------------------------- refusals at execution (C2)
+def prepared(text: str, f: FakeBackend | None = None) -> tuple[list[c.Command], FakeBackend]:
+    """The commands the model wrote against the table it was shown; the caller may change the fake afterwards."""
+    f = f or fake()
+    return turn(text, f), f
+
+
+def execute(cmds: list[c.Command], f: FakeBackend, **kw) -> be.TurnResult:
+    kw.setdefault("sleep", lambda s: None)
+    return be.Executor(f, **kw).run(cmds, f.frame.mapping)
+
+
+def no_text_typed(f: FakeBackend) -> bool:
+    return not any(isinstance(e, ev.Text) for e in f.posted) and not any(a[0] == "type" for a in f.acted)
+
+
+def test_typing_into_a_password_field_is_refused_whatever_the_line_says():
+    denials: list[tuple[str, str]] = []
+    result, f = run('type #7 "hunter2"', on_denial=lambda g, r: denials.append((g, r)))
+    assert result.lines[0].status == "refused" and "password field" in result.lines[0].detail
+    assert no_text_typed(f)
+    assert denials and denials[0][0] == "password" and denials[0][0] in hints.GATES
+    assert "hunter2" not in repr(denials)
+    # plain typing while the focused field is a password field
+    f = fake()
+    f.table[7] = dataclasses.replace(SECRET, focused=True)
+    result, f = run('type "hunter2"', f)
+    assert result.lines[0].status == "refused" and no_text_typed(f)
+    # focusing the password field first, then typing, in one turn
+    result, f = run('focus #7\ntype "x"')
+    assert [r.status for r in result.lines] == ["done", "refused"] and no_text_typed(f)
+    # a field that became a password field after the model read the table
+    cmds, f = prepared('type #3 "x"')
+    f.table[3] = dataclasses.replace(FIELD, password=True)
+    result = execute(cmds, f)
+    assert result.lines[0].status == "refused" and no_text_typed(f)
+    # the seam itself refuses, whoever calls it, and so does the fake
+    assert fake().act(SECRET, "type", "x").code == "refused"
+    assert be.Element(1, "password", value="hunter2", password=True).value is None
+    assert "hunter2" not in repr(SECRET)
+
+
+def test_plain_typing_is_refused_when_the_focused_field_cannot_be_checked():
+    for script in (lambda f: f.fail("elements"), lambda f: f.time_out("elements")):
+        f = fake()
+        script(f)
+        result, f = run('type "x"', f)
+        assert result.lines[0].status in ("refused", "timeout") and "cannot be checked" in result.lines[0].detail
+        assert no_text_typed(f)
+
+
+@pytest.mark.parametrize("fields", [{"name": "Delete"}, {"role": "link"}, {"rect": (0, 0, 10, 10)},
+                                    {"enabled": False}, {"password": True}])
+def test_acting_on_an_element_that_changed_is_refused(fields):
+    # changed between the table the model saw and the executor's own check
+    cmds, f = prepared("press #12")
+    f.table[12] = dataclasses.replace(BUTTON, **fields)
+    result = execute(cmds, f)
+    assert (result.lines[0].status, result.lines[0].detail) == ("refused", be.CHANGED) and f.acted == []
+    # changed between the executor's check and the moment of acting: the backend's own re-check
+    cmds, f = prepared("press #12")
+    f.change(12, when="before-act", **fields)
+    result = execute(cmds, f)
+    assert (result.lines[0].status, result.lines[0].detail) == ("refused", be.CHANGED) and f.acted == []
+
+
+def test_an_element_that_is_gone_or_only_changed_its_value():
+    cmds, f = prepared("press #12")
+    del f.table[12]
+    result = execute(cmds, f)
+    assert result.lines[0].status == "refused" and "gone; read the table again" in result.lines[0].detail
+    cmds, f = prepared('type #3 "x"')
+    f.table[3] = dataclasses.replace(FIELD, value="the app changed it")
+    assert execute(cmds, f).ok                        # a new value is the same element: typing changes values
+
+
+# ------------------------------------------------------------------------------------ release on every failure (C2)
+HOLDING = "move 10 10\nhold shift\nhold mouse\nmove 60 60\n"      # four posts; the button went down at 10.5, 10.5
+
+
+@pytest.mark.parametrize("script, tail, status", [
+    (lambda f: f.fail("post", after=4), "click 20 20", "failed"),
+    (lambda f: f.time_out("post", after=4), "click 20 20", "timeout"),
+    (lambda f: f.raise_in("post", after=4), "click 20 20", "failed"),
+    (lambda f: f.fail_after(1, after=4), "press ctrl+a", "failed"),
+    (lambda f: f.fail("act"), "press #12", "failed"),
+    (lambda f: f.time_out("act"), "press #12", "timeout"),
+    (lambda f: f.raise_in("act"), "press #12", "failed"),
+    (lambda f: f.fail("open"), 'open "Firefox"', "failed"),
+    (lambda f: f.time_out("open"), 'open "Firefox"', "timeout"),
+    (lambda f: f.fail("elements"), 'type "x"', "refused"),
+    (lambda f: f.time_out("elements"), "press #12", "timeout"),
+    (lambda f: f.change(12, when="before-act", name="Other"), "press #12", "refused"),
+    (lambda f: None, 'type #7 "pw"', "refused"),
+])
+def test_whatever_is_held_is_let_go_on_every_failure_path(script, tail, status):
+    f = fake()
+    script(f)
+    result, f = run(HOLDING + tail, f)
+    assert [r.status for r in result.lines] == ["done"] * 4 + [status], [r.text() for r in result.lines]
+    assert f.state.empty
+    assert {"shift", "mouse_left"} <= set(result.released) and result.release_error is None
+    ups = [i for i, e in enumerate(f.posted) if e == ev.MouseUp()]
+    backs = [i for i, e in enumerate(f.posted) if e == ev.MouseMove(10.5, 10.5)]
+    assert ups and f.posted[-1] in (ev.KeyUp("shift"), ev.KeyUp("ctrl"), ev.MouseUp())
+    if tail != "press ctrl+a":          # (a post cut short: the backend let go itself, where the pointer was)
+        assert backs and backs[-1] < ups[-1]          # the button went back where it went down before it went up
+
+
+def test_a_line_that_cannot_be_planned_still_lets_go():
+    cmds, f = prepared(HOLDING.strip())
+    cmds.append(c.Click(at=c.Point(5000, 5, "pixels"), line=5))      # the parser refuses it; built by hand
+    result = execute(cmds, f)
+    assert result.lines[-1].status == "failed" and "off" in result.lines[-1].detail
+    assert f.state.empty and set(result.released) == {"shift", "mouse_left"}
+
+
+def test_an_interrupt_inside_the_backend_still_lets_go():
+    cmds, f = prepared(HOLDING + "click 20 20")
+    f.raise_in("post", KeyboardInterrupt(), after=4)
+    with pytest.raises(KeyboardInterrupt):
+        execute(cmds, f)
+    assert f.state.empty and f.released
+
+
+def test_a_stop_ends_the_turn_and_lets_go():
+    stop = threading.Event()
+    result, f = run("hold ctrl\nwait 500\nclick 1 1", stop=stop, sleep=lambda s: stop.set())
+    assert [r.status for r in result.lines] == ["done", "stopped", "skipped"]
+    assert result.stopped and f.state.empty and result.released == ["ctrl"]
+    assert not any(isinstance(e, ev.MouseDown) for e in f.posted)
+    early = threading.Event()
+    early.set()
+    result, f = run("click 1 1", stop=early)
+    assert result.lines[0].status == "stopped" and f.posted == []
+    real = threading.Event()                                 # the real wait wakes up on the stop
+    threading.Timer(0.05, real.set).start()
+    cmds, f = prepared("hold shift\nwait 5000")
+    result = be.Executor(f, stop=real).run(cmds, f.frame.mapping)
+    assert result.lines[-1].status == "stopped" and f.state.empty
+
+
+def test_the_turn_deadline_is_a_timeout_and_lets_go():
+    now = [0.0]
+    cmds, f = prepared("hold alt\nclick 1 1")
+    real_post = f._post
+
+    def slow_post(events, timeout):
+        now[0] += 100.0                                     # every post takes the whole turn
+        return real_post(events, timeout)
+    f._post = slow_post
+    result = execute(cmds, f, clock=lambda: now[0], turn_timeout=10)
+    assert [r.status for r in result.lines] == ["done", "timeout"]
+    assert f.state.empty and result.released == ["alt"]
+    result, f = run("wait 9000", turn_timeout=5)
+    assert result.lines[0].status == "timeout"
+
+
+def test_when_release_all_fails_the_releases_are_posted_and_a_double_failure_is_reported():
+    cmds, f = prepared("hold shift")
+    cmds.append(c.Click(at=c.Point(5000, 5, "pixels"), line=2))
+    f.fail("release_all")
+    result = execute(cmds, f)
+    assert result.release_error is None and f.posted[-1] == ev.KeyUp("shift") and f.state.empty
+    cmds, f = prepared("hold shift")
+    cmds.append(c.Click(at=c.Point(5000, 5, "pixels"), line=2))
+    f.fail("release_all").fail("post", after=1)
+    result = execute(cmds, f)
+    assert result.release_error and "release all" in result.release_error and not result.ok
+    result, f = run("hold shift\nrelease all", fake().fail("release_all").fail("post", after=1))
+    assert result.lines[-1].status == "failed" and "release all did not go through" in result.lines[-1].detail
+
+
+def test_a_backend_that_raises_or_answers_wrongly_never_raises_past_the_seam():
+    f = fake().raise_in("capture").raise_in("elements").raise_in("held")
+    for r in (f.capture(), f.elements(), f.held()):
+        assert not r.ok and "failed" in r.error
+    assert f.capture().ok and isinstance(f.capture().value, be.Frame)
+    assert not f.capture(timeout=0).ok and not f.post([], timeout=True).ok
+    assert f.post([ev.Wait(5)]).code == "refused"          # only input events are posted; the executor waits
+    assert f.act(FIELD, "smash").code == "refused"
+    assert f.posted == []
+
+    class Wrong(FakeBackend):
+        def _capture(self, timeout):
+            return "not a frame"
+
+        def _held(self, timeout):
+            raise TimeoutError("hung")
+    w = Wrong()
+    assert not w.capture().ok and "not what the seam expects" in w.capture().error
+    assert w.held().code == "timeout"
+
+
+def test_the_fake_frame_and_its_mapping():
+    f = FakeBackend(800, 600, region=(0, 0, 1600, 1200), scale=2.0)
+    frame = f.capture().value
+    assert png_size(frame.png) == (800, 600) and png_size(blank_png(3, 2)) == (3, 2)
+    assert frame.mapping == ev.Mapping(800, 600, (0, 0, 1600, 1200), 2.0)
+
+
+def test_a_new_backend_is_one_class():
+    abstract = {n for n in vars(be.Backend) if getattr(getattr(be.Backend, n), "__isabstractmethod__", False)}
+    assert abstract == {"_capture", "_elements", "_post", "_act", "_open", "_held", "_release_all"}
+    with pytest.raises(TypeError):
+        be.Backend()

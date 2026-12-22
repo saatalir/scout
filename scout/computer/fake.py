@@ -1,0 +1,177 @@
+"""V2 C2 — the fake backend: an in-memory screen, element table and event log, for the tests of C2 to C10. It never
+touches a real screen, pointer or keyboard.
+
+Ported from Freefall's `clients/core/src/fakes.rs` (https://github.com/walidboulanouar/freefall, MIT licence; see
+LICENSES/freefall-MIT.txt), redesigned for Scout.
+
+It can be scripted to:
+- fail (`fail("post")`), time out (`time_out("act")`) or raise (`raise_in("capture")`) on the next calls of one
+  operation;
+- stop a post part way (`fail_after(n)`): n events go out, then it lets go itself and answers an error, as a real
+  backend whose input is cut short must;
+- change an element between reading the table and acting (`change(id, when="after-read" | "before-act", …)`);
+- report a password field (`Element(…, password=True)` or `change(id, password=True)`).
+
+Everything it was asked is in `calls`; everything posted in `posted` (release events included); every element action
+in `acted`; every open in `opened`; every release-all in `released`.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import struct
+import zlib
+from typing import Any
+
+from . import events as ev
+from .backend import Backend, Element, Frame, Result
+
+OPERATIONS = ("capture", "elements", "post", "act", "open", "held", "release_all")
+
+
+def blank_png(width: int, height: int) -> bytes:
+    """A white RGB PNG of this size (stdlib only)."""
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    row = b"\x00" + b"\xff" * (3 * width)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(row * height, 9)) + chunk(b"IEND", b""))
+
+
+class FakeBackend(Backend):
+    name = "fake"
+
+    def __init__(self, width: int = 1280, height: int = 800, *, elements: list[Element] | None = None,
+                 region: tuple[float, float, float, float] | None = None, scale: float = 1.0,
+                 platform: str = "linux"):
+        self.platform = platform
+        self.frame = Frame(blank_png(width, height), width, height, region, scale)
+        self.table: dict[int, Element] = {e.id: e for e in elements or []}
+        self.calls: list[str] = []
+        self.posted: list[ev.Event] = []
+        self.acted: list[tuple[str, int, str | None]] = []
+        self.opened: list[str] = []
+        self.released: list[list[str]] = []
+        self.state = ev.Held()
+        self._script: dict[str, list[tuple[str, Any]]] = {op: [] for op in OPERATIONS}
+        self._changes: list[tuple[str, int, dict]] = []
+
+    # -- scripting
+    def _queue(self, op: str, what: str, arg: Any, times: int, after: int) -> "FakeBackend":
+        if op not in OPERATIONS:
+            raise ValueError(f"unknown operation {op!r}; the fake scripts {', '.join(OPERATIONS)}")
+        self._script[op].extend([("pass", None)] * after + [(what, arg)] * times)
+        return self
+
+    def fail(self, op: str, error: str = "the fake was told to fail", *, times: int = 1,
+             after: int = 0) -> "FakeBackend":
+        """The next `times` calls of `op` fail, once `after` calls have gone through."""
+        return self._queue(op, "fail", error, times, after)
+
+    def time_out(self, op: str, *, times: int = 1, after: int = 0) -> "FakeBackend":
+        return self._queue(op, "timeout", None, times, after)
+
+    def raise_in(self, op: str, exc: BaseException | None = None, *, times: int = 1,
+                 after: int = 0) -> "FakeBackend":
+        return self._queue(op, "raise", exc or RuntimeError("the fake raised"), times, after)
+
+    def fail_after(self, n: int, *, after: int = 0) -> "FakeBackend":
+        """A post (the next one once `after` posts have gone through) sends `n` events, then lets go and fails."""
+        return self._queue("post", "cut", n, 1, after)
+
+    def change(self, element_id: int, *, when: str = "after-read", **fields: Any) -> "FakeBackend":
+        """Change element `element_id` right after the next table read, or just before the next action on it."""
+        if when not in ("after-read", "before-act"):
+            raise ValueError("when is 'after-read' or 'before-act'")
+        self._changes.append((when, element_id, fields))
+        return self
+
+    def _apply_changes(self, when: str, element_id: int | None = None) -> None:
+        keep = []
+        for w, i, fields in self._changes:
+            if w == when and (element_id is None or element_id == i) and i in self.table:
+                self.table[i] = dataclasses.replace(self.table[i], **fields)
+            else:
+                keep.append((w, i, fields))
+        self._changes = keep
+
+    def _scripted(self, op: str, timeout: float) -> Result | int | None:
+        self.calls.append(op)
+        if not self._script[op]:
+            return None
+        what, arg = self._script[op].pop(0)
+        if what == "pass":
+            return None
+        if what == "raise":
+            raise arg
+        if what == "timeout":
+            return Result.timed_out(f"fake {op}", timeout)
+        if what == "cut":
+            return arg
+        return Result.fail(f"fake {op}: {arg}")
+
+    # -- the backend
+    def _capture(self, timeout: float) -> Frame | Result:
+        return self._scripted("capture", timeout) or self.frame
+
+    def _elements(self, timeout: float) -> list[Element] | Result:
+        scripted = self._scripted("elements", timeout)
+        if scripted:
+            return scripted
+        now = [dataclasses.replace(e) for e in self.table.values()]
+        self._apply_changes("after-read")
+        return now
+
+    def _post(self, events: list[ev.Event], timeout: float) -> Result | None:
+        scripted = self._scripted("post", timeout)
+        if isinstance(scripted, Result):
+            return scripted
+        cut = scripted if isinstance(scripted, int) else None
+        for e in events[:cut] if cut is not None else events:
+            self.posted.append(e)
+            self.state.apply(e)
+        if cut is not None and cut < len(events):
+            self._let_go_self()
+            return Result.fail("fake post: input cut short part way")
+        return None
+
+    def _act(self, element: Element, action: str, text: str | None, timeout: float) -> Result:
+        scripted = self._scripted("act", timeout)
+        if scripted:
+            return scripted
+        self._apply_changes("before-act", element.id)
+        now = self.table.get(element.id)
+        if now is None:
+            return Result.fail(f"element #{element.id} is gone", "gone")
+        if not element.same(now):
+            return Result.fail("the element changed", "changed")
+        if action == "type" and now.password:
+            return Result.fail("the fake refuses typing into a password field", "refused")
+        self.acted.append((action, element.id, text))
+        if action == "focus" or action == "type":
+            for i, e in self.table.items():
+                self.table[i] = dataclasses.replace(e, focused=(i == element.id))
+        if action == "type" and text is not None:
+            self.table[element.id] = dataclasses.replace(self.table[element.id],
+                                                         value=(self.table[element.id].value or "") + text)
+        return Result(f"ax-{action}")
+
+    def _open(self, target: str, timeout: float) -> Result | None:
+        scripted = self._scripted("open", timeout)
+        if scripted:
+            return scripted
+        self.opened.append(target)
+        return None
+
+    def _held(self, timeout: float) -> list[str] | Result:
+        return self._scripted("held", timeout) or self.state.names()
+
+    def _release_all(self, timeout: float) -> list[str] | Result:
+        return self._scripted("release_all", timeout) or self._let_go_self()
+
+    def _let_go_self(self) -> list[str]:
+        names = self.state.names()
+        self.posted.extend(self.state.release_events())
+        self.state.clear()
+        self.released.append(names)
+        return names

@@ -988,7 +988,7 @@ the system temp folder, and the profile, its log and the downloads are in `scrat
 - **Engine markup drifts.** Brave Search and Google both changed their result layout during development. Expect to recapture and adjust selectors from time to time; the live-capture tests catch it when it happens.
 - **Google over Tor** is effectively always blocked. Rely on DuckDuckGo and Brave Search for Tor searches.
 - **Live view has no password.** It relies on the tailnet being yours (§10).
-- **Computer use is not wired to the agent yet.** `scout/computer/` (V2 Stage 3, ported from Freefall's design) holds the command-line parser and the key table (C1); the agent gets its `computer_act` tool in C6. Until then the disposable desktop is driven by the vision tools only (§12).
+- **Computer use is not wired to the agent yet.** `scout/computer/` (V2 Stage 3, ported from Freefall's design) holds the command-line parser and the key table (C1), the planned events, the `Backend` seam, the executor that always lets go of held keys and buttons, and a fake backend for tests (C2); no real desktop backend exists yet (C4, C11, C12) and the agent gets its `computer_act` tool in C6. Until then the disposable desktop is driven by the vision tools only (§12).
 - **Not built yet (Phase 1):** the task record, academic APIs, library hand-off, sub-agents, the planner loop (which must ask the Tor question per §7.1), the CLI and the Phase 1 eval.
 
 ---
