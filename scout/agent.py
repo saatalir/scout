@@ -722,13 +722,24 @@ class Scout:
         # SCOUT_AUTO_APPROVE_DOMAINS can never approve a desktop action on the strength of an old browser page.
         url = None
         if self._desktop is None:
-            url = action.url or (self._browser.view.url if self._browser and self._browser.view else None)
+            url = action.url or self._browser_page_url()
         action = replace(action, url=url)
         out = self._approval({"action_summary": action.summary}, url=url, action=action)
         self.rec.log("request_approval", {"action_summary": action.summary, "url": url}, True,
                      f"{out['decision']} ({out['by']}; {out['class']})")
         self.notify(f"approval for {action.summary!r}: {out['decision']} ({out['by']}; {out['class']})")
         return out["decision"] == "approved"
+
+    def _browser_page_url(self) -> str | None:
+        """The page the browser is on now (R11): the live page while it is open, else the last page read; None
+        without a browser."""
+        b = self._browser
+        if b is None:
+            return None
+        if callable(getattr(b, "current_url", None)):
+            return b.current_url()
+        view = getattr(b, "view", None)
+        return view.url if view is not None else None
 
     def _deny(self, gate: str, refused: str, *, url: str | None = None, why: str | None = None,
               tool: str | None = None) -> None:
@@ -788,10 +799,7 @@ class Scout:
         if name == "request_approval":
             # The site is the browser's page while the browser is the screen (never on the desktop): the domain
             # limit of auto approvals then judges the page the action is on.
-            url = None
-            if self._desktop is None and self._browser is not None and self._browser.view is not None:
-                url = self._browser.view.url
-            return self._approval(a, url=url)
+            return self._approval(a, url=self._browser_page_url() if self._desktop is None else None)
         if name == "research_subtasks":
             return self._subtasks(a)
         if name in BROWSER_TOOL_NAMES:

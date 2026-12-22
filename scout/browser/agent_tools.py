@@ -11,8 +11,9 @@ Gates (B4), enforced here, never left to the prompt:
   request_approval step), telling it the element's names and its form's facts
   (scout/approvals.py decides: a GET search needs no approval, a payment always
   asks the person); `browser_click` refuses submit-like elements and points to it,
-  and sends any other click that speaks of paying or of an identity document
-  through the same gate (`approvals.needs_person`).
+  and sends any other click that speaks of paying or of an identity document,
+  or any click but a pure field interaction on a payment or identity page (R0),
+  through the same gate (`approvals.needs_person`); so does `browser_download`.
 - `browser_type` refuses password fields: sign-ins go to the human.
 Resilience (B3): navigation is retried on timeouts and network errors; after a
 click the page is re-read; a stale or unknown element id gets a clear "re-read
@@ -37,14 +38,13 @@ import re
 import threading
 import time
 from contextlib import AsyncExitStack
-from dataclasses import replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from playwright.async_api import Error as PWError
 from playwright.async_api import TimeoutError as PWTimeout
 
-from ..approvals import Action, FormFacts, needs_person
+from ..approvals import Action, FormFacts, needs_person, page_action, passive
 from ..tools import web
 from . import hosts
 from .config import BrowserConfig, load_browser_config
@@ -62,14 +62,83 @@ NO_SAFE_CHOICE = ("A consent banner is open and offers no reject or necessary-on
                   "(fetch_page, another source) or hand_to_human.")
 CONSENT_WAIT_S = 3.0          # after browser_open: how long to wait for a consent banner to be injected
                               # (SCOUT_CONSENT_WAIT overrides; the offline tests set 0)
-# S4: what the approval gate is told about an element and its form, read from the live page just before the gate.
-# Names and labels only: no field's value is ever read. Attributes are read with getAttribute and the form's
-# properties through the prototypes, so a control named "method", "action", "elements" or "getAttribute" cannot
-# stand in for them. FORM_JS is shared with AT_POINT_JS (vision): `formFacts(el)`.
+# S4: what the approval gate is told about an element, its form and its page, read from the live page just before
+# the gate. Names and labels only: no field's value is ever read (a button's own caption is the one value read: input
+# types submit, button, reset, image). Attributes are read with getAttribute and the form's properties through the
+# prototypes, so a control named "method", "action", "elements", "getAttribute" or "onsubmit" cannot stand in for
+# them. FORM_JS is shared by FORM_FACTS_JS (the browser tools) and AT_POINT_JS (vision): `formFacts(el)`,
+# `pageFacts()` (R0: every control of the document by its own names, every frame's host; approvals.page_kinds
+# decides), `elScripted(el)` (the element carries its own script) and `ownNames(el)`.
 FORM_JS = r"""
 const _attr = (n, a) => Element.prototype.getAttribute.call(n, a);
 const _has = (n, a) => Element.prototype.hasAttribute.call(n, a);
 const _text = (s) => ((s || '') + '').replace(/\s+/g, ' ').trim();
+const _buttonInput = (n) => n.tagName === 'INPUT' &&
+                            ['submit', 'button', 'reset', 'image'].includes((_attr(n, 'type') || '').trim().toLowerCase());
+// A field whose content is typed or chosen: its value (and a text area's or an editable area's text) is never read.
+const _isField = (n) => (n.tagName === 'INPUT' && !_buttonInput(n)) || ['TEXTAREA', 'SELECT'].includes(n.tagName) ||
+                        !!n.isContentEditable;
+const _byIds = (n) => (_attr(n, 'aria-labelledby') || '').split(/\s+/).filter(Boolean)
+                      .map(id => document.getElementById(id)).filter(x => x && !_isField(x)).map(x => _text(x.innerText));
+// Every name an element goes by: aria-label, aria-labelledby, title, alt, a button's caption, the text and the
+// pictures' alt of anything that is not a field. Never a field's value.
+const ownNames = (n) => {
+  const names = [_attr(n, 'aria-label'), ..._byIds(n), _attr(n, 'title'), _attr(n, 'alt')];
+  if (_buttonInput(n)) names.push(_attr(n, 'value'));
+  else if (!_isField(n)) {
+    names.push(n.innerText);
+    names.push(...[...Element.prototype.querySelectorAll.call(n, 'img[alt]')].map(i => _attr(i, 'alt')));
+  }
+  return [...new Set(names.map(_text).filter(Boolean))];
+};
+// Handlers, read through the prototype's property getters: an inline attribute sets them too, and a control named
+// "onclick" cannot hide them.
+const _HANDLERS = ['onclick', 'onchange', 'oninput', 'onmousedown', 'onmouseup', 'onpointerdown', 'onpointerup',
+                   'onkeydown', 'onkeyup', 'onkeypress'];
+const _handler = (n, h) => {
+  const d = Object.getOwnPropertyDescriptor(HTMLElement.prototype, h);
+  try { return !!(d && d.get && d.get.call(n)); } catch (e) { return true; }
+};
+const _htmx = (n) => [...Element.prototype.getAttributeNames.call(n)].some(a => /^(data-)?hx-/.test(a));
+// The element carries its own script: a handler on it or on an ancestor up to its form (a form that submits on
+// change), or htmx attributes. Listeners added with addEventListener cannot be seen; the page facts cover those
+// pages that matter most (R0).
+const elScripted = (el) => {
+  let n = el;
+  while (n && n !== document.body && n !== document.documentElement) {
+    if (_HANDLERS.some(h => _handler(n, h)) || _htmx(n)) return true;
+    if (n.tagName === 'FORM') break;
+    n = n.parentElement;
+  }
+  return false;
+};
+// R0: every control of the document (all forms, outside forms too, open shadow roots and same-origin frames), by
+// its own names, deduplicated, no cap; and the host of every frame. Never a value.
+const pageFacts = () => {
+  const controls = [], frames = [], seen = new Set();
+  const visit = (root, depth) => {
+    for (const c of root.querySelectorAll('input, select, textarea, [contenteditable]:not([contenteditable=false])')) {
+      const type = c.tagName === 'INPUT' ? (_attr(c, 'type') || 'text').trim().toLowerCase() : c.tagName.toLowerCase();
+      if (['hidden', 'submit', 'button', 'reset', 'image'].includes(type)) continue;
+      const labels = c.labels ? [...c.labels].map(l => _text(l.innerText)) : [];
+      const names = [...new Set([...labels, _attr(c, 'name'), _attr(c, 'id'), _attr(c, 'placeholder'),
+                                 _attr(c, 'aria-label'), ..._byIds(c), _attr(c, 'title')]
+                                .map(x => _text(x).slice(0, 200)).filter(Boolean))];
+      const autocomplete = _text(_attr(c, 'autocomplete')).toLowerCase();
+      const key = type + '|' + autocomplete + '|' + names.join('|');
+      if (seen.has(key)) continue;
+      seen.add(key);
+      controls.push({type, autocomplete, names});
+    }
+    for (const f of root.querySelectorAll('iframe, frame')) {
+      try { frames.push(new URL(_attr(f, 'src') || '', document.baseURI).hostname); } catch (e) {}
+      if (depth < 3) { try { if (f.contentDocument) visit(f.contentDocument, depth + 1); } catch (e) {} }
+    }
+    for (const n of root.querySelectorAll('*')) { if (n.shadowRoot) visit(n.shadowRoot, depth); }
+  };
+  try { visit(document, 0); } catch (e) { return null; }
+  return {controls, frames: [...new Set(frames.filter(Boolean))]};
+};
 const _formOf = (el) => {
   const f = ('form' in el && el.form instanceof HTMLFormElement) ? el.form : null;
   return f || Element.prototype.closest.call(el, 'form');
@@ -92,13 +161,12 @@ const formFacts = (el) => {
   const scriptAttrs = ['onsubmit', 'onclick', 'hx-post', 'hx-put', 'hx-patch', 'hx-delete', 'data-hx-post',
                        'data-hx-put', 'data-hx-patch', 'data-hx-delete'];
   const scripted = scriptAttrs.some(a => _has(form, a) || _has(el, a)) ||
+                   ['onsubmit', 'onclick'].some(h => _handler(form, h) || _handler(el, h)) ||
                    /^\s*javascript:/i.test(actionAttr || '') || actionUrl === null ||
                    (actionUrl || '').toLowerCase().startsWith('javascript:');
   const qsa = (sel) => [...Element.prototype.querySelectorAll.call(form, sel)];
-  const labelled = (_attr(form, 'aria-labelledby') || '').split(/\s+/).filter(Boolean)
-                   .map(id => document.getElementById(id)).filter(Boolean).map(n => _text(n.innerText));
   const names = [_attr(form, 'aria-label'), _attr(form, 'name'), _attr(form, 'id'), _attr(form, 'title'),
-                 actionAttr, ...labelled].map(_text).filter(Boolean);
+                 actionAttr, ..._byIds(form)].map(_text).filter(Boolean);
   const controls = [...Object.getOwnPropertyDescriptor(HTMLFormElement.prototype, 'elements').get.call(form)];
   const fields = [];
   const types = [];
@@ -114,13 +182,11 @@ const formFacts = (el) => {
   const search = (_attr(form, 'role') || '') === 'search' || !!Element.prototype.closest.call(form, '[role=search], search') ||
                  qsa('input[type=search]').length > 0;
   return {method, search, submitter, action_url: actionUrl, scripted, input_types: types, names,
-          fields: fields.filter(Boolean).slice(0, 80)};
+          fields: [...new Set(fields.filter(Boolean))]};
 };
 """
 FORM_FACTS_JS = "(el) => {" + FORM_JS + r"""
-  const own = (n) => [_attr(n, 'aria-label'), _attr(n, 'title'), _attr(n, 'alt'),
-                      (n.tagName === 'INPUT' ? _attr(n, 'value') : n.innerText)].map(_text).filter(Boolean);
-  return {names: own(el), form: formFacts(el)};
+  return {names: ownNames(el), form: formFacts(el), scripted: elScripted(el), page: pageFacts()};
 }
 """
 REMOTE_DOWNLOADS = "/tmp/scout-downloads"     # on the VM; one folder per profile, emptied after each copy
@@ -167,8 +233,10 @@ BROWSER_TOOL_NAMES = {t["function"]["name"] for t in BROWSER_TOOLS}
 
 
 FIELD_INPUTS = ("submit", "button", "image", "reset")      # input types that are buttons, not fields
-FIELD_ROLES = ("checkbox", "radio", "switch", "textbox", "combobox", "listbox", "option", "slider", "spinbutton",
-               "searchbox", "menuitemcheckbox", "menuitemradio")
+# Roles of custom fields. Not "switch" or "option": those toggle or choose through the page's own script, so they
+# are judged like buttons (R9).
+FIELD_ROLES = ("checkbox", "radio", "textbox", "combobox", "listbox", "slider", "spinbutton", "searchbox",
+               "menuitemcheckbox", "menuitemradio")
 
 
 def is_field(tag: str | None, type_: str | None, role: str | None = None) -> bool:
@@ -468,16 +536,38 @@ class BrowserRunner:
         except PWError:
             return {}
 
-    def _action(self, eid: str, el: Any, summary: str) -> Action:
-        """What click_submit tells the approval gate: the summary, the page, every name of the element and, when it
-        could be read, its form's facts."""
+    def current_url(self) -> str | None:
+        """The page the browser is on now (R11): the live page's URL while it is open, else the last page read."""
         try:
-            facts = self.run(self._form_facts(eid), timeout=20)
+            if self.page is not None and not self.page.is_closed() and self.page.url:
+                return self.page.url
+        except Exception:  # noqa: BLE001 - a page that went away: the last page read
+            pass
+        return self.view.url if self.view else None
+
+    def _facts(self, eid: str) -> dict:
+        try:
+            return self.run(self._form_facts(eid), timeout=20)
         except Exception:  # noqa: BLE001 - unknown facts only make the gate stricter
-            facts = {}
+            return {}
+
+    def _action(self, eid: str, el: Any, summary: str, facts: dict | None = None) -> Action:
+        """What the approval gate is told: the summary, the page, every name of the element and, when they could be
+        read, its form's facts and whether the page is a payment or identity page (R0)."""
+        facts = self._facts(eid) if facts is None else facts
         names = tuple(dict.fromkeys(n for n in (el.name, *(facts.get("names") or [])) if n))
-        return Action(summary=summary, url=self.view.url if self.view else None, names=names,
-                      form=form_facts(facts.get("form")))
+        action = Action(summary=summary, url=self.current_url(), names=names, form=form_facts(facts.get("form")))
+        return page_action(action, facts.get("page"))
+
+    def _gated_click(self, eid: str, el: Any, verb: str) -> tuple[Action, bool]:
+        """browser_click and browser_download: the action, and whether it must go through the gate. A payment or an
+        identity action does (`needs_person`), submit-like or not. A pure field interaction (a checkbox, a radio, a
+        text box, a dropdown, carrying no script of its own: R9) is judged by its own names only, not its form's or
+        its page's (ticking "Mushrooms" in an order form is not a payment; "I authorise the payment" is)."""
+        facts = self._facts(eid)
+        action = self._action(eid, el, f'{verb} "{el.name}" on {self.current_url()}', facts)
+        field = is_field(el.tag, el.type, el.role) and facts.get("scripted") is False
+        return action, needs_person(passive(action) if field else action)
 
     def call(self, name: str, a: dict, approve: Callable[[Action], bool]) -> Any:
         el = self.view.element(str(a.get("element_id", "")).strip()) if self.view and "element_id" in a else None
@@ -508,12 +598,11 @@ class BrowserRunner:
             if self.is_submit_like(eid):
                 return {"error": f'"{el.name}" looks like it submits or commits something: use click_submit, '
                                  "which asks the human first"}
-            # S4: a click that speaks of paying or of an identity document goes through the gate, submit-like or
-            # not (a "Complete payment" button outside any form): the person decides, in every mode. A field (a
-            # checkbox, a radio, a text box, a dropdown) commits nothing when clicked: only its own names count, not
-            # its form's (ticking "Mushrooms" in an order form is not a payment; "I authorise the payment" is).
-            action = self._action(eid, el, f'Click "{el.name}" on {self.view.url}')
-            if needs_person(replace(action, form=None) if is_field(el.tag, el.type, el.role) else action):
+            # S4: a click that speaks of paying or of an identity document, or any click but a pure field
+            # interaction on a payment or identity page (R0), goes through the gate, submit-like or not (a "Complete
+            # payment" button outside any form): the person decides, in every mode.
+            action, gated = self._gated_click(eid, el, "Click")
+            if gated:
                 if not approve(action):
                     return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
                 self.accept_confirms = True
@@ -543,9 +632,16 @@ class BrowserRunner:
         if name == "browser_download":
             if self.is_submit_like(eid):
                 return {"error": f'"{el.name}" looks like it submits or commits something: use click_submit'}
-            return self.run(self._download(eid, a), timeout=240)
+            # R1: the click that starts a download is a click: the same gate as browser_click ("Buy and download").
+            action, gated = self._gated_click(eid, el, "Click to download")
+            if gated and not approve(action):
+                return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
+            out = self.run(self._download(eid, a), timeout=240)
+            if gated and isinstance(out, dict) and "error" not in out:
+                out["decision"] = "approved"
+            return out
         if name == "click_submit":
-            summary = str(a.get("action_summary") or f'Click "{el.name}" on {self.view.url}')
+            summary = str(a.get("action_summary") or f'Click "{el.name}" on {self.current_url()}')
             if not approve(self._action(eid, el, summary)):
                 return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
             self.accept_confirms = True                # the approved action's own "are you sure?" dialog
@@ -661,7 +757,7 @@ AT_POINT_JS = "([x, y, focused]) => {" + FORM_JS + r"""
   const tag = el.tagName.toLowerCase();
   if (tag === 'iframe') {
     const src = el.src || '';
-    return {tag, label: el.title || src.slice(0, 80),
+    return {tag, label: el.title || src.slice(0, 80), page: pageFacts(), scripted: null,
             captcha: /recaptcha|hcaptcha|turnstile|challenges\.cloudflare|captcha/i.test(src + ' ' + (el.title || ''))};
   }
   const hit = el.closest('a[href], button, input, select, textarea, [role=button], [role=link], [contenteditable]') || el;
@@ -691,13 +787,17 @@ AT_POINT_JS = "([x, y, focused]) => {" + FORM_JS + r"""
   const editable = t === 'textarea' || t === 'select' || !!hit.isContentEditable ||
                    (t === 'input' && !['submit', 'button', 'reset', 'image', 'checkbox', 'radio', 'file', 'range',
                                        'color'].includes(type));
-  // S4: the enclosing form's names and field descriptors (never values), so a payment or identity form is known
-  // to vision too; vision is never told the form's method, so nothing it does counts as changing nothing.
+  // S4: the enclosing form's names, field descriptors and action URL (never values), so a payment or identity form
+  // is known to vision too and SCOUT_AUTO_APPROVE_DOMAINS judges where it submits; vision is never told the form's
+  // method, so nothing it does counts as changing nothing. R0: the page's own facts; R9: the element's own script.
   let ff = null;
   try { ff = form ? formFacts(hit) : null; } catch (e) { ff = null; }
+  let scripted = null;
+  try { scripted = elScripted(hit); } catch (e) { scripted = null; }
   return {tag: t, type, label, labels, editable, password: type === 'password', submit_like: !!submit,
           in_form: !!form && (t === 'input' && !['checkbox', 'radio', 'button'].includes(type)), has_form: !!form,
-          form_names: ff ? ff.names : [], form_fields: ff ? ff.fields : []};
+          form_names: ff ? ff.names : [], form_fields: ff ? ff.fields : [], action_url: ff ? ff.action_url : null,
+          scripted, page: pageFacts()};
 }
 """
 PW_KEYS = {"enter": "Enter", "tab": "Tab", "escape": "Escape", "backspace": "Backspace", "delete": "Delete",

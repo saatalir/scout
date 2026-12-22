@@ -17,9 +17,11 @@ first; the cookie and approval gates after, so an approval is never asked for a 
 Gates, enforced here in code for every screen:
 - A click whose target, or the element found at the point, looks like it submits or commits something goes
   through the same approval gate as `click_submit` (`approve(Action)`, with every name of the target and the
-  enclosing form's names and fields); denied → nothing is clicked. So does any click, Enter or Space whose texts
-  speak of paying or of an identity document (`approvals.needs_person`), submit-like or not: those always reach
-  the person. Space on a focused submit button is gated like a click on it.
+  enclosing form's names, fields and action URL); denied → nothing is clicked. So does any click, Enter, Space or
+  typed line break whose texts speak of paying or of an identity document (`approvals.needs_person`), submit-like
+  or not, and any on a payment or identity page (the page's facts, R0) that is not a pure field interaction: those
+  always reach the person. Space on a focused submit button, or with a focus the screen cannot name, is gated like
+  a click; a line break in any form too.
 - Typing is refused for passwords: when the target mentions a password/PIN, or the focused element after the
   click is a password field (the browser can tell; a desktop cannot, so the description rule applies there).
 - CAPTCHAs and bot checks are never solved: a target that names one is refused, and when the vision role reports
@@ -34,12 +36,12 @@ import json
 import math
 import re
 import struct
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from . import vision_coords
-from .approvals import Action, FormFacts, needs_person
+from .approvals import Action, FormFacts, needs_person, page_action, passive
 from .browser.agent_tools import SUBMIT_WORDS, is_field   # one rule for what counts as submitting
 from .config import vision_coords_setting
 
@@ -338,11 +340,12 @@ class VisionTools:
         summary = str(a.get("action_summary") or f'Click "{shown}" on {scr.state().get("url", scr.name)}')
         summary += self._reads(shown, seen)
         action = self._action(scr, summary, target, label, *seen, el=el)
-        # A submit, or (S4) anything that speaks of paying or of an identity document, submit-like or not. A field
-        # the screen names as one (a checkbox, a text box) commits nothing: its own names count, not its form's.
-        field = el.get("editable") is True or is_field(el.get("tag"), el.get("type"))
+        # A submit, or (S4) anything that speaks of paying or of an identity document, submit-like or not, or (R0)
+        # anything on a payment or identity page but a pure field interaction. A field the screen names as one (a
+        # checkbox, a text box) that carries no script of its own (R9) commits nothing: its own names count, not
+        # its form's or its page's.
         if el.get("submit_like") or SUBMIT_WORDS.search(names) or needs_person(
-                replace(action, form=None) if field and not el.get("submit_like") else action):
+                passive(action) if self._passive(el) else action):
             if not self.approve(action):
                 return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
             decision = "approved"
@@ -373,11 +376,21 @@ class VisionTools:
         return any(self._accepts_cookies(target, n, context) for n in (label or (seen[0] if seen else ""), *seen))
 
     @staticmethod
+    def _passive(el: dict | None) -> bool:
+        """A pure field interaction: the screen says the element is a field (editable, or a checkbox, a radio, a
+        dropdown), not a submit, and that it carries no script of its own (R9). A screen that cannot tell: no."""
+        el = el or {}
+        return ((el.get("editable") is True or is_field(el.get("tag"), el.get("type")))
+                and not el.get("submit_like") and el.get("scripted") is False)
+
+    @staticmethod
     def _action(scr: "Screen", summary: str, *names: str, el: dict | None = None) -> Action:
         """S4: what the approval gate is told: the summary, the screen's page (if it has one), every name the
-        target was given (the planner's description, the vision role's label, the element's own names) and, where
-        the screen knows them, the enclosing form's names and fields (so a card-number form is a payment). Vision
-        is never told the form's method, input types or scripts, so nothing it does counts as changing nothing."""
+        target was given (the planner's description, the vision role's label, the element's own names), where the
+        screen knows them the enclosing form's names, fields and action URL (so a card-number form is a payment, and
+        SCOUT_AUTO_APPROVE_DOMAINS judges where it submits: R6), and whether the page is a payment or identity page
+        (R0). Vision is never told the form's method, input types or scripts, so nothing it does counts as changing
+        nothing."""
         try:
             url = scr.state().get("url")
         except Exception:  # noqa: BLE001
@@ -385,10 +398,13 @@ class VisionTools:
         form = None
         el = el or {}
         if el.get("has_form") or el.get("form_names") or el.get("form_fields"):
+            action_url = el.get("action_url")
             form = FormFacts(method=None, scripted=None, input_types=None,
                              names=tuple(str(n) for n in el.get("form_names") or () if n),
-                             fields=tuple(str(n) for n in el.get("form_fields") or () if n))
-        return Action(summary=summary, url=url, names=tuple(dict.fromkeys(n for n in names if n)), form=form)
+                             fields=tuple(str(n) for n in el.get("form_fields") or () if n),
+                             action_url=str(action_url) if action_url else None)
+        action = Action(summary=summary, url=url, names=tuple(dict.fromkeys(n for n in names if n)), form=form)
+        return page_action(action, el.get("page"))
 
     @staticmethod
     def _reads(shown: str, seen: list[str]) -> str:
@@ -496,11 +512,14 @@ class VisionTools:
             return {"error": "the focused element is a button or a link, not a field: nothing was typed. Describe "
                              "the field (target), or use vision_click for the button."}
         if "\n" in text or "\r" in text:          # a line break can submit a form, as Enter does
-            if focus.get("in_form") is not False or focus.get("submit_like"):    # not known to be outside a form
-                where = f' into "{names[0]}"{self._reads(names[0], names)}' if names else ""
-                summary = (f"Type text with a line break{where} (it may submit the form) on "
-                           f"{scr.state().get('url', scr.name)}")
-                if not self.approve(self._action(scr, summary, target, *names, el=focus)):
+            where = f' into "{names[0]}"{self._reads(names[0], names)}' if names else ""
+            summary = (f"Type text with a line break{where} (it may submit the form) on "
+                       f"{scr.state().get('url', scr.name)}")
+            action = self._action(scr, summary, target, *names, el=focus)
+            # Not known to be outside a form, inside any form (R5), or a payment or identity action or page: asked.
+            if (focus.get("in_form") is not False or focus.get("submit_like") or focus.get("has_form")
+                    or needs_person(action)):
+                if not self.approve(action):
                     return {"decision": "denied", "note": "The human did not approve; nothing was typed."}
         scr.type_text(text)
         self._record("vision_type", {"target": target, "text": text}, target)
@@ -526,10 +545,10 @@ class VisionTools:
             if k == "enter":            # a screen that cannot tell (el None): ask; inside any form: ask
                 gated = el is None or bool(el.get("in_form") or el.get("has_form") or el.get("submit_like"))
                 judged = action
-            else:                       # Space on a field (a checkbox) commits nothing: its own names count
-                gated = bool((el or {}).get("submit_like"))
-                field = el is not None and (el.get("editable") is True or is_field(el.get("tag"), el.get("type")))
-                judged = replace(action, form=None) if field and not gated else action
+            else:                       # Space presses a focused button; a screen that cannot tell (el None): ask.
+                gated = el is None or bool(el.get("submit_like"))       # R5
+                # Space on a field with no script of its own (a checkbox) commits nothing: its own names count
+                judged = passive(action) if self._passive(el) else action
             if gated or needs_person(judged):
                 if not self.approve(action):
                     return {"decision": "denied", "note": f"The human did not approve; {k.capitalize()} was not "

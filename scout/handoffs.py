@@ -258,7 +258,8 @@ def candidates(h: dict) -> list[Path]:
 def _unique(folder: Path, name: str) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     path, n = folder / name, 2
-    while path.exists() or path.is_symlink() or (folder / f"{path.name}.reason.txt").exists():
+    while (path.exists() or path.is_symlink() or (folder / f"{path.name}.reason.txt").exists()
+           or (folder / f"{path.name}.reason.txt").is_symlink()):
         path = folder / f"{Path(name).stem}-{n}{Path(name).suffix}"
         n += 1
     return path
@@ -303,9 +304,9 @@ def _same_title(a: str | None, b: str | None) -> bool:
     return bool(words(a)) and words(a) == words(b)
 
 
-def _url_names_another_item(url: str, title: str, ids: dict) -> bool:
+def _url_names_another_item(url: str, title: str, ids: dict, edition: str | None = None) -> bool:
     """Whether the library already holds an item with this source URL that is not this one (another title, another
-    DOI or arXiv id)."""
+    DOI or arXiv id; with the same title, another ISBN or another edition, read from the item's front matter)."""
     existing = find_existing(url=url)
     if existing is None:
         return False
@@ -315,7 +316,19 @@ def _url_names_another_item(url: str, title: str, ids: dict) -> bool:
         return False
     if (ids.get("doi") or ids.get("arxiv")) and (existing.get("doi") or existing.get("arxiv")):
         return True                                       # both identified, differently
-    return not _same_title(existing.get("title"), title)
+    if not _same_title(existing.get("title"), title):
+        return True
+    try:                                                  # one title, two books: the ISBN or the edition tells them apart
+        meta = read_front_matter(library_dir() / existing["path"]) if existing.get("path") else {}
+    except (OSError, ValueError):
+        meta = {}
+    norm = lambda v: re.sub(r"[^0-9a-z]", "", str(v or "").lower())       # noqa: E731
+    if ids.get("isbn") and meta.get("isbn") and norm(ids["isbn"]) != norm(meta["isbn"]):
+        return True
+    if not (edition and meta.get("edition")):
+        return False
+    a, b = filecheck.edition_number(str(edition)), filecheck.edition_number(str(meta["edition"]))
+    return a != b if a is not None and b is not None else norm(edition) != norm(meta["edition"])
 
 
 def check_file(rec: Any, h: dict, src: Path) -> dict:
@@ -350,7 +363,7 @@ def check_file(rec: Any, h: dict, src: Path) -> dict:
         extra["edition"] = e["edition"]
     title = e.get("title") or dl.pdf_title or Path(src.name).stem
     source_url = h.get("url")
-    if source_url and _url_names_another_item(source_url, title, ids):
+    if source_url and _url_names_another_item(source_url, title, ids, e.get("edition")):
         # The hand-off's page (a shop, a catalogue) is the source of another item already: used as this item's
         # source_url, deduplication by URL would take this file for that item. Kept beside it instead.
         extra["handoff_url"], source_url = source_url, None
@@ -417,24 +430,32 @@ def _refresh(rec: Any, fresh: Any) -> None:
 def check_task(rec: Any) -> tuple[list[dict], str | None]:
     """`scout handoffs` and `scout resume`: check a task's drop folders unless it runs live (or cannot be checked
     from this host); then its record is left alone and the reason returned. The whole check holds the task's lock
-    (task.task_lock): inside it, liveness is asked again and the record is read again from disk, so two checks never
-    work from the same stale record and a run that started meanwhile is left alone. The caller's `rec` is refreshed
-    from disk afterwards."""
-    from .task import TaskRecord, task_lock
+    (task.task_lock), the same lock `scout resume` holds while it makes the task live (cli: the record read again,
+    saved and run.json written inside it), so a check never saves over a run that started meanwhile: inside the
+    lock liveness is asked again (and sees the run.json written under it) and the record is read again from disk.
+    The caller's `rec` is refreshed from disk afterwards."""
+    from .task import task_lock
     if not any(expects_file(h) for h in open_ones(rec)):
         return [], None
     kind, detail = liveness.classify(rec)
     if kind in (liveness.LIVE, liveness.UNKNOWN):
         return [], f"task {rec.id} is {kind} ({detail}): its hand-offs are checked when it is not running"
     with task_lock(rec.dir):
-        kind, detail = liveness.classify(rec)
-        if kind in (liveness.LIVE, liveness.UNKNOWN):
-            return [], f"task {rec.id} is {kind} ({detail}): its hand-offs are checked when it is not running"
-        try:
-            fresh = TaskRecord.load(rec.id)
-        except (OSError, ValueError):
-            return [], f"task {rec.id}: its record could not be read now"
-        events = check(fresh)
+        return check_locked(rec)
+
+
+def check_locked(rec: Any) -> tuple[list[dict], str | None]:
+    """check_task's inner part, for a caller that already holds the task's lock (`scout resume`, which must not take
+    it twice): liveness asked again, the record read again from disk, its drop folders checked; `rec` refreshed."""
+    from .task import TaskRecord
+    kind, detail = liveness.classify(rec)
+    if kind in (liveness.LIVE, liveness.UNKNOWN):
+        return [], f"task {rec.id} is {kind} ({detail}): its hand-offs are checked when it is not running"
+    try:
+        fresh = TaskRecord.load(rec.id)
+    except (OSError, ValueError):
+        return [], f"task {rec.id}: its record could not be read now"
+    events = check(fresh) if any(expects_file(h) for h in open_ones(fresh)) else []
     _refresh(rec, fresh)
     return events, None
 

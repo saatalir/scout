@@ -35,6 +35,7 @@ import argparse
 import os
 import re
 import sys
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -244,13 +245,62 @@ def _is_campaign(rec: TaskRecord, session: int | None) -> bool:
     return bool(session or rec.state.get("campaign", {}).get("session_minutes"))
 
 
-def _skip(rec: TaskRecord, why: str, session: int | None) -> int:
+def _live_why(rec: TaskRecord) -> str | None:
+    """Q3: why this task cannot be run now (it runs live, or its last run cannot be checked from here); None: it can."""
+    from . import liveness
+    kind, detail = liveness.classify(rec)
+    if kind == liveness.LIVE:
+        return f"it is already running ({detail})"
+    if kind == liveness.UNKNOWN:
+        return (f"its last run cannot be checked from here: {detail}. If that run has ended, remove "
+                f"{rec.dir / liveness.FILE} and resume again")
+    return None
+
+
+def _not_now(rec: TaskRecord, why: str, unattended: bool) -> int:
+    """A resume that must not run the task now (it is live, or its record could not be checked): unattended it is
+    skipped (and tried next time); by hand it is an error."""
+    why = why.removeprefix(f"task {rec.id} ").removeprefix(f"task {rec.id}: ")
+    if unattended:
+        print(f"Task {rec.id}: skipped: {why}")
+        return 0
+    print(f"error: task {rec.id}: {why}", file=sys.stderr)
+    return 1
+
+
+def _note_skip(rec: TaskRecord, why: str, given: Callable[[TaskRecord], None] | None = None, *,
+               held: bool = False) -> None:
+    """A campaign keeps why a session was skipped (docs/RIGOR.md), with the settings given on the command line. The
+    note is written on the record as it is on disk now, under the task's lock (R4; `held`: the caller holds it), and
+    never over a run that is live: a hand-off closed meanwhile stays closed."""
+    from . import campaign, liveness
+    from .task import task_lock
+
+    def write() -> None:
+        try:
+            fresh = TaskRecord.load(rec.id)
+        except (OSError, ValueError):
+            return
+        if liveness.classify(fresh)[0] in (liveness.LIVE, liveness.UNKNOWN):
+            return
+        if given is not None:
+            given(fresh)
+        campaign.skip(fresh.state, why)
+        fresh.save()
+    if held:
+        write()
+    else:
+        with task_lock(rec.dir):
+            write()
+
+
+def _skip(rec: TaskRecord, why: str, session: int | None, given: Callable[[TaskRecord], None] | None = None, *,
+          held: bool = False) -> int:
     """An unattended run that does not start: it is tried again next time. A campaign keeps the reason in its
-    record (docs/RIGOR.md), with the settings given on the command line; a plain task's record is not touched."""
-    from . import campaign
+    record (docs/RIGOR.md), with the settings given on the command line; a plain task's record is not touched.
+    Called before the campaign session lock is released (R10)."""
     if _is_campaign(rec, session):
-        campaign.skip(rec.state, why)
-        rec.save()
+        _note_skip(rec, why, given, held=held)
         print(f"Task {rec.id}: session skipped: {why}")
     else:
         print(f"Task {rec.id}: skipped: {why}")
@@ -444,145 +494,158 @@ def main(argv: list[str] | None = None) -> int:
     retired = retired_payments_note()
     if retired and a.cmd != "resume":
         print(retired)
+    from . import handoffs
+    from .task import task_lock
     rec, flags = None, None
     locked = False                                    # the campaign session lock, once this process holds it
-    if a.cmd == "resume":
-        try:
-            rec = TaskRecord.load(a.task_id)
-        except FileNotFoundError:
-            from .task import tasks_dir
-            print(f"error: no task {a.task_id!r} in {tasks_dir()}", file=sys.stderr)
-            return 2
-        flags = _resume_flags(rec, a)
-        if flags.errors:                              # before anything else happens: nothing is written
-            for e in flags.errors:
-                print(e, file=sys.stderr)
-            return 2
-        if retired:                                   # the task is there and its flags are valid
-            print(retired)
-        for n in flags.notes:
-            print(n)
-        kind, detail = liveness.classify(rec)
-        if kind in (liveness.LIVE, liveness.UNKNOWN):   # Q3: never two runs of one task
-            why = (f"it is already running ({detail})" if kind == liveness.LIVE else
-                   f"its last run cannot be checked from here: {detail}. If that run has ended, remove "
-                   f"{rec.dir / liveness.FILE} and resume again")
-            if unattended:
-                print(f"Task {rec.id}: skipped: {why}")
-                return 0
-            print(f"error: task {rec.id}: {why}", file=sys.stderr)
-            return 1
-        # A campaign session owns the task before anything else of the run (its lock), so the hand-off check
-        # below never works on a task another session is about to run.
-        minutes = session or rec.state.get("campaign", {}).get("session_minutes")
-        if minutes:
-            if not campaign.acquire_lock(rec.dir):
-                if unattended:
-                    return _skip(rec, "another session of this task is running", minutes)
-                print(f"error: another session of task {rec.id} is running", file=sys.stderr)
-                return 1
-            locked = True
-        try:
-            # S6: files a person dropped for this task's hand-offs, checked under the task's lock (liveness asked
-            # again and the record read again inside it); a task whose last hand-off closes this way is paused, so
-            # even an unattended run may carry on. The record is read again afterwards: the check wrote its own.
-            from . import handoffs
-            drops, why = handoffs.check_task(rec)
-            if why:
-                print(f"note: {why}")
-            _print_drops(drops)
-            rec = TaskRecord.load(rec.id)
-        except BaseException:
-            if locked:
-                campaign.release_lock(rec.dir)
-            raise
-        given_settings(rec)
-        if unattended:
-            # Q2 and rule 18: unattended, a task goes on after a model-timeout pause and never after a hand-off.
-            # Decided before the model server is asked and before anything is written for this run.
-            why = campaign.blocked_reason(rec)
-            if why:
-                if locked:
-                    campaign.release_lock(rec.dir)
-                return _skip(rec, why, session)
-    try:
-        # S4: a task's own mode decides, from its first run to its last. A new task: --approvals, else the setting
-        # (SCOUT_APPROVALS, default auto). A resumed one: its record's mode and nothing else; a record made before
-        # the mode was stored takes the flag, else the current setting.
-        if rec is None:
-            task_mode = a.approvals or setting()
-        else:
-            task_mode = rec.approvals or flags.takes.get("approvals") or setting()
-        policy = ApprovalPolicy.from_env(task_mode)
-    except ValueError as e:
-        if locked:
-            campaign.release_lock(rec.dir)
-        print(f"error: {e}", file=sys.stderr)
-        return 2
-    # Q1: the model server must answer before the first step; for `run` before the record exists.
-    problem = startup_check()
-    if problem:
-        if rec is not None and unattended and _is_campaign(rec, session):
-            campaign.skip(rec.state, f"startup check failed: {problem}")     # the record says why it was skipped
-            rec.save()
-        if locked:
-            campaign.release_lock(rec.dir)
-        print(f"error: startup check failed: {problem}", file=sys.stderr)
-        return 1
     steplog = None
-    if a.log:                                         # Q4: opened before the record is made, so a bad path leaves none
-        from .steplog import StepLog
-        try:
-            steplog = StepLog(a.log)
-        except OSError as e:
-            if locked:
-                campaign.release_lock(rec.dir)
-            print(f"error: cannot open the log file {a.log}: {e}", file=sys.stderr)
-            return 2
+    # R10: one try/finally from the campaign session lock to the end, so the lock is released on every path (an
+    # early return, an error, Ctrl-C in the startup check), and only after a skip note is written.
     try:
+        if a.cmd == "resume":
+            try:
+                rec = TaskRecord.load(a.task_id)
+            except FileNotFoundError:
+                from .task import tasks_dir
+                print(f"error: no task {a.task_id!r} in {tasks_dir()}", file=sys.stderr)
+                return 2
+            flags = _resume_flags(rec, a)
+            if flags.errors:                          # before anything else happens: nothing is written
+                for e in flags.errors:
+                    print(e, file=sys.stderr)
+                return 2
+            if retired:                               # the task is there and its flags are valid
+                print(retired)
+            for n in flags.notes:
+                print(n)
+            why = _live_why(rec)
+            if why:                                   # Q3: never two runs of one task
+                return _not_now(rec, why, unattended)
+            # A campaign session owns the task before anything else of the run (its lock), so the hand-off check
+            # below never works on a task another session is about to run.
+            minutes = session or rec.state.get("campaign", {}).get("session_minutes")
+            if minutes:
+                if not campaign.acquire_lock(rec.dir):
+                    if unattended:
+                        return _skip(rec, "another session of this task is running", minutes, given_settings)
+                    print(f"error: another session of task {rec.id} is running", file=sys.stderr)
+                    return 1
+                locked = True
+            # S6: files a person dropped for this task's hand-offs, checked under the task's lock (check_task reads
+            # the record again inside it and refreshes `rec`); a task whose last hand-off closes this way is paused,
+            # so even an unattended run may carry on. A task that runs live meanwhile stops this resume.
+            drops, why = handoffs.check_task(rec)
+            _print_drops(drops)
+            if why:
+                return _not_now(rec, why, unattended)
+            given_settings(rec)
+            if unattended:
+                # Q2 and rule 18: unattended, a task goes on after a model-timeout pause and never after a hand-off.
+                # Decided before the model server is asked and before anything is written for this run.
+                why = campaign.blocked_reason(rec)
+                if why:
+                    return _skip(rec, why, session, given_settings)
+        try:
+            # S4: a task's own mode decides, from its first run to its last. A new task: --approvals, else the
+            # setting (SCOUT_APPROVALS, default auto). A resumed one: its record's mode and nothing else; a record
+            # made before the mode was stored takes the flag, else the current setting.
+            if rec is None:
+                task_mode = a.approvals or setting()
+            else:
+                task_mode = rec.approvals or flags.takes.get("approvals") or setting()
+            policy = ApprovalPolicy.from_env(task_mode)
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        # Q1: the model server must answer before the first step; for `run` before the record exists.
+        problem = startup_check()
+        if problem:
+            if rec is not None and unattended and _is_campaign(rec, session):
+                _note_skip(rec, f"startup check failed: {problem}", given_settings)    # the record says why
+            print(f"error: startup check failed: {problem}", file=sys.stderr)
+            return 1
+        if a.log:                                     # Q4: opened before the record is made, so a bad path leaves none
+            from .steplog import StepLog
+            try:
+                steplog = StepLog(a.log)
+            except OSError as e:
+                print(f"error: cannot open the log file {a.log}: {e}", file=sys.stderr)
+                return 2
         if rec is None:
             rec = TaskRecord.create(a.objective, tor=decide_tor(a.tor))
             given_settings(rec)
         # a campaign task keeps its session length: a plain `resume` runs its next session
         minutes = session or rec.state.get("campaign", {}).get("session_minutes")
         if minutes:
-            if not locked and not campaign.acquire_lock(rec.dir):     # a resume took it before its hand-off check
-                if unattended:
-                    return _skip(rec, "another session of this task is running", minutes)
-                print(f"error: another session of task {rec.id} is running", file=sys.stderr)
-                return 1
-            locked = True
+            if not locked:
+                if not campaign.acquire_lock(rec.dir):
+                    if unattended:
+                        return _skip(rec, "another session of this task is running", minutes, given_settings)
+                    print(f"error: another session of task {rec.id} is running", file=sys.stderr)
+                    return 1
+                locked = True
             if unattended:
                 why = campaign.preflight(rec)
                 if why:
-                    return _skip(rec, why, minutes)
-        # The run starts: only now are the values fixed per task written. A record without them takes the flags
-        # (or, for the approval mode, the setting), so a run that was skipped must not have fixed them for the task.
-        if flags is not None:
-            for name, value in flags.takes.items():
-                setattr(rec, name, value)
-            for n in flags.take_notes:
-                print(n)
-        if rec.tor is None:                   # an older record with no Tor choice and no flag: ask now (rule 3)
-            rec.tor = decide_tor(None)
-        rec.approvals = task_mode
-        rec.save()
-        print(f"Task {rec.id} (Tor {'on' if rec.tor else 'off'}, rigor {rec.state.get('rigor', 'quick')})")
-        print(f"Approvals: {policy.mode}" + {
-            "auto": " (Scout approves; payments and identity documents still ask the person)",
-            "ask": " (the person approves)", "deny": " (dry run)"}[policy.mode])
-        if steplog is not None:
-            rec.on_step = steplog                         # Q4: one flushed line per step
-        try:
-            with liveness.running(rec.dir, steps=len(rec.steps)):    # Q3: run.json while this process runs the task
+                    return _skip(rec, why, minutes, given_settings)
+        # An older record with no Tor choice and no flag is asked now (rule 3): a question on the terminal, so before
+        # the task's lock is taken; the answer is applied to the record read again under it.
+        tor_asked = None
+        if flags is not None and rec.tor is None and "tor" not in flags.takes:
+            tor_asked = decide_tor(None)
+        with ExitStack() as live:
+            # R4: the move to live holds the task's lock, the lock `scout handoffs` holds for its whole check. Inside
+            # it: liveness asked again, the record read again from disk (a hand-off another process closed while this
+            # resume asked the model server or the person stays closed), this task's hand-off check (the inner one:
+            # the lock is held), the settings, flags and approval mode applied, the record saved and run.json
+            # written. A check that comes after sees the run live and leaves the record alone.
+            with task_lock(rec.dir):
+                if flags is not None:
+                    try:
+                        fresh = TaskRecord.load(rec.id)
+                    except (OSError, ValueError) as e:
+                        print(f"error: task {rec.id}: its record could not be read: {e}", file=sys.stderr)
+                        return 1
+                    why = _live_why(fresh)
+                    if why:
+                        return _not_now(fresh, why, unattended)
+                    drops, why = handoffs.check_locked(fresh)
+                    _print_drops(drops)
+                    if why:
+                        return _not_now(fresh, why, unattended)
+                    given_settings(fresh)
+                    if unattended:
+                        why = campaign.blocked_reason(fresh)
+                        if why:
+                            return _skip(fresh, why, session, given_settings, held=True)
+                    # The run starts: only now are the values fixed per task written. A record without them takes the
+                    # flags (or, for the approval mode, the setting), so a run that was skipped fixed nothing.
+                    for name, value in flags.takes.items():
+                        if getattr(fresh, name, None) is None:
+                            setattr(fresh, name, value)
+                    for n in flags.take_notes:
+                        print(n)
+                    if fresh.tor is None and tor_asked is not None:
+                        fresh.tor = tor_asked
+                    rec = fresh
+                rec.approvals = task_mode
+                rec.save()
+                live.enter_context(liveness.running(rec.dir, steps=len(rec.steps)))   # Q3: run.json while it runs
+            print(f"Task {rec.id} (Tor {'on' if rec.tor else 'off'}, rigor {rec.state.get('rigor', 'quick')})")
+            print(f"Approvals: {policy.mode}" + {
+                "auto": " (Scout approves; payments and identity documents still ask the person)",
+                "ask": " (the person approves)", "deny": " (dry run)"}[policy.mode])
+            if steplog is not None:
+                rec.on_step = steplog                     # Q4: one flushed line per step
+            try:
                 rec = Scout(rec, ask_approval=_approve, notify=lambda m: print("  " + m), max_steps=a.max_steps,
                             approvals=policy, session_minutes=minutes).run()
-        except KeyboardInterrupt:
-            print(f"\nInterrupted. Task {rec.id}: see `python -m scout status {rec.id}`; continue with "
-                  f"`python -m scout resume {rec.id}`.", file=sys.stderr)
-            return 130
+            except KeyboardInterrupt:
+                print(f"\nInterrupted. Task {rec.id}: see `python -m scout status {rec.id}`; continue with "
+                      f"`python -m scout resume {rec.id}`.", file=sys.stderr)
+                return 130
     finally:
-        if locked:
+        if locked and rec is not None:
             campaign.release_lock(rec.dir)
         if steplog is not None:
             steplog.close()
