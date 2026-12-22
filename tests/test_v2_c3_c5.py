@@ -483,9 +483,13 @@ def test_a_typed_line_too_long_to_check_is_an_unchecked_command():
     assert not gate.typed[("terminal", "")].known
     d = drive("press enter", f, driver=driver)
     assert d.rules == ["unchecked-command"] and d.statuses == ["refused"]
-    # a known line of the same field is ordinary again after the Return
-    gate.typed[("terminal", "")] = g.TypedLine()
-    assert drive('type "ls\\n"', f, driver=driver).statuses == ["done"]
+    # once a Return ran (here the person approved it), the next line of the same field is known again: the reset
+    # goes through gate.ran, never by hand
+    approved = Driver(f, ApprovalPolicy("auto"), gate=gate, sleep=lambda s: None, ask_human=lambda s: True)
+    assert drive("press enter", f, driver=approved).statuses == ["done"]
+    assert gate.typed[("terminal", "")] == g.TypedLine()
+    d = drive('type "ls\\n"', f, driver=driver)
+    assert d.statuses == ["done"] and not d.asked
 
 
 def test_return_with_an_unknown_focus_is_an_unchecked_command_unless_the_desktop_is_disposable():
@@ -1518,6 +1522,12 @@ def _png(ihdr: bytes, idat: bytes, *, palette: bytes | None = None) -> bytes:
             + chunk(b"IDAT", idat) + chunk(b"IEND", b""))
 
 
+def _unfinished(data: bytes) -> bytes:
+    """A zlib stream with every row in it but no end (no final block, no checksum)."""
+    z = _zlib.compressobj()
+    return z.compress(data) + z.flush(_zlib.Z_SYNC_FLUSH)
+
+
 def _ihdr(w: int, h: int, colour: int = 2, interlace: int = 0, depth: int = 8) -> bytes:
     return _struct.pack(">IIBBBBB", w, h, depth, colour, 0, 0, interlace)
 
@@ -1544,6 +1554,8 @@ def test_a_sixteen_bit_or_interlaced_png_is_refused_with_the_fix():
     ("truncated", cap.encode(picture(40, 40))[:60], "cut short"),
     ("a bad filter type", _png(_ihdr(1, 1), _zlib.compress(b"\x09\x00\x00\x00")), "filter type 9"),
     ("no header", cap.PNG_SIGNATURE + b"\x00\x00\x00\x00IEND\xaeB`\x82", "no header"),
+    ("a cut IEND", cap.encode(picture(4, 4))[:-4], "cut short"),                                        # N24
+    ("an unfinished zlib stream", _png(_ihdr(4, 4), _unfinished(b"\x00" * 52)), "stream ends"),
 ])
 def test_every_malformed_png_is_a_capture_error_with_the_fix(name, png, what):
     with pytest.raises(cap.CaptureError, match=what) as e:
@@ -1697,7 +1709,7 @@ def test_by_default_the_frame_is_the_backends_own_png_at_full_resolution():
     assert cap.CaptureSettings.from_env({"SCOUT_COMPUTER_FRAME": "full"}).max_width is None
 
 
-def test_the_frame_setting_is_honoured():
+def test_the_frame_setting_is_honoured(monkeypatch):
     settings = cap.CaptureSettings.from_env({"SCOUT_COMPUTER_FRAME": "640"})
     assert settings.max_width == 640
     fake = FakeBackend()
@@ -1718,12 +1730,8 @@ def test_the_frame_setting_is_honoured():
     assert same is button and rect == (50, 100, 40, 20)
     # the setting is read by a Capturer made without settings
     fake.frame = frame_of(picture(1280, 800, boxes=[(0, 0, 100, 100, (200, 10, 30))]))
-    import os
-    os.environ["SCOUT_COMPUTER_FRAME"] = "640"
-    try:
-        assert cap.Capturer(fake).settings.max_width == 640
-    finally:
-        del os.environ["SCOUT_COMPUTER_FRAME"]
+    monkeypatch.setenv("SCOUT_COMPUTER_FRAME", "640")
+    assert cap.Capturer(fake).settings.max_width == 640
     # a frame already narrower than the setting is sent as it is
     clock = Clock()
     narrow = cap.Capturer(FakeBackend(320, 200), settings, clock=clock, sleep=clock.sleep).frame()
@@ -1905,15 +1913,39 @@ def test_a_small_dot_on_a_4k_screen_counts():
     assert cap.Image(3840, 2160, 1, ()).grid() == (192, 108)              # cells of at most 20 pixels
 
 
-def test_a_blinking_caret_alone_is_no_change_but_a_small_box_is():
+def test_a_blinking_caret_does_not_stop_the_settling_but_a_typed_bar_is_a_change_against_the_frame_sent():
+    """N17: the caret rule applies while settling only; `frame()` reports every change against the frame sent (a
+    typed "I" or "|" is 2x16 pixels)."""
+    blank = frame_of(picture(1280, 800))
+    caret = frame_of(picture(1280, 800, boxes=[(300, 200, 2, 18, (0, 0, 0))]))
     fake = FakeBackend()
-    fake.frame = frame_of(picture(1280, 800))
-    c5, _ = capturer(fake)
+    fake.frame = blank
+    c5, clock = capturer(fake, poll_ms=100, quiet_ms=300, settle_ms=3000)
     c5.frame()
-    fake.frame = frame_of(picture(1280, 800, boxes=[(300, 200, 2, 18, (0, 0, 0))]))        # the caret, on
-    assert not c5.frame().changed
-    fake.frame = frame_of(picture(1280, 800, boxes=[(300, 200, 2, 18, (0, 0, 0)), (500, 500, 6, 6, (0, 0, 0))]))
+    fake.show(caret, blank, caret, blank, caret)                # the caret blinks while settling
+    shot = c5.frame()
+    assert shot.settled and clock.t == pytest.approx(0.6)       # 0.3 for the first frame, 0.3 quiet: never restarted
+    fake.show(caret)                                            # a typed "I", there to stay
     assert c5.frame().changed
+
+
+def test_a_blinking_block_cursor_does_not_stop_the_settling():
+    """N17: the same small area going back and forth between two pictures (an 8x16 block)."""
+    off = frame_of(picture(1280, 800))
+    on = frame_of(picture(1280, 800, boxes=[(300, 200, 8, 16, (0, 0, 0))]))
+    fake = FakeBackend()
+    fake.frame = off
+    c5, clock = capturer(fake, poll_ms=100, quiet_ms=300, settle_ms=3000)
+    c5.frame()
+    fake.show(*([on, off] * 20))
+    shot = c5.frame()
+    assert shot.settled and clock.t < 1.5
+    # a box that moves on (not back) keeps it from settling
+    moving = [frame_of(picture(1280, 800, boxes=[(300 + 10 * i, 200, 8, 16, (0, 0, 0))])) for i in range(40)]
+    fake = FakeBackend()
+    fake.show(*moving)
+    c5, clock = capturer(fake, poll_ms=100, quiet_ms=300, settle_ms=1000)
+    assert not c5.frame().settled
 
 
 def test_a_slow_fade_does_not_settle_half_way():
@@ -1926,6 +1958,44 @@ def test_a_slow_fade_does_not_settle_half_way():
     c5, _ = capturer(fake, poll_ms=100, quiet_ms=300, settle_ms=5000, threshold=2.0)
     shot = c5.frame()
     assert shot.settled and shot.png == steps[-1].png
+
+
+def test_the_ring_keeps_no_decoded_pixels():
+    """N16: only the last grab and the last frame sent keep decoded pixels; the ring keeps the PNG and what it needs
+    to describe the frame. Measured: 8 different frames of 640x400 kept in the ring hold about two decoded frames,
+    not eight."""
+    import gc
+    import tracemalloc
+    w, h = 640, 400
+    frames = [frame_of(picture(w, h, boxes=[(i * 40, i * 20, 40, 20, (0, 0, 0))])) for i in range(12)]
+    fake = FakeBackend(w, h)
+    c5, _ = capturer(fake, ring=8, quiet_ms=0)
+    decoded = w * h * 3 * 2                                  # one frame's pixels and its filtered rows
+    gc.collect()
+    tracemalloc.start()
+    try:
+        for f in frames:
+            fake.frame = f
+            assert c5.frame().changed
+        gc.collect()
+        held, _ = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(c5.ring) == 8 and all(s.source.decoded is None and not s.source.thumb for s in c5.ring.latest(8))
+    assert held < 3 * decoded, held                          # before N16: about 8 decoded frames
+    assert c5.sent.source.decoded is not None                # the frame sent can still be inspected
+    old = c5.ring.latest(8)[0]
+    with pytest.raises(cap.Refused, match="no longer kept"):
+        c5.inspect(c.Rect(0, 0, 10, 10, "pixels"), old)
+
+
+def test_bands_of_another_width_are_never_reused():
+    """N23: a thumbnail band is taken from the frame before only when its width is the same."""
+    a = picture(320, 200)
+    b = cap.Image(320, 200, 3, a.rows)
+    assert a.grid() == (96, 60)
+    old = a.bands((40, 60))                                   # as many bands, each of another width
+    assert b.bands(None, a, old) == b.bands()
 
 
 def test_only_the_bands_that_changed_are_summed_again():

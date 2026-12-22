@@ -71,7 +71,9 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 THUMB = (96, 60)                    # the fewest thumbnail cells (Freefall's thumbnail size)
 CELL_PX = 20                        # a thumbnail cell is at most this many pixels a side (a small dot at 4K counts)
 CARET_MAX_WIDTH = 3                 # a change no wider than this …
-CARET_HEIGHT = (8, 64)              # … and this tall is a blinking text caret, not a change
+CARET_HEIGHT = (8, 64)              # … and this tall is a blinking text caret, not a change (while settling)
+BLINK_MAX = (48, 64)                # a change back and forth in an area at most this wide and tall: a blinking
+                                    # cursor, which does not stop the screen from settling
 MAX_SIDE = 16384                    # a frame's width and height, in pixels, at most
 MAX_DECODED = 512 * 1024 * 1024     # a frame's decoded bytes at most (a decompression bomb stops here)
 _EPS = 1e-9
@@ -265,7 +267,8 @@ class Image:
         xs = [(i * self.width // tw) for i in range(tw + 1)]
         spans = [(xs[i], xs[i + 1]) for i in range(tw)]
         reuse = before is not None and old is not None and (before.width, before.height, before.channels) == (
-            self.width, self.height, self.channels) and len(old) == len(self.band_rows(size))
+            self.width, self.height, self.channels) and len(old) == len(self.band_rows(size)) and all(
+            len(band) == tw * colour for band in old)
         out: list[tuple[float, ...]] = []
         for j, rows in enumerate(self.band_rows(size)):
             if reuse and all(self.rows[y] is before.rows[y] for y in rows):
@@ -331,9 +334,9 @@ def _chunks(png: bytes):
     i = 8
     while i + 8 <= len(png):
         n, kind = struct.unpack(">I4s", png[i:i + 8])
-        data = png[i + 8:i + 8 + n]
-        if len(data) != n:
+        if i + 12 + n > len(png):                    # the data or the CRC is cut (an IEND too)
             break
+        data = png[i + 8:i + 8 + n]
         yield kind, data
         i += 12 + n
         if kind == b"IEND":
@@ -398,6 +401,8 @@ def _decode(png: bytes, previous: Decoded | None) -> Decoded:
         raise CaptureError(f"the frame's PNG data is damaged ({e}). {_SEND_WHOLE}") from None
     if len(raw) > expected or inflater.unconsumed_tail:
         raise CaptureError(f"the frame's PNG holds more data than its header says. {_SEND_WHOLE}")
+    if not inflater.eof:
+        raise CaptureError(f"the frame's PNG data stops before its compressed stream ends. {_SEND_WHOLE}")
     if len(raw) < expected:
         raise CaptureError(f"the frame's PNG holds fewer rows than its header says. {_SEND_WHOLE}")
     filtered = tuple(raw[y * (stride + 1):(y + 1) * (stride + 1)] for y in range(height))
@@ -526,16 +531,25 @@ def caret_only(box: tuple[int, int, int, int] | None) -> bool:
 # ======================================================================================================== frames
 @dataclass(frozen=True)
 class Grab:
-    """One capture: the backend's frame, decoded, its thumbnail and when it was taken (the clock's time)."""
+    """One capture: the backend's frame, decoded, its thumbnail and when it was taken (the clock's time). A light
+    grab (`light`, what the ring keeps) has the frame's PNG and its digest only: no decoded pixels, no thumbnail."""
     frame: Frame = field(repr=False)
-    decoded: Decoded = field(repr=False)
+    decoded: Decoded | None = field(repr=False)
     thumb: tuple[float, ...] = field(repr=False)
     t: float = 0.0
     bands: tuple[tuple[float, ...], ...] = field(default=(), repr=False)
+    digest: bytes = field(default=b"", repr=False)
+
+    def __post_init__(self) -> None:
+        if not self.digest and self.decoded is not None:
+            object.__setattr__(self, "digest", self.decoded.digest)
 
     @property
     def size(self) -> tuple[int, int]:
-        return self.decoded.image.width, self.decoded.image.height
+        return self.frame.width, self.frame.height
+
+    def light(self) -> "Grab":
+        return self if self.decoded is None else replace(self, decoded=None, thumb=(), bands=())
 
 
 @dataclass(frozen=True)
@@ -563,6 +577,10 @@ class Shot:
         """The backend capture's mapping (its full-resolution pixels ↔ the screen): what the element table's
         rectangles are in."""
         return self.source.frame.mapping
+
+    def light(self) -> "Shot":
+        """This frame as the ring keeps it: the PNG and what describes it, without the decoded pixels."""
+        return replace(self, source=self.source.light())
 
     def display_rect(self, rect: tuple[float, float, float, float]) -> tuple[int, int, int, int]:
         """A rectangle of the element table (the backend's full-resolution pixels) as it shows on this frame."""
@@ -593,7 +611,8 @@ class Crop:
 
 class FrameRing:
     """The last few frames sent, in memory only (Freefall's ring; Scout's loop is synchronous, so readers do not
-    wait on it). Thread-safe."""
+    wait on it): each as its PNG and what describes it (`Shot.light`), never its decoded pixels; the capturer keeps
+    those for the last grab and the last frame sent only. Thread-safe."""
 
     def __init__(self, size: int = 8):
         self._frames: deque[Shot] = deque(maxlen=size)
@@ -605,7 +624,7 @@ class FrameRing:
         with self._lock:
             self._seq += 1
             shot = replace(shot, seq=self._seq)
-            self._frames.append(shot)
+            self._frames.append(shot.light())
             if shot.changed:
                 self.changes += 1
             return shot
@@ -679,26 +698,32 @@ class Capturer:
         self._last = g
         return g
 
-    def changed(self, a: Grab | None, b: Grab) -> tuple[bool, float]:
-        """Whether `b` differs from `a` by the change test, and the score."""
+    def changed(self, a: Grab | None, b: Grab, *, settling: bool = False) -> tuple[bool, float]:
+        """Whether `b` differs from `a` by the change test, and the score. A blinking text caret (`caret_only`) is
+        no change while `settling`; against the frame sent every change counts (a typed "I" is a change)."""
         if a is None:
             return True, 255.0
         if (a.frame.region, a.frame.scale) != (b.frame.region, b.frame.scale):
             return True, 255.0                         # the same pixels mapped elsewhere: the mapping changed
-        if a.decoded.digest == b.decoded.digest:
+        if a.digest == b.digest:
             return False, 0.0
+        if a.decoded is None or b.decoded is None:
+            return True, 255.0                         # nothing to compare: a change (never the ring's frames)
         if a.size != b.size or a.decoded.image.channels != b.decoded.image.channels:
             return True, 255.0
         score = diff_score(a.thumb, b.thumb)
         if tile_change(a.thumb, b.thumb) < self.settings.threshold:
             return False, score
-        return not caret_only(diff_box(a.decoded.image, b.decoded.image)), score
+        return not (settling and caret_only(diff_box(a.decoded.image, b.decoded.image))), score
 
     def settle(self) -> tuple[Grab, bool]:
-        """Capture until the screen has been quiet for `quiet_ms`, or `settle_ms` ran out: (newest, settled)."""
+        """Capture until the screen has been quiet for `quiet_ms`, or `settle_ms` ran out: (newest, settled). A
+        small area that goes back to the picture before (a blinking block cursor: A, B, A, B) does not start the
+        quiet period again."""
         s = self.settings
         start = self.clock()
         g = anchor = self.grab()                     # the frame that began the quiet period
+        before_anchor: bytes | None = None           # the digest of the anchor before it
         polls = 0
         most = s.settle_ms // s.poll_ms + 1          # however the clock behaves, the wait ends
         while True:
@@ -709,8 +734,18 @@ class Capturer:
             polls += 1
             self.sleep(s.poll_ms / 1000)
             g = self.grab()
-            if self.changed(anchor, g)[0]:
-                anchor = g
+            if self.changed(anchor, g, settling=True)[0] and not self._blinks(anchor, g, before_anchor):
+                before_anchor, anchor = anchor.digest, g
+
+    @staticmethod
+    def _blinks(anchor: Grab, g: Grab, before_anchor: bytes | None) -> bool:
+        """`g` is the picture before `anchor` again, and the two differ in a small area only: a blinking cursor."""
+        if before_anchor is None or g.digest != before_anchor or anchor.decoded is None or g.decoded is None:
+            return False
+        if anchor.size != g.size or anchor.decoded.image.channels != g.decoded.image.channels:
+            return False
+        box = diff_box(anchor.decoded.image, g.decoded.image)
+        return box is not None and box[2] <= BLINK_MAX[0] and box[3] <= BLINK_MAX[1]
 
     # -- a frame for the model
     def frame(self, *, force: bool = False) -> Shot:
@@ -745,6 +780,8 @@ class Capturer:
             fx, fy, fw, fh = shot.mapping.shot_rect(rect)
         except ev.PlanError as e:
             raise Refused(f"inspect {rect.text()}: {e}") from None
+        if shot.source.decoded is None:
+            raise Refused("inspect: that frame is no longer kept at full resolution; inspect the last frame sent")
         src = shot.source.decoded.image
         sx_f, sy_f = src.width / shot.width, src.height / shot.height
         x0, y0 = math.floor(fx * sx_f + _EPS), math.floor(fy * sy_f + _EPS)
