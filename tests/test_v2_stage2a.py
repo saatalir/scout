@@ -360,3 +360,269 @@ def test_no_secret_in_any_output_record_or_event(typed, capsys, monkeypatch):
     no_secret_in((rec.dir / "events.jsonl").read_text())
     assert errors
     no_secret_in("\n".join(errors))
+
+
+# -- S1: site profiles ----------------------------------------------------------------------------------------
+
+import http.server  # noqa: E402
+import json  # noqa: E402
+from contextlib import contextmanager  # noqa: E402
+
+import scout.agent  # noqa: E402
+from scout import site_profiles as sp  # noqa: E402
+from scout.browser.config import ConfigError, load_browser_config, parse_browser_config  # noqa: E402
+
+RAW = {"hosts": {"vm": {"kind": "ssh", "address": "vm.invalid"}, "local": {"kind": "local"}},
+       "profiles": {"research": {"host": "vm", "port": 9301},
+                    "research-tor": {"host": "vm", "port": 9302, "proxy": "socks5://127.0.0.1:9050"},
+                    "local-research": {"host": "local", "port": 9311},
+                    "local-research-tor": {"host": "local", "port": 9312, "proxy": "socks5://127.0.0.1:9050"}},
+       "search": {"profile": "research", "tor_profile": "research-tor", "tor": "ask",
+                  "local_profile": "local-research", "local_tor_profile": "local-research-tor"}}
+
+
+def cfg_with(**site) -> object:
+    profiles = {n: sp.SiteProfile(name=n, sites=tuple(s), base=b, port=p) for n, (s, b, p) in site.items()}
+    return sp.merge(parse_browser_config(RAW), profiles=profiles, source=Path("site-profiles.yaml"))
+
+
+def test_a_site_profile_is_a_copy_of_its_base_with_its_own_port_and_data():
+    cfg = cfg_with(bank=(["bank.test"], "research", 9400), lbank=(["l.test"], "local-research", 9401),
+                   tbank=(["t.test"], "research-tor", 9401))
+    bank, tbank, lbank = cfg.profile("bank"), cfg.profile("tbank"), cfg.profile("lbank")
+    assert (bank.host.name, bank.port, bank.base, bank.sites, bank.data_dir) == ("vm", 9400, "research",
+                                                                                  ("bank.test",), None)
+    assert tbank.proxy == "socks5://127.0.0.1:9050" and tbank.flags == cfg.profile("research-tor").flags
+    assert Path(lbank.data_dir) == scout_home(create=False) / "site-profiles" / "lbank"
+    assert not sp.routes_through_tor(cfg, "bank") and sp.routes_through_tor(cfg, "tbank")
+    assert sp.routes_through_tor(cfg, "research-tor") and sp.routes_through_tor(cfg, "local-research-tor")
+
+
+@pytest.mark.parametrize("site,error", [
+    ({"research": (["a.test"], "research", 9400)}, "already has a profile"),
+    ({"x": (["a.test"], "nope", 9400)}, "unknown base"),
+    ({"x": (["a.test"], "research", 9301)}, "port 9301 is also used by research"),
+    ({"x": (["a.test"], "research", 9400), "y": (["a.test"], "research", 9401)}, "also belongs to x"),
+])
+def test_a_bad_site_profile_names_the_file(site, error):
+    with pytest.raises(ConfigError, match=error) as e:
+        cfg_with(**site)
+    assert "site-profiles.yaml" in str(e.value)
+
+
+def test_the_files_live_under_scout_home_never_in_the_repository(monkeypatch):
+    made = sp.add("alpha", ["alpha.test"], base="local-test")
+    assert sp.profiles_file() == scout_home() / "site-profiles.yaml"
+    d = scout_home() / "site-profiles" / "alpha"
+    assert d.is_dir() and stat.S_IMODE(d.stat().st_mode) == 0o700
+    assert stat.S_IMODE(d.parent.stat().st_mode) == 0o700
+    assert Path(load_browser_config().profile("alpha").data_dir) == d
+    assert ROOT.resolve() not in d.resolve().parents
+    assert made.port >= sp.PORT_START
+    monkeypatch.setenv("SCOUT_SITE_PROFILES_FILE", str(ROOT / "site-profiles.yaml"))
+    with pytest.raises(HomeError, match="inside the repository"):
+        sp.profiles_file()
+
+
+def test_profile_add_list_remove(capsys):
+    assert scout.cli.main(["profile", "add", "bank", "--site", "www.bank.test", "--site", "bank-login.test",
+                           "--base", "research"]) == 0
+    assert "for bank.test, bank-login.test: a copy of research" in capsys.readouterr().out
+    assert scout.cli.main(["profile", "add", "bank2", "--site", "bank.test", "--base", "research"]) == 1
+    assert "already belongs to the site profile bank" in capsys.readouterr().err
+    assert scout.cli.main(["profile", "add", "tbank", "--site", "t.test", "--base", "research-tor"]) == 0
+    assert "going through Tor" in capsys.readouterr().out
+    assert scout.cli.main(["profile", "add", "Bad Name", "--site", "x.test"]) == 1
+    assert scout.cli.main(["profile", "add", "again", "--site", "x.test", "--base", "bank"]) == 1
+    assert "itself a site profile" in capsys.readouterr().err
+    assert scout.cli.main(["profile", "list"]) == 0
+    out = capsys.readouterr().out
+    assert "bank  bank.test, bank-login.test  (base research, direct" in out and "tbank  t.test  (base research-tor, Tor" in out
+    ports = {load_browser_config().profile(n).port for n in ("bank", "tbank", "research", "research-tor")}
+    assert len(ports) == 4                                  # unique on the host
+    assert scout.cli.main(["profile", "add", "lb", "--site", "lb.test", "--base", "local-test"]) == 0
+    capsys.readouterr()
+    assert scout.cli.main(["profile", "remove", "lb"]) == 0
+    out = capsys.readouterr().out
+    data = scout_home() / "site-profiles" / "lb"
+    assert "not deleted" in out and str(data) in out and data.is_dir()     # the data stays
+    assert "lb" not in load_browser_config().profiles
+    assert scout.cli.main(["profile", "remove", "lb"]) == 1
+
+
+def test_the_move_rule():
+    cfg = cfg_with(bank=(["bank.test"], "research", 9400), tbank=(["t.test"], "research-tor", 9401),
+                   lbank=(["l.test"], "local-research", 9401))
+    assert sp.move_for(cfg, "https://www.bank.test/login", current="research", tor=False) == sp.Move("bank.test", "bank")
+    assert sp.move_for(cfg, "https://bank.test/", current="bank", tor=False) is None          # already there
+    assert sp.move_for(cfg, "https://other.test/", current="research", tor=False) is None
+    assert sp.move_for(cfg, "https://bank.test.evil.net/", current="research", tor=False) is None   # look-alike
+    stay = sp.move_for(cfg, "https://bank.test/", current="research-tor", tor=True)       # Tor on: never direct
+    assert stay.to is None and stay.gate == "site-profile-tor" and "Tor choice is on" in stay.why
+    assert sp.move_for(cfg, "https://t.test/", current="research-tor", tor=True).to == "tbank"
+    assert sp.move_for(cfg, "https://t.test/", current="research", tor=False).to is None    # Tor off: never Tor
+    other_host = sp.move_for(cfg, "https://l.test/", current="research", tor=False)
+    assert other_host.to is None and other_host.gate is None and "runs on local" in other_host.why
+
+
+def test_slot_problems():
+    cfg = cfg_with(bank=(["bank.test"], "research", 9400), tbank=(["t.test"], "research-tor", 9401))
+    assert sp.slot_problem(cfg, "bank", False) is None and sp.slot_problem(cfg, "tbank", True) is None
+    assert "Tor choice is on" in sp.slot_problem(cfg, "bank", True)
+    assert "Tor choice is off" in sp.slot_problem(cfg, "tbank", False)
+    assert "no site profile 'research'" in sp.slot_problem(cfg, "research", False)   # only site profiles
+
+
+# -- S1: --slot, fixed per task --------------------------------------------------------------------------------
+
+from test_v2_stage1 import StubScout  # noqa: E402
+
+
+@pytest.fixture
+def stub(monkeypatch):
+    StubScout.made = []
+    monkeypatch.setattr(scout.agent, "Scout", StubScout)
+    sp.add("alpha", ["alpha.test"], base="local-test")
+    sp.add("beta", ["beta.test"], base="local-test")
+    return StubScout
+
+
+def test_run_stores_the_slot_and_resume_keeps_it(stub, capsys):
+    assert scout.cli.main(["run", "--no-tor", "--slot", "alpha", "q"]) == 0
+    rec = TaskRecord.load(TaskRecord.list_ids()[-1])
+    assert rec.slot == "alpha"
+    rec.status = "paused"
+    rec.save()
+    assert scout.cli.main(["resume", rec.id, "--slot", "alpha"]) == 0
+    assert "--slot alpha ignored" in capsys.readouterr().out
+    before = (rec.dir / "task.json").read_bytes()
+    assert scout.cli.main(["resume", rec.id, "--slot", "beta"]) == 2
+    err = capsys.readouterr().err
+    assert "--slot beta conflicts" in err and "the site profile alpha" in err
+    assert (rec.dir / "task.json").read_bytes() == before and len(stub.made) == 2
+
+
+def test_a_slot_that_contradicts_the_tor_choice_is_refused_at_start(stub, capsys):
+    assert scout.cli.main(["run", "--tor", "--slot", "alpha", "q"]) == 2
+    assert "Tor choice is on" in capsys.readouterr().err
+    assert scout.cli.main(["run", "--no-tor", "--slot", "nosuch", "q"]) == 2
+    assert "no site profile 'nosuch'" in capsys.readouterr().err
+    assert TaskRecord.list_ids() == [] and stub.made == []
+
+
+def test_an_older_record_takes_the_slot_and_a_removed_slot_is_refused(stub, capsys):
+    rec = TaskRecord.create("q", tor=False)
+    rec.status = "paused"
+    rec.save()
+    raw = json.loads((rec.dir / "task.json").read_text())
+    raw.pop("slot")
+    (rec.dir / "task.json").write_text(json.dumps(raw))      # written before the field existed
+    assert TaskRecord.load(rec.id).slot is None
+    assert scout.cli.main(["resume", rec.id, "--slot", "beta"]) == 0
+    assert TaskRecord.load(rec.id).slot == "beta"
+    sp.remove("beta")
+    before = (rec.dir / "task.json").read_bytes()
+    assert scout.cli.main(["resume", rec.id]) == 2
+    assert "no site profile 'beta'" in capsys.readouterr().err
+    assert (rec.dir / "task.json").read_bytes() == before
+
+
+def test_the_agent_refuses_a_slot_against_the_tor_choice():
+    sp.add("alpha", ["alpha.test"], base="local-test")
+    rec = TaskRecord.create("q", tor=True)
+    rec.slot = "alpha"
+    s = scout.agent.Scout(rec, llm=object())
+    with pytest.raises(ValueError, match="Tor choice is on"):
+        s.browser
+
+
+# -- S1: with the local headless browser -----------------------------------------------------------------------
+
+class CookieSite(http.server.BaseHTTPRequestHandler):
+    seen: list[tuple[str, str | None]] = []
+
+    def do_GET(self):  # noqa: N802
+        CookieSite.seen.append((self.path, self.headers.get("Cookie")))
+        body = f"<html><head><title>{self.path}</title></head><body><main><p>cookie: " \
+               f"{self.headers.get('Cookie') or 'none'}</p></main></body></html>".encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        if self.path.startswith("/set"):
+            self.send_header("Set-Cookie", "sid=signed-in; Max-Age=86400; Path=/; HttpOnly")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+@pytest.fixture
+def site():
+    CookieSite.seen = []
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), CookieSite)
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    yield f"http://127.0.0.1:{server.server_port}"
+    server.shutdown()
+    server.server_close()
+
+
+def browser_task(url: str, *, tor: bool = False, slot: str | None = None, objective: str = "Sign in.") -> TaskRecord:
+    from test_browser_tools import Fake
+    from test_phase1 import call, mock_client
+    from scout.approvals import ApprovalPolicy
+    from scout.resilience import RetryPolicy
+    rec = TaskRecord.create(objective, tor=tor)
+    rec.slot = slot
+    return scout.agent.Scout(
+        rec, llm=Fake([[call("browser_open", url=url)], [call("finish", report="[done] opened")]]),
+        client_factory=mock_client, browser_profile="local-test", approvals=ApprovalPolicy("ask"),
+        model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None), verify=False).run()
+
+
+def cookies_on(path: str) -> list[str | None]:
+    return [c for p, c in CookieSite.seen if p == path]
+
+
+def test_a_sign_in_cookie_persists_across_tasks_in_a_site_profile_and_profiles_do_not_share(site):
+    sp.add("alpha", ["127.0.0.1"], base="local-test")      # local-test stops its browser at the end of a task
+    sp.add("beta", ["beta.test"], base="local-test")
+    first = browser_task(f"{site}/set")
+    assert first.steps[0].ok and "Moved to the site profile alpha" in first.steps[0].summary
+    moves = first.state["profile_moves"]
+    assert [(m["from"], m["to"], m["site"]) for m in moves] == [("local-test", "alpha", "127.0.0.1")]
+    events = [json.loads(line) for line in (first.dir / "events.jsonl").read_text().splitlines()]
+    assert any(e["kind"] == "profile_move" and e["to"] == "alpha" for e in events)
+    assert cookies_on("/set") == [None]
+
+    second = browser_task(f"{site}/show")                  # the next task, a new browser on the same profile
+    assert second.state["profile_moves"][0]["to"] == "alpha"
+    assert cookies_on("/show") == ["sid=signed-in"]
+
+    third = browser_task(f"{site}/show", slot="beta")      # another site profile: its own cookies
+    assert "profile_moves" not in third.state
+    assert cookies_on("/show") == ["sid=signed-in", None]
+
+    data = scout_home() / "site-profiles"
+    assert (data / "alpha").is_dir() and any((data / "alpha").iterdir())
+    assert (data / "beta").is_dir() and any((data / "beta").iterdir())
+    assert ROOT.resolve() not in data.resolve().parents
+
+
+def test_a_tor_task_does_not_move_to_a_non_tor_site_profile(site):
+    sp.add("alpha", ["127.0.0.1"], base="local-test")
+    rec = browser_task(f"{site}/set", tor=True)
+    assert rec.steps[0].ok
+    note = json.loads(next(m["content"] for m in rec.messages if m["role"] == "tool"))["profile"]
+    assert "Tor choice is on" in note and "stays in local-test" in note
+    assert "profile_moves" not in rec.state and rec.tor is True
+    assert [h["gate"] for h in rec.denial_hints] == ["site-profile-tor"]
+    assert not any((scout_home() / "site-profiles" / "alpha").iterdir())    # its data was never opened
+
+
+def test_a_sub_agent_does_not_move():
+    sp.add("alpha", ["alpha.test"], base="local-test")
+    s = scout.agent.Scout(TaskRecord.create("q", tor=False), llm=object(), browser_profile="local-test",
+                          site_moves=False)
+    assert s._site_move("https://alpha.test/") is None and s._browser is None

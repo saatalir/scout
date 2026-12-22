@@ -54,6 +54,11 @@ class Profile:
     extensions: tuple[str, ...] = ()
     flags: tuple[str, ...] = ()
     stop_on_exit: bool = False
+    # V2 S1: set on a site profile only (scout/site_profiles.py): the profile it copies, its sites (registrable
+    # domains) and, on a local host, its own persistent data folder under SCOUT_HOME.
+    base: str | None = None
+    sites: tuple[str, ...] = ()
+    data_dir: str | None = None
 
 
 @dataclass(frozen=True)
@@ -66,6 +71,7 @@ class SearchConfig:
     max_pages_per_engine: int = 3
     pause_seconds: tuple[float, float] = (2.0, 5.0)
     where: str = "vm"                   # where the browsers run: vm | local
+    tor_profiles: tuple[str, ...] = ()  # every profile configured as a Tor profile (vm and local pair)
 
 
 @dataclass(frozen=True)
@@ -107,10 +113,12 @@ def expand_env(value):
 
 
 def load_browser_config(path: str | os.PathLike | None = None) -> BrowserConfig:
+    """config/browsers.yaml (or SCOUT_BROWSERS_FILE) with the user's site profiles merged in (V2 S1)."""
     load_dotenv(ROOT / ".env", override=False)
     path = Path(path or os.getenv("SCOUT_BROWSERS_FILE") or DEFAULT_FILE)
     raw = expand_env(yaml.safe_load(path.read_text()) or {})
-    return parse_browser_config(raw, source=path)
+    from .. import site_profiles
+    return site_profiles.merge(parse_browser_config(raw, source=path))
 
 
 def parse_browser_config(raw: dict, source: Path = DEFAULT_FILE) -> BrowserConfig:
@@ -188,6 +196,7 @@ def parse_browser_config(raw: dict, source: Path = DEFAULT_FILE) -> BrowserConfi
 
     local_profile = local_profile_key("local_profile")
     local_tor_profile = local_profile_key("local_tor_profile")
+    tor_profiles = tuple(dict.fromkeys(n for n in (tor_profile, local_tor_profile) if n))
     if where_mode == "local":
         if not local_profile:
             raise err("search: local_profile is required when where is 'local'")
@@ -204,5 +213,5 @@ def parse_browser_config(raw: dict, source: Path = DEFAULT_FILE) -> BrowserConfi
     search = SearchConfig(profile=search_profile, tor_profile=tor_profile, tor=tor_mode, engines=engines,
                           results_wanted=int(s.get("results_wanted", 10)),
                           max_pages_per_engine=int(s.get("max_pages_per_engine", 3)),
-                          pause_seconds=(pause[0], pause[-1]), where=where_mode)
+                          pause_seconds=(pause[0], pause[-1]), where=where_mode, tor_profiles=tor_profiles)
     return BrowserConfig(hosts=hosts, profiles=profiles, search=search, source=source)

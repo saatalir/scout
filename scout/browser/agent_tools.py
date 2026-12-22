@@ -508,6 +508,24 @@ class BrowserRunner:
     def screen(self) -> "BrowserScreen":
         return BrowserScreen(self)
 
+    def switch(self, profile: str) -> str:
+        """V2 S1: move the session to another profile (a site profile). The current session ends as at the end of a
+        task: only Scout's own tabs are closed (rule 9), and a browser that stops on exit is stopped. The next tool
+        call opens the new profile. Returns the profile left."""
+        left = self.profile
+
+        async def _close():
+            if self.stack:
+                await self.stack.aclose()
+        if self.session is not None:
+            self.run(_close(), timeout=60)
+        self.stack = self.session = self.page = self.view = None
+        self.opener, self._popups, self._downloads, self._watched = {}, [], [], set()
+        self.remote_dir, self._remote, self._remote_order = None, {}, []
+        self._consent_tried, self.dialogs = set(), []
+        self.profile = profile
+        return left
+
     def close(self) -> None:
         async def _close():
             if self.stack:

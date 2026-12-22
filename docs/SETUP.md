@@ -169,6 +169,7 @@ cp .env.example .env
 | `SCOUT_HOME` | `~/.online-scout` | Scout's own folder for personal files: the vault and the site profiles (§4.5, §6.1). Never inside the repository. |
 | `SCOUT_VAULT_FILE` | (empty) | The vault file; empty = `$SCOUT_HOME/vault`. |
 | `SCOUT_VAULT_KEY` | (empty) | Only on a host with no OS keyring: the vault key (§4.5). |
+| `SCOUT_SITE_PROFILES_FILE` | (empty) | The site profiles; empty = `$SCOUT_HOME/site-profiles.yaml` (§6.1). |
 
 `config/browsers.yaml` reads these with `${VAR:-default}`, so the committed config holds no machine details. `.env` is in `.gitignore`; never commit it.
 
@@ -391,6 +392,48 @@ search: {profile: research, tor_profile: research-tor, tor: "${SCOUT_TOR:-ask}",
 1. Run `python scripts/browser_check.py <profile>`. The profile keeps running afterwards.
 2. Open `https://<browser-vm>.<tailnet>/vnc.html`, find that profile's Brave window, and sign in as usual.
 3. The session is saved in `/home/scout/profiles/<profile>` on the VM.
+
+### 6.1 Site profiles
+
+A site profile is a persistent browser profile for the sites you sign in to (V2 S1): a sign-in made in one task is
+still there in the next, and sites with their own profile do not share cookies. Site profiles are personal, so
+they are not in `config/browsers.yaml`: they live in `$SCOUT_HOME/site-profiles.yaml`
+(`SCOUT_SITE_PROFILES_FILE` overrides it). `load_browser_config()` merges them in, so they work like any profile.
+
+```bash
+python -m scout profile add mybank --site mybank.example [--site mybank-login.example] [--base research]
+python -m scout profile list
+python -m scout profile remove mybank        # removes the entry; prints where the browser data is (kept)
+```
+
+- A site profile is a copy of its **base** profile (proxy, flags, locale, host…) with its own name, its own port
+  (the first free one from 9400 on that host) and its own data. The base defaults to the non-Tor profile of the
+  current `where` pair (`research`, or `local-research` with `SCOUT_WHERE=local`). A site profile based on a Tor
+  profile (`--base research-tor`) goes through Tor.
+- **Data:** on the VM the helper keeps it in `~/profiles/<name>` (one folder per profile, as for every profile);
+  on this machine in `$SCOUT_HOME/site-profiles/<name>` (mode 0700), never in the repository. A site profile based
+  on `local-test` stops its browser at the end of a task and keeps its data.
+- **Sites** are kept as registrable domains (`accounts.mybank.example` → `mybank.example`); a site belongs to one
+  site profile only.
+
+**When a task uses one.**
+
+- **Automatically:** when a task opens a page (`browser_open`) on a site of a site profile, its browser moves to
+  that profile: Scout's tabs in the previous profile are closed (your own tabs are left alone), the tool result
+  says so, and the record notes the move (`state.profile_moves`, an event `profile_move` in `events.jsonl`).
+  It moves only to a site profile on the same host as the task's browser (a task never changes where its browser
+  runs). Sub-agents do not move.
+- **By hand:** `python -m scout run --slot mybank "…"` uses that site profile for the whole task. The slot is fixed
+  per task, like the Tor choice: on `resume`, `--slot` equal to the record is ignored with a note, a different one
+  is an error, and an older record without one takes it.
+- **Tor:** a task never leaves its route. A task with Tor on never moves to a site profile that does not go through
+  Tor (it stays where it is; the tool result says why, and the refusal is kept as a denial hint), and a task with
+  Tor off never moves to one that does. A `--slot` that contradicts the task's Tor choice, or names no site
+  profile, is refused before the task starts.
+
+**Signing in once:** start the site profile and sign in through the live view (on the VM) or the browser window
+(local), as for any profile: `python scripts/browser_check.py mybank`. Or let a task hand the sign-in to you: the
+task is then already in the site profile, and the sign-in stays there for the next task.
 
 ---
 

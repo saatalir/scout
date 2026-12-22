@@ -15,6 +15,9 @@
     python -m scout status <task id> --fix   # a stale `running` record becomes `paused`
     python -m scout vault add <site> --domain example.com --user me [--otp]   # asks for the password (S2)
     python -m scout vault list | remove <site>
+    python -m scout profile add <name> --site example.com [--base research]   # a site profile (S1)
+    python -m scout profile list | remove <name>
+    python -m scout run --slot <name> "…"     # the task uses that site profile (fixed per task)
 
 Tor (SCOUT_TOR): "ask" asks once at the start of the task; "on"/"off" decide;
 --tor/--no-tor override. The Tor choice and the approval mode are stored in the record: on `resume`,
@@ -83,7 +86,24 @@ FIXED_PER_TASK: tuple[FixedPerTask, ...] = (
                  "Tor choice", "The Tor choice is made once per task"),
     FixedPerTask("approvals", lambda v: f"--approvals {v}", lambda v: f"approvals {v}",
                  "stored approval mode", "The approval mode is fixed per task"),
+    FixedPerTask("slot", lambda v: f"--slot {v}", lambda v: f"the site profile {v}",
+                 "site profile (slot)", "The site profile is fixed per task"),
 )
+
+
+def _slot_refused(slot: str | None, tor: bool | None) -> bool:
+    """V2 S1: a --slot must name a site profile whose route matches the task's Tor choice (rule 3). Prints the
+    error and returns True when it is refused."""
+    if not slot:
+        return False
+    from . import site_profiles
+    try:
+        problem = site_profiles.slot_problem(load_browser_config(), slot, bool(tor))
+    except (ValueError, OSError) as e:                 # a broken site-profiles file
+        problem = str(e)
+    if problem:
+        print(f"error: --slot {slot}: {problem}", file=sys.stderr)
+    return bool(problem)
 
 
 @dataclass
@@ -292,6 +312,38 @@ def _vault(a) -> int:
     return 0
 
 
+def _profile(a) -> int:
+    """V2 S1: `profile add / list / remove`. Site profiles are personal: kept under SCOUT_HOME, never in the
+    repository."""
+    from . import site_profiles as sp
+    from .browser.config import ConfigError
+    from .config import HomeError
+    try:
+        if a.profile_cmd == "list":
+            cfg = load_browser_config()
+            rows = sp.site_profiles(cfg)
+            for p in sorted(rows, key=lambda p: p.name):
+                route = "Tor" if sp.routes_through_tor(cfg, p.name) else "direct"
+                print(f"{p.name}  {', '.join(p.sites)}  (base {p.base}, {route}, {p.host.name} port {p.port})")
+            print(f"{len(rows)} site profile(s) in {sp.profiles_file()}.")
+            return 0
+        if a.profile_cmd == "remove":
+            removed, where = sp.remove(a.name)
+            print(f"removed the site profile {removed.name}. Its browser data was not deleted: {where}. A browser "
+                  "still running for it keeps running until it is stopped.")
+            return 0
+        made = sp.add(a.name, a.site, base=a.base)
+        cfg = load_browser_config()
+        route = "through Tor" if sp.routes_through_tor(cfg, made.name) else "directly (not through Tor)"
+        print(f"added the site profile {made.name} for {', '.join(made.sites)}: a copy of {made.base} on port "
+              f"{made.port}, going {route}; its data: {sp.where_data_is(cfg, made)}. A task opening these sites "
+              f"moves to it; `--slot {made.name}` picks it for a whole task.")
+        return 0
+    except (sp.SiteProfileError, ConfigError, HomeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="scout", description="Online Scout: a local-first web research agent.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -310,6 +362,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--where", choices=["vm", "local"], default=None, help=where_help)
     run.add_argument("--rigor", choices=["quick", "standard", "thorough"], default=None, help=rigor_help)
     run.add_argument("--log", metavar="FILE", help=log_help)
+    slot_help = "use this site profile (python -m scout profile list) for the whole task; fixed per task"
+    run.add_argument("--slot", metavar="PROFILE", help=slot_help)
     _campaign_args(run)
     res = sub.add_parser("resume", help="continue a paused or unfinished task")
     res.add_argument("task_id")
@@ -322,6 +376,7 @@ def main(argv: list[str] | None = None) -> int:
                      help="must match the task's record (the approval mode is fixed when the task starts)")
     res.add_argument("--where", choices=["vm", "local"], default=None, help=where_help)
     res.add_argument("--log", metavar="FILE", help=log_help)
+    res.add_argument("--slot", metavar="PROFILE", help="must match the task's record (the site profile is fixed per task)")
     res.add_argument("--rigor", choices=["quick", "standard", "thorough"], default=None,
                      help="change the task's rigor level (default: keep the one it started with)")
     _campaign_args(res)
@@ -355,6 +410,16 @@ def main(argv: list[str] | None = None) -> int:
     vsub.add_parser("list", help="site names and their domains")
     vrm = vsub.add_parser("remove", help="remove a site")
     vrm.add_argument("site")
+    prf = sub.add_parser("profile", help="site profiles: a persistent browser profile per site you sign in to (V2 S1)")
+    psub = prf.add_subparsers(dest="profile_cmd", required=True)
+    padd = psub.add_parser("add", help="add a site profile")
+    padd.add_argument("name")
+    padd.add_argument("--site", action="append", required=True, help="a site (domain) it is for; repeat for more")
+    padd.add_argument("--base", help="the profile it copies (default: the non-Tor profile of the current where); "
+                                     "a Tor profile makes it go through Tor")
+    psub.add_parser("list", help="site profiles, their sites, base and port")
+    prm = psub.add_parser("remove", help="remove a site profile (its browser data is kept; the path is printed)")
+    prm.add_argument("name")
     pro = sub.add_parser("promote", help="propose playbooks from flows that succeeded at least --min times (D4)")
     pro.add_argument("--min", type=int, default=2, dest="min_runs")
     a = ap.parse_args(argv)
@@ -377,6 +442,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "vault":
         return _vault(a)
+
+    if a.cmd == "profile":
+        return _profile(a)
 
     if a.cmd == "status":
         return _status(a)
@@ -508,7 +576,11 @@ def main(argv: list[str] | None = None) -> int:
     locked = False
     try:
         if rec is None:
-            rec = TaskRecord.create(a.objective, tor=decide_tor(a.tor))
+            tor = decide_tor(a.tor)
+            if _slot_refused(a.slot, tor):                # S1: before the record exists
+                return 2
+            rec = TaskRecord.create(a.objective, tor=tor)
+            rec.slot = a.slot
             given_settings(rec)
         # a campaign task keeps its session length: a plain `resume` runs its next session
         minutes = session or rec.state.get("campaign", {}).get("session_minutes")
@@ -532,6 +604,8 @@ def main(argv: list[str] | None = None) -> int:
                 print(n)
         if rec.tor is None:                   # an older record with no Tor choice and no flag: ask now (rule 3)
             rec.tor = decide_tor(None)
+        if _slot_refused(rec.slot, rec.tor):  # S1: the slot exists and matches the Tor choice; nothing written yet
+            return 2
         if stricter_note:
             print(stricter_note)
         rec.approvals = task_mode

@@ -172,12 +172,14 @@ async def start_local(profile: Profile, chromium_path: str | None = None, temp_r
             pass
 
     port = profile.port or free_port()
-    temp = profile.stop_on_exit
+    # A site profile (V2 S1) keeps its data in its own folder under SCOUT_HOME, also when its base stops the
+    # browser at the end of a task: stop_on_exit then stops the browser and keeps the data.
+    temp = profile.stop_on_exit and not profile.data_dir
     if temp and temp_root is not None:
         Path(temp_root).mkdir(parents=True, exist_ok=True)
     data_dir = (Path(tempfile.mkdtemp(prefix=f"scout-{profile.name}-", dir=temp_root)) if temp
-                else LOCAL_PROFILES / profile.name)
-    data_dir.mkdir(parents=True, exist_ok=True)
+                else Path(profile.data_dir) if profile.data_dir else LOCAL_PROFILES / profile.name)
+    data_dir.mkdir(parents=True, exist_ok=True, mode=0o700 if profile.data_dir else 0o777)
     env = dict(os.environ, TZ=profile.timezone)
     if temp and temp_root is not None and browser_tmpdir_fits(data_dir):
         env["TMPDIR"] = str(data_dir)          # the browser's own temp files go with its profile, removed on stop

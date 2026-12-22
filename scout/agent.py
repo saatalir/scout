@@ -309,7 +309,8 @@ class Scout:
                  browser_profile: str | None = None, browser_setup: Callable[..., Any] | None = None,
                  approvals: "ApprovalPolicy | None" = None, desktop_profile: str | None = None,
                  session_minutes: float | None = None, sub_stall_seconds: float = subtasks.SUB_STALL_SECONDS,
-                 stop: threading.Event | None = None, on_progress: Callable[[], None] | None = None):
+                 stop: threading.Event | None = None, on_progress: Callable[[], None] | None = None,
+                 site_moves: bool = True):
         if record.tor is None:
             raise ValueError("record.tor must be decided (ask the user) before the task runs")
         self.rec = record
@@ -335,6 +336,7 @@ class Scout:
         self.verify = verify                                  # sub-agents skip it: the parent verifies the whole report
         self.browser_profile, self.browser_setup = browser_profile, browser_setup
         self.desktop_profile = desktop_profile        # whose host runs the desktop (default: the search profile's)
+        self.site_moves = site_moves                  # S1: the browser moves to a site profile (not sub-agents)
         self._browser: BrowserRunner | None = None
         self._vision: VisionTools | None = None
         self._desktop: Desktop | None = None
@@ -543,7 +545,14 @@ class Scout:
     def browser(self) -> BrowserRunner:
         if self._browser is None:
             profile = self.browser_profile
-            if profile is None:
+            if self.rec.slot:                         # S1: the task's own site profile (--slot), checked again here
+                from . import site_profiles
+                from .browser.config import load_browser_config
+                problem = site_profiles.slot_problem(load_browser_config(), self.rec.slot, bool(self.rec.tor))
+                if problem:
+                    raise ValueError(f"the task's slot cannot be used: {problem}")
+                profile = self.rec.slot
+            elif profile is None:
                 from .browser.config import load_browser_config
                 cfg = load_browser_config()
                 profile = (cfg.search.tor_profile if self.rec.tor else cfg.search.profile) or cfg.search.profile
@@ -554,11 +563,40 @@ class Scout:
             self._browser.on_denial = self._denied_by_tool     # Q8: its gates record denial hints
         return self._browser
 
+    def _site_move(self, url: str) -> str | None:
+        """S1: before a page opens, the browser moves to the site profile its site belongs to (site_profiles.move_for
+        decides). Not with a slot (the task's profile is fixed) and not in a sub-agent. A site profile whose route
+        differs from the task's Tor choice is never used: the task stays, the gate's refusal is a hint, and the
+        note says why. Returns the note for the tool result, or None."""
+        if self.rec.slot or not self.site_moves:
+            return None
+        from . import site_profiles
+        from .browser.config import load_browser_config
+        m = site_profiles.move_for(load_browser_config(), url, current=self.browser.profile, tor=bool(self.rec.tor))
+        if m is None:
+            return None
+        if m.to is None:
+            if m.gate:
+                self._deny(m.gate, f"use the site profile for {m.site}", url=url)
+            return m.why
+        left = self.browser.switch(m.to)
+        move = {"at": round(time.time(), 3), "step": len(self.rec.steps) + 1, "from": left, "to": m.to, "site": m.site}
+        with self._files_lock:
+            self.rec.state.setdefault("profile_moves", []).append(move)
+            self.rec.state["browser_profile"] = m.to
+        trace.event(self.rec.dir, "profile_move", **{k: v for k, v in move.items() if k != "at"})
+        self.notify(f"browser moved from {left} to the site profile {m.to} for {m.site}")
+        return (f"Moved to the site profile {m.to} for {m.site} (its own cookies and sign-ins); Scout's tabs in "
+                f"{left} were closed.")
+
     def _browser_call(self, name: str, a: dict) -> Any:
+        moved = self._site_move(str(a.get("url") or "")) if name == "browser_open" else None
         if name == "browser_download":
             out = self._register(self.browser.call(name, a, approve=self._gate))
         else:
             out = self.browser.call(name, a, approve=self._gate)
+        if moved and isinstance(out, dict):
+            out = {"profile": moved, **out}
         view = self._browser.view if self._browser is not None else None
         if name in ("browser_open", "browser_read") and view is not None and not (isinstance(out, dict) and out.get("error")):
             self._keep_evidence(view.url, view.title, view.text, name)
@@ -822,7 +860,8 @@ class Scout:
                         max_steps=SUB_STEPS, client_factory=self.client_factory, web_search_fn=self.web_search_fn,
                         task_minutes=minutes, tool_seconds=self.tool_seconds, model_policy=self.model_policy,
                         tools=sub_tools, save_task_id=self.save_task_id, verify=False,
-                        stop=part.stop, on_progress=part.touch)
+                        stop=part.stop, on_progress=part.touch, site_moves=False,      # S1: a part does not move;
+                        browser_profile=self._browser.profile if self._browser else self.browser_profile)  # parent's
             try:
                 child = sub.run()
             except PartStopped:
