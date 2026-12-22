@@ -20,10 +20,12 @@ On 2026-12-22 the user said to start Stage 2 (Strata comes later) and decided th
 | --- | --- | --- | --- | --- |
 | A | S2 vault, S1 site profiles | [V2-brief-s1-s2.md](V2-brief-s1-s2.md) | `t3/stage2-vault-site-profiles` (from `c92dd5f`) | Building |
 | B | S4 approvals (with the user's decision), S6 hand-off contract | [V2-brief-s4-s6.md](V2-brief-s4-s6.md) | `t3/s4-approvals-s6-handoff` (from `c92dd5f`) | Building |
-| C | S3 `sign_in` | to be written after A and B merge | — | Waits for A, B |
-| D | S5 sign-up | to be written after C merges | — | Waits for C |
+| C | S3 `sign_in` | [V2-brief-s3.md](V2-brief-s3.md) (drafted; checked against what A and B built before it is sent) | — | Waits for A, B |
+| D | S5 sign-up | [V2-brief-s5.md](V2-brief-s5.md) (drafted; checked against S3 before it is sent) | — | Waits for C |
 
 Each group: one builder (Claude Opus, own worktree), a review by Gemini Neon, fixes, a fresh review after substantive fixes, the full suite, a merge commit into `v2`, push.
+
+On 2026-12-22 the user said to go through S3 and S5 without stopping, and that they will start Strata at some point so the engine checks (Q9's vision suite, V0) can run beside the build. The orchestrator runs nothing against the model server until the user says it is up.
 
 **Left for the user (unchanged):** the engine check of Q9 (`python -m evals.run --suites vision --repeats 3`) and the rest of V0 on the engine; open question 2 of V2.md §7 (which sites go on the sign-up list; S5 builds the mechanism with `SCOUT_SIGNUP_DOMAINS` empty by default); S5's live check of the mailbox provider. Recorded gaps for later packages are below, under Q9 and group 2.
 
