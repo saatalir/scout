@@ -105,6 +105,8 @@ The first command must print a path inside your checkout. All existing tests mus
   - `own` is refused with Tor on.
   - No secret appears in the record, events, evidence or screenshots.
 
+**Varied setups (the user, 2026-12-22: Scout is agentic first).** Scout runs on many machines: a mailbox provider that is down, renamed, rate-limited or answers in another shape; a site whose sign-up form moved; a vault entry or register written by an older Scout. Each such case ends with the cause and the exact fix in the result and the record (never a silent failure, never a retry loop), and old register and vault files keep loading. Never weaken a safety rule to get past one.
+
 **Built to be extended.** Keep each of these in one named table, with one small function reading it:
 - the mailbox providers (a new provider is one class and one entry);
 - the sign-up field rules;
