@@ -16,17 +16,22 @@ and the server. Nothing below MIN_TOKENS (AGENTS.md §3 rule 2: the model reason
 A server that refuses a max_tokens value is asked once more (`after_refusal()`), read only by the phrasing of
 its error, never from any number in it:
 
-    an output limit ("max_tokens must be <= N", "at most N", "the maximum ... is N", "exceeds the limit of N")
-        N, when MIN_TOKENS <= N < the value sent; N is then the ceiling for the rest of the process (`learn()`)
     a context length with the prompt's size (vLLM, OpenAI, llama.cpp)
         the context less the prompt, for that call only (the room depends on the prompt); none when the room
         is under MIN_TOKENS (the prompt is the problem: the error stands)
-    anything else that names the budget
+    an output limit ("max_tokens must be <= N", "at most N", "less than or equal to N", "the maximum ... is N",
+    "exceeds the maximum of N", "exceeds the limit of N"; N may be comma-grouped, 8,192), the budget named in
+    the same clause (no ";", ". " or line break between them) and nothing about rates, batches, requests or
+    time next to it
+        N, when MIN_TOKENS <= N < the value sent; N is then the ceiling for the rest of the process (`learn()`)
+    anything else that names the budget (also a context refusal without both numbers and without an output limit)
         half the value sent, at least MIN_TOKENS, for that call only
 
 A turn that timed out at a large budget (`after_timeout()`) is tried again with what the server can decode
 within the request timeout (the speed measured in the run, else DEFAULT_TOKENS_PER_SECOND), so a long answer
-ends with finish_reason=length instead of timing out again.
+ends with finish_reason=length instead of timing out again. Once such a retry has finished where the larger
+budget timed out, the run (scout/agent.py) starts each later turn at `run_fit()`: what decodes in the request
+timeout at the speed measured so far (recomputed every turn).
 """
 
 from __future__ import annotations
@@ -35,7 +40,7 @@ import os
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 SETTING = "SCOUT_MAX_TOKENS"
@@ -47,6 +52,7 @@ MIN_TOKENS = 512               # AGENTS.md §3 rule 2: never below this for a ca
 DEFAULT_TOKENS_PER_SECOND = 40.0   # decode speed assumed when the run has measured none yet
 TIMEOUT_SHARE = 0.8                # of the request timeout, for decoding (the rest: the prompt, the network)
 TIMEOUT_FLOOR = 4096               # a timed-out turn's budget is never cut below this (nor below MIN_TOKENS)
+RUN_FIT_SHARE = 0.85               # of the request timeout, for a later turn of a run that learnt the timeout
 SPEED_MIN_TOKENS = 64              # an answer at least this long measures the speed (its tokens / its seconds)
 
 INFO_SECONDS = 10.0                # each request for the server's limits
@@ -317,19 +323,34 @@ def after_timeout(sent: int, timeout_s: float, tokens_per_s: float | None = None
     return max(min(int(sent) // 2, fits), floor, MIN_TOKENS)
 
 
+def run_fit(timeout_s: float, tokens_per_s: float | None = None) -> int:
+    """Where a later turn of a run that learnt the timeout starts (a smaller budget finished where a larger one
+    timed out): what decodes within the request timeout at `tokens_per_s` (measured in the run, else
+    DEFAULT_TOKENS_PER_SECOND) x RUN_FIT_SHARE; never below TIMEOUT_FLOOR (nor MIN_TOKENS)."""
+    speed = tokens_per_s if tokens_per_s and tokens_per_s > 0 else DEFAULT_TOKENS_PER_SECOND
+    return max(TIMEOUT_FLOOR, MIN_TOKENS, int(speed * max(0.0, float(timeout_s)) * RUN_FIT_SHARE))
+
+
 # -- a refused budget ---------------------------------------------------------------------------------------------
 
 NAMES_BUDGET = re.compile(r"max_tokens|max_completion_tokens|max_new_tokens|n_predict|max_output_tokens|"
-                          r"max_model_len|context[ _](?:length|size|window)|maximum context", re.I)
+                          r"max_model_len|context[ _](?:length|size|window)|maximum context|\bn_ctx\b", re.I)
 
 # An output limit: the error names the answer's budget ...
 OUTPUT_NAME = re.compile(r"max_tokens|max_completion_tokens|max_new_tokens|max_output_tokens|n_predict|"
                          r"output (?:tokens|limit|length)|completion tokens", re.I)
-# ... and states its limit in one of these phrasings (a new phrasing is one alternative).
+# ... and states its limit in one of these phrasings (a new phrasing is one alternative); the number may be
+# comma-grouped (8,192), never cut at its first comma.
 LIMIT = re.compile(r"(?:must be\s*(?:<=|less than or equal to|at most|no (?:more|greater) than)|<=|\bat most|"
-                   r"\bno more than|\bcannot exceed|\bmaximum(?:\s+[a-z_'\"`]+){0,4}?\s+is|\blimit (?:of|is))"
-                   r"\s*:?\s*(\d+)", re.I)
-NAME_WINDOW = 100      # characters before a limit phrase in which the budget must be named
+                   r"\bless than or equal to|\bno more than|\bcannot exceed|\bexceeds?\s+(?:the\s+)?maximum of|"
+                   r"\bmaximum(?:\s+[a-z_'\"`]+){0,4}?\s+is|\blimit (?:of|is))"
+                   r"\s*:?\s*(\d{1,3}(?:,\d{3})+(?!\d)|\d+)", re.I)
+NAME_WINDOW = 100      # characters before a limit's number in which the budget must be named ...
+CLAUSE_END = re.compile(r";|\.\s|\n")     # ... in the same clause: none of these between the name and the number
+# A number about something else: a rate, a batch, requests or a time, in the clause before it or just after it.
+NOT_OUTPUT = re.compile(r"\b(?:rate|batch|requests?|seconds?|secs?|ms|milliseconds?|minutes?|hours?|tpm|rpm)\b",
+                        re.I)
+AFTER_WORDS = re.compile(r"(?:[^\w.;\n]*[\w-]+){0,3}")   # the words after the number where NOT_OUTPUT is looked for
 
 # A context-length refusal, and the two numbers it may state (a new server's phrasing is one entry).
 CONTEXT_REFUSAL = re.compile(r"context[ _](?:length|size|window)|maximum context|max_model_len|n_ctx", re.I)
@@ -351,6 +372,7 @@ PROMPT_STATED = (
 class Retry:
     tokens: int
     lasting: bool              # an output limit (kept for the process) or not (this call only)
+    kind: str = field(default="", compare=False)    # "limit", "context" (the prompt's room) or "half"
 
 
 def _first(patterns: tuple[re.Pattern, ...], text: str) -> int | None:
@@ -362,12 +384,24 @@ def _first(patterns: tuple[re.Pattern, ...], text: str) -> int | None:
 
 
 def output_limit(text: str) -> int | None:
-    """The output limit an error states in a limit phrasing next to the budget's name; None when it states none."""
+    """The output limit an error states in a limit phrasing, the budget named in the same clause before the number,
+    and no rate, batch, requests or time next to it; None when it states none."""
     for m in LIMIT.finditer(text):
         if "context" in m.group(0).lower():
             continue
-        if OUTPUT_NAME.search(text[max(0, m.start() - NAME_WINDOW):m.end()]):
-            return int(m.group(1))
+        before = text[max(0, m.start() - NAME_WINDOW):m.start(1)]
+        names = list(OUTPUT_NAME.finditer(before))
+        if not names:
+            continue
+        clause = before[names[-1].start():]                       # from the last naming to the number
+        if CLAUSE_END.search(clause):
+            continue
+        ends = list(CLAUSE_END.finditer(before))
+        start = ends[-1].end() if ends else 0                       # the whole clause before the number
+        after = text[m.end(1):AFTER_WORDS.match(text, m.end(1)).end()]
+        if NOT_OUTPUT.search(before[start:]) or NOT_OUTPUT.search(after):
+            continue
+        return int(m.group(1).replace(",", ""))
     return None
 
 
@@ -376,14 +410,13 @@ def after_refusal(text: str, sent: int | None) -> Retry | None:
     it allows is worth trying (see the module's docstring)."""
     if not sent or sent <= MIN_TOKENS or not text or not NAMES_BUDGET.search(text):
         return None
-    half = Retry(max(MIN_TOKENS, sent // 2), False)
+    half = Retry(max(MIN_TOKENS, sent // 2), False, "half")
     if CONTEXT_REFUSAL.search(text):
         context, prompt = _first(CONTEXT_STATED, text), _first(PROMPT_STATED, text)
-        if context is None or prompt is None:
-            return half
-        room = context - prompt
-        return Retry(room, False) if MIN_TOKENS <= room < sent else None
-    limit = output_limit(text)
+        if context is not None and prompt is not None:
+            room = context - prompt
+            return Retry(room, False, "context") if MIN_TOKENS <= room < sent else None
+    limit = output_limit(text)                     # also a context refusal without both numbers
     if limit is not None:
-        return Retry(limit, True) if MIN_TOKENS <= limit < sent else None
+        return Retry(limit, True, "limit") if MIN_TOKENS <= limit < sent else None
     return half

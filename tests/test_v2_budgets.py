@@ -313,6 +313,8 @@ VLLM_OLD = ("This model's maximum context length is 32768 tokens. However, you r
 OPENAI = ("This model's maximum context length is 32768 tokens. However, you requested 65600 tokens (64 in the "
           "messages, 65536 in the completion). Please reduce the length of the messages or completion.")
 LLAMA = "request (5000 tokens) exceeds the available context size (8192 tokens), try increasing it"
+PYDANTIC = ("Error code: 422 - {'detail': [{'type': 'less_than_equal', 'loc': ['body', 'max_tokens'], 'msg': "
+            "'Input should be less than or equal to 8192', 'input': 65536, 'ctx': {'le': 8192}}]}")
 LLAMA_BODY = ("the request exceeds the available context size, try increasing it {'code': 400, 'type': "
               "'exceed_context_size_error', 'n_prompt_tokens': 3000, 'n_ctx': 8192}")
 
@@ -337,9 +339,62 @@ LLAMA_BODY = ("the request exceeds the available context size, try increasing it
     ("max_tokens must be at most 100", None),                                                 # a limit below 512
     ("max_tokens must be at most 70000", None),                                               # not below what was sent
     ("messages: invalid role 'robot' at 8192", None),                                         # not the budget
+    # N2: the name and the limit in one clause; nothing about rates, batches, requests or time next to it
+    ("Rate limit reached for max_tokens: limit of 10000 per minute", budgets.Retry(32768, False)),
+    ("max_tokens: limit of 40000 tokens per minute", budgets.Retry(32768, False)),
+    ("max_tokens is too large; the batch size must be at most 2048", budgets.Retry(32768, False)),
+    ("max_tokens is invalid; at most 8192 requests may be queued", budgets.Retry(32768, False)),
+    ("max_tokens is too large. Server limit is 8192", budgets.Retry(32768, False)),
+    ("max_tokens is too large\nat most 8192 per batch", budgets.Retry(32768, False)),
+    ("max_tokens: wait at most 3000 ms", budgets.Retry(32768, False)),
+    ("max_tokens must be <= 8,192", budgets.Retry(8192, True)),                                # comma-grouped
+    ("max_tokens must be at most 100,000", None),                                             # not below the sent
+    (PYDANTIC, budgets.Retry(8192, True)),                                                    # FastAPI's 422 detail
+    ("max_tokens (65536) exceeds the maximum of 8192", budgets.Retry(8192, True)),
+    ("max_tokens exceeds maximum of 16,384", budgets.Retry(16384, True)),
+    # N3: a context refusal without both numbers reads an output limit before halving
+    ("max_tokens must be <= 4096 (model context length is 32768)", budgets.Retry(4096, True)),
+    ("the request exceeds the available tokens {'n_prompt_tokens': 3000, 'n_ctx': 8192}", budgets.Retry(5192, False)),
 ])
 def test_a_refusal_is_read_by_its_phrasing_only(text, want):
     assert budgets.after_refusal(text, 65536) == want
+
+
+def test_a_refusal_says_how_its_retry_was_read():
+    assert budgets.after_refusal("max_tokens must be <= 8192", 65536).kind == "limit"
+    assert budgets.after_refusal(OPENAI, 65536).kind == "context"
+    assert budgets.after_refusal("max_tokens is too large", 65536).kind == "half"
+
+
+def test_a_rate_limit_message_does_not_set_a_lasting_ceiling():
+    server = Server(limit=40000, message="Rate limit reached for max_tokens: limit of 10000 per minute")
+    llm = llm_for(server)
+    assert ask(llm).max_tokens == 32768
+    assert server.sent() == [65536, 32768] and llm.ceiling().source == "default"
+    server = Server(limit=40000, message="max_tokens is too large; the batch size must be at most 2048")
+    llm = llm_for(server, strata_base_url="http://batch.invalid/v1")
+    ask(llm)
+    assert server.sent() == [65536, 32768] and llm.ceiling().source == "default"
+
+
+def test_a_pydantic_refusal_states_a_lasting_limit():
+    """FastAPI answers a refused field with 422 and a `detail` list (Pydantic's less_than_equal)."""
+    sent = []
+
+    def h(request):
+        if not request.url.path.endswith("/chat/completions"):
+            return httpx.Response(404)
+        n = json.loads(request.content)["max_tokens"]
+        sent.append(n)
+        if n > 8192:
+            return httpx.Response(422, json={"detail": [{"type": "less_than_equal", "loc": ["body", "max_tokens"],
+                                                         "msg": "Input should be less than or equal to 8192",
+                                                         "input": n, "ctx": {"le": 8192}}]})
+        return answer()
+    llm = LLM(settings(), http_client=httpx.Client(transport=httpx.MockTransport(h)))
+    assert ask(llm).max_tokens == 8192
+    ask(llm)
+    assert sent == [65536, 8192, 8192] and llm.ceiling().source == "refusal"
 
 
 def test_nothing_is_retried_at_or_below_512():
@@ -492,7 +547,10 @@ def test_a_timed_out_turn_is_retried_with_a_budget_it_can_finish(tmp_path, monke
 
 def test_a_turn_that_keeps_timing_out_makes_one_lookup_not_one_per_try(tmp_path, monkeypatch):
     """The review's probe: every request times out. On f7f1b32 that was 22 requests (three info GETs before the
-    turn and three before each of the four tries); now the turn's four tries and one lookup."""
+    turn and three before each of the four tries); now the turn's four tries and one lookup. The waits between the
+    tries are not slept here, so no time passes: this shows the window of budgets.UNREACHABLE_SECONDS, not a real
+    turn. In real time (30, 60 and 120 s between the tries) the server is asked again once the minute is over: at
+    most one lookup a minute (the next test)."""
     monkeypatch.setenv("SCOUT_LIBRARY_DIR", str(tmp_path / "library"))
     monkeypatch.setenv("SCOUT_TASKS_DIR", str(tmp_path / "tasks"))
     paths, sleeps = [], []
@@ -504,6 +562,31 @@ def test_a_turn_that_keeps_timing_out_makes_one_lookup_not_one_per_try(tmp_path,
     assert rec.status == "waiting" and rec.pause_reason == "model-timeout"
     chats = [p for p in paths if p.endswith("/chat/completions")]
     assert len(chats) == 4 and len(paths) <= len(chats) + 1, paths
+
+
+def test_with_a_clock_that_advances_the_server_is_asked_at_most_once_a_minute(tmp_path, monkeypatch):
+    """The same turn, with the waits between its tries (30, 60, 120 s) advancing the clock: the server is asked
+    again only after budgets.UNREACHABLE_SECONDS, never more than once in any such window."""
+    monkeypatch.setenv("SCOUT_LIBRARY_DIR", str(tmp_path / "library"))
+    monkeypatch.setenv("SCOUT_TASKS_DIR", str(tmp_path / "tasks"))
+    now = [1000.0]
+    monkeypatch.setattr(budgets, "_clock", lambda: now[0])
+    lookups, chats = [], []
+
+    def h(request):
+        (chats if request.url.path.endswith("/chat/completions") else lookups).append(now[0])
+        raise httpx.ReadTimeout("no answer", request=request)
+
+    def sleep(seconds):
+        now[0] += seconds
+    s = scout_over(h, [])
+    s.model_policy.sleep = sleep
+    rec = s.run()
+    assert rec.pause_reason == "model-timeout" and len(chats) == 4
+    elapsed = now[0] - 1000.0
+    assert elapsed == 30 + 60 + 120
+    assert 2 <= len(lookups) <= 1 + elapsed // budgets.UNREACHABLE_SECONDS, lookups
+    assert all(b - a >= budgets.UNREACHABLE_SECONDS for a, b in zip(lookups, lookups[1:])), lookups
 
 
 def cut_answer() -> httpx.Response:
@@ -546,8 +629,9 @@ def test_the_turn_traces_the_accepted_budget_and_grows_only_below_the_refreshed_
 
 
 def test_after_a_timeout_the_turn_does_not_grow_past_what_fits(tmp_path, monkeypatch):
-    """A retry after a timeout asks for 4096 and is cut off there: it is not doubled back into a timeout (the next
-    turn starts again from the table's budget)."""
+    """A retry after a timeout asks for 4096 and is cut off there: it is not doubled back into a timeout. The next
+    turn starts from the table's budget again because what fits (budgets.run_fit) at the speed measured against
+    this instant mock server is more than the table's budget."""
     monkeypatch.setenv("SCOUT_LIBRARY_DIR", str(tmp_path / "library"))
     monkeypatch.setenv("SCOUT_TASKS_DIR", str(tmp_path / "tasks"))
     sent, answers = [], [cut_answer, finish_answer]
@@ -563,6 +647,90 @@ def test_after_a_timeout_the_turn_does_not_grow_past_what_fits(tmp_path, monkeyp
     rec = scout_over(h, []).run()
     assert sent[:3] == [65536, 4096, 65536]
     assert rec.status in ("done", "failed", "partial", "waiting")
+
+
+def quick_answer() -> httpx.Response:
+    """A finished turn too short to measure a speed (under budgets.SPEED_MIN_TOKENS)."""
+    r = finish_answer()
+    body = json.loads(r.content)
+    body["usage"]["completion_tokens"] = 10
+    return httpx.Response(200, json=body)
+
+
+def turns(tmp_path, monkeypatch, limit: list):
+    """A Scout whose server times out on any max_tokens above limit[0] and otherwise finishes at once."""
+    monkeypatch.setenv("SCOUT_LIBRARY_DIR", str(tmp_path / "library"))
+    monkeypatch.setenv("SCOUT_TASKS_DIR", str(tmp_path / "tasks"))
+    sent = []
+
+    def h(request):
+        if not request.url.path.endswith("/chat/completions"):
+            return httpx.Response(404)
+        n = json.loads(request.content)["max_tokens"]
+        sent.append(n)
+        if n > limit[0]:
+            raise httpx.ReadTimeout("too long to answer", request=request)
+        return quick_answer()
+    s = scout_over(h, [])
+    s.rec.messages = [{"role": "user", "content": "go"}]
+    return s, sent
+
+
+def test_the_run_fit(monkeypatch):
+    assert budgets.run_fit(30, None) == budgets.TIMEOUT_FLOOR           # 40 x 30 x 0.85 = 1020: the floor
+    assert budgets.run_fit(300, 84) == 21420                            # 84 x 300 x 0.85
+    assert budgets.run_fit(30, 300) == 7650 and budgets.RUN_FIT_SHARE == 0.85
+
+
+def test_a_run_that_never_timed_out_is_never_capped(tmp_path, monkeypatch):
+    s, sent = turns(tmp_path, monkeypatch, [10 ** 9])
+    s._model_turn()
+    s._model_turn()
+    assert sent == [65536, 65536] and not s._timeout_learnt
+
+
+def test_a_timeout_retry_that_finished_starts_later_turns_at_what_fits(tmp_path, monkeypatch):
+    """Turn one times out at 65536 and finishes at 4096; turn two starts at run_fit (the floor at the default
+    speed and a 30 s timeout) instead of timing out at 65536 again."""
+    s, sent = turns(tmp_path, monkeypatch, [5000])
+    s._model_turn()
+    assert sent == [65536, 4096] and s._timeout_learnt
+    s._model_turn()
+    assert sent == [65536, 4096, 4096]
+
+
+def test_a_retry_that_finished_at_the_same_budget_learns_nothing(tmp_path, monkeypatch):
+    """At the floor, the retry asks for what timed out (a passing stall): it finishing is not a smaller budget that
+    fits, so later turns are not capped."""
+    monkeypatch.setitem(budgets.BUDGETS, "planner-turn", budgets.Budget("planner", 4096))
+    limit = [0]
+    s, sent = turns(tmp_path, monkeypatch, limit)
+    s.model_policy.sleep = lambda seconds: limit.__setitem__(0, 10 ** 9)    # the stall passes during the wait
+    s._model_turn()
+    assert sent == [4096, 4096] and not s._timeout_learnt
+
+
+def test_a_faster_measured_speed_raises_what_fits(tmp_path, monkeypatch):
+    limit = [5000]
+    s, sent = turns(tmp_path, monkeypatch, limit)
+    s._model_turn()
+    assert s._timeout_learnt
+    limit[0] = 10 ** 9
+    s._tokens_per_s = 300.0                                              # 300 x 30 x 0.85
+    s._model_turn()
+    s._tokens_per_s = 400.0
+    s._model_turn()
+    assert sent[2:] == [7650, 10200]
+
+
+def test_a_turn_that_still_times_out_at_what_fits_halves_locally(tmp_path, monkeypatch):
+    s, sent = turns(tmp_path, monkeypatch, [5000])
+    s._model_turn()
+    s._tokens_per_s = 300.0
+    s._model_turn()                                                      # 7650 times out, 4096 finishes
+    assert sent[2:] == [7650, 4096]
+    s._model_turn()                                                      # the halving was this turn's only
+    assert sent[4:] == [7650, 4096]
 
 
 # -- the startup check (F6) ----------------------------------------------------------------------------------------
@@ -590,6 +758,24 @@ def test_the_startup_check_reports_the_value_that_works_after_a_refusal():
     b = startup.token_budget(settings(), http_client=client_for(Server(limit=8192)))
     assert (b.tokens, b.ceiling, b.source, b.problem) == (8192, 8192, "refusal", None)
     assert "refused max_tokens=65536" in b.note and "8192 works" in b.note and "SCOUT_MAX_TOKENS=8192" in b.note
+
+
+def test_a_refusal_without_a_stated_limit_is_said_so_with_the_value_that_works():
+    server = Server(limit=40000, message="max_tokens is too large for model-2025")
+    b = startup.token_budget(settings(), http_client=client_for(server))
+    assert (b.tokens, b.ceiling, b.source, b.problem) == (32768, 65536, "default", None)
+    assert "refused max_tokens=65536 without stating a limit" in b.note and "accepted 32768" in b.note
+    assert "SCOUT_MAX_TOKENS=32768" in b.note and "left room" not in b.note
+
+
+def test_only_a_context_refusal_is_said_to_leave_room_for_the_prompt(monkeypatch):
+    server = Server({"context_length": 100}, limit=32704, message=OPENAI)
+    b = startup.token_budget(settings(), http_client=client_for(server))
+    assert b.tokens == 32704 and "prompt left room for 32704" in b.note and "without stating" not in b.note
+    monkeypatch.setitem(budgets.BUDGETS, "startup-probe", budgets.Budget("planner", 2048))    # below, not refused
+    b = startup.token_budget(settings(strata_base_url="http://d.invalid/v1"),
+                             http_client=client_for(Server({"max_output_tokens": 32768})))
+    assert b.tokens == 2048 and "left room" not in b.note and "without stating" not in b.note
 
 
 def test_the_startup_check_fails_when_no_budget_is_accepted_and_never_shows_the_key():
@@ -621,6 +807,36 @@ def test_the_startup_check_reuses_the_model_list():
     b = startup.token_budget(settings(), http_client=client_for(server), listing=seen["models"])
     assert b.ceiling == 32768
     assert server.info_gets()[before:] == ["/props", "/health"]          # the model list is not asked again
+
+
+def test_with_strata_model_auto_the_startup_check_takes_the_model_from_the_listing():
+    server = Server({"max_output_tokens": 8000})
+    listing = [{"id": MODEL, "object": "model", "max_output_tokens": 8000}]
+    b = startup.token_budget(settings(strata_model="auto"), http_client=client_for(server), listing=listing)
+    assert b.ceiling == 8000 and b.problem is None
+    assert "/v1/models" not in server.info_gets()
+
+
+def test_with_strata_model_auto_an_unreachable_listing_is_asked_quickly_and_not_again_within_a_minute(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(budgets, "_clock", lambda: now[0])
+    seen = []
+
+    def h(request):
+        seen.append((request.url.path, request.extensions.get("timeout", {}).get("read")))
+        raise httpx.ConnectError("down", request=request)
+    llm = LLM(settings(strata_model="auto", request_timeout=30.0),
+              http_client=httpx.Client(transport=httpx.MockTransport(h)))
+    assert llm.max_output() == budgets.DEFAULT_MAX_TOKENS
+    assert llm.max_output() == budgets.DEFAULT_MAX_TOKENS
+    assert seen == [("/v1/models", budgets.INFO_SECONDS)]               # no retry, the short timeout, cached
+    now[0] += budgets.UNREACHABLE_SECONDS + 1
+    llm.max_output()
+    assert len(seen) == 2
+    short = LLM(settings(strata_model="auto", request_timeout=3.0, strata_base_url="http://e.invalid/v1"),
+                http_client=httpx.Client(transport=httpx.MockTransport(h)))
+    short.max_output()
+    assert seen[-1] == ("/v1/models", 3.0)                              # never longer than the request timeout
 
 
 def test_through_litellm_each_roles_model_is_probed():

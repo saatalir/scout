@@ -31,6 +31,8 @@ class ChatResult:
     completion_tokens: int | None = None
     raw: Any = field(default=None, repr=False)
     max_tokens: int | None = None             # the budget the server accepted for this call
+    refused: int | None = None                # the budget the server refused first, when it did (one retry)
+    refusal: str = ""                         # how the retry's budget was read: budgets.Retry.kind
 
     @property
     def text(self) -> str:
@@ -57,24 +59,54 @@ class LLM:
     def _budget_key(self, role: str) -> tuple[str, str]:
         return (self.settings.base_url, self.model_for(role))
 
+    def _info_timeout(self) -> float:
+        return min(budgets.INFO_SECONDS, self.settings.request_timeout)
+
+    def _lists_for_model(self) -> bool:
+        """STRATA_MODEL=auto, directly, and not resolved yet: the model is the first one the server lists."""
+        configured = self.settings.strata_model
+        return (self.settings.router != "litellm" and self._resolved_model is None
+                and (not configured or configured == "auto"))
+
+    def use_listing(self, listing: list | None) -> None:
+        """STRATA_MODEL=auto: the model is the first entry of a /v1/models answer already in hand (the startup
+        check's), so it is not asked for again."""
+        if self._lists_for_model() and isinstance(listing, list):
+            first = next((e.get("id") for e in listing if isinstance(e, dict) and e.get("id")), None)
+            if isinstance(first, str):
+                self._resolved_model = first
+
     def server_ceiling(self, role: str = "planner", *, listing: list | None = None) -> "budgets.Ceiling":
         """The served model's ceiling (an explicit output limit the server reports, else the default; never above
         its context length; lowered by a refusal), asked once per process and model. A server that gives no
-        answer about its limits now (or a model that cannot be resolved yet) gives the default, uncached, and is
-        not asked again for budgets.UNREACHABLE_SECONDS: the call itself then meets the outage under its
-        caller's retry policy, without waiting on these requests each time. `listing`: a /v1/models answer
-        already in hand (the startup check's)."""
-        try:
-            key = self._budget_key(role)
-        except Exception:  # noqa: BLE001 - STRATA_MODEL=auto and the listing failed: the call will say why
-            return budgets.resolve(None)
+        answer about its limits now (or, with STRATA_MODEL=auto, about its models) gives the default, uncached,
+        and is not asked again for budgets.UNREACHABLE_SECONDS: the call itself then meets the outage under its
+        caller's retry policy, without waiting on these requests each time. Every request made here has no retry
+        of its own and at most budgets.INFO_SECONDS (or the request timeout, when shorter). `listing`: a
+        /v1/models answer already in hand (the startup check's)."""
+        if role not in ROLES:
+            return budgets.resolve(None)             # the call itself says why (model_for)
+        self.use_listing(listing)
+        if self._lists_for_model():
+            pending = (self.settings.base_url, "")      # the model is not known yet
+            found = budgets.known(pending)
+            if found is not None:
+                return found
+            try:
+                quick = self.client.with_options(max_retries=0, timeout=self._info_timeout())
+                models = [m.id for m in quick.models.list().data]
+            except Exception:  # noqa: BLE001 - no answer about the models: the call will say why
+                return budgets.unreachable(pending, budgets.resolve(None))
+            if not models:
+                return budgets.unreachable(pending, budgets.resolve(None))
+            self._resolved_model = models[0]
+        key = self._budget_key(role)
         found = budgets.known(key)
         if found is None:
             try:
                 reported = budgets.server_maximum(self.client, self.settings.base_url, key[1],
                                                   litellm=self.settings.router == "litellm",
-                                                  timeout=min(budgets.INFO_SECONDS, self.settings.request_timeout),
-                                                  listing=listing)
+                                                  timeout=self._info_timeout(), listing=listing)
             except budgets.Unreachable as e:
                 return budgets.unreachable(key, budgets.resolve(e.partial))
             found = budgets.remember(key, budgets.resolve(reported))
@@ -154,7 +186,7 @@ class LLM:
                 kwargs["tool_choice"] = tool_choice
         t0 = time.perf_counter()
         client = self.client if max_retries is None else self.client.with_options(max_retries=max_retries)
-        resp, kwargs = self._create(client, kwargs, role)
+        resp, kwargs, retry = self._create(client, kwargs, role)
         latency = time.perf_counter() - t0
         usage = getattr(resp, "usage", None)
         return ChatResult(
@@ -164,20 +196,24 @@ class LLM:
             completion_tokens=getattr(usage, "completion_tokens", None),
             raw=resp,
             max_tokens=kwargs.get("max_tokens"),
+            refused=retry[0] if retry else None,
+            refusal=retry[1].kind if retry else "",
         )
 
-    def _create(self, client: Any, kwargs: dict, role: str) -> tuple[Any, dict]:
+    def _create(self, client: Any, kwargs: dict, role: str) -> tuple[Any, dict, tuple | None]:
         """One request. A server that refuses the budget is asked once more with the budget
         `budgets.after_refusal` reads from the phrasing of its error; an output limit learnt so is the ceiling from
-        then on. Any other error, a refusal with no budget worth trying, or a second refusal, is raised."""
+        then on. Any other error, a refusal with no budget worth trying, or a second refusal, is raised. The third
+        value is (the budget refused, the budgets.Retry) when a refusal was retried, else None."""
         try:
-            return client.chat.completions.create(**kwargs), kwargs
+            return client.chat.completions.create(**kwargs), kwargs, None
         except (openai.BadRequestError, openai.UnprocessableEntityError) as e:
             retry = budgets.after_refusal(budgets.error_text(e), kwargs.get("max_tokens"))
             if retry is None:
                 raise
+        refused = kwargs.get("max_tokens")
         kwargs = {**kwargs, "max_tokens": retry.tokens}
         resp = client.chat.completions.create(**kwargs)
         if retry.lasting:
             budgets.learn(self._budget_key(role), retry.tokens)
-        return resp, kwargs
+        return resp, kwargs, (refused, retry)

@@ -134,6 +134,7 @@ def token_budget(settings: Settings | None = None, *, timeout: float = CHECK_SEC
     try:
         settings = settings or load_settings()
         llm = LLM(settings, timeout=timeout, http_client=http_client)
+        llm.use_listing(listing)                 # STRATA_MODEL=auto: the model list is not asked for again
         groups: dict[str, list[str]] = {}
         for role in ROLES:
             groups.setdefault(llm.model_for(role), []).append(role)
@@ -164,10 +165,11 @@ def _probe(llm: Any, settings: Settings, model: str, roles: list[str], timeout: 
     before = llm.ceiling(role)
     failed = ""
     works: int | None = None
+    refused, refusal = None, ""          # the budget refused first and how the retry's was read (budgets.Retry)
     try:
         r = llm.chat(role, PROBE, max_tokens=budgets.tokens("startup-probe", llm, top=before.tokens), think=False,
                      max_retries=0)
-        works = r.max_tokens
+        works, refused, refusal = r.max_tokens, getattr(r, "refused", None), getattr(r, "refusal", "")
     except (openai.BadRequestError, openai.UnprocessableEntityError) as e:
         if budgets.NAMES_BUDGET.search(budgets.error_text(e)):
             return TokenBudget(None, before.tokens, before.source, "", problem=(
@@ -195,8 +197,12 @@ def _probe(llm: Any, settings: Settings, model: str, roles: list[str], timeout: 
                 f"for this run (set {var}={after.tokens} in .env to skip the retry).")
     else:
         note = f"model answers for {who}: up to {after.tokens} tokens (the server's output limit; {var} caps it)."
-    if works is not None and works < after.tokens:
+    if works is not None and refusal == "context":
         note += f" This call's prompt left room for {works} (the context length bounds each call)."
+    elif works is not None and refusal == "half":
+        note += (f" The server refused max_tokens={refused} without stating a limit and accepted {works} for this "
+                 f"call: set {var}={works} in .env to ask for that from the start (otherwise each larger call is "
+                 "refused once and retried).")
     if failed:
         note += f" The probe call did not answer ({failed}): the budget is not confirmed."
     return TokenBudget(works, after.tokens, after.source, note)

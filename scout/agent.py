@@ -344,6 +344,7 @@ class Scout:
         self.model_policy = model_policy or RetryPolicy(attempts=12, base=5, cap=90,
                                                         max_elapsed=MODEL_OUTAGE_MINUTES * 60)
         self._tokens_per_s: float | None = None     # the fastest answer of this run, tokens a second (budgets)
+        self._timeout_learnt = False     # a smaller budget finished where a larger one timed out (in memory only)
         self.downloads: dict[str, web.Download] = {}
         self._files_lock = __import__("threading").Lock()
         self.tools = tools or TOOLS
@@ -1265,10 +1266,18 @@ class Scout:
         it) and was not lowered for this call by a refusal, doubling up to the ceiling; at the ceiling it is
         returned as it is, never retried. After the deadline has passed, a research turn that was cut off goes
         straight to the closing report and one that timed out pauses the task; a final turn that timed out is
-        retried once (each retry is another full turn past the time box)."""
+        retried once (each retry is another full turn past the time box). Once a retry after a timeout has
+        finished at a smaller budget (`_timeout_learnt`, this run only, never saved), every later turn starts at
+        no more than `budgets.run_fit` (what decodes within the request timeout at the speed measured so far,
+        recomputed each turn), which is also the most it grows to; a run that never timed out is never capped."""
         top = budgets.ceiling(self.llm, "planner")
         budget = budgets.tokens("final-turn" if final else "planner-turn", self.llm, top=top)
         fits: int | None = None                 # after a timeout: the most this turn may ask for
+        if self._timeout_learnt:
+            fit = budgets.run_fit(_request_timeout(self.llm), self._tokens_per_s)
+            if fit < budget:
+                budget = fits = fit
+        timed_out_at: int | None = None         # the budget of this turn's last try that timed out
         cuts = timeouts = 0
         while True:
             self._check_stop()
@@ -1292,6 +1301,7 @@ class Scout:
                     timeouts += 1
                     wait = MODEL_TIMEOUT_BACKOFF * 2 ** (timeouts - 1)
                     fewer = f" with max_tokens={smaller}" if smaller < budget else ""
+                    timed_out_at = budget
                     budget = fits = smaller
                     self.notify(f"model turn timed out ({type(e).__name__}); retry {timeouts} of "
                                 f"{allowed} in {wait:.0f}s{fewer}")
@@ -1303,6 +1313,8 @@ class Scout:
                     raise ModelUnavailable(f"{type(e).__name__}: {e}") from e
                 raise
             seconds = time.perf_counter() - t0
+            if timed_out_at is not None and budget < timed_out_at:
+                self._timeout_learnt = True     # later turns start at what fits (budgets.run_fit)
             accepted = r.max_tokens if isinstance(getattr(r, "max_tokens", None), int) else budget
             done = getattr(r, "completion_tokens", None)
             if isinstance(done, int) and done >= budgets.SPEED_MIN_TOKENS and seconds > 0:
