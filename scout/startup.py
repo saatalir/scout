@@ -3,6 +3,7 @@ model Scout is configured to use, so a wrong `.env` fails at once with its fix i
 was made and the first model turn timed out.
 
     problem = model_server_problem()      # None when the server is fine, else the cause and the fix
+    budget = token_budget()               # the answer length the server accepts, with a note for the person
 
 The CLI calls it through `scout.cli.startup_check`, which tests (and any caller that has its own model, such as
 the eval runner, which builds `Scout` directly) can replace. The key is never printed.
@@ -10,8 +11,10 @@ the eval runner, which builds `Scout` directly) can replace. The key is never pr
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
+from . import budgets
 from .config import Settings, load_settings
 
 CHECK_SECONDS = 20.0       # a server that does not list its models within this is not ready for a task
@@ -19,7 +22,7 @@ CHECK_SECONDS = 20.0       # a server that does not list its models within this 
 
 # Settings whose errors name them (scout/config.py); a float() error names nothing and is the request timeout.
 # A new checked setting is one entry here.
-SETTING_VARIABLES = ("SCOUT_ROUTER", "SCOUT_VISION_COORDS")
+SETTING_VARIABLES = ("SCOUT_ROUTER", "SCOUT_VISION_COORDS", "SCOUT_MAX_TOKENS")
 
 
 def _without_keys(text: str, settings: Settings) -> str:
@@ -32,11 +35,12 @@ def _without_keys(text: str, settings: Settings) -> str:
 
 
 def model_server_problem(settings: Settings | None = None, *, timeout: float = CHECK_SECONDS,
-                         http_client: Any = None) -> str | None:
+                         http_client: Any = None, seen: dict | None = None) -> str | None:
     """None when the model server answers and lists the configured model; otherwise one message with the cause
     and the fix (which `.env` variable, which URL was tried). Respects SCOUT_ROUTER: through LiteLLM the proxy
     must list the role `planner` (Scout's main loop asks for it); directly, Strata must list STRATA_MODEL, or
-    only answer when STRATA_MODEL=auto."""
+    only answer when STRATA_MODEL=auto. `seen`: a dict that gets the listing's entries as the server sent them
+    (`seen["models"]`), so token_budget does not ask for them again."""
     try:
         settings = settings or load_settings()
     except ValueError as e:                                 # a bad value in .env: name the variable it came from
@@ -52,7 +56,13 @@ def model_server_problem(settings: Settings | None = None, *, timeout: float = C
     try:
         client = OpenAI(base_url=settings.base_url, api_key=settings.api_key, timeout=timeout, max_retries=0,
                         **({"http_client": http_client} if http_client is not None else {}))
-        models = [m.id for m in client.models.list().data]
+        raw = client.models.with_raw_response.list()
+        models = [m.id for m in raw.parse().data]
+        if seen is not None:
+            try:
+                seen["models"] = raw.http_response.json().get("data")
+            except Exception:  # noqa: BLE001 - only a shortcut: token_budget asks again
+                pass
     except Exception as e:  # noqa: BLE001 - every failure is reported with its fix
         import openai
         # a server may echo the key it refused: the configured keys are taken out before anything is cut or shown
@@ -85,3 +95,114 @@ def model_server_problem(settings: Settings | None = None, *, timeout: float = C
                 f"{', '.join(models[:8]) or 'nothing'}). Fix: set STRATA_MODEL in .env to a listed model, or load "
                 f"{wanted!r} in Strata.")
     return None
+
+
+# -- the token budget (scout/budgets.py) ---------------------------------------------------------------------------
+
+PROBE = [{"role": "user", "content": "Reply with the single word: ready"}]
+
+
+@dataclass(frozen=True)
+class TokenBudget:
+    tokens: int | None         # the budget a call was answered with (None: the probe did not answer)
+    ceiling: int               # what the run uses (for the planner's model)
+    source: str                # budgets.Ceiling.source: server, context, default, setting, refusal
+    note: str                  # one line for the person
+    problem: str | None = None
+
+
+def _cause(e: BaseException, settings: Settings | None, n: int = 120) -> str:
+    """`Type: first line of the message`, the configured keys removed."""
+    text = _without_keys(str(e), settings) if settings is not None else str(e)
+    return f"{type(e).__name__}: {text.splitlines()[0][:n] if text else ''}".rstrip(": ")
+
+
+def token_budget(settings: Settings | None = None, *, timeout: float = CHECK_SECONDS, http_client: Any = None,
+                 listing: list | None = None) -> TokenBudget:
+    """After the server answered (model_server_problem): the longest answer the run may ask for. The ceiling is
+    read from the server once (scout/budgets.py; the run shares it in this process; `listing` is the /v1/models
+    answer model_server_problem already has), then one short call is made with it for each distinct model the
+    roles map to (one directly; through LiteLLM, each role's): a server that refuses it is asked once more with a
+    value it accepts (LLM._create), and the value that works is reported. A server that reports no output limit
+    is said so, with the default used and the setting that changes it. A problem only when even a budget the
+    server should accept is refused; anything else that fails (a probe that times out, a model that cannot be
+    resolved) is a note, and the run goes on with the budget unconfirmed."""
+    from .config import ROLES
+    from .llm import LLM
+    var = budgets.SETTING
+    llm = None
+    try:
+        settings = settings or load_settings()
+        llm = LLM(settings, timeout=timeout, http_client=http_client)
+        llm.use_listing(listing)                 # STRATA_MODEL=auto: the model list is not asked for again
+        groups: dict[str, list[str]] = {}
+        for role in ROLES:
+            groups.setdefault(llm.model_for(role), []).append(role)
+        results = [_probe(llm, settings, model, roles, timeout, listing, several=len(groups) > 1)
+                   for model, roles in groups.items()]
+    except Exception as e:  # noqa: BLE001 - the check must never stop a run that the server list let through
+        cause = _cause(e, settings if isinstance(settings, Settings) else None)
+        return TokenBudget(None, budgets.DEFAULT_MAX_TOKENS, "default",
+                           f"the answer budget could not be checked ({cause}): the run uses the ceiling it finds "
+                           f"(default {budgets.DEFAULT_MAX_TOKENS}; {var} caps it).")
+    finally:
+        if llm is not None and http_client is None:
+            llm.client.close()
+    problems = [r.problem for r in results if r.problem]
+    first = results[0]
+    note = " ".join(r.note for r in results)
+    return TokenBudget(first.tokens, first.ceiling, first.source, note, problem=problems[0] if problems else None)
+
+
+def _probe(llm: Any, settings: Settings, model: str, roles: list[str], timeout: float, listing: list | None,
+           *, several: bool) -> TokenBudget:
+    """One model's ceiling and one short call at it."""
+    import openai
+    var = budgets.SETTING
+    role = roles[0]
+    who = f"{model} ({', '.join(roles)})" if several else model
+    llm.server_ceiling(role, listing=listing)
+    before = llm.ceiling(role)
+    failed = ""
+    works: int | None = None
+    refused, refusal = None, ""          # the budget refused first and how the retry's was read (budgets.Retry)
+    try:
+        r = llm.chat(role, PROBE, max_tokens=budgets.tokens("startup-probe", llm, top=before.tokens), think=False,
+                     max_retries=0)
+        works, refused, refusal = r.max_tokens, getattr(r, "refused", None), getattr(r, "refusal", "")
+    except (openai.BadRequestError, openai.UnprocessableEntityError) as e:
+        if budgets.NAMES_BUDGET.search(budgets.error_text(e)):
+            return TokenBudget(None, before.tokens, before.source, "", problem=(
+                f"the model server refuses the answer budget for {who} even after a retry "
+                f"({_cause(e, settings, 200)}). Fix: set {var} in .env to a number the server accepts (at least "
+                f"{budgets.MIN_TOKENS})."))
+        failed = _cause(e, settings)
+    except openai.APITimeoutError:
+        failed = (f"no answer within {timeout:.0f}s: the server may still be loading the model (the first call "
+                  "after a restart is slow)")
+    except Exception as e:  # noqa: BLE001 - the server answered its model list: the run goes on, unconfirmed
+        failed = _cause(e, settings)
+    after = llm.ceiling(role)
+    if after.source == "default":
+        note = (f"the model server reports no output limit for {who}: answers may use the default "
+                f"{budgets.DEFAULT_MAX_TOKENS} tokens (DEFAULT_MAX_TOKENS). Set {var} in .env to a number to change "
+                "it.")
+    elif after.source == "context":
+        note = (f"the model server reports no output limit for {who}: answers may use up to {after.tokens} tokens "
+                f"(its context length, below the default {budgets.DEFAULT_MAX_TOKENS}; {var} caps it).")
+    elif after.source == "setting":
+        note = f"model answers for {who}: up to {after.tokens} tokens ({var}={after.tokens})."
+    elif after.source == "refusal":
+        note = (f"the model server refused max_tokens={before.tokens} for {who}; {after.tokens} works and is used "
+                f"for this run (set {var}={after.tokens} in .env to skip the retry).")
+    else:
+        note = f"model answers for {who}: up to {after.tokens} tokens (the server's output limit; {var} caps it)."
+    if works is not None and refusal == "context":
+        note += f" This call's prompt left room for {works} (the context length bounds each call)."
+    elif works is not None and refusal == "half":
+        note += (f" The server refused max_tokens={refused} without stating a limit and accepted {works} for this "
+                 f"call: set {var}={works} in .env to ask for that from the start (otherwise each larger call is "
+                 "refused once and retried).")
+    if failed:
+        note += f" The probe call did not answer ({failed}): the budget is not confirmed."
+    return TokenBudget(works, after.tokens, after.source, note)

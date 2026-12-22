@@ -68,10 +68,19 @@ def decide_tor(flag: bool | None) -> bool:
 
 
 def startup_check() -> str | None:
-    """Q1: the model server answers and lists the configured model (scout.startup). None when fine. Tests replace
-    this function; the eval runner builds Scout directly and does not go through it."""
-    from .startup import model_server_problem
-    return model_server_problem()
+    """Q1: the model server answers and lists the configured model (scout.startup), and accepts the answer budget
+    (scout/budgets.py: the value that works is printed, once). None when fine. Tests replace this function; the
+    eval runner builds Scout directly and does not go through it."""
+    from .startup import model_server_problem, token_budget
+    seen: dict = {}
+    problem = model_server_problem(seen=seen)
+    if problem:
+        return problem
+    budget = token_budget(listing=seen.get("models"))
+    if budget.problem:
+        return budget.problem
+    print(f"note: {budget.note}", file=sys.stderr)
+    return None
 
 
 @dataclass(frozen=True)

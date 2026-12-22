@@ -19,6 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from . import budgets
 from .library import read_front_matter
 from .tools.web import pdf_text
 
@@ -121,8 +122,8 @@ def verify_report(llm, report: str, files: list[str]) -> Verification:
         return Verification(error="no stored sources to check against")
     src_text = "\n\n".join(f"[{s['id']}] {s['title']} ({s['ref']})\n{s['text']}" for s in sources)
     try:
-        r = llm.chat("extractor", [{"role": "user", "content": PROMPT % (report[:6000], src_text)}],
-                     max_tokens=8192, temperature=0.0, think=False)      # 5x faster, same verdicts
+        r = llm.chat("extractor", [{"role": "user", "content": PROMPT % (report[:6000], src_text)}],   # think=False:
+                     max_tokens=budgets.tokens("verify", llm), temperature=0.0, think=False)   # 5x faster, same verdicts
         claims = _parse_claims(r.text)
     except Exception as e:  # noqa: BLE001 - verification must never block finishing
         return Verification(error=f"{type(e).__name__}")
@@ -275,7 +276,7 @@ def corroborate_report(llm, report: str, files: list[str], evidence: list[dict])
         return Corroboration(error="no stored sources to check against")
     try:
         r = llm.chat("extractor", [{"role": "user", "content": EXTRACT_PROMPT % report[:6000]}],
-                     max_tokens=4096, temperature=0.0, think=False)
+                     max_tokens=budgets.tokens("corroborate-claims", llm), temperature=0.0, think=False)
         claims = [str(c).strip() for c in (_parse_json(r.text).get("claims") or []) if str(c).strip()][:20]
     except Exception as e:  # noqa: BLE001 - verification must never block finishing
         return Corroboration(error=f"{type(e).__name__} (listing claims)")
@@ -292,7 +293,7 @@ def corroborate_report(llm, report: str, files: list[str], evidence: list[dict])
                                for s in batch)
         try:
             r = llm.chat("extractor", [{"role": "user", "content": JUDGE_PROMPT % (numbered, src_text)}],
-                         max_tokens=8192, temperature=0.0, think=False)
+                         max_tokens=budgets.tokens("corroborate-judge", llm), temperature=0.0, think=False)
             judgements = _parse_json(r.text).get("judgements") or []
         except Exception:  # noqa: BLE001 - one failed batch: the claims keep what other batches found
             failed += 1

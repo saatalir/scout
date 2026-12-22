@@ -71,7 +71,7 @@ objective ──▶ TaskRecord.create (tor decided) ──▶ planner loop (role
 
 | Behaviour | Detail |
 | --- | --- |
-| Model calls | `max_tokens=2048` per planner turn (the model reasons first) |
+| Model calls | At first `max_tokens=2048` per planner turn (the gate G1 was measured so); since Version 2 the budget is the ceiling by default (`SCOUT_MAX_TOKENS`, `scout/budgets.py`, SETUP §4.2), never below 512 (the model reasons first) |
 | No tool calls | Three model turns in a row without one end the task as `failed` |
 | Failing tools | Reported to the model as `{"error": …}`, logged in `failures`, never fatal |
 | Step budget | When it runs out, the task ends as `failed` with the work so far kept |

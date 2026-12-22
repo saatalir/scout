@@ -77,7 +77,7 @@ RECORD_RULE = {"id": KEEP, "status": KEEP, "pause_reason": KEEP, "approvals": KE
                "steps": [STEP_RULE], "messages": MESSAGES_RULE}
 # trace.event: its explicit structural fields, at its top level only (a nested value is scrubbed)
 TRACE_KEYS = frozenset({"name", "n", "ok", "seconds", "status", "pause_reason", "was", "now", "steps", "files",
-                        "stalled", "outcome", "max_tokens"})
+                        "stalled", "outcome", "max_tokens", "retry_max_tokens"})
 
 
 def _top(skip: Any) -> Any:

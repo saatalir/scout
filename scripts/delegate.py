@@ -186,6 +186,8 @@ def start(name: str, rounds: int) -> int:
                                     "ignore them, do not try to fix them: " + ", ".join(sorted(known)))
     for n in range(1, rounds + 1):
         print(f"round {n}: asking Strata…", flush=True)
+        # Not an agent call (scout/budgets.py's table is for Scout's own): a fixed budget for whole files, kept
+        # so a round fits in SCOUT_REQUEST_TIMEOUT (300 s at ~84 tok/s decodes ~25000 tokens) instead of timing out.
         r = llm.chat("planner", messages, max_tokens=24000, temperature=0.0)
         text = r.text
         (copy / ".delegate" / f"round-{n}.txt").write_text(text)
