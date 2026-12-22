@@ -18,8 +18,8 @@ On 2026-12-22 the user said to start Stage 2 (Strata comes later) and decided th
 
 | Group | Packages | Brief | Builder branch | State |
 | --- | --- | --- | --- | --- |
-| A | S2 vault, S1 site profiles | [V2-brief-s1-s2.md](V2-brief-s1-s2.md) | `t3/stage2-vault-site-profiles` (from `c92dd5f`); builder done: `a086053` S2, `45df26f` S1, 862 tests | Reviewed (13 findings); fixes building on `t3/stage2a-review-fixes` from `45df26f` |
-| B | S4 approvals (with the user's decision), S6 hand-off contract | [V2-brief-s4-s6.md](V2-brief-s4-s6.md) | `t3/s4-approvals-s6-handoff` (from `c92dd5f`); builder done: `ee0b19b` S4, `b78c4e0` S6, 882 tests | Reviewed (14 findings); fixes building on `t3/stage2b-review-fixes` from `b78c4e0` |
+| A | S2 vault, S1 site profiles | [V2-brief-s1-s2.md](V2-brief-s1-s2.md) | `t3/stage2-vault-site-profiles` (from `c92dd5f`); builder done: `a086053` S2, `45df26f` S1, 862 tests | **Merged** `3e5f5b3` (978 tests) |
+| B | S4 approvals (with the user's decision), S6 hand-off contract | [V2-brief-s4-s6.md](V2-brief-s4-s6.md) | `t3/s4-approvals-s6-handoff` (from `c92dd5f`); builder done: `ee0b19b` S4, `b78c4e0` S6, 882 tests | Fixes `bfada9e` on `t3/stage2b-review-fixes` (969 tests); in re-review |
 | C | S3 `sign_in` | [V2-brief-s3.md](V2-brief-s3.md) (drafted; checked against what A and B built before it is sent) | — | Waits for A, B |
 | D | S5 sign-up | [V2-brief-s5.md](V2-brief-s5.md) (drafted; checked against S3 before it is sent) | — | Waits for C |
 
@@ -137,7 +137,9 @@ See the State section above; each group gets its own section here when it starts
 | F12 | Low: a site profile's parent folder not 0700 when made by `start_local` | **Real** |
 | F13 | Improvements: note before a refused `--slot`; malformed decrypted JSON; a transient keyring read error could lead to a key overwrite; campaign preflight ignores `--slot`; test gaps | **All taken** |
 
-- **Fixes:** delegated to a Claude Opus fix builder on `t3/stage2a-review-fixes` (from `45df26f`), then a fresh review.
+- **Fixes:** a Claude Opus fix builder, `4e24bb1` on `t3/stage2a-review-fixes` (953 tests): `scout/sitematch.py` holds the one matching rule; a subdomain may have its own vault entry or site profile (the most specific match wins).
+- **Re-review** (Gemini Neon, `45df26f..4e24bb1`, 953 passed): F2, F4, F5, F7–F12 fixed; F1, F3, F6, F13 partly. New: R1 high, real: Python's idna codec (IDNA 2003) maps `straße.de` to `strasse.de`, another registered domain (browsers keep `xn--strae-oqa.de`); R2 medium, real: a host holding a fullwidth backslash, `%2f`, a space or a NUL still matched; R3–R6 low (entry field types, trailing newline in names, a vault at an explicit path, falsy `profiles`). Fixed by the orchestrator in `1cb53d6`: deviation characters refused (the person gives the `xn--` form), every host label checked after encoding, the rest as proposed; 25 new tests fail on `4e24bb1`; 978 pass.
+- **Merged** with a merge commit, `3e5f5b3`, without a third review: the second-round fixes only refuse more (fail closed) and each has a test. 978 tests pass on the merge.
 
 ### Group B: S4 approvals, S6 hand-off contract
 
@@ -156,4 +158,5 @@ See the State section above; each group gets its own section here when it starts
 | F8–F11 | Low: `h["drop"]` KeyError; `request_approval` without the page URL; clobberable form properties; symlink and malformed `expected_file` edge cases | **Real**, fixed |
 | F12–F14 | Improvements: note order, resume nudge wording, hand-off id in `scout handoffs`, test gaps | **Taken** |
 
-- **Fixes:** delegated to a Claude Opus fix builder on `t3/stage2b-review-fixes` (from `b78c4e0`), then a fresh review.
+- **Fixes:** a Claude Opus fix builder, `bfada9e` on `t3/stage2b-review-fixes` (969 tests). Judgement calls to check: a field (checkbox, radio, text box, dropdown) is judged by its own names only, not its form's (a "Mushrooms" box in an order form is not a payment); a gate-denied click now stops a playbook; the page snapshot reads forms through the prototypes (a control named `method` broke it).
+- **Re-review:** Gemini Neon, `b78c4e0..bfada9e`, running.
