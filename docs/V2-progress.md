@@ -20,7 +20,7 @@ On 2026-12-22 the user said to start Stage 2 (Strata comes later) and decided th
 | --- | --- | --- | --- | --- |
 | A | S2 vault, S1 site profiles | [V2-brief-s1-s2.md](V2-brief-s1-s2.md) | `t3/stage2-vault-site-profiles` (from `c92dd5f`); builder done: `a086053` S2, `45df26f` S1, 862 tests | **Merged** `3e5f5b3` (978 tests) |
 | B | S4 approvals (with the user's decision), S6 hand-off contract | [V2-brief-s4-s6.md](V2-brief-s4-s6.md) | `t3/s4-approvals-s6-handoff` (from `c92dd5f`); builder done: `ee0b19b` S4, `b78c4e0` S6, 882 tests | **Merged** (1263 tests) |
-| C | S3 `sign_in` | [V2-brief-s3.md](V2-brief-s3.md) | `t3/v2-s3-sign-in-builder` (from `9f9faf3`); builder done: `9b3aa14`, 1299 tests | In review (Gemini Neon) |
+| C | S3 `sign_in` | [V2-brief-s3.md](V2-brief-s3.md) | `t3/v2-s3-sign-in-builder` (from `9f9faf3`); builder done: `9b3aa14`, 1299 tests | Reviewed (11 findings); fixes building on `t3/v2-s3-review-fixes` |
 | D | S5 sign-up | [V2-brief-s5.md](V2-brief-s5.md) (drafted; checked against S3 before it is sent) | — | Waits for C |
 
 Each group: one builder (Claude Opus, own worktree), a review by Gemini Neon, fixes, a fresh review after substantive fixes, the full suite, a merge commit into `v2`, push.
@@ -163,3 +163,18 @@ See the State section above; each group gets its own section here when it starts
 - **Orchestrator's decision:** the word lists will never be complete (the Q9 lesson), so a structural backstop is added: a page that has a card or identity field anywhere, or a payment provider's frame, sends every committing click, submit, Enter, Space or line break on it to the person; passive field input stays free. The word fixes go in too. Delegated to a fix builder: `bf48bdc` on `t3/stage2b-review-fixes-2` (1037 tests).
 - **Third review** (Gemini Neon, `bfada9e..bf48bdc`, 1037 passed): R1, R2, R4, R5–R8, R10–R12 fixed; R0, R3, R9 partly. Verified OK: no password value reaches an Action, the record, events or evidence; resume and `scout handoffs` no longer overwrite each other or run a task twice; newsletter, search, date-of-birth-only, comment and CV forms raise no approval. New, each checked: S1 high, a body-focused key press on a payment page had no page facts (auto-approved); S2 high, a payment frame reached by a redirect or nested in another frame was missed (Playwright's frame list has it); S3–S5 medium (ids in shadow roots and frames, a scripted `<select>` submitting ungated, editable-area text inside labels); S6–S7 low; W1 medium false positive ("Document number" search pages and plain document uploads read as identity pages; the user wants fewer approvals); W2 low. All narrow: delegated to a fix builder, `deffea4` on `t3/stage2b-review-fixes-3` (1078 tests). It reported one false positive left: a form field named "order" (a sort control) made a search a payment; fixed by the orchestrator in `306eca1` (a bare "order" no longer counts in a field's own descriptor; with a committing verb, in the summary, the element's names or the form's action it still does).
 - **Merged** with a merge commit, without a fourth review: the third round's fixes are narrow and each has a test that fails without it. Conflicts with group A in `.env.example`, `AGENTS.md`, `scout/cli.py`, `scout/hints.py` resolved by keeping both (the slot check now runs inside resume's task lock). 1263 tests pass on the merge.
+
+### Group C: S3 `sign_in`
+
+- **Builder** (Claude Opus): `9b3aa14` (`scout/signin.py`: domain check with `sitematch` at every step, `FIELD_RULES`, `SUBMIT_RULES`, `OUTCOME_RULES`, `STEP_LIMIT` 4, `ATTEMPT_LIMIT` 1; secret fields masked in every screenshot; the submit as `Action(kind="sign-in")`; a CAPTCHA or a code step without a seed hands off). 1299 tests pass.
+- **Review** (Gemini Neon, `9f9faf3..9b3aa14`, 1299 passed), each checked by the orchestrator, all real:
+
+| Id | Finding | Decision |
+| --- | --- | --- |
+| F1 | High: the site was checked at the survey, not at the moment of typing or submitting: a user-name input handler that changes the form's action, or navigates to another site whose fields carry the same predictable tags, received the password (shown live) | Re-check page, frame and live form target right before each fill and press; tags carry a random nonce |
+| F2 | High: a GET sign-in form put the password into the page URL, which the record keeps | Only an explicit POST form is filled |
+| F3 | High: a sign-in frame on a payment page saw only its own frame's fields, so the sign-in was approved | Page facts from every frame |
+| F4 | High: page facts that could not be read let the sign-in through | Refused (fail closed) |
+| F5 | Medium: user names and codes re-rendered without autocomplete, or echoed by the site, reached snapshots, screenshots, messages and evidence | **Structural:** every secret used in a task (in memory only) is scrubbed at the choke points of everything recorded or shown to the model; field hiding widened on sign-in pages |
+| F6–F8 | Medium: a rejected code with unknown wording read as success (and a dead outcome rule); a failed submit did not count toward the attempt limit; two password fields outside a form passed | Fixed as proposed |
+| F9–F11, I1, I2 | Low and improvements: a duplicate hint, a multi-domain entry, test gaps, one old refusal text | Taken |
