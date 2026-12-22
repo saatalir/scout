@@ -37,7 +37,8 @@ def index(state: dict) -> list[dict]:
 def add(state: dict, folder: Path, *, url: str, title: str, text: str, via: str) -> dict | None:
     """Keep one page as evidence; returns its index entry (an existing one for the same text), or None when the
     text is too short to be evidence."""
-    text = (text or "").strip()
+    from .redact import scrub                      # S3: no secret sign_in used reaches the evidence
+    text, url, title = (scrub(folder, x) for x in ((text or "").strip(), url, title))
     if len(text) < MIN_CHARS:
         return None
     text = text[:MAX_CHARS]

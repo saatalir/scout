@@ -179,8 +179,11 @@ def archive_transcript(rec, n: int) -> Path:
     folder = rec.dir / "sessions"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"transcript-{n}.json"
+    from .redact import of_record                 # S3: no secret sign_in used; roles, ids and names kept
+    secrets = of_record(rec)
+    messages = secrets.scrub_messages(rec.messages) if secrets is not None else rec.messages
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(rec.messages, ensure_ascii=False, indent=1))
+    tmp.write_text(json.dumps(messages, ensure_ascii=False, indent=1))
     tmp.replace(path)
     return path
 
@@ -189,7 +192,9 @@ def write_notes(rec, s: dict, notes: str) -> Path:
     folder = rec.dir / "sessions"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / f"{s['n']}.md"
-    path.write_text(digest(s, notes) + "\n")
+    from .redact import of_record                 # S3: no secret sign_in used
+    secrets = of_record(rec)
+    path.write_text(digest(s, secrets.scrub(notes) if secrets is not None else notes) + "\n")
     return path
 
 

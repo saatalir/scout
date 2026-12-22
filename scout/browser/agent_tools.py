@@ -14,7 +14,9 @@ Gates (B4), enforced here, never left to the prompt:
   and sends any other click that speaks of paying or of an identity document,
   or any click but a pure field interaction on a payment or identity page (R0),
   through the same gate (`approvals.needs_person`); so does `browser_download`.
-- `browser_type` refuses password fields: sign-ins go to the human.
+- `browser_type` refuses password fields: a site in the vault signs in with `sign_in` (scout/signin.py: Scout's
+  code fills it, the model never sees it); any other sign-in goes to the human. Every screenshot masks password,
+  one-time-code and sign_in-filled fields (`secret_masks`).
 Resilience (B3): navigation is retried on timeouts and network errors; after a
 click the page is re-read; a stale or unknown element id gets a clear "re-read
 the page" error rather than a crash. A link or script that opens a new tab or
@@ -221,6 +223,74 @@ FORM_FACTS_JS = "(el) => {" + FORM_JS + r"""
   return {names: ownNames(el), form: formFacts(el), scripted: elScripted(el), page: pageFacts()};
 }
 """
+# S3: what every screenshot masks (Playwright `mask=`): password fields, one-time-code fields (by autocomplete, and by
+# the names sites give them), sign-in user-name fields (autocomplete=username), and every field sign_in filled (`data-scout-secret`), in every frame. A property of the
+# screenshot functions (browser_screenshot, the vision screen), not of sign_in: a later screenshot of the page is
+# masked too. Masking more than needed costs nothing; masking less would leak.
+SECRET_FIELDS = ", ".join((
+    "input[type=password i]", "[data-scout-secret]", "input[autocomplete~='one-time-code' i]",
+    "input[autocomplete~='current-password' i]", "input[autocomplete~='new-password' i]",
+    "input[autocomplete~='username' i]",
+    *(f"input[{a}*='{w}' i]" for a in ("name", "id") for w in ("otp", "totp", "2fa", "mfa", "one-time", "onetime",
+                                                               "passcode", "password")),
+))
+
+
+# On a sign-in page (a password field in any frame, or a page of a site sign_in used in this task) a screenshot also
+# masks e-mail fields and fields whose name, id or autocomplete says user, login, email, otp, code, 2fa or verif: a
+# site may show the user name or a code again in a field of its own. Only there, so ordinary pages (a search box
+# named "q", a promo code on a shop page) are shown as they are.
+WIDE_SECRET_FIELDS = ", ".join((
+    "input[type=email i]",
+    *(f"input[{a}*='{w}' i]" for a in ("name", "id", "autocomplete")
+      for w in ("user", "login", "email", "otp", "code", "2fa", "verif")),
+))
+
+
+def is_secret_page(url: str | None, domains: Any) -> bool:
+    """S3: the page belongs to one of the domains sign_in used in this task (sitematch's rule)."""
+    from .. import sitematch
+    return bool(url) and any(sitematch.url_matches(url, d) for d in domains or ())
+
+
+async def has_password_field(page: Any) -> bool:
+    try:
+        frames = list(page.frames)
+    except Exception:  # noqa: BLE001
+        frames = [page.main_frame]
+    for f in frames:
+        try:
+            if await f.locator("input[type=password i]").count():
+                return True
+        except Exception:  # noqa: BLE001 - a frame that went away
+            continue
+    return False
+
+
+def secret_masks(page: Any, wide: bool = False) -> list:
+    """S3: a locator of the secret fields in every frame of the page, for `screenshot(mask=…)`; `wide`: a sign-in
+    page (WIDE_SECRET_FIELDS too)."""
+    sel = SECRET_FIELDS + (", " + WIDE_SECRET_FIELDS if wide else "")
+    out = []
+    try:
+        frames = list(page.frames)
+    except Exception:  # noqa: BLE001 - a page that went away: the main frame only
+        frames = [page.main_frame]
+    for f in frames:
+        try:
+            out.append(f.locator(sel))
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
+async def masked_screenshot(page: Any, domains: Any = (), **kw: Any) -> bytes:
+    """Every screenshot of a browser page: with the secret fields masked (SECRET_FIELDS; on a sign-in page, the
+    domains sign_in used or a page with a password field, WIDE_SECRET_FIELDS too)."""
+    wide = is_secret_page(getattr(page, "url", None), domains) or await has_password_field(page)
+    return await page.screenshot(mask=secret_masks(page, wide), **kw)
+
+
 REMOTE_DOWNLOADS = "/tmp/scout-downloads"     # on the VM; one folder per profile, emptied after each copy
 MAX_DOWNLOAD_BYTES = 200_000_000
 
@@ -353,6 +423,12 @@ class BrowserRunner:
         self._remote_order: list[str] = []
         self._consent_tried: set[str] = set()        # page URLs where a banner was already handled (B6)
         self.on_denial: Callable[..., None] | None = None   # Q8: set by the agent; told when a gate here refuses
+        self.secret_domains: tuple[str, ...] = ()    # S3: set by the agent: the domains sign_in used in this task
+        self.guards: list[Any] = []                  # S3: request guards (signin.RequestGuard), for the whole task
+        self._guard_ctx: Any = None                  # the context the guards' routes are on
+        self._guard_routes: set[int] = set()
+        self._guard_pages: dict[int, Any] = {}       # id(page or frame) -> the task attaching its CDP interception
+        self._own: set[int] = set()                  # S3 (R10): Scout's own pages and those opened from them
 
     def _denied(self, gate: str, refused: str, url: str | None = None) -> None:
         """Q8: a gate here refused: the agent keeps a denial hint (never a value that was to be typed)."""
@@ -370,6 +446,7 @@ class BrowserRunner:
         self._watched.add(id(page))
 
         def on_popup(p):
+            self._own.add(id(p))                     # opened from one of Scout's pages: Scout's too (R10)
             self._popups.append((page, p))
             self._watch(p)
         page.on("popup", on_popup)
@@ -406,9 +483,142 @@ class BrowserRunner:
                     await self.setup(self.session.context)
                 if self.session.profile.host.kind != "local":
                     await self._remote_downloads()
+                if self.guards:
+                    await self._install_guards()
             self.page = await self.session.new_page()
+            self._own.add(id(self.page))
             self._watch(self.page)
+            if self.guards:
+                await self._guard_page(self.page)
         return self.page
+
+    # -- S3: the request guards, for the rest of the task, on every context and every page ----------------------
+    def add_guard(self, guard: Any) -> None:
+        """Keep `guard` (its `route` and `judge`) on this browser for the rest of the task: on the open context and
+        each later one (site-profile switches), on every page by CDP Fetch interception (which sees redirect hops)."""
+        if guard not in self.guards:
+            self.guards.append(guard)
+        if self.session is not None:
+            self.run(self._install_guards(), timeout=30)
+
+    async def guard_ready(self) -> bool:
+        """The current page is watched by the guards (its CDP interception is on)."""
+        page = await self._ensure()
+        return bool(self.guards) and await self._guard_page(page)
+
+    def _is_own(self, page: Any) -> bool:
+        """Scout's own page (one it opened, or one opened from such a page during the session); never a tab the
+        user had open (rule 9: their tabs are left alone)."""
+        return page is not None and (id(page) in self._own
+                                     or (self.session is not None and page in getattr(self.session, "_pages", ())))
+
+    async def _guard_new_page(self, page: Any) -> None:
+        """A page the context opened: guarded (CDP) when it is Scout's own or was opened from one."""
+        if not self._is_own(page):
+            try:
+                opener = await page.opener()
+            except Exception:  # noqa: BLE001
+                opener = None
+            if not self._is_own(opener):
+                return
+            self._own.add(id(page))
+        await self._guard_page(page)
+
+    async def _install_guards(self) -> None:
+        """The guards' routes on the context (every request of the context; the user's tabs are only read by
+        them), and the per-page CDP interception on Scout's own pages only (R10)."""
+        ctx = self.session.context
+        if self._guard_ctx is not ctx:
+            self._guard_ctx, self._guard_routes, self._guard_pages = ctx, set(), {}
+            ctx.on("page", lambda p: asyncio.ensure_future(self._guard_new_page(p)))
+        for g in list(self.guards):
+            if id(g) not in self._guard_routes:
+                await ctx.route("**/*", g.route)
+                self._guard_routes.add(id(g))
+        for p in list(ctx.pages):
+            if self._is_own(p):
+                await self._guard_page(p)
+
+    async def _guard_page(self, target: Any) -> bool:
+        """CDP Fetch interception on a page (or an out-of-process frame), once: True when it is on."""
+        key = id(target)
+        if key not in self._guard_pages:
+            self._guard_pages[key] = asyncio.ensure_future(self._attach_guard(target))
+        try:
+            return bool(await asyncio.shield(self._guard_pages[key]))
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def _attach_guard(self, target: Any) -> bool:
+        try:
+            ctx = self.session.context
+            cdp = await ctx.new_cdp_session(target)
+        except Exception:  # noqa: BLE001 - not Chromium, or a frame in its page's process (the page's covers it)
+            return False
+        cdp.on("Fetch.requestPaused", lambda ev: asyncio.ensure_future(self._paused(cdp, ev)))
+        try:
+            await cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
+        except Exception:  # noqa: BLE001
+            return False
+        if hasattr(target, "route_web_socket"):   # a page: its WebSockets (not a worker's)
+            try:
+                await target.route_web_socket(lambda u: True, self._socket)
+            except Exception:  # noqa: BLE001 - the CDP interception stays; WebSockets are then a documented limit
+                pass
+        if hasattr(target, "main_frame"):         # a page: its frames that run in a process of their own, too
+            def on_frame(fr):
+                if fr is target.main_frame:
+                    return
+                t = self._guard_pages.get(id(fr))
+                if t is not None and t.done() and (t.cancelled() or t.exception() or not t.result()):
+                    del self._guard_pages[id(fr)]          # not its own process before: try again after this move
+                asyncio.ensure_future(self._guard_page(fr))
+            target.on("framenavigated", on_frame)
+        return True
+
+    async def _socket(self, ws: Any) -> None:
+        """A WebSocket a guarded page opens: closed when its URL carries a secret (raw or decoded) to a host off
+        the entry's domains; otherwise connected, by the page itself (Playwright's in-page WebSocket: it leaves from
+        the browser, never from this machine). What is sent over an open socket is not read."""
+        try:
+            block = any(g.judge_socket(ws.url) for g in list(self.guards))
+        except Exception:  # noqa: BLE001
+            block = True
+        try:
+            if block:
+                await ws.close(code=1008, reason="blocked by Scout")
+            else:
+                ws.connect_to_server()
+        except Exception:  # noqa: BLE001 - the page went away
+            pass
+
+    def _off_guards(self, url: str) -> bool:
+        """The URL is off the domains of a guard (or cannot be checked)."""
+        from ..signin import url_problem
+        try:
+            return any(url_problem(url, g.domains) is not None for g in list(self.guards))
+        except Exception:  # noqa: BLE001
+            return True
+
+    async def _paused(self, cdp: Any, ev: dict) -> None:
+        """One request paused by the CDP interception: every guard judges it; aborted, or let go on. When judging
+        fails, a request off a guard's domains is aborted (fail closed); one on them goes on (R9)."""
+        from ..signin import cdp_request_body
+        req = ev.get("request") or {}
+        url = ""
+        try:
+            url = str(req.get("url") or "")
+            body = cdp_request_body(req)
+            abort = any(g.judge(url, req.get("headers") or {}, body) for g in list(self.guards))
+        except Exception:  # noqa: BLE001
+            abort = self._off_guards(url)
+        try:
+            if abort:
+                await cdp.send("Fetch.failRequest", {"requestId": ev["requestId"], "errorReason": "BlockedByClient"})
+            else:
+                await cdp.send("Fetch.continueRequest", {"requestId": ev["requestId"]})
+        except Exception:  # noqa: BLE001 - the page went away
+            pass
 
     async def _remote_downloads(self) -> None:
         """Attached over CDP, Playwright would tell a remote browser to save downloads in a folder of *this*
@@ -480,14 +690,14 @@ class BrowserRunner:
             await page.wait_for_load_state("domcontentloaded", timeout=10000)
         except PWTimeout:
             pass
-        self.view = await snapshot(page)
+        self.view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
         if opened and not self.view.cookie_banner:
             from . import consent
             t0 = time.monotonic()                      # consent banners are often injected after the page loads
             wait = float(os.environ.get("SCOUT_CONSENT_WAIT", CONSENT_WAIT_S))
             while time.monotonic() - t0 < wait and not await consent.banner_present(page):
                 await asyncio.sleep(0.5)
-            self.view = await snapshot(page)
+            self.view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
         consent_note = None
         if self.view.url not in self._consent_tried and self.view.url.startswith("http"):
             from . import consent
@@ -529,7 +739,7 @@ class BrowserRunner:
             if again:
                 done = {**again, "via_settings": True}
         await asyncio.sleep(0.3)
-        self.view = await snapshot(page)
+        self.view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
         return (f"Declined non-essential cookies ({done.get('platform')}: \"{done.get('clicked', '')}\")"
                 + ("" if done.get("closed") else "; the banner may still be open"))
 
@@ -682,7 +892,8 @@ class BrowserRunner:
         if name == "browser_type":
             if el.type == "password":
                 self._denied("password", f'type into "{el.name or eid}" (a password field)', self.view.url)
-                return {"error": "this is a password field: Scout never enters passwords. Use hand_to_human so the "
+                return {"error": "this is a password field: the agent never enters passwords. For a site in "
+                                 "the vault use sign_in (Scout fills it from the vault); otherwise hand_to_human so the "
                                  "person signs in through the live view."}
             return self.run(self._act(eid, lambda loc: loc.fill(str(a.get("text", "")), timeout=15000)))
         if name == "browser_select":
@@ -807,7 +1018,7 @@ class BrowserRunner:
         d = self.screens_dir or self.downloads_dir or Path(".")
         d.mkdir(parents=True, exist_ok=True)
         path = d / f"screenshot-{len(list(d.glob('screenshot-*.png'))) + 1}.png"
-        await page.screenshot(path=str(path))
+        await masked_screenshot(page, self.secret_domains, path=str(path))         # S3: secret fields masked
         return {"screenshot": str(path), "url": page.url}
 
     async def _scroll(self, sign: int) -> dict:
@@ -834,6 +1045,8 @@ class BrowserRunner:
         self.opener, self._popups, self._downloads, self._watched = {}, [], [], set()
         self.remote_dir, self._remote, self._remote_order = None, {}, []
         self._consent_tried, self.dialogs = set(), []
+        self._guard_ctx, self._guard_routes, self._guard_pages = None, set(), {}   # S3: on the next context again
+        self._own = set()
         self.profile = profile
         return left
 
@@ -931,7 +1144,7 @@ class BrowserScreen:
 
     def shot(self) -> bytes:
         async def go():
-            return await (await self._page()).screenshot(scale="css")
+            return await masked_screenshot(await self._page(), getattr(self.r, "secret_domains", ()), scale="css")   # S3: masked
         return self.r.run(go())
 
     def click(self, x: int, y: int) -> None:

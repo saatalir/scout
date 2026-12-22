@@ -22,10 +22,15 @@ class StepLog:
 
     @staticmethod
     def line(rec, step) -> str:
+        from .redact import of_record                   # S3: never a secret sign_in used; the id and tool kept
+        secrets = of_record(rec)
+        a, summary = step.args, str(step.summary)
+        if secrets is not None:
+            a, summary = secrets.scrubbed(a), secrets.scrub(summary)
         when = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(step.at))
-        args = json.dumps(step.args, ensure_ascii=False)
+        args = json.dumps(a, ensure_ascii=False)
         args = args if len(args) <= 160 else args[:160] + "…"
-        summary = " ".join(str(step.summary).split())[:200]
+        summary = " ".join(summary.split())[:200]
         return (f"{when} {rec.id} [{step.n}] {step.tool} {'ok' if step.ok else 'ERR'} {step.seconds:.1f}s "
                 f"{args} -> {summary}")
 

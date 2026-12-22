@@ -126,7 +126,20 @@ def find_existing(*, doi: str | None = None, arxiv: str | None = None, url: str 
     return None
 
 
+# Item fields that are identifiers, never text to scrub (S3)
+ID_FIELDS = frozenset({"doi", "arxiv", "year", "kind", "source", "licence"})
+
+
 def save_item(item: Item, *, task_id: str, body: str = "", file: Path | None = None) -> tuple[Path, bool]:
+    """S3: the item's text (title, authors, URL, extra values, body) is scrubbed of the secrets sign_in used in the
+    task `task_id` (scout/redact.py) before anything is written. A verified file is stored as it is: its bytes are
+    the document the task fetched, checked by hash, never text Scout wrote."""
+    from .redact import lookup
+    from .task import tasks_dir
+    secrets = lookup(tasks_dir() / task_id) if task_id else None
+    if secrets is not None:
+        item = secrets.scrubbed(item, skip=ID_FIELDS)          # the extras at any depth, whatever their keys
+        body = secrets.scrub(body)
     with _SAVE_LOCK:
         return _save_item(item, task_id=task_id, body=body, file=file)
 
