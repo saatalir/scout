@@ -4,11 +4,11 @@ runner: slow and flaky pages, late and re-rendered content, overlays, infinite s
 from __future__ import annotations
 
 import re
-import time
 
 import pytest
 
 from browser_fixtures import BASE, make_routes
+from timing import wait_for
 from scout.browser.agent_tools import BrowserRunner
 
 
@@ -82,9 +82,8 @@ def test_late_content(runner):
     assert not has(out, "Late button")
     first_id = eid(out, "First")
 
-    time.sleep(1.5)
-    out2 = runner.call("browser_read", {}, approve=lambda s: False)
-
+    out2 = wait_for(lambda: (o := runner.call("browser_read", {}, approve=lambda s: False)) and has(o, "Late button")
+                    and o, what="the late button")
     assert has(out2, "Late button")
     assert eid(out2, "First") == first_id
 
@@ -188,8 +187,8 @@ def test_late_cookie_banner(runner):
     out = open_page(runner, "/late_banner")
     assert "cookie_banner" not in out
 
-    time.sleep(1.2)
-    out2 = runner.call("browser_read", {}, approve=lambda s: False)
+    out2 = wait_for(lambda: (o := runner.call("browser_read", {}, approve=lambda s: False))
+                    and ("cookie_banner" in o or "consent" in o) and o, what="the late banner")
     assert "cookie_banner" in out2 or "consent" in out2        # flagged, or declined by Scout (B6)
 
 

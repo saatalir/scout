@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import io
 import os
+import subprocess
+import sys
 import threading
 import time
 import zipfile
@@ -410,10 +412,17 @@ def test_resume_checks_the_drop_folder_only_once_it_owns_the_campaign_session(st
     rec.save()
     dropped = Path(rec.handoffs[0]["drop"]) / "paper.pdf"
     dropped.write_bytes(make_pdf(TITLE))
-    (rec.dir / ".session.lock").write_text(str(os.getppid()))            # another session holds the task
-    assert scout.cli.main(["resume", rec.id, "--unattended"]) == 0
-    assert "another session" in capsys.readouterr().out and not stub_scout.made
-    assert dropped.exists() and TaskRecord.load(rec.id).handoffs[0]["status"] == "open"
+    # another session holds the task: a live process of this user's that is not this one (never the parent: a test
+    # run whose parent has exited has pid 1 as its parent, which os.kill(1, 0) cannot signal: a "stale" lock)
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    try:
+        (rec.dir / ".session.lock").write_text(str(other.pid))
+        assert scout.cli.main(["resume", rec.id, "--unattended"]) == 0
+        assert "another session" in capsys.readouterr().out and not stub_scout.made
+        assert dropped.exists() and TaskRecord.load(rec.id).handoffs[0]["status"] == "open"
+    finally:
+        other.kill()
+        other.wait()
     (rec.dir / ".session.lock").unlink()
     assert scout.cli.main(["resume", rec.id, "--unattended"]) == 0
     assert "passed verification" in capsys.readouterr().out and stub_scout.made

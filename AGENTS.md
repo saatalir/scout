@@ -81,7 +81,7 @@ This file is for coding agents. It gives you the facts you need to change this r
 | `scripts/mailbox_check.py` | V2 S5: the live check of mail.tm (run by the user, never by tests): one throwaway address made, its inbox read, deleted; `--tor` | — |
 | `scripts/browser_check.py` | Browser layered check; `--search`, `--capture`, `--tor`/`--no-tor` | — |
 | `evals/` | Phase 0 eval gate: `run.py`, `core.py`, `suites/*.py`, `thresholds.yaml` | `python -m evals.run` |
-| `tests/` | Offline tests; `fake_ssh.py` stands in for ssh; `mock_server.py` is a fake OpenAI server; `browser_fixtures.py` serves misbehaving pages to the local browser | `pytest` |
+| `tests/` | Offline tests; `fake_ssh.py` stands in for ssh; `mock_server.py` is a fake OpenAI server; `browser_fixtures.py` serves misbehaving pages to the local browser; `timing.py`: how long tests wait (`wait_for` a condition, `quiet` for "nothing more happens", `TEST_BROWSER_TIMEOUT`, all scaled by `SCOUT_TEST_SLOW`); `conftest.py` isolates each test (its own SCOUT_HOME, tasks and library folders, site-profile ports, an empty secrets registry and budget cache) and marks `browser` every test that starts the local Chromium (`BROWSER_SIGNS`; one it misses is named at the end of the run) | `pytest`, `wait_for()`, `quiet()`, `TEST_BROWSER_TIMEOUT` |
 
 ## 3. Invariants — do not break these
 
@@ -108,7 +108,9 @@ This file is for coding agents. It gives you the facts you need to change this r
 
 ```bash
 source .venv/bin/activate
-pytest -q                                              # offline; must pass before any commit
+pytest -q                                              # offline; the full suite: must pass before any commit or merge
+pytest -q -m "not browser"                             # the quick offline pass (~30 s): every test but the local-Chromium ones
+SCOUT_TEST_SLOW=2 pytest -q                            # on a heavily loaded machine: every test deadline (tests/timing.py) x2
 python scripts/check_connection.py                     # needs Strata
 python scripts/browser_check.py research               # needs the browser VM
 python scripts/browser_check.py --no-tor --search "q"  # live search, Tor off (--tor: on)
@@ -174,6 +176,7 @@ python -m scout handoffs [<id>]                        # check the hand-offs' dr
 - Scripts print one `OK` / `FAIL` line per layer, in order, so the first failure names the broken layer.
 - Errors carry the cause and the fix (e.g. `ConfigError` names the file and the bad key).
 - Tests must not need the network, Strata or the VM.
+- Tests must pass on a loaded machine and beside another test run: wait for a condition (`tests/timing.py`), never a fixed sleep that is long enough only on an idle machine; a "nothing happens" check waits for every positive condition first, then `quiet()`; ports and folders are per test (port 0, `tmp_path`), never fixed; module-level state is reset in an autouse fixture in `tests/conftest.py`.
 - Keep the docs current. Behaviour changes go into `docs/SETUP.md` (and this file when an invariant or map entry changes).
 
 ## 7. Environment variables

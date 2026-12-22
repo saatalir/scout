@@ -23,6 +23,7 @@ from scout import library, redact, signin, trace
 from scout import vault as v
 from scout.task import TaskRecord
 
+from timing import quiet, wait_for
 from test_v2_s3 import PASSWORD, SEED, USER, Site, add_entry, codes_now, fills, one_step, page, results, task, url  # noqa: F401
 from test_v2_s3_review2 import Site2, carried, evil_requests, runner_and_entry
 
@@ -284,8 +285,7 @@ def test_a_file_upload_elsewhere_goes_after_a_sign_in(site, tmp_path):
         r.run(r._goto(url(site, "/upload")))
         r.run(r.page.set_input_files("input[type=file]", str(f)))
         r.run(r.page.evaluate("document.getElementById('up').submit()"))
-        time.sleep(1.5)
-        uploads = [x for x in evil_requests("POST") if x[1] == "/upload"]
+        uploads = wait_for(lambda: [x for x in evil_requests("POST") if x[1] == "/upload"], what="the upload")
         assert uploads and "ordinary notes" in uploads[0][3] and g.blocks == 0
     finally:
         r.close()
@@ -322,7 +322,7 @@ def test_a_stream_body_elsewhere_is_blocked_during_a_sign_in(site):
     r, g = guarded_runner(site, active=True)
     try:
         r.run(r._goto(url(site, "/stream")))
-        time.sleep(1.5)
+        wait_for(lambda: g.blocks >= 1, what="the guard blocking the stream body")
         assert g.blocks >= 1
         assert [x for x in evil_requests("POST") if x[1] == "/stream"] == []
     finally:
@@ -548,7 +548,8 @@ def test_a_request_the_guard_cannot_judge_is_aborted_off_the_domains(site, monke
     monkeypatch.setattr(signin, "cdp_request_body", broken)
     try:
         r.run(r._goto(url(site, "/mixed")))
-        time.sleep(1.0)
+        wait_for(lambda: any(x[2] == "/own.gif" for x in Site.seen), what="the page's own image")
+        quiet(1.0)                                             # and the other one has had time to arrive
         assert [x for x in evil_requests() if x[1] == "/pixel.gif"] == []
         assert ("GET", "example.localhost", "/own.gif", None) in [(a, b, c, None) for a, b, c, _ in Site.seen]
     finally:
@@ -570,8 +571,8 @@ def test_the_cdp_guard_watches_scouts_pages_and_their_popups_not_the_user_s_tabs
         later = r.run(r.session.context.new_page())             # another tab the user opens later
         r.run(r._goto(url(site, "/login")))
         r.run(r.page.evaluate(f"window.open({json.dumps(url(site, '/popup'))})"))
-        time.sleep(1.0)
-        popups = [p for p in r.session.context.pages if p.url.endswith("/popup")]
+        popups = wait_for(lambda: [p for p in r.session.context.pages if p.url.endswith("/popup")
+                                   and id(p) in r._guard_pages], what="the popup, watched")
         assert popups and id(popups[0]) in r._guard_pages
         assert id(later) not in r._guard_pages and id(users) not in r._guard_pages
     finally:
@@ -584,7 +585,8 @@ def test_a_websocket_carrying_the_password_elsewhere_is_closed(site):
     r, g = guarded_runner(site)
     try:
         r.run(r._goto(url(site, "/sockets")))
-        time.sleep(1.5)
+        wait_for(lambda: g.blocks >= 1 and "/ws2" in [x[1].split("?")[0] for x in evil_requests("GET")],
+                 what="the harmless socket connected and the other one blocked")
         paths = [x[1].split("?")[0] for x in evil_requests("GET")]
         assert "/ws" not in paths and not any(carried(PASSWORD, " ".join(x)) for x in evil_requests())
         assert "/ws2" in paths                                  # a socket that carries nothing still connects

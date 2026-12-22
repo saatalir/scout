@@ -14,6 +14,7 @@ import pytest
 
 from scout.tools import web
 from test_phase1 import make_pdf
+from timing import SLOW
 
 
 @pytest.fixture(autouse=True)
@@ -513,9 +514,11 @@ def test_a_stalled_part_is_given_up_while_the_others_finish(monkeypatch):
     })
     parent = TaskRecord.create("Survey hydrogen storage.", tor=False)
     t0 = _time.monotonic()
-    rec = Scout(parent, llm=llm, client_factory=mock, sub_stall_seconds=0.5,
+    # the stall limit is what tells the hanging part from the others: long enough that a part that is merely slow
+    # on a loaded machine (Q2, Q3) is never taken for a stalled one (tests/timing.py)
+    rec = Scout(parent, llm=llm, client_factory=mock, sub_stall_seconds=2.0 * SLOW,
                 model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None)).run()
-    assert _time.monotonic() - t0 < 10
+    assert _time.monotonic() - t0 < 10 * SLOW
     assert rec.status == "done" and set(llm.started[1:]) == {Q1, Q2, Q3}   # the third part started too
     result = _json.loads(next(m["content"] for m in rec.messages if m["role"] == "tool"))
     by_q = {p["question"]: p for p in result["parts"]}

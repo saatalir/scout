@@ -757,6 +757,7 @@ def test_web_search_gets_the_scratch_folder(monkeypatch):
     assert opened == [{"scratch_dir": rec.dir / "scratch"}]
 
 
+@pytest.mark.browser                    # its browser task comes from a helper imported under another name
 def test_a_browser_task_writes_temporary_files_only_in_its_folder(monkeypatch):
     """A local temporary browser profile and a browser download: every temporary file is inside the task folder."""
     from playwright.async_api._generated import Download

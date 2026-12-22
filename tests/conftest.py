@@ -1,6 +1,12 @@
 """Shared test setup: tests never depend on the developer's own .env choices for approvals or Tor, and never reach
 the user's own Scout folder, vault or OS keyring."""
 
+import inspect
+import re
+import types
+from pathlib import Path
+from typing import Any
+
 import keyring.backend
 import keyring.core
 import pytest
@@ -17,6 +23,15 @@ def _neutral_policy_env(monkeypatch):
     monkeypatch.setenv("SCOUT_SIGNUP_DOMAINS", "")          # retired (S5): when set, run/resume print a note
     monkeypatch.setenv("SCOUT_CONSENT_WAIT", "0")          # no waiting for late consent banners (tests that need it set it)
     monkeypatch.setenv("SCOUT_MAX_TOKENS", "")             # the default (max) unless a test sets it; set, so .env cannot
+
+
+@pytest.fixture(autouse=True)
+def _private_task_and_library_folders(tmp_path, monkeypatch):
+    """Task records and library items of a test go into its own temporary folder (a test or a module fixture that
+    sets its own still does: they run after this one). Without it, a test that set neither wrote into the checkout's
+    tasks/ and library-inbox/, which two test runs at once in one checkout share."""
+    monkeypatch.setenv("SCOUT_TASKS_DIR", str(tmp_path / "default-tasks"))
+    monkeypatch.setenv("SCOUT_LIBRARY_DIR", str(tmp_path / "default-library"))
 
 
 @pytest.fixture(autouse=True)
@@ -67,3 +82,190 @@ def _private_scout_home(tmp_path, monkeypatch):
     fake = FakeKeyring()
     monkeypatch.setattr(keyring.core, "_keyring_backend", fake)
     return fake
+
+
+@pytest.fixture(autouse=True)
+def _own_site_profile_ports(monkeypatch):
+    """V2 S1: a site profile takes the first free port from site_profiles.PORT_START, and a local browser already
+    listening on a profile's port is attached to (hosts.start_local). With the fixed 9400, two test runs at once on
+    one machine (or a test and a real Scout) gave their site profiles the same port, and one run's task attached to
+    the other run's browser: its cookies and data went into the other run's folder. Each test starts from its own
+    random free block instead (below the ephemeral range, so outgoing connections do not take it meanwhile)."""
+    import random
+    import socket
+    from scout import site_profiles
+    rng = random.SystemRandom()
+    for _ in range(50):
+        base = rng.randrange(20000, 45000, 20)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", base))
+            except OSError:
+                continue
+        monkeypatch.setattr(site_profiles, "PORT_START", base)
+        return
+
+
+@pytest.fixture(autouse=True)
+def _no_secrets_from_other_tests():
+    """S3: scout/redact.py keeps each task's secrets in a process-wide registry (by task folder). Every test starts
+    and ends with it empty, so no test's scrubbing depends on what an earlier one registered."""
+    from scout import redact
+    with redact._REG_LOCK:
+        redact._REGISTRY.clear()
+    yield
+    with redact._REG_LOCK:
+        redact._REGISTRY.clear()
+
+
+@pytest.fixture(autouse=True)
+def _browser_limits_for_a_slow_machine(monkeypatch):
+    """SCOUT_TEST_SLOW (tests/timing.py) also lengthens the time limits Scout's own code gives the local browser
+    (module constants, never what a test checks). At the default factor 1 nothing changes."""
+    from timing import SLOW
+    if SLOW == 1:
+        return
+    from scout import signin
+    from scout.browser import agent_tools
+    for mod, name in ((signin, "LOAD_TIMEOUT_MS"), (signin, "FILL_TIMEOUT_MS"), (signin, "SETTLE_SECONDS"),
+                      (agent_tools, "NAV_TIMEOUT_MS")):
+        value = getattr(mod, name)
+        monkeypatch.setattr(mod, name, type(value)(value * SLOW))
+
+
+# -- the `browser` marker -------------------------------------------------------------------------------------------
+# `pytest -m "not browser"` is the quick offline pass; the full suite (the default) runs everything. A test is marked
+# `browser` when it starts the local Chromium: when its own code, or a helper or fixture of the tests that it calls
+# (followed through the test modules' functions, to any depth), creates a BrowserRunner, calls open_browser, starts
+# Playwright, or gives a Scout a browser profile. A test the rule cannot see through (a helper imported under another
+# name inside the test) carries @pytest.mark.browser itself. A test that starts a browser without the marker is named
+# at the end of the run (below), so the rule stays honest.
+
+BROWSER_SIGNS = re.compile(r"\bBrowserRunner\(|\bopen_browser\(|_playwright\(|browser_profile=(?!None)")
+_TESTS = Path(__file__).resolve().parent
+_uses: dict[Any, bool] = {}
+
+
+def _code_objects(code: types.CodeType):
+    yield code
+    for c in code.co_consts:
+        if isinstance(c, types.CodeType):
+            yield from _code_objects(c)
+
+
+def _uses_browser(fn: Any, seen: set) -> bool:
+    fn = inspect.unwrap(fn)
+    if not isinstance(fn, types.FunctionType) or fn in seen:
+        return False
+    if fn in _uses:
+        return _uses[fn]
+    if Path(fn.__code__.co_filename).resolve().parent != _TESTS:
+        return False                                 # Scout's own code and libraries: the signs are in the tests
+    seen.add(fn)
+    try:
+        hit = bool(BROWSER_SIGNS.search(inspect.getsource(fn)))
+    except (OSError, TypeError):
+        hit = False
+    if not hit:
+        names = {n for c in _code_objects(fn.__code__) for n in c.co_names}
+        hit = any(_uses_browser(fn.__globals__.get(n), seen) for n in sorted(names))
+    _uses[fn] = hit
+    return hit
+
+
+def _item_uses_browser(item: pytest.Item) -> bool:
+    if _uses_browser(getattr(item, "function", None), set()):
+        return True
+    info = getattr(item, "_fixtureinfo", None)
+    for name in getattr(item, "fixturenames", ()):
+        for fd in (info.name2fixturedefs.get(name, ()) if info is not None else ()):
+            if _uses_browser(fd.func, set()):
+                return True
+    return False
+
+
+def pytest_collection_modifyitems(config, items):
+    for item in items:
+        if item.get_closest_marker("browser") is None and _item_uses_browser(item):
+            item.add_marker(pytest.mark.browser)
+
+
+_unmarked_browser_tests: list[str] = []
+_current: dict[str, pytest.Item] = {}
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_protocol(item, nextitem):
+    _current["item"] = item
+    yield
+    _current.pop("item", None)
+
+
+def _note_browser_start() -> None:
+    item = _current.get("item")
+    if item is not None and item.get_closest_marker("browser") is None and item.nodeid not in _unmarked_browser_tests:
+        _unmarked_browser_tests.append(item.nodeid)
+
+
+def _watch_playwright_starts() -> None:
+    """Every local Chromium in the tests is started through Playwright (scout.browser.session, or a test's own)."""
+    import playwright.async_api._context_manager as async_cm
+    import playwright.sync_api._context_manager as sync_cm
+    for cls, names in ((async_cm.PlaywrightContextManager, ("__aenter__", "start")),
+                       (sync_cm.PlaywrightContextManager, ("__enter__", "start"))):
+        for name in names:
+            original = getattr(cls, name)
+
+            def watched(self, *a, _original=original, **kw):
+                _note_browser_start()
+                return _original(self, *a, **kw)
+            setattr(cls, name, watched)
+
+
+_watch_playwright_starts()
+
+
+def pytest_terminal_summary(terminalreporter):
+    if _unmarked_browser_tests:
+        terminalreporter.write_sep("-", "tests that started the local browser without the `browser` marker")
+        for nodeid in _unmarked_browser_tests:
+            terminalreporter.write_line(f"{nodeid}  (add @pytest.mark.browser, or a sign to BROWSER_SIGNS in "
+                                        "tests/conftest.py)")
+
+
+# -- no browser outlives the test run -------------------------------------------------------------------------------
+# A test that fails while its browser hangs (a close that times out on a stalled machine) leaves that local Chromium
+# running in its own session. Every local browser the tests start is noted here, and any still running when the run
+# ends is stopped (by its process group, and only when the process is still that browser: its data folder).
+
+_started_browsers: list[tuple[int, str]] = []
+
+
+def _note_local_browsers() -> None:
+    from scout.browser import hosts
+    original = hosts.start_local
+
+    async def start_local(*a, **kw):
+        ep = await original(*a, **kw)
+        pid, folder = ep.info.get("pid"), ep.info.get("data_dir")
+        if pid and folder:
+            _started_browsers.append((int(pid), str(folder)))
+        return ep
+    hosts.start_local = start_local
+
+
+_note_local_browsers()
+
+
+def pytest_sessionfinish(session, exitstatus):
+    import os
+    import signal
+    import subprocess
+    for pid, folder in _started_browsers:
+        try:
+            command = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                                     timeout=10).stdout
+            if folder in command and os.getpgid(pid) == pid:
+                os.killpg(pid, signal.SIGTERM)
+        except (OSError, subprocess.SubprocessError):
+            pass

@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 import pytest
+from timing import TEST_BROWSER_TIMEOUT
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -24,11 +25,16 @@ def mock_url():
     port = _free_port()
     proc = subprocess.Popen([sys.executable, str(ROOT / "tests" / "mock_server.py"), "--port", str(port)])
     url = f"http://127.0.0.1:{port}"
-    for _ in range(50):
+    deadline = time.monotonic() + TEST_BROWSER_TIMEOUT       # its first answer: Python and FastAPI start first
+    while True:
         try:
             socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
             break
         except OSError:
+            if proc.poll() is not None or time.monotonic() > deadline:
+                proc.kill()
+                raise AssertionError(f"the mock model server did not listen on {port} within "
+                                     f"{TEST_BROWSER_TIMEOUT:.0f} s (SCOUT_TEST_SLOW scales this)") from None
             time.sleep(0.1)
     yield url
     proc.terminate()
