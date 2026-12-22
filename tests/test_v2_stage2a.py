@@ -1096,3 +1096,72 @@ def test_a_vault_written_before_otp_seed_and_notes_existed_loads():
     got = vault.get("bank")
     assert (got.otp_seed, got.notes, got.extra, got.password) == (None, "", {}, PASSWORD)
     assert vault.entry_for_url("https://www.example.com/").site == "bank"
+
+
+# -- second review (R1-R6) ----------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("typed", ["straße.de", "faß.de", "βόλος.gr", "a‍b.example"])
+def test_idna_deviation_characters_are_refused_in_a_typed_domain(typed):
+    # Python's idna codec (IDNA 2003) maps them to another registered domain (straße.de -> strasse.de); browsers
+    # keep them (xn--strae-oqa.de). The person gives the xn-- form instead.
+    with pytest.raises(sitematch.SiteError, match="xn--"):
+        sitematch.normalize_domain(typed)
+    assert sitematch.normalize_domain("xn--strae-oqa.de") == "xn--strae-oqa.de"
+    assert not sitematch.url_matches("https://strasse.de/", "xn--strae-oqa.de")
+
+
+@pytest.mark.parametrize("url", ["https://evil.net＼.example.com/", "https://evil.net%2f.example.com/",
+                                 "https://evil.net%5c.example.com/", "https://evil.net%40.example.com/",
+                                 "https://evil.net .example.com/", "https://evil.net\x00.example.com/",
+                                 "https://example.com../"])
+def test_a_host_with_a_character_no_host_has_matches_nothing(url):
+    assert sitematch.host_of(url) is None
+    assert not sitematch.url_matches(url, "example.com")
+    assert sitematch.url_matches("https://example.com./", "example.com")       # one trailing dot is the same host
+
+
+@pytest.mark.parametrize("typed", ["[[[127.0.0.1]]]", "127.0.0.1]"])
+def test_brackets_are_only_an_ipv6_pair(typed):
+    with pytest.raises(sitematch.SiteError):
+        sitematch.normalize_domain(typed)
+
+
+@pytest.mark.parametrize("raw", [{"domains": 123, "username": "u", "password": "p"},
+                                 {"domains": "example.com", "username": "u", "password": "p"},
+                                 {"domains": [123], "username": "u", "password": "p"},
+                                 {"domains": ["example.com"], "username": 5, "password": "p"},
+                                 {"domains": ["example.com"], "username": "u", "password": "p", "otp_seed": 7},
+                                 {"domains": ["example.com"], "username": "u", "password": "p", "notes": []}])
+def test_a_malformed_entry_in_the_vault_is_a_vault_error(raw):
+    from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    vault = v.Vault()
+    vault.add(entry())
+    key, _ = v.find_key()
+    nonce = os.urandom(v.NONCE_BYTES)
+    header = v.MAGIC + bytes([v.VERSION]) + nonce
+    plain = json.dumps({"entries": {"bank": raw}}).encode()
+    vault.path.write_bytes(header + AESGCM(key).encrypt(nonce, plain, header))
+    with pytest.raises(v.VaultError, match="malformed"):
+        vault.entries()
+
+
+def test_a_trailing_newline_is_not_part_of_a_valid_name():
+    with pytest.raises(v.VaultError):
+        v.make_entry("bank\n", domains=["example.com"], username="u", password="p")
+    with pytest.raises(sp.SiteProfileError):
+        sp.add("bank\n", ["example.com"])
+
+
+def test_a_vault_at_an_explicit_path_needs_no_scout_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("SCOUT_HOME", "")
+    vault = v.Vault(tmp_path / "sub" / "vault")
+    vault._make_folder()
+    assert stat.S_IMODE((tmp_path / "sub").stat().st_mode) == 0o700
+
+
+@pytest.mark.parametrize("body", ["profiles: []\n", "profiles: false\n", "profiles: ''\n", "profiles: 0\n"])
+def test_a_falsy_profiles_value_that_is_not_a_mapping_is_refused(tmp_path, body):
+    f = tmp_path / "sp.yaml"
+    f.write_text(body)
+    with pytest.raises(ConfigError):
+        sp.read(f)

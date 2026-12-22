@@ -85,7 +85,7 @@ FIX = "Fix or remove it, or use `python -m scout profile remove`."
 def _checked(name, p, err) -> SiteProfile:
     """One entry of the file, every field checked; `err(msg, name)` makes the ConfigError."""
     import re
-    if not isinstance(name, str) or not re.match(NAME_RE_TEXT, name):
+    if not isinstance(name, str) or not re.fullmatch(NAME_RE_TEXT, name):
         raise err("bad name: use lowercase letters, digits, - and _ (up to 40)", name)
     if not isinstance(p, dict):
         raise err("an entry is a mapping with sites, base and port", name)
@@ -121,7 +121,8 @@ def read(path: Path | None = None) -> dict[str, SiteProfile]:
     raw = {} if raw is None else raw
     if not isinstance(raw, dict):
         raise err("not a site-profiles file (expected a mapping with 'profiles')")
-    profiles = raw.get("profiles") or {}
+    profiles = raw.get("profiles")
+    profiles = {} if profiles is None else profiles
     if not isinstance(profiles, dict):
         raise err("'profiles' must be a mapping of names to site profiles")
     return {name: _checked(name, p, err) for name, p in profiles.items()}
@@ -289,7 +290,7 @@ def add(name: str, sites: list[str], base: str | None = None, cfg=None) -> SiteP
     """A new site profile; its data folder (local host) is made under SCOUT_HOME with mode 0700."""
     import re
     from .browser.config import load_browser_config
-    if not re.match(NAME_RE_TEXT, name or ""):
+    if not re.fullmatch(NAME_RE_TEXT, name or ""):
         raise SiteProfileError(f"bad profile name {name!r}: use lowercase letters, digits, - and _ (up to 40)")
     doms = tuple(dict.fromkeys(site_of(s) for s in sites or []))
     if not doms:

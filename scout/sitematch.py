@@ -30,11 +30,16 @@ SCHEMES = ("http", "https")                   # what a page a credential or a si
 SINGLE_LABEL_OK = frozenset({"localhost"})
 # Public suffixes refused as stored domains: every multi-label suffix independence knows (country second levels,
 # hosting suffixes such as github.io), plus any single label (a TLD). A suffix missing here is still refused when
-# it has one label; a missing two-label one (com.uy) is accepted as typed and matches only itself and its
-# subdomains, never a sibling, so it fails safe.
+# it has one label. A site under a missing two-label suffix (mybank.com.uy) fails safe: it is never widened to the
+# suffix, so it matches only itself and its subdomains, never a sibling (evil.com.uy). The suffix itself typed as a
+# stored domain (com.uy) would match every site under it: that is the one case this list must catch.
 PUBLIC_SUFFIXES: frozenset[str] = MULTI_LABEL_SUFFIXES
-_LABEL_RE = re.compile(r"^(?!-)[a-z0-9_-]{1,63}(?<!-)$")
-_NUMBER_RE = re.compile(r"^(0x[0-9a-f]*|[0-9]+)$")      # a last label a browser reads as part of an IPv4 address
+_LABEL_RE = re.compile(r"(?!-)[a-z0-9_-]{1,63}(?<!-)")          # used with fullmatch
+_NUMBER_RE = re.compile(r"(0x[0-9a-f]*|[0-9]+)")      # (fullmatch) a last label a browser reads as part of IPv4
+# IDNA deviation characters: Python's idna codec (IDNA 2003) maps them away (straße.de -> strasse.de, another
+# registered domain), while browsers (IDNA 2008 / UTS 46) keep them (xn--strae-oqa.de). Refused in a typed domain:
+# the person gives the xn-- form the browser shows instead.
+DEVIATIONS = frozenset("\u00df\u03c2\u200c\u200d")    # ß, final sigma, zero-width non-joiner and joiner
 
 
 class SiteError(ValueError):
@@ -42,24 +47,33 @@ class SiteError(ValueError):
 
 
 def _ip(text: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
     try:
-        return ipaddress.ip_address(text.strip("[]"))
+        return ipaddress.ip_address(text)
     except ValueError:
         return None
 
 
 def _ascii_host(host: str) -> str | None:
-    """A host name as IDNA ASCII, lower case, no trailing dot; None when it cannot be encoded."""
-    host = host.strip().lower().rstrip(".")
+    """A host name as IDNA ASCII, lower case, at most one trailing dot removed; None when it cannot be encoded, holds
+    an IDNA deviation character, or any label is not letters, digits, '-' and '_' (after encoding: a fullwidth
+    backslash or a percent sign never survives as part of a host)."""
+    host = host.strip().lower()
+    if host.endswith("."):
+        host = host[:-1]
     if not host:
         return None
     ip = _ip(host)
     if ip is not None:
         return ip.compressed
+    if any(ch in DEVIATIONS for ch in host):
+        return None
     try:
-        return host.encode("idna").decode("ascii").lower()
+        host = host.encode("idna").decode("ascii").lower()
     except UnicodeError:
         return None
+    return host if all(_LABEL_RE.fullmatch(label) for label in host.split(".")) else None
 
 
 def host_of(url: str) -> str | None:
@@ -87,6 +101,9 @@ def normalize_domain(value: str) -> str:
         raise bad("it is empty")
     if "\\" in text or "@" in text:
         raise bad("it holds a backslash or a user name")
+    if any(ch in DEVIATIONS for ch in text):
+        raise bad("it holds a character browsers and Python's IDNA read differently (such as \u00df); give the "
+                  "xn-- form the browser's address bar shows")
     ip = _ip(text)
     if ip is None:
         if "://" in text:
@@ -108,13 +125,13 @@ def normalize_domain(value: str) -> str:
             raise bad("an IP address other than a loopback one")
         return ip.compressed
     labels = host.split(".")
-    if not all(_LABEL_RE.match(label) for label in labels):
+    if not all(_LABEL_RE.fullmatch(label) for label in labels):
         raise bad("a host name is labels of letters, digits and '-' separated by dots")
     if len(labels) == 1 and host not in SINGLE_LABEL_OK:
         raise bad("a single label is a top-level domain, not a site")
     if host in PUBLIC_SUFFIXES:
         raise bad("a public suffix: every site under it belongs to someone else")
-    if _NUMBER_RE.match(labels[-1]):
+    if _NUMBER_RE.fullmatch(labels[-1]):
         raise bad("it ends in a number but is not an IP address")
     return host
 

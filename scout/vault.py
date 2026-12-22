@@ -75,7 +75,7 @@ def _decode_key(text: str, where: str) -> bytes:
     characters, text around it, a form that decodes but does not round-trip) is an error naming no part of it."""
     raw = text.strip()
     key = b""
-    if KEY_TEXT_RE.match(raw):
+    if KEY_TEXT_RE.fullmatch(raw):
         try:
             key = base64.urlsafe_b64decode(raw.rstrip("=") + "=")
         except (binascii.Error, ValueError):
@@ -245,6 +245,18 @@ class Entry:
         missing = [k for k in cls.REQUIRED if not raw.get(k)]
         if missing:
             raise VaultError(f"the vault entry {site!r} has no {', '.join(missing)}: remove it and add it again")
+        def bad(field: str) -> VaultError:
+            return VaultError(f"the vault entry {site!r} has a malformed {field}: remove it and add it again")
+        doms = raw["domains"]
+        if not isinstance(doms, list) or not doms or not all(isinstance(d, str) and d for d in doms):
+            raise bad("domains (a list of domains)")
+        for f in ("username", "password"):
+            if not isinstance(raw[f], str):
+                raise bad(f)
+        if not isinstance(raw.get("otp_seed"), (str, type(None))):
+            raise bad("one-time-code seed")
+        if not isinstance(raw.get("notes", ""), str):
+            raise bad("notes")
         known = {f.name for f in dataclasses.fields(cls)} - {"site", "extra"}
         kw = {k: raw[k] for k in known if k in raw}
         kw["domains"] = tuple(kw["domains"])
@@ -255,7 +267,7 @@ def make_entry(site: str, *, domains: list[str], username: str, password: str, o
                notes: str = "") -> Entry:
     """A checked entry: a site name, at least one domain (each normalised, never widened), a user name and a
     password; the seed, when given (an empty answer is an error, not "no seed"), base32."""
-    if not SITE_RE.match(site or ""):
+    if not SITE_RE.fullmatch(site or ""):
         raise VaultError(f"bad site name {site!r}: use letters, digits, '.', '-' and '_' (up to 64)")
     doms = tuple(dict.fromkeys(normalize_domain(d) for d in domains or []))
     if not doms:
@@ -342,11 +354,8 @@ class Vault:
         folder = self.path.parent
         if folder.exists():
             return
-        if folder == scout_home(create=False):
-            scout_home(create=True)
-        else:
-            folder.mkdir(parents=True, mode=0o700)
-            os.chmod(folder, 0o700)
+        folder.mkdir(parents=True, mode=0o700)
+        os.chmod(folder, 0o700)                   # mkdir's mode is masked by the umask
 
     @contextlib.contextmanager
     def _locked(self, exclusive: bool) -> Iterator[None]:
