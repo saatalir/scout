@@ -344,10 +344,16 @@ def test_the_desktop_image_is_checked_without_starting_anything(env, monkeypatch
     monkeypatch.setenv("FAKE_PODMAN_DIR", str(state))
     monkeypatch.setenv("SCOUT_PODMAN", str(podman))
     r = results()["desktop"]
-    assert r.status == "WARN" and "image is missing" in r.detail
-    (state / "image").touch()
+    assert r.status == "WARN" and "image is missing" in r.detail and "built on first use" in r.detail
+    assert "without sudo" in r.fix
+    (state / "image").touch()                       # V2 C4: an image without deploy/desktop/'s label: built on use
     r = results()["desktop"]
-    assert r.status == "OK" and not (state / "containers").exists()
+    assert r.status == "WARN" and "built on first use" in r.detail
+    from scout import desktop
+    (state / "image").write_text(desktop.image_hash())
+    r = results()["desktop"]
+    assert r.status == "OK" and "match deploy/desktop/" in r.detail and not (state / "containers").exists()
+    assert not (state / "builds.log").exists()     # the doctor never builds
 
 
 def known_hosts_with_a_key(env) -> tuple[Path, str]:

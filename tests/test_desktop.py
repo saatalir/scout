@@ -219,9 +219,26 @@ def test_no_desktop_with_tor_on(vm):
     assert "Tor" in results(rec)[0]["error"] and not vm.containers.exists()
 
 
-def test_a_vm_without_the_desktop_is_reported_not_fatal(vm):
-    (vm.state / "image").unlink()
+def test_a_vm_without_the_desktop_is_reported_not_fatal(vm, monkeypatch):
+    (vm.state / "image").unlink()                  # V2 C4: a missing image is built first; here the build fails
+    monkeypatch.setenv("FAKE_PODMAN_BUILD_FAIL", "sh: podman: command not found")
     rec = scout([[call("desktop_open", url="https://example.org/app")], [call("finish", report="[partial]")],
                  [call("finish", report="[partial] no desktop on the VM")]], Eyes()).run()   # a failure: Scout asks once more
     out = results(rec)[0]
     assert "setup.sh" in out["error"] and "vision tools" in out["next"] and rec.status == "done"
+
+
+def test_a_missing_or_old_image_is_built_before_the_desktop_starts(vm):
+    """V2 C4: the image is Scout's to build (rootless podman, no sudo), once, before the container starts."""
+    from scout import desktop as d
+    (vm.state / "image").write_text("old")
+    dt = dmod.Desktop(profile(), "t9", notify=lambda s: None)
+    dt.start("https://example.org/")
+    try:
+        assert (vm.state / "image").read_text() == d.image_hash()
+        assert len((vm.state / "builds.log").read_text().splitlines()) == 1
+    finally:
+        dt.stop()
+    dmod.Desktop(profile(), "t9", notify=lambda s: None).start("https://example.org/")
+    dmod.Desktop(profile(), "t9", notify=lambda s: None).stop()
+    assert len((vm.state / "builds.log").read_text().splitlines()) == 1

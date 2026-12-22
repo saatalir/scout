@@ -146,10 +146,18 @@ if [[ -f "$DESKTOP_SRC/Containerfile" ]]; then
   install -d -m 0755 /usr/local/share/scout-desktop
   install -m 0644 "$DESKTOP_SRC/Containerfile" /usr/local/share/scout-desktop/Containerfile
   install -m 0755 "$DESKTOP_SRC/desktop-entry" /usr/local/share/scout-desktop/desktop-entry
+  install -m 0755 "$DESKTOP_SRC/desk-helper" /usr/local/share/scout-desktop/desk-helper
+  # The label Scout checks (scout/desktop.py image_hash: the sha256 of IMAGE_FILES' names and bytes, in order), so
+  # the image built here is not built again on first use. Scout rebuilds it itself, without sudo, when it differs.
+  HASH="$(cd /usr/local/share/scout-desktop && python3 -c 'import hashlib,sys
+h = hashlib.sha256()
+for n in ("Containerfile", "desktop-entry", "desk-helper"):
+    h.update(n.encode() + b"\0" + open(n, "rb").read() + b"\0")
+print(h.hexdigest())')"
   SCOUT_UID="$(id -u "$SCOUT_USER")"
   for i in $(seq 20); do [[ -d "/run/user/$SCOUT_UID" ]] && break; sleep 0.5; done
   (cd /tmp && sudo -u "$SCOUT_USER" XDG_RUNTIME_DIR="/run/user/$SCOUT_UID" \
-     podman build -q -t scout-desktop /usr/local/share/scout-desktop)
+     podman build -q --label "scout.desktop.hash=$HASH" -t scout-desktop /usr/local/share/scout-desktop)
 else
   echo "!! $DESKTOP_SRC/Containerfile not found: copy deploy/desktop next to deploy/browser-vm and rerun."
 fi

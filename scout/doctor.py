@@ -1077,6 +1077,7 @@ def _p_vm_helper(ctx: Context) -> Result:
 
 
 def _p_desktop(ctx: Context) -> Result:
+    from . import desktop
     t = vm(ctx).report
     fix = setup_fix(t.host.address)
     if t.ssh.kind == "helper-old":
@@ -1086,10 +1087,20 @@ def _p_desktop(ctx: Context) -> Result:
         return Result(WARN, "podman is not installed on the VM: the disposable desktop cannot start", fix)
     if info.get("desktop_image") is None:
         return Result(WARN, "the VM could not say whether the desktop image is there", fix)
+    first_use = (f"nothing to do: the first desktop_open builds it as the Scout user, without sudo (about "
+                 f"{desktop.BUILD_ESTIMATE})")
     if not info["desktop_image"]:
-        return Result(WARN, f"the {info.get('image', 'scout-desktop')} image is missing on the VM: the disposable "
-                            "desktop cannot start", fix)
-    return Result(OK, f"podman and the {info.get('image', 'scout-desktop')} image are there (nothing was started)")
+        return Result(WARN, f"the {info.get('image', 'scout-desktop')} image is missing on the VM: it will be built "
+                            "on first use", first_use)
+    try:                                       # V2 C4: is it the image of this repository's deploy/desktop/?
+        state, detail = desktop.image_state(t.host, timeout=SSH_SECONDS)
+    except desktop.DesktopImageError as e:
+        return Result(WARN, f"podman and the {info.get('image', 'scout-desktop')} image are there, but its label "
+                            f"could not be read: {e}", fix)
+    if state != "current":
+        return Result(WARN, f"{detail}: it will be built on first use", first_use)
+    return Result(OK, f"podman and the {info.get('image', 'scout-desktop')} image are there and match deploy/desktop/ "
+                      "(nothing was started)")
 
 
 def _tor_choice(ctx: Context, cfg) -> tuple[bool | None, str]:

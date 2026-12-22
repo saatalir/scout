@@ -1,0 +1,986 @@
+#!/usr/bin/env python3
+"""desk-helper (V2 C4): Scout's hands and eyes inside the disposable desktop container.
+
+One process per task connection: Scout starts it with `podman exec -i <container> desk-helper` over its own ssh
+connection to the browser VM. It listens on no port. It reads one JSON object per line on stdin (a request:
+`{"id": 7, "op": "capture", "args": {...}}`) and writes one JSON object per line on stdout (the answer with the same
+id: `{"id": 7, "ok": true, "value": ...}` or `{"id": 7, "ok": false, "error": "...", "code": "...", "fix": "..."}`).
+The first answer carries the protocol version (`"version"`). Standard error is a log of operation names and
+timings: never typed text, never a field's value.
+
+**Operations** are one table, `OPERATIONS` (name → function and whether it may be repeated after a lost
+connection): hello, capture, elements, post, act, open, held, release_all, windows. A new operation is one function
+and one entry (AGENTS.md §5, "Add a desktop helper operation"); Scout's side is one method in
+`scout/computer/desktop_backend.py`.
+
+**OS calls** sit behind two small classes, so the tests run the whole helper against fakes (tests/fake_desk.py):
+`X11Screen` (python3-xlib: the root window's pixels, XTest input, the keyboard and pointer state, the window list)
+and `AtspiBus` (python3-gi with Atspi 2.0: the accessibility tree, actions, focus, inserting text).
+
+**Rules it keeps:**
+- A password field's text is never read: no Text call is made on it, its subtree is not walked, its value is never
+  listed; typing into it is refused here too (Scout's executor refuses first).
+- The element table lists only what is on the screen (SHOWING, a non-empty rectangle whose centre is on the
+  screen), at most `MAX_ELEMENTS`, walking at most `MAX_NODES` nodes `MAX_DEPTH` deep within `WALK_SECONDS`; each
+  accessibility call is bounded by `BUS_CALL_MS`. A huge page or a stuck app gives a partial table that says so
+  (`partial`), never a hang. Ids follow the table's order (controls, then disabled controls, then text and images,
+  then named containers, each top to bottom, left to right), so two reads of an unchanged screen give the same ids.
+- Acting on an element finds it again, reads it again and checks it is unchanged (role, name, rectangle, enabled,
+  password: `Element.same`); a changed one is refused with code `changed`, a vanished one with `gone`.
+- Whatever is held (keys and buttons, as the X server reports them) is let go when the connection ends for any
+  reason: end of input (a killed ssh closes it), SIGTERM, SIGHUP, a broken pipe, an error. `hello` with `release`
+  lets go first too, so a reconnected Scout knows that nothing is held.
+
+Ported in design from Freefall's Linux client (https://github.com/walidboulanouar/freefall at 67d3757, MIT
+licence; see LICENSES/freefall-MIT.txt): `atspi.rs` and `atspi_dbus.rs` (the walk, its limits, the role map,
+password text never read, press actions by their untranslated names), `ax.rs` (act on the listed object after a
+re-check), `input.rs` and `keysyms.rs` (planned events to XTest, characters to keysyms, scroll buttons), `x11.rs`
+(XTest key presses with Shift and a borrowed keycode, the window list), `pixels.rs` (ZPixmap rows to RGB).
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import os
+import signal
+import struct
+import subprocess
+import sys
+import time
+import zlib
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+PROTOCOL = 1                    # Scout's scout/computer/desktop_backend.py checks it in the first answer
+
+MAX_LINE = 1_000_000            # bytes of one request line
+MAX_NODES = 3000                # accessibility nodes walked for one table (Freefall: MAX_NODES)
+MAX_DEPTH = 48                  # how deep the walk goes (Freefall: MAX_DEPTH)
+MAX_TEXT = 500                  # characters of a text field's contents read (never of a password field)
+MAX_NAME = 200                  # characters of an element's name
+MAX_ELEMENTS = 150              # entries in the table (Freefall: MAX_ELEMENTS)
+WALK_SECONDS = 4.0              # the whole walk; past it the table is partial
+BUS_CALL_MS = 1500              # one accessibility call (Freefall: CALL_TIMEOUT)
+KEY_DELAY = 0.002               # seconds between typed characters
+MAX_SCROLL_CLICKS = 100         # wheel clicks of one scroll event, each way
+PRESS_ACTIONS = ("click", "press", "activate", "toggle", "jump", "open")   # untranslated names, in this order
+ROLE_PASSWORD_TEXT = 40         # ATSPI_ROLE_PASSWORD_TEXT: checked beside the role name (which may be translated)
+
+ENV_FILE = Path("/tmp/desk-session.json")      # written by desktop-entry: the home it chose, the screen size
+CODES = ("failed", "timeout", "changed", "gone", "unsupported", "refused")
+CHANGED = "the element changed; read the table again"
+GONE = "the element is no longer on the screen; read the table again"
+
+# Roles as the gate in Scout reads them (scout/computer/gate.py ROLE_KINDS), grouped for the table's order.
+CONTROL_ROLES = frozenset({
+    "push button", "button", "toggle button", "link", "menu item", "check menu item", "radio menu item",
+    "page tab", "table cell", "list item", "tree item", "check box", "radio button", "combo box", "slider",
+    "spin button", "entry", "entry multi line", "text", "password text", "terminal", "document text", "editbar",
+    "split button", "switch", "menu", "icon"})
+CONTENT_ROLES = frozenset({"label", "static", "paragraph", "heading", "caption", "image", "document web",
+                           "document frame"})
+CONTAINER_ROLES = frozenset({"frame", "window", "dialog", "alert", "file chooser", "panel", "filler", "form",
+                             "section", "group", "banner", "notification", "tool bar", "menu bar", "status bar",
+                             "application"})
+TEXT_ROLES = frozenset({"entry", "entry multi line", "text", "terminal", "document text", "editbar",
+                        "spin button", "combo box"})
+
+# Buttons by Scout's names, and the X11 button numbers of the wheel (Freefall keysyms.rs: 4 up, 5 down, 6 left,
+# 7 right).
+BUTTONS = {"left": 1, "middle": 2, "right": 3}
+WHEEL = {"up": 4, "down": 5, "left": 6, "right": 7}
+
+# `open`: apps by name (one entry each; the first word of an alias list is how it is shown), folders by Scout's
+# commands.FOLDERS keys (resolved here, never a path from the request).
+APPS: dict[str, tuple[str, ...]] = {
+    "chromium": ("chromium", "browser", "web browser", "chrome", "google chrome"),
+}
+FOLDERS: dict[str, str] = {
+    "home": "", "desktop": "Desktop", "documents": "Documents", "downloads": "Downloads", "pictures": "Pictures",
+    "music": "Music", "videos": "Videos",
+}
+
+
+class Refusal(Exception):
+    """An operation that cannot or must not run; `code` is one of CODES, `fix` what would make it work."""
+
+    def __init__(self, error: str, code: str = "failed", fix: str = ""):
+        super().__init__(error)
+        self.code = code if code in CODES else "failed"
+        self.fix = fix
+
+
+def log(*parts: Any) -> None:
+    """Standard error: operation names and timings only."""
+    print("desk-helper:", *parts, file=sys.stderr, flush=True)
+
+
+# ===================================================================================================== pixels
+@dataclass(frozen=True)
+class PixelFormat:
+    bits_per_pixel: int
+    stride: int
+    red_mask: int
+    green_mask: int
+    blue_mask: int
+    lsb_first: bool = True
+
+
+def _channel_byte(mask: int, size: int, lsb_first: bool) -> int | None:
+    """The byte of a pixel a channel sits in, when the channel is exactly one byte; else None."""
+    for i in range(size):
+        if mask == 0xFF << (8 * i):
+            return i if lsb_first else size - 1 - i
+    return None
+
+
+def to_rgb(data: bytes, width: int, height: int, f: PixelFormat) -> bytes:
+    """X11 ZPixmap rows (`stride` bytes each) to tightly packed RGB (Freefall pixels.rs `to_rgb`)."""
+    size = {32: 4, 24: 3}.get(f.bits_per_pixel)
+    if size is None:
+        raise Refusal(f"the screen's pixel size is {f.bits_per_pixel} bits; the helper reads 24 and 32",
+                      "unsupported", "start Xvfb with a 24-bit screen (desktop-entry does)")
+    if f.stride < width * size or len(data) < f.stride * (height - 1) + width * size:
+        raise Refusal("the screen image is shorter than its size says")
+    at = [_channel_byte(m, size, f.lsb_first) for m in (f.red_mask, f.green_mask, f.blue_mask)]
+    out = bytearray(width * height * 3)
+    if None not in at:                              # the usual layouts: each channel one byte, sliced at C speed
+        row_bytes = width * size
+        packed = data if f.stride == row_bytes else b"".join(
+            data[y * f.stride:y * f.stride + row_bytes] for y in range(height))
+        n = width * height * size
+        for k, i in enumerate(at):
+            out[k::3] = packed[i:n:size]
+        return bytes(out)
+    for y in range(height):                         # other masks: pixel by pixel
+        row = data[y * f.stride:y * f.stride + width * size]
+        for x in range(width):
+            v = int.from_bytes(row[x * size:(x + 1) * size], "little" if f.lsb_first else "big")
+            for k, m in enumerate((f.red_mask, f.green_mask, f.blue_mask)):
+                shift = (m & -m).bit_length() - 1
+                bits = bin(m).count("1") or 1
+                c = (v & m) >> shift
+                out[(y * width + x) * 3 + k] = c >> (bits - 8) if bits >= 8 else (c * 255) // ((1 << bits) - 1)
+    return bytes(out)
+
+
+def png(rgb: bytes, width: int, height: int, level: int = 1) -> bytes:
+    """An RGB PNG, filter None on every row (cheap to make; Scout's C5 decodes it), zlib at `level`."""
+    def chunk(kind: bytes, payload: bytes) -> bytes:
+        return (struct.pack(">I", len(payload)) + kind + payload
+                + struct.pack(">I", zlib.crc32(kind + payload) & 0xFFFFFFFF))
+    stride = width * 3
+    raw = b"".join(b"\x00" + rgb[y * stride:(y + 1) * stride] for y in range(height))
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, level)) + chunk(b"IEND", b""))
+
+
+# ===================================================================================================== keysyms
+def char_keysym(ch: str) -> int | None:
+    """The keysym that types `ch` (Freefall keysyms.rs `char_keysym`): a line break is Return, a tab is Tab, other
+    control characters have none, Latin-1 is itself, anything else is 0x01000000 + its code point."""
+    cp = ord(ch)
+    if ch == "\n":
+        return 0xFF0D
+    if ch == "\t":
+        return 0xFF09
+    if cp < 0x20 or 0x7F <= cp < 0xA0:
+        return None
+    if 0x20 <= cp <= 0x7E or 0xA0 <= cp <= 0xFF:
+        return cp
+    return 0x01000000 + cp
+
+
+def scroll_clicks(dx: int, dy: int) -> list[tuple[int, int]]:
+    """Wheel lines (positive up and left, Scout's sign) to (X11 button, clicks)."""
+    out = []
+    if dy:
+        out.append((WHEEL["up"] if dy > 0 else WHEEL["down"], min(abs(dy), MAX_SCROLL_CLICKS)))
+    if dx:
+        out.append((WHEEL["left"] if dx > 0 else WHEEL["right"], min(abs(dx), MAX_SCROLL_CLICKS)))
+    return out
+
+
+# ===================================================================================================== X11
+class X11Screen:
+    """The X server through python3-xlib: the root window's pixels, XTest input, what is held, the windows."""
+
+    def __init__(self, display: str | None = None):
+        try:
+            from Xlib import X, XK, display as xdisplay  # noqa: F401
+            from Xlib.ext import xtest  # noqa: F401
+        except ImportError as e:
+            raise Refusal(f"python3-xlib is missing in the image ({e})", "unsupported",
+                          "the image is out of date: close the desktop and open it again (Scout rebuilds it)")
+        from Xlib import X, XK, display as xdisplay
+        from Xlib.ext import xtest
+        self.X, self.XK, self.xtest = X, XK, xtest
+        try:
+            self.d = xdisplay.Display(display)
+        except Exception as e:  # noqa: BLE001
+            raise Refusal(f"cannot reach the virtual screen {display or os.environ.get('DISPLAY')}: {e}", "failed",
+                          "the desktop's screen is not up: close the desktop and open it again")
+        if not self.d.query_extension("XTEST").present:
+            raise Refusal("the X server has no XTest extension", "unsupported", "Xvfb provides it: rebuild the image")
+        self.root = self.d.screen().root
+        self._names: dict[int, str] | None = None
+
+    # -- the screen
+    def size(self) -> tuple[int, int]:
+        s = self.d.screen()
+        return s.width_in_pixels, s.height_in_pixels
+
+    def grab(self) -> tuple[bytes, int, int, PixelFormat]:
+        w, h = self.size()
+        img = self.root.get_image(0, 0, w, h, self.X.ZPixmap, 0xFFFFFFFF)
+        depth = img.depth
+        bpp = next((f.bits_per_pixel for f in self.d.display.info.pixmap_formats if f.depth == depth), 32)
+        pad = next((f.scanline_pad for f in self.d.display.info.pixmap_formats if f.depth == depth), 32)
+        stride = ((w * bpp + pad - 1) // pad) * pad // 8
+        vis_id = self.d.screen().root_visual
+        visual = next((v for dp in self.d.screen().allowed_depths for v in dp.visuals if v.visual_id == vis_id), None)
+        masks = (visual.red_mask, visual.green_mask, visual.blue_mask) if visual else (0xFF0000, 0xFF00, 0xFF)
+        lsb = self.d.display.info.image_byte_order == self.X.LSBFirst
+        return bytes(img.data), w, h, PixelFormat(bpp, stride, *masks, lsb_first=lsb)
+
+    # -- input
+    def motion(self, x: int, y: int) -> None:
+        self.xtest.fake_input(self.d, self.X.MotionNotify, x=x, y=y)
+
+    def button(self, n: int, press: bool) -> None:
+        self.xtest.fake_input(self.d, self.X.ButtonPress if press else self.X.ButtonRelease, n)
+
+    def keysym(self, name: str) -> int:
+        return self.XK.string_to_keysym(name)
+
+    def _codes_for(self, sym: int) -> list[tuple[int, bool]]:
+        first = self.d.display.info.min_keycode
+        count = self.d.display.info.max_keycode - first + 1
+        out = []
+        for i, row in enumerate(self.d.get_keyboard_mapping(first, count)):
+            if row and row[0] == sym:
+                out.append((first + i, False))
+            elif len(row) > 1 and row[1] == sym:
+                out.append((first + i, True))
+        return out
+
+    def key(self, sym: int, press: bool) -> None:
+        """Press or release the key that types keysym `sym`, with Shift when the keysym is on the shifted column
+        (Freefall x11.rs `key`); a keysym on no key borrows a free keycode and gives it back after the release."""
+        kind = self.X.KeyPress if press else self.X.KeyRelease
+        codes = sorted(self._codes_for(sym), key=lambda c: c[1])
+        if codes:
+            code, shift = codes[0]
+            shift_code = self._codes_for(self.XK.string_to_keysym("Shift_L"))[0][0] if shift else None
+            if shift_code and press:
+                self.xtest.fake_input(self.d, self.X.KeyPress, shift_code)
+            self.xtest.fake_input(self.d, kind, code)
+            if shift_code and not press:
+                self.xtest.fake_input(self.d, self.X.KeyRelease, shift_code)
+            return
+        first = self.d.display.info.min_keycode
+        count = self.d.display.info.max_keycode - first + 1
+        mapping = self.d.get_keyboard_mapping(first, count)
+        spare = next((first + i for i in range(len(mapping) - 1, -1, -1) if not any(mapping[i])), None)
+        if spare is None:
+            raise Refusal("no free keycode for this character", "unsupported")
+        per = len(mapping[0]) if mapping else 1
+        if press:
+            self.d.change_keyboard_mapping(spare, [(sym,) * per])
+            self.d.sync()
+            self.xtest.fake_input(self.d, kind, spare)
+        else:
+            self.xtest.fake_input(self.d, kind, spare)
+            self.d.sync()
+            self.d.change_keyboard_mapping(spare, [(0,) * per])
+
+    def keycode(self, code: int, press: bool) -> None:
+        self.xtest.fake_input(self.d, self.X.KeyPress if press else self.X.KeyRelease, code)
+
+    def sync(self) -> None:
+        self.d.sync()
+
+    # -- what is held
+    def down_keys(self) -> list[tuple[int, str]]:
+        keys = self.d.query_keymap()
+        out = []
+        for byte, bits in enumerate(keys):
+            for bit in range(8):
+                if bits & (1 << bit):
+                    code = byte * 8 + bit
+                    sym = self.d.keycode_to_keysym(code, 0)
+                    out.append((code, self.keysym_name(sym) or f"keycode-{code}"))
+        return out
+
+    def keysym_name(self, sym: int) -> str | None:
+        """A keysym's X11 name ("Shift_L", "Return", "a"): XK's tables read backwards (its `keysym_to_string`
+        gives the character a keysym types, not its name)."""
+        if self._names is None:
+            self._names = {}
+            for name, value in vars(self.XK).items():
+                if name.startswith("XK_") and isinstance(value, int):
+                    self._names.setdefault(value, name[3:])
+        return self._names.get(sym)
+
+    def down_buttons(self) -> list[int]:
+        mask = self.root.query_pointer().mask
+        return [n for n, m in ((1, self.X.Button1Mask), (2, self.X.Button2Mask), (3, self.X.Button3Mask))
+                if mask & m]
+
+    # -- windows
+    def windows(self) -> list[dict]:
+        d = self.d
+        atom = d.intern_atom
+        def prop(w, name, kind):
+            try:
+                p = w.get_full_property(atom(name), kind)
+                return p.value if p is not None else None
+            except Exception:  # noqa: BLE001: a window that went away meanwhile
+                return None
+        ids = prop(self.root, "_NET_CLIENT_LIST_STACKING", self.X.AnyPropertyType) or prop(
+            self.root, "_NET_CLIENT_LIST", self.X.AnyPropertyType) or []
+        active = (prop(self.root, "_NET_ACTIVE_WINDOW", self.X.AnyPropertyType) or [0])[0]
+        out = []
+        for wid in ids:
+            w = d.create_resource_object("window", wid)
+            try:
+                title = prop(w, "_NET_WM_NAME", atom("UTF8_STRING")) or w.get_wm_name() or ""
+                if isinstance(title, bytes):
+                    title = title.decode("utf-8", "replace")
+                cls = w.get_wm_class() or ("", "")
+                geo = w.get_geometry()
+                at = w.translate_coords(self.root, 0, 0)
+                out.append({"title": str(title)[:MAX_NAME], "app": cls[-1] or cls[0], "focused": wid == active,
+                            "rect": [-at.x, -at.y, geo.width, geo.height]})
+            except Exception:  # noqa: BLE001
+                continue
+        return out
+
+
+# ===================================================================================================== AT-SPI
+@dataclass
+class Node:
+    """What one read of an accessible gives (never a password field's text)."""
+    role: int
+    role_name: str
+    name: str
+    description: str
+    states: frozenset
+    interfaces: frozenset
+    extents: tuple[int, int, int, int] | None
+
+
+class AtspiBus:
+    """The accessibility bus through python3-gi's Atspi 2.0 (Freefall atspi_dbus.rs)."""
+
+    def __init__(self):
+        if not os.environ.get("DBUS_SESSION_BUS_ADDRESS"):
+            raise Refusal("the accessibility bus is missing: no session bus in the desktop", "unsupported",
+                          "the image is out of date (its desktop-entry starts the session and accessibility "
+                          "buses): close the desktop and open it again; screenshots and raw input still work")
+        try:
+            import gi
+            gi.require_version("Atspi", "2.0")
+            from gi.repository import Atspi, Gio, GLib
+        except (ImportError, ValueError) as e:
+            raise Refusal(f"the accessibility library is missing in the image ({e})", "unsupported",
+                          "the image is out of date: close the desktop and open it again (Scout rebuilds it)")
+        self.A, self.GLib = Atspi, GLib
+        try:                                        # GTK4 and Qt expose their trees only once this is on
+            bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+            bus.call_sync("org.a11y.Bus", "/org/a11y/bus", "org.freedesktop.DBus.Properties", "Set",
+                          GLib.Variant("(ssv)", ("org.a11y.Status", "IsEnabled", GLib.Variant("b", True))),
+                          None, Gio.DBusCallFlags.NONE, BUS_CALL_MS, None)
+        except Exception as e:  # noqa: BLE001
+            raise Refusal(f"the accessibility bus is missing: {e}", "unsupported",
+                          "at-spi2-core is not running in the desktop: close the desktop and open it again "
+                          "(Scout rebuilds an old image); screenshots and raw input still work")
+        Atspi.init()
+        try:
+            Atspi.set_timeout(BUS_CALL_MS, BUS_CALL_MS * 2)
+        except Exception:  # noqa: BLE001: older libatspi
+            pass
+        try:
+            self.desktop = Atspi.get_desktop(0)
+            self.desktop.get_child_count()
+        except Exception as e:  # noqa: BLE001
+            raise Refusal(f"the accessibility registry does not answer: {e}", "unsupported",
+                          "close the desktop and open it again; screenshots and raw input still work")
+
+    def apps(self) -> list:
+        return [a for a in (self.desktop.get_child_at_index(i) for i in range(self.desktop.get_child_count())) if a]
+
+    def info(self, obj) -> Node:
+        A = self.A
+        role = obj.get_role()
+        states = frozenset(s.value_nick.replace("-", "_") for s in obj.get_state_set().get_states())
+        ifaces = frozenset(obj.get_interfaces() or ())
+        extents = None
+        if "Component" in ifaces:
+            r = A.Component.get_extents(obj, A.CoordType.SCREEN)
+            extents = (r.x, r.y, r.width, r.height)
+        return Node(int(role), obj.get_role_name() or "", obj.get_name() or "", obj.get_description() or "",
+                    states, ifaces, extents)
+
+    def children(self, obj) -> list:
+        return [c for c in (obj.get_child_at_index(i) for i in range(obj.get_child_count())) if c is not None]
+
+    def text(self, obj, limit: int) -> str | None:
+        return self.A.Text.get_text(obj, 0, limit)
+
+    def action_names(self, obj) -> list[str]:
+        A = self.A
+        return [(A.Action.get_action_name(obj, i) or A.Action.get_localized_name(obj, i) or "").lower()
+                for i in range(A.Action.get_n_actions(obj))]
+
+    def do_action(self, obj, index: int) -> bool:
+        return bool(self.A.Action.do_action(obj, index))
+
+    def grab_focus(self, obj) -> bool:
+        return bool(self.A.Component.grab_focus(obj))
+
+    def insert_text(self, obj, text: str) -> bool:
+        A = self.A
+        caret = A.Text.get_caret_offset(obj)
+        at = caret if caret >= 0 else A.Text.get_character_count(obj)
+        return bool(A.EditableText.insert_text(obj, at, text, len(text)))
+
+
+# ===================================================================================================== elements
+def is_password(n: Node) -> bool:
+    return n.role == ROLE_PASSWORD_TEXT or n.role_name.lower() == "password text"
+
+
+def role_of(n: Node) -> str:
+    """The role as Scout's gate reads it: AT-SPI's untranslated role name; a multi-line entry is "entry multi line"
+    (Return may send), a single-line text is "entry"; a password field is always "password text"."""
+    if is_password(n):
+        return "password text"
+    name = n.role_name.lower()
+    if name == "entry" and "multi_line" in n.states:
+        return "entry multi line"
+    if name == "text" and "single_line" in n.states and "editable" in n.states:
+        return "entry"
+    return name
+
+
+def group_of(role: str, enabled: bool, name: str) -> int | None:
+    """Where an entry sorts in the table (Freefall privacy.rs `element_table`): 0 enabled controls, 1 disabled
+    ones, 2 text and images, 3 named containers (their titles are the context of what is pressed); None: not
+    listed."""
+    if role in CONTROL_ROLES:
+        return 0 if enabled else 1
+    if role in CONTENT_ROLES:
+        return 2 if name.strip() else None
+    if role in CONTAINER_ROLES:
+        return 3 if name.strip() else None
+    return 2 if name.strip() else None
+
+
+@dataclass
+class Listed:
+    id: int
+    obj: Any
+    entry: dict
+
+
+@dataclass
+class Walk:
+    bus: Any
+    screen: tuple[int, int]
+    deadline: float
+    clock: Callable[[], float]
+    nodes: int = 0
+    partial: str | None = None
+    found: list = field(default_factory=list)
+
+    def stop(self, why: str) -> bool:
+        if self.partial is None:
+            self.partial = why
+        return False
+
+    def go(self, obj, depth: int) -> bool:
+        """Walk one node; False once a limit is reached (the table is then partial)."""
+        if self.clock() > self.deadline:
+            return self.stop(f"the walk took longer than {WALK_SECONDS:g} s")
+        if self.nodes >= MAX_NODES:
+            return self.stop(f"more than {MAX_NODES} accessibility nodes")
+        if depth > MAX_DEPTH:
+            self.stop(f"the tree is deeper than {MAX_DEPTH}")
+            return True
+        self.nodes += 1
+        try:
+            n = self.bus.info(obj)
+        except Exception:  # noqa: BLE001: an object that went away, or an app that does not answer in time
+            return True
+        if depth > 0 and "showing" not in n.states:
+            return True                                 # hidden subtrees (other tabs, closed menus)
+        entry = describe(self.bus, obj, n, self.screen)
+        if entry is not None:
+            self.found.append((obj, entry))
+        if is_password(n):
+            return True                                 # nothing under a password field is walked
+        try:
+            kids = self.bus.children(obj)
+        except Exception:  # noqa: BLE001
+            return True
+        for child in kids:
+            if not self.go(child, depth + 1):
+                return False
+        return True
+
+
+def describe(bus, obj, n: Node, screen: tuple[int, int]) -> dict | None:
+    """The table entry for one node, or None when it is not on the screen or not worth listing. The text of a
+    field is read only when it is not a password field (and only then is the Text call made)."""
+    if n.extents is None:
+        return None
+    x, y, w, h = n.extents
+    if w <= 0 or h <= 0:
+        return None
+    cx, cy = x + w // 2, y + h // 2
+    if not (0 <= cx < screen[0] and 0 <= cy < screen[1]):
+        return None
+    role = role_of(n)
+    password = role == "password text"
+    enabled = "enabled" in n.states or "sensitive" in n.states
+    name = (n.name or n.description or "").strip()[:MAX_NAME]
+    group = group_of(role, enabled, name)
+    if group is None:
+        return None
+    value = None
+    if not password and role in TEXT_ROLES and "Text" in n.interfaces:
+        try:
+            value = bus.text(obj, MAX_TEXT)
+        except Exception:  # noqa: BLE001
+            value = None
+    return {"role": role, "name": name, "value": value, "enabled": enabled, "rect": [x, y, w, h],
+            "password": password, "focused": "focused" in n.states, "_group": group}
+
+
+def same(a: dict, b: dict) -> bool:
+    """Scout's `Element.same` without the id: role, name, rectangle, enabled, password flag."""
+    return ((a.get("role"), a.get("name"), [int(v) for v in a.get("rect") or ()], bool(a.get("enabled")),
+             bool(a.get("password"))) ==
+            (b.get("role"), b.get("name"), [int(v) for v in b.get("rect") or ()], bool(b.get("enabled")),
+             bool(b.get("password"))))
+
+
+def press_index(names: list[str]) -> int | None:
+    """The first press-like action by its untranslated name (Freefall atspi.rs `press_action_index`); an element
+    with none is never pressed through accessibility (its first action could be anything)."""
+    for want in PRESS_ACTIONS:
+        if want in names:
+            return names.index(want)
+    return None
+
+
+# ===================================================================================================== helper
+@dataclass(frozen=True)
+class Operation:
+    fn: Callable[["Helper", dict], Any]
+    repeatable: bool                    # safe to send again after a lost connection (reads, and letting go)
+    doc: str
+
+
+class Helper:
+    def __init__(self, screen: Any = None, bus: Any = None, *, spawn: Callable[[list[str]], Any] | None = None,
+                 clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], Any] = time.sleep,
+                 env_file: Path = ENV_FILE):
+        self._screen, self._bus = screen, bus
+        self._screen_error: Refusal | None = None
+        self._bus_error: Refusal | None = None
+        self.spawn = spawn or _spawn
+        self.clock, self.sleep = clock, sleep
+        self.env_file = env_file
+        self.listed: dict[int, Listed] = {}
+        self.last_hash: str | None = None
+        self.answered = 0
+
+    # -- the two OS classes, made on first use
+    @property
+    def screen(self):
+        if self._screen is None:
+            if self._screen_error is not None:
+                raise self._screen_error
+            try:
+                self._screen = X11Screen(os.environ.get("DISPLAY"))
+            except Refusal as e:
+                self._screen_error = e
+                raise
+        return self._screen
+
+    @property
+    def bus(self):
+        if self._bus is None:
+            try:
+                self._bus = AtspiBus()
+            except Refusal as e:
+                self._bus_error = e
+                raise
+        return self._bus
+
+    def session(self) -> dict:
+        try:
+            return json.loads(self.env_file.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    def home(self) -> Path:
+        return Path(self.session().get("home") or os.environ.get("HOME") or "/home/desk")
+
+    # -- one request
+    def handle(self, line: bytes | str) -> dict:
+        rid = None
+        try:
+            req = json.loads(line)
+            if not isinstance(req, dict):
+                raise Refusal("a request is one JSON object", "refused")
+            rid = req.get("id")
+            if isinstance(rid, bool) or not isinstance(rid, int):
+                raise Refusal("a request needs a whole-number id", "refused")
+            op = OPERATIONS.get(req.get("op"))
+            if op is None:
+                raise Refusal(f"unknown operation {str(req.get('op'))[:40]!r}; known: {', '.join(OPERATIONS)}",
+                              "unsupported", "the image and Scout differ: close the desktop and open it again")
+            args = req.get("args") or {}
+            if not isinstance(args, dict):
+                raise Refusal("args is a JSON object", "refused")
+            began = self.clock()
+            value = op.fn(self, args)
+            log(req.get("op"), f"{(self.clock() - began) * 1000:.0f} ms")
+            out = {"id": rid, "ok": True, "value": value}
+        except Refusal as e:
+            out = {"id": rid, "ok": False, "error": str(e), "code": e.code, "fix": e.fix}
+        except json.JSONDecodeError:
+            out = {"id": rid, "ok": False, "error": "a request line is not JSON", "code": "refused", "fix": ""}
+        except Exception as e:  # noqa: BLE001: an answer, never a dead helper
+            out = {"id": rid, "ok": False, "error": f"{type(e).__name__}: {str(e)[:300]}", "code": "failed",
+                   "fix": ""}
+        if self.answered == 0:
+            out["version"] = PROTOCOL
+        self.answered += 1
+        return out
+
+    # -- operations
+    def op_hello(self, a: dict) -> dict:
+        released = self.op_release_all({}) if a.get("release") else []
+        try:
+            size = list(self.screen.size())
+        except Refusal:
+            size = None
+        try:
+            self.bus
+            access, why = True, None
+        except Refusal as e:
+            access, why = False, f"{e} ({e.fix})" if e.fix else str(e)
+        return {"version": PROTOCOL, "screen": size, "accessibility": access, "accessibility_error": why,
+                "released": released}
+
+    def op_capture(self, a: dict) -> dict:
+        data, w, h, fmt = self.screen.grab()
+        digest = hashlib.blake2b(data, digest_size=16).hexdigest()
+        if a.get("since") and a.get("since") == digest:
+            return {"unchanged": True, "hash": digest, "width": w, "height": h}
+        self.last_hash = digest
+        return {"unchanged": False, "hash": digest, "width": w, "height": h,
+                "png_b64": base64.b64encode(png(to_rgb(data, w, h, fmt), w, h)).decode()}
+
+    def walk(self) -> tuple[list[tuple[Any, dict]], str | None]:
+        bus = self.bus
+        size = self.screen.size()
+        walk = Walk(bus, size, self.clock() + WALK_SECONDS, self.clock)
+        for app in bus.apps():
+            if not walk.go(app, 0):
+                break
+        found = sorted(walk.found, key=lambda f: (f[1]["_group"], f[1]["rect"][1], f[1]["rect"][0]))
+        partial = walk.partial
+        if len(found) > MAX_ELEMENTS:
+            partial = partial or f"more than {MAX_ELEMENTS} elements on the screen; the first {MAX_ELEMENTS} listed"
+            found = found[:MAX_ELEMENTS]
+        return found, partial
+
+    def op_elements(self, a: dict) -> dict:
+        found, partial = self.walk()
+        self.listed = {}
+        table = []
+        for i, (obj, entry) in enumerate(found, 1):
+            entry = {k: v for k, v in entry.items() if k != "_group"}
+            entry["id"] = i
+            if entry["password"]:
+                entry["value"] = None
+            self.listed[i] = Listed(i, obj, entry)
+            table.append(entry)
+        return {"elements": table, "partial": partial}
+
+    def _post_one(self, e: dict) -> None:
+        t = e.get("t")
+        s = self.screen
+        if t == "move":
+            w, h = s.size()
+            x, y = e.get("x"), e.get("y")
+            if not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in (x, y)):
+                raise Refusal("a pointer move takes numbers", "refused")
+            s.motion(min(max(int(x), 0), w - 1), min(max(int(y), 0), h - 1))
+        elif t in ("down", "up"):
+            if e.get("b") not in BUTTONS:
+                raise Refusal(f"a button is one of {', '.join(BUTTONS)}", "refused")
+            s.button(BUTTONS[e["b"]], t == "down")
+        elif t in ("key_down", "key_up"):
+            name = e.get("k")
+            sym = s.keysym(name) if isinstance(name, str) else 0
+            if not sym:
+                raise Refusal(f"no X11 key named {str(name)[:30]!r}", "unsupported")
+            s.key(sym, t == "key_down")
+        elif t == "text":
+            text = e.get("s")
+            if not isinstance(text, str):
+                raise Refusal("a text event takes a string", "refused")
+            syms = [char_keysym(ch) for ch in text]
+            if None in syms:
+                raise Refusal("the text holds a control character that no key types", "refused")
+            for sym in syms:
+                s.key(sym, True)
+                s.key(sym, False)
+                s.sync()
+                self.sleep(KEY_DELAY)
+        elif t == "scroll":
+            dx, dy = e.get("dx", 0), e.get("dy", 0)
+            if not all(isinstance(v, int) and not isinstance(v, bool) for v in (dx, dy)):
+                raise Refusal("a scroll takes whole wheel lines", "refused")
+            for b, n in scroll_clicks(dx, dy):
+                for _ in range(n):
+                    s.button(b, True)
+                    s.button(b, False)
+        else:
+            raise Refusal(f"unknown event {str(t)[:20]!r}", "refused")
+
+    def op_post(self, a: dict) -> None:
+        events = a.get("events")
+        if not isinstance(events, list):
+            raise Refusal("post takes a list of events", "refused")
+        seconds = a.get("seconds")
+        deadline = self.clock() + (float(seconds) if isinstance(seconds, (int, float)) and seconds > 0 else 10.0)
+        try:
+            for e in events:
+                if not isinstance(e, dict):
+                    raise Refusal("an event is a JSON object", "refused")
+                if self.clock() > deadline:
+                    raise Refusal(f"the events took longer than {seconds} s; what was held was let go", "timeout")
+                self._post_one(e)
+            self.screen.sync()
+        except BaseException:
+            # A post cut short lets go itself (the seam's rule): nothing stays down after an error.
+            try:
+                self.op_release_all({})
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        return None
+
+    def _find(self, want: dict) -> Listed:
+        """The element the table showed, read again now: gone when it is not on the screen, changed when it is
+        not the same."""
+        rid = want.get("id")
+        listed = self.listed.get(rid) if isinstance(rid, int) else None
+        if listed is None:                              # no table on this connection yet: read it again
+            self.op_elements({})
+            listed = self.listed.get(rid) if isinstance(rid, int) else None
+            if listed is None:
+                raise Refusal(GONE, "gone")
+            if not same(listed.entry, want):
+                raise Refusal(CHANGED, "changed")
+        try:
+            n = self.bus.info(listed.obj)
+        except Exception:  # noqa: BLE001
+            raise Refusal(GONE, "gone") from None
+        if "showing" not in n.states:
+            raise Refusal(GONE, "gone")
+        now = describe(self.bus, listed.obj, n, self.screen.size()) if not is_password(n) else None
+        if is_password(n):
+            x, y, w, h = n.extents or (0, 0, 0, 0)
+            now = {"role": "password text", "name": (n.name or n.description or "").strip()[:MAX_NAME],
+                   "enabled": "enabled" in n.states or "sensitive" in n.states, "rect": [x, y, w, h],
+                   "password": True}
+        if now is None:
+            raise Refusal(GONE, "gone")
+        if not same(now, want) or not same(listed.entry, want):
+            raise Refusal(CHANGED, "changed")
+        listed.entry = {**listed.entry, **{k: v for k, v in now.items() if k != "_group"}}
+        return listed
+
+    def _click_centre(self, entry: dict) -> None:
+        x, y, w, h = entry["rect"]
+        self._post_one({"t": "move", "x": x + w // 2, "y": y + h // 2})
+        self._post_one({"t": "down", "b": "left"})
+        self._post_one({"t": "up", "b": "left"})
+        self.screen.sync()
+
+    def op_act(self, a: dict) -> str:
+        action, want, text = a.get("action"), a.get("element"), a.get("text")
+        if action not in ("press", "type", "focus"):
+            raise Refusal(f"unknown element action {str(action)[:20]!r}", "refused")
+        if not isinstance(want, dict):
+            raise Refusal("act needs the element as the table showed it", "refused")
+        if action == "type" and (want.get("password") or not isinstance(text, str)):
+            raise Refusal("typing into a password field is refused" if want.get("password")
+                          else "type takes a text", "refused")
+        listed = self._find(want)
+        entry, obj, bus = listed.entry, listed.obj, self.bus
+        if entry.get("password") and action == "type":
+            raise Refusal("typing into a password field is refused", "refused")
+        if not entry.get("enabled") and action != "focus":
+            raise Refusal("the element is disabled", "refused")
+        if action == "press":
+            try:
+                index = press_index(bus.action_names(obj))
+                if index is not None and bus.do_action(obj, index):
+                    return "ax-press"
+            except Exception:  # noqa: BLE001: fall back to the pointer
+                pass
+            self._click_centre(entry)
+            return "pointer-press"
+        focused = False
+        try:
+            focused = bus.grab_focus(obj)
+        except Exception:  # noqa: BLE001
+            focused = False
+        if action == "focus":
+            if focused:
+                return "ax-focus"
+            if entry["role"] in TEXT_ROLES:
+                self._click_centre(entry)
+                return "pointer-focus"
+            raise Refusal("the element cannot take the focus", "unsupported")
+        try:
+            n = bus.info(obj)
+            if "EditableText" in n.interfaces and bus.insert_text(obj, text):
+                return "ax-insert"
+        except Exception:  # noqa: BLE001: fall back to keys
+            pass
+        if not focused:
+            self._click_centre(entry)
+        self.op_post({"events": [{"t": "text", "s": text}], "seconds": a.get("seconds") or 30})
+        return "keys-type"
+
+    def op_open(self, a: dict) -> None:
+        what, target = a.get("what"), a.get("target")
+        if not isinstance(target, str) or len(target) > 2000:
+            raise Refusal("open takes a target", "refused")
+        if what == "url":
+            if not target.startswith(("http://", "https://")) or any(ch.isspace() for ch in target):
+                raise Refusal("open takes an http(s) link", "refused")
+            self.spawn(self.browser(target))
+        elif what == "app":
+            name = target.strip().lower()
+            app = next((k for k, names in APPS.items() if name in names), None)
+            if app is None:
+                raise Refusal(f"no app named {target[:40]!r} in the desktop; known: {', '.join(APPS)}",
+                              "unsupported", "change what is in the desktop image (deploy/desktop/Containerfile)")
+            self.spawn(self.browser(None) if app == "chromium" else [app])
+        elif what == "folder":
+            if target not in FOLDERS:
+                raise Refusal(f"no known folder {target[:40]!r}", "refused")
+            path = self.home() / FOLDERS[target]
+            path.mkdir(parents=True, exist_ok=True)
+            self.spawn(self.browser(path.as_uri() + "/"))
+        else:
+            raise Refusal("open takes url, app or folder", "refused")
+        return None
+
+    def browser(self, url: str | None) -> list[str]:
+        """The desktop's browser, with the flags desktop-entry starts it with (same profile: the running browser
+        opens the page in a new window)."""
+        argv = ["chromium", "--no-sandbox", f"--user-data-dir={self.home()}/.chromium", "--no-first-run",
+                "--force-renderer-accessibility", "--password-store=basic", "--disable-gpu"]
+        return argv + ([url] if url else ["--new-window"])
+
+    def op_held(self, a: dict) -> list[str]:
+        s = self.screen
+        return [name for _, name in s.down_keys()] + [f"mouse_{b}" for b, n in BUTTONS.items()
+                                                      if n in s.down_buttons()]
+
+    def op_release_all(self, a: dict) -> list[str]:
+        s = self.screen
+        gone = []
+        for b, n in BUTTONS.items():
+            if n in s.down_buttons():
+                s.button(n, False)
+                gone.append(f"mouse_{b}")
+        for code, name in s.down_keys():
+            s.keycode(code, False)
+            gone.append(name)
+        s.sync()
+        return gone
+
+    def op_windows(self, a: dict) -> list[dict]:
+        return self.screen.windows()
+
+
+def _spawn(argv: list[str]) -> None:
+    subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+OPERATIONS: dict[str, Operation] = {
+    "hello": Operation(Helper.op_hello, True, "the protocol version, the screen size, whether accessibility works; "
+                                              "release: let go of everything first"),
+    "capture": Operation(Helper.op_capture, True, "the screen as a PNG; since: the last hash (unchanged: no PNG)"),
+    "elements": Operation(Helper.op_elements, True, "the element table over AT-SPI (partial: why it stopped)"),
+    "post": Operation(Helper.op_post, False, "input events through XTest; cut short: everything let go"),
+    "act": Operation(Helper.op_act, False, "press, type or focus an element after checking it is unchanged"),
+    "open": Operation(Helper.op_open, False, "open a link, an app by name, or a known folder"),
+    "held": Operation(Helper.op_held, True, "keys and buttons down, as the X server says"),
+    "release_all": Operation(Helper.op_release_all, True, "let go of every key and button down"),
+    "windows": Operation(Helper.op_windows, True, "top-level windows: title, app, focused, rectangle"),
+}
+
+
+def serve(helper: Helper, stdin, stdout) -> None:
+    """Answer requests until the input ends; let go of everything on the way out, whatever ends it."""
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        try:
+            signal.signal(sig, stop)
+        except (ValueError, OSError):           # not the main thread (tests)
+            pass
+    try:
+        while True:
+            line = stdin.readline(MAX_LINE + 1)
+            if not line:
+                break
+            if len(line) > MAX_LINE:
+                answer = {"id": None, "ok": False, "error": "the request line is too long", "code": "refused"}
+                while line and not line.endswith(b"\n"):    # skip the rest of it
+                    line = stdin.readline(MAX_LINE + 1)
+            elif not line.strip():
+                continue
+            else:
+                answer = helper.handle(line)
+            stdout.write((json.dumps(answer, separators=(",", ":")) + "\n").encode())
+            stdout.flush()
+    except (BrokenPipeError, ConnectionError):
+        pass
+    finally:
+        try:
+            gone = helper.op_release_all({})
+            if gone:
+                log("let go of", len(gone), "keys or buttons as the connection ended")
+        except Exception as e:  # noqa: BLE001
+            log("letting go at the end failed:", type(e).__name__)
+
+
+def main() -> None:
+    try:
+        signal.signal(signal.SIGCHLD, signal.SIG_IGN)     # apps it opens are reaped by the kernel
+    except (ValueError, OSError):
+        pass
+    serve(Helper(), sys.stdin.buffer, sys.stdout.buffer)
+
+
+if __name__ == "__main__":
+    main()
