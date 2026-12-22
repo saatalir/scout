@@ -136,7 +136,8 @@ In flight. The builders were started again at about 19:05 and continue the work 
 | C3 gate, C5 capture | `t3/v2-stage3-c3-c5-gate-capture-2` (from `0554046`) | Finished (one commit per package, reported): review (Gemini Neon), fixes, merge. Stopped: a new builder continues from the branch's last commit and any uncommitted work in its worktree, with docs/V2-brief-c3-c5.md. Never start over |
 | N9 environment drift | built `193e273` and reviewed; fixes on `t3/n9-review-fixes` | Finished: a fresh review, then merge. Stopped: continue from the branch; the findings are in the Stage 3 table's row and the review thread |
 | Test stability | `t3/v2-test-stability-2` (from `dbba065`, then `0554046` merged in) | Same; the task: conditions instead of sleeps, one scalable browser timeout, ports, folders and state per test, no task folders left in `tasks/`, a `browser` marker; no check weakened |
-| V0 G4 repeat 3 | `results/v0-g4-r3b-20261222.log` (o05, o06, c01), from the detached worktree of `main` | Chunk a: 3/4 (o01 failed: `fact 'texas'`). All repeats so far: 16/18. When chunk b is in, record G4 and V0 is done |
+| V0 | **Done.** G4: repeat 1 7/7, repeat 2 6/7 (o04), repeat 3 6/7 (o01) = 19/21, 90 % (threshold 75 %; 95 % on the old model). Run in chunks because of the 2-hour limit; the VM went from 4 to 8 GB during repeat 2 | Nothing. V0's numbers are in V2.md |
+| Regression check: G1–G3 on `v2` code | `results/v2-g1-g3-20261222.log`, from a detached worktree of `v2` at `30f7c32`'s code | Compare with V0's 92 % (55/60); look at any task that fails here and passed there |
 
 Before starting a builder, check that none is already running for the same package (T3 can resume a stopped one itself).
 
