@@ -135,6 +135,7 @@ In flight. The builders were started again at about 19:05 and continue the work 
 | --- | --- | --- |
 | C3 gate, C5 capture | `5dafafb` re-reviewed; it merges cleanly into `v2` (local branch `t3/v2-stage3-c3-c5-on-v2`). Second fix round: [V2-brief-c3-c5-fixes2.md](V2-brief-c3-c5-fixes2.md), branch `t3/v2-stage3-c3-c5-fixes2` | Check the fixes, one short review of the driver and the executor, then merge into `v2` |
 | C4 desktop helper | building beside it from `t3/v2-stage3-c3-c5-on-v2`, branch `t3/v2-stage3-c4-desktop-helper`; brief docs/V2-brief-c4.md; no `sudo` on the VM needed | Review, the live check on the VM (the orchestrator), merge after C3/C5 |
+| C6, C7, C8 the loop, typed questions, described points | brief ready: docs/V2-brief-c6-c8.md | Start once C3, C4 and C5 are merged and C4's live check passed |
 | V0 | **Done.** G4: repeat 1 7/7, repeat 2 6/7 (o04), repeat 3 6/7 (o01) = 19/21, 90 % (threshold 75 %; 95 % on the old model). Run in chunks because of the 2-hour limit; the VM went from 4 to 8 GB during repeat 2 | Nothing. V0's numbers are in V2.md |
 | Regression check: G1–G3 on `v2` code | **Done: 92 % (55/60), the same as Version 1.** Misses: r02 three times (over 30 steps: publishers refuse the downloads; Version 1 had it once, 39 steps) and d01 twice (the right dataset saved as its data file, the check wants the zip; also twice on Version 1) | For F2: look for a free copy (arXiv, Europe PMC `?pdf=render`, OpenAlex locations) before the publisher, and stop trying a host that keeps refusing |
 
