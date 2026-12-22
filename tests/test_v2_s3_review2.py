@@ -392,7 +392,9 @@ def test_every_encoding_and_every_header_is_read(site, fills):
         assert out.signed_in is False                          # the site does not know this password
         sent = evil_requests()
         assert not any(carried(ODD, " ".join(x)) for x in sent), "the password reached evil.localhost"
-        assert not [x for x in sent if x[1].split("?")[0] in ("/h1", "/h2", "/h3", "/h4", "/i", "/b")]
+        # no part of it either (the page's scripts run again, with an empty value, when the failed sign-in empties
+        # the fields: those requests carry nothing and may go)
+        assert not [x for x in sent if any(carried(part, " ".join(x)) for part in ("w0rd", "p@ss", "Fk p"))]
     finally:
         r.close()
 
@@ -408,7 +410,10 @@ def test_the_guard_reads_every_decoding():
     assert g.judge(off + "?q=" + e(ODD).replace("%20", "+"), {}, "")
     assert g.judge(off, {}, json.dumps({"p": ODD}, ensure_ascii=True))
     assert g.judge(off, {}, "code=123456") and not g.judge(off, {}, "ts=91234567")
-    assert g.judge(off, {}, None)                              # a body that cannot be read
+    assert not g.judge(off, {}, None)                          # a body that cannot be read: after a sign-in, it goes
+    g.active = True
+    assert g.judge(off, {}, None)                              # ... during one, it is blocked (R3)
+    g.active = False
     assert not g.judge("http://example.localhost/login", {"X-A": ODD}, ODD)
     assert not g.judge(off, {"User-Agent": "x"}, "q=" + e(USER))   # the user name is not watched for
 

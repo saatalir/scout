@@ -20,12 +20,12 @@ _lock = threading.Lock()
 
 
 def event(folder: Path, kind: str, **fields: Any) -> None:
-    from .redact import lookup                     # S3: no secret sign_in used reaches the trace
+    from .redact import TRACE_KEYS, lookup         # S3: no secret sign_in used reaches the trace
     fields = {k: (v if isinstance(v, (str, int, float, bool, type(None), dict, list, tuple)) else str(v))
               for k, v in fields.items()}
     secrets = lookup(folder)
-    if secrets is not None:                          # free-text values only: never the kind, a key or a tool name
-        fields = secrets.scrubbed(fields)
+    if secrets is not None:                          # everything but the kind and the explicit structural fields
+        fields = secrets.scrubbed(fields, skip=TRACE_KEYS)
     line = json.dumps({"t": round(time.time(), 3), "kind": kind, **fields}, ensure_ascii=False, default=str)
     try:
         with _lock:

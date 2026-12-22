@@ -428,6 +428,7 @@ class BrowserRunner:
         self._guard_ctx: Any = None                  # the context the guards' routes are on
         self._guard_routes: set[int] = set()
         self._guard_pages: dict[int, Any] = {}       # id(page or frame) -> the task attaching its CDP interception
+        self._own: set[int] = set()                  # S3 (R10): Scout's own pages and those opened from them
 
     def _denied(self, gate: str, refused: str, url: str | None = None) -> None:
         """Q8: a gate here refused: the agent keeps a denial hint (never a value that was to be typed)."""
@@ -445,6 +446,7 @@ class BrowserRunner:
         self._watched.add(id(page))
 
         def on_popup(p):
+            self._own.add(id(p))                     # opened from one of Scout's pages: Scout's too (R10)
             self._popups.append((page, p))
             self._watch(p)
         page.on("popup", on_popup)
@@ -484,6 +486,7 @@ class BrowserRunner:
                 if self.guards:
                     await self._install_guards()
             self.page = await self.session.new_page()
+            self._own.add(id(self.page))
             self._watch(self.page)
             if self.guards:
                 await self._guard_page(self.page)
@@ -503,17 +506,38 @@ class BrowserRunner:
         page = await self._ensure()
         return bool(self.guards) and await self._guard_page(page)
 
+    def _is_own(self, page: Any) -> bool:
+        """Scout's own page (one it opened, or one opened from such a page during the session); never a tab the
+        user had open (rule 9: their tabs are left alone)."""
+        return page is not None and (id(page) in self._own
+                                     or (self.session is not None and page in getattr(self.session, "_pages", ())))
+
+    async def _guard_new_page(self, page: Any) -> None:
+        """A page the context opened: guarded (CDP) when it is Scout's own or was opened from one."""
+        if not self._is_own(page):
+            try:
+                opener = await page.opener()
+            except Exception:  # noqa: BLE001
+                opener = None
+            if not self._is_own(opener):
+                return
+            self._own.add(id(page))
+        await self._guard_page(page)
+
     async def _install_guards(self) -> None:
+        """The guards' routes on the context (every request of the context; the user's tabs are only read by
+        them), and the per-page CDP interception on Scout's own pages only (R10)."""
         ctx = self.session.context
         if self._guard_ctx is not ctx:
             self._guard_ctx, self._guard_routes, self._guard_pages = ctx, set(), {}
-            ctx.on("page", lambda p: asyncio.ensure_future(self._guard_page(p)))
+            ctx.on("page", lambda p: asyncio.ensure_future(self._guard_new_page(p)))
         for g in list(self.guards):
             if id(g) not in self._guard_routes:
                 await ctx.route("**/*", g.route)
                 self._guard_routes.add(id(g))
         for p in list(ctx.pages):
-            await self._guard_page(p)
+            if self._is_own(p):
+                await self._guard_page(p)
 
     async def _guard_page(self, target: Any) -> bool:
         """CDP Fetch interception on a page (or an out-of-process frame), once: True when it is on."""
@@ -536,6 +560,11 @@ class BrowserRunner:
             await cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*", "requestStage": "Request"}]})
         except Exception:  # noqa: BLE001
             return False
+        if hasattr(target, "route_web_socket"):   # a page: its WebSockets (not a worker's)
+            try:
+                await target.route_web_socket(lambda u: True, self._socket)
+            except Exception:  # noqa: BLE001 - the CDP interception stays; WebSockets are then a documented limit
+                pass
         if hasattr(target, "main_frame"):         # a page: its frames that run in a process of their own, too
             def on_frame(fr):
                 if fr is target.main_frame:
@@ -547,15 +576,42 @@ class BrowserRunner:
             target.on("framenavigated", on_frame)
         return True
 
+    async def _socket(self, ws: Any) -> None:
+        """A WebSocket a guarded page opens: closed when its URL carries a secret (raw or decoded) to a host off
+        the entry's domains; otherwise connected, by the page itself (Playwright's in-page WebSocket: it leaves from
+        the browser, never from this machine). What is sent over an open socket is not read."""
+        try:
+            block = any(g.judge_socket(ws.url) for g in list(self.guards))
+        except Exception:  # noqa: BLE001
+            block = True
+        try:
+            if block:
+                await ws.close(code=1008, reason="blocked by Scout")
+            else:
+                ws.connect_to_server()
+        except Exception:  # noqa: BLE001 - the page went away
+            pass
+
+    def _off_guards(self, url: str) -> bool:
+        """The URL is off the domains of a guard (or cannot be checked)."""
+        from ..signin import url_problem
+        try:
+            return any(url_problem(url, g.domains) is not None for g in list(self.guards))
+        except Exception:  # noqa: BLE001
+            return True
+
     async def _paused(self, cdp: Any, ev: dict) -> None:
-        """One request paused by the CDP interception: every guard judges it; aborted, or let go on."""
+        """One request paused by the CDP interception: every guard judges it; aborted, or let go on. When judging
+        fails, a request off a guard's domains is aborted (fail closed); one on them goes on (R9)."""
         from ..signin import cdp_request_body
         req = ev.get("request") or {}
+        url = ""
         try:
+            url = str(req.get("url") or "")
             body = cdp_request_body(req)
-            abort = any(g.judge(str(req.get("url") or ""), req.get("headers") or {}, body) for g in list(self.guards))
+            abort = any(g.judge(url, req.get("headers") or {}, body) for g in list(self.guards))
         except Exception:  # noqa: BLE001
-            abort = False
+            abort = self._off_guards(url)
         try:
             if abort:
                 await cdp.send("Fetch.failRequest", {"requestId": ev["requestId"], "errorReason": "BlockedByClient"})
@@ -990,6 +1046,7 @@ class BrowserRunner:
         self.remote_dir, self._remote, self._remote_order = None, {}, []
         self._consent_tried, self.dialogs = set(), []
         self._guard_ctx, self._guard_routes, self._guard_pages = None, set(), {}   # S3: on the next context again
+        self._own = set()
         self.profile = profile
         return left
 

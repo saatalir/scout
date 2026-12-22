@@ -1011,14 +1011,16 @@ class Scout:
         its class."""
         summary = str(a.get("action_summary") or "").strip()
         action = action or Action(summary=summary, url=url)
+        # S3: what is recorded is scrubbed of the secrets sign_in used (the decision still judges the real URL)
+        summary, shown_url = self._secrets.scrub(summary), self._secrets.scrub(url)
         self.rec.pending_approval = summary
         self.rec.save()
         d = self.approvals.decide(action, url, self.ask_approval)
         self.rec.pending_approval = None
-        self.rec.state.setdefault("approvals", []).append({"action": summary, "url": url, "approved": d.approved,
-                                                           "by": d.how, "class": d.cls})
+        self.rec.state.setdefault("approvals", []).append({"action": summary, "url": shown_url,
+                                                           "approved": d.approved, "by": d.how, "class": d.cls})
         if not d.approved:
-            self._deny(d.gate or "approval-person", summary, url=url,
+            self._deny(d.gate or "approval-person", summary, url=shown_url,
                        why=None if d.how == "human" else d.how.removeprefix("denied: "))
         return {"decision": "approved" if d.approved else "denied", "by": d.how, "class": d.cls}
 
@@ -1092,6 +1094,10 @@ class Scout:
                         stop=part.stop, on_progress=part.touch, site_moves=False,      # S1: a part does not move;
                         browser_profile=(self._browser.profile if self._browser        # parent's, or its slot
                                          else (self.rec.slot or self.browser_profile)))     # before it opened one
+            # S3 (R6): the part browses signed in, so it keeps the task's request guards (the same objects) and
+            # hides the wide secret fields on the same domains, in its page listings and screenshots
+            sub._guards = self._guards
+            sub._secret_domains = self._secret_domains
             try:
                 child = sub.run()
             except PartStopped:

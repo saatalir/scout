@@ -268,6 +268,13 @@ name, or with none: the entry for the page's own domain). Scout's code does the 
 "signed in", or "not signed in" with the reason and what to do next. It never sees the user name, the password,
 the one-time code or the notes.
 
+**What Scout defends against (the threat model).** The vault entry's own site is trusted with the credentials it
+was given: a script on that site can read a field Scout filled, and Scout does not try to stop that. Scout defends
+against three things: (1) typing or sending the credentials to any other site; (2) a secret reaching anything Scout
+records or shows to the model; (3) a false outcome (reporting signed in when it is not, or failed when it is).
+The guard is strict while a sign-in runs and light afterwards, so ordinary research after a sign-in is not slowed
+or blocked.
+
 1. **The domain check.** The page's real address (after redirects) must be on one of the entry's domains or a
    subdomain of one (the vault's rule, §4.5), over `https`; plain `http` only on a loopback host (`127.0.0.1`,
    `localhost`, a name under `.localhost`). The same holds for a frame that holds the form and for the address the
@@ -276,15 +283,23 @@ the one-time code or the notes.
    typing and of submitting, on the live page: just before each field is filled and before the submit, the page's
    address, the frame's address and where and how the form submits are read again (a page's own script can change
    them while Scout types, even from the user-name field), and each field is filled in the very page where Scout
-   found it (a page a script navigated to is never typed into). From the first `sign_in` to the end of the task, a
+   found it (a page a script navigated to is never typed into). A form (or its button, or the page's `<base>`) that
+   opens its answer in another tab or window (`target="_blank"`, a window name, `_top`, `_parent`) is refused
+   before anything is typed: a new tab is not watched the way Scout's own page is. From the first `sign_in` to the
+   end of the task, a
    request from the browser that carries the password, a code or the seed to any other site (in its address, its
    body or any header, as typed or encoded in any way: percent-encoded once or twice, with `+` for spaces, as HTML
    entities or JSON escapes) is blocked, on every page and after every move to another site profile; so is each
    hop of a redirect (a site that answers the sign-in with a redirect to another site never gets the password
-   there). The browser itself sends every request: Scout never fetches one in its place (that would leave from
-   your workstation, outside the VM and Tor). During a sign-in a blocked request stops it; afterwards it is kept as
-   a denial hint (`sign-in-domain`). When a sign-in fails or is refused, the fields Scout filled are emptied at
-   once, so a script of the page has nothing left to send.
+   there); so is a WebSocket whose address carries one. The browser itself
+   sends every request: Scout never fetches one in its place (that would leave from your workstation, outside the
+   VM and Tor). While a sign-in runs the guard is strict: a request to another site whose body Scout cannot read (a
+   stream, a file part the browser leaves out) is blocked too, and a blocked request stops the sign-in. Afterwards
+   it is light: such a body goes (an ordinary upload to another site), and only a request that does carry a secret
+   is blocked and kept as a denial hint (`sign-in-domain`); when Scout cannot judge a request at all, it is blocked
+   when it goes to another site. The guard watches Scout's own tabs and the tabs they open, never the tabs you had
+   open in the browser. When a sign-in fails or is refused, the fields Scout filled are emptied at once, so a
+   script of the page has nothing left to send.
 2. **The site profile.** The browser moves to the site profile for the site (§6.1), so the sign-in is kept for
    later tasks. When there is none, Scout makes one for the entry's domains, named after the entry, based on the
    profile the task runs in, and says so (`state.site_profiles_made`). A task never leaves its Tor choice: when the
@@ -301,11 +316,14 @@ the one-time code or the notes.
    where histories and logs keep it) is refused before anything is typed; a page whose script signs in without a
    form is fine.
 4. **One-time codes.** A code step is a field marked `autocomplete="one-time-code"`, or named for a one-time
-   code (otp, 2FA, MFA, passcode, verification code, security code, authentication code, sign-in code, two-step,
-   SMS code: never a bare "code", "token" or "verification"), and it must be the only input of its form. A postal
-   code, a promo code or a card's security code on the account page is not one. With a seed in the entry
-   (`vault add --otp`), Scout computes the current code and enters it. Without one, the task stops in a hand-off: *enter the code sent to you* (`python -m scout handoffs`, §12 "Running tasks"),
-   with the page where to enter it; resume the task when done.
+   code (otp, 2FA, MFA, passcode, verification code, security code, authentication code, authenticator (app) code,
+   auth code, sign-in code, two-step, two-factor, 6-digit code, SMS code, Google Authenticator: never a bare "code",
+   "token" or "verification"), and Scout types a code only into such a field when it is the only input of its form
+   (a search box, a hidden field or a "remember this device" checkbox beside it do not count). A postal code, a
+   promo code or a card's security code on the account page is not one. A code asked in several boxes (one digit
+   each) is never typed: the task stops in a hand-off. With a seed in the entry (`vault add --otp`), Scout computes
+   the current code and enters it. Without one, the task stops in a hand-off: *enter the code sent to you*
+   (`python -m scout handoffs`, §12 "Running tasks"), with the page where to enter it; resume the task when done.
 5. **CAPTCHAs and bot checks** are never solved: a page that shows one, before or during the sign-in, ends the task
    in a hand-off to you, at that page.
 6. **Approvals.** The submit goes through the approval gate as a sign-in, which needs no approval in any mode. A
@@ -318,10 +336,14 @@ the one-time code or the notes.
    another name (`vault add` under a new name, then `vault remove` the old one) if you want it to sign in
    unattended.
 7. **The outcome.** Signed in: the password and one-time-code fields are gone and no error shows. Not signed in:
-   the page shows an error, or Scout cannot confirm it (a code field shown again in
-   words Scout does not know is not a success). Error words count only while a password or code field is still
-   there, inside an alert box (`role="alert"`, an error or alert element), or as a sign-in phrase such as "login
-   failed", "incorrect password" or "account locked": a dashboard that says "0 failed builds" is a success. A
+   the page shows an error, or Scout cannot confirm it. Judging is conservative: a field on the page after the
+   submit that is a code field (by `autocomplete="one-time-code"` or the code wording above, in a form of its own or
+   not) is never a success: it is a hand-off for the code when the entry has no seed or the field is not one Scout
+   types into, else "could not confirm". Error words count only while a password or code field is still there,
+   inside an alert box (`role="alert"` or `aria-live="assertive"`), inside an error or alert element (by its class
+   or id) while a password or code field is there, or as a sign-in phrase such as "login failed", "incorrect
+   password" or "account locked" anywhere: a dashboard that says "0 failed builds", or an informational box
+   (`alert-info`, `alert-success`, `notice`...) that says "invalid", is a success. A
    failed sign-in is not retried in the same task: the next
    `sign_in` for that site is refused with the first reason, and `scout show` lists the hint (check the entry with
    `python -m scout vault add <site> --replace`, or sign in yourself through a hand-off). Anything that stops a
@@ -340,16 +362,27 @@ to, the code in a field. So the task keeps the secrets it used (the user name, t
 computed, the seed) in memory only, and replaces them with `[secret]` in everything written into the task folder or
 the library (the task record each time it is saved, the trace, the evidence, the `--log` file, the playbook trace,
 a campaign's archived transcripts and notes, library items) and in everything sent to the model (every role: the
-planner, the report checks, the vision role, the sub-agents). Only text is replaced, never the record's structure:
-its id, statuses, tool names, roles and file paths stay as they are. A resumed task reads them again from the vault
-for the sites it signed in to, and the request guard with them. A user name is replaced only when it is
-distinctive (at least six characters, with something other than letters in it, such as an e-mail address) and only
-as a whole word; a plain word such as `john` is left alone (it would blot out ordinary text). A downloaded file is
-kept as it was fetched. Text a page draws is
-still in its pixels: a screenshot of a page that prints your password in its text shows it there.
+planner, the report checks, the vision role, the sub-agents). Each secret is found in any mixture of encodings in
+one pass (each character as itself, percent-encoded once or more, `+` for a space, an HTML entity, a JSON escape).
+Only text is replaced, never the record's structure: its id, status, pause reason, approval mode, slot, Tor
+choice, files, a step's tool and the messages' roles and call ids stay as they are; everything else is text, at any
+depth (the approvals list in the state, a tool's arguments and results, a library item's extras), whatever its key
+is called. A sub-agent of the task browses with the same guard and hides the same fields. A resumed task reads
+them again from the vault for the sites it signed in to, and the request guard with them. A user name is replaced
+only when it is distinctive (at least six characters, with something other than letters in it, such as an e-mail
+address) and only as a whole word; a plain word such as `john` is left alone (it would blot out ordinary text). A
+downloaded file is kept as it was fetched. Text a page draws is still in its pixels: a screenshot of a page that
+prints your password in its text shows it there.
 
 They do reach the browser profile like any sign-in (the site's own cookies, and whatever the browser itself keeps);
 keep site profiles on the VM or under `SCOUT_HOME`.
+
+**The limits that remain.** The entry's own site, and any script it runs, can read what Scout fills in (by the
+threat model above). What is sent over an open WebSocket is not read, and a WebSocket a worker opens is not seen
+(its requests are still watched). A tab opened with no link to Scout's page (not by Scout and not from one of its tabs) gets only the
+browser-wide guard, which does not see redirect hops. After a sign-in, a body the browser does not let Scout read
+(a stream, a file part left out) goes to other sites: it can only carry a secret if a script of the trusted site
+put it there. A secret a page draws is still in a screenshot's pixels.
 
 ## 5. The browser VM
 

@@ -2,6 +2,12 @@
 
     sign_in(site?)     the vault entry by its name, else the one whose domain the browser's page is on
 
+The threat model. The vault entry's own site is trusted with the credentials it was given: a script on it can read
+a filled field, and Scout does not try to stop that. Scout defends against (1) typing or sending the credentials to
+any other site, (2) a secret reaching anything Scout records or shows to the model, (3) a false outcome (reporting
+signed in when not, or failed when signed in). The guard is strict while a sign-in runs and light afterwards, so
+ordinary research after a sign-in is not slowed or blocked.
+
 What happens, in code, in this order:
 
 1. The entry: `vault.Vault().get(site)`, or `entry_for_url(page URL)` (the most specific domain).
@@ -13,21 +19,30 @@ What happens, in code, in this order:
    fill and every submit, the page, the frame, the element's own document and the live form target (`LIVE_JS`); the
    element by its handle, bound to its document. A password or code goes only into a form whose method is an
    explicit post (or no form: a script sends it), and never into a form with a submitter (visible or not) that
-   submits elsewhere or by another method. A form is submitted by its button, or by requestSubmit() with no
-   submitter (its own method and action), never by Enter (fields outside any form only). The request guard
-   (`RequestGuard`) stays on the browser for the rest of the task, on every context and page: any request carrying
-   the password, a code or the seed, in any encoding, in its URL, body or headers, to a host off the entry's
-   domains is aborted, each redirect hop too (CDP).
+   submits elsewhere or by another method, or that opens its answer in another tab or window (a target other than
+   empty or `_self`, on the form, a submitter or `<base>`). A form is submitted by its button, or by
+   requestSubmit() with no submitter (its own method and action), never by Enter (fields outside any form only).
+   The request guard (`RequestGuard`) stays on the browser for the rest of the task, on every context, and on
+   Scout's own pages and those opened from them (never the user's tabs): any request carrying the password, a code
+   or the seed, in any encoding, in its URL, body or headers, to a host off the entry's domains is aborted, each
+   redirect hop too (CDP), and so is a WebSocket whose URL carries one. Strict during a sign-in: a body it cannot
+   read counts as carrying one. Light after it: such a body goes.
 3. The site profile (the agent, `Scout._sign_in_profile`): the browser moves to the entry's site profile so the
    sign-in persists; none for the site: one is made from the profile of the task's route. Never across the Tor choice.
 4. The fields (FIELD_RULES, one ordered table), the submit control (SUBMIT_RULES), steps (user name, then Next, then
    password; a one-time-code step) up to STEP_LIMIT. A CAPTCHA or bot check ends in a hand-off. A one-time code comes
-   from the entry's seed (`vault.otp_now`); no seed: a hand-off ("enter the code sent to you").
+   from the entry's seed (`vault.otp_now`), typed only into a single code field in a challenge form; no seed, or
+   the code asked in several boxes: a hand-off ("enter the code sent to you").
 5. Each submit goes through the approval gate as an `Action(kind="sign-in")`: the payment and identity classes come
    first (a sign-in on a payment page still asks the person); an ordinary sign-in needs no approval in any mode.
-6. The outcome (OUTCOME_RULES): signed in, or a failure with its reason. A failure ends: a second `sign_in` for the
-   same site in the task is refused (ATTEMPT_LIMIT) and the failure is a Q8 hint (`sign-in-failed`); every field it
-   filled that is still on the page is emptied first.
+6. The outcome (OUTCOME_RULES), judged conservatively: a code field left on the page (`code_fields`) is never a
+   success; an informational box is no error. Signed in, or a failure with its reason. A failure ends: a second
+   `sign_in` for the same site in the task is refused (ATTEMPT_LIMIT) and the failure is a Q8 hint
+   (`sign-in-failed`); every field it filled that is still on the page is emptied first.
+
+Limits that remain (docs/SETUP.md §4.6): what is sent over an open WebSocket is not read, and a socket a worker
+opens is not seen; a tab opened with no link to Scout's pages gets only the context route (no redirect hops); after
+a sign-in an unreadable body goes.
 
 The secret never leaves the vault and the page. Values are filled by Playwright's `fill` on the located element:
 through no agent tool, into no log. The page JS here reads attributes and label texts, never a field's value. A
@@ -54,7 +69,7 @@ from typing import Any, Callable
 from urllib.parse import unquote, unquote_plus, urlsplit
 
 from . import sitematch
-from .approvals import Action, normalise, page_action
+from .approvals import CARD_FIELD, Action, normalise, page_action
 
 ATTEMPT_LIMIT = 1          # sign-in attempts per site and task that may fail; the next one is refused
 STEP_LIMIT = 4             # submits in one sign-in (user name, password, one-time code, and one more)
@@ -142,7 +157,8 @@ class Survey:
     form_actions: dict[tuple[int, int], str | None] = field(default_factory=dict)
     foreign_password: bool = False           # a password field in a frame that failed the domain check
     text: str = ""
-    alerts: str = ""                         # the text of alert regions (role=alert, aria-live, error classes)
+    alerts: str = ""                         # the text of alert regions (role=alert, aria-live=assertive)
+    class_alerts: str = ""                   # ... of elements whose class or id says error, alert or invalid
 
     def passwords(self) -> list[Field]:
         return [f for f in self.fields if f.type == "password"]
@@ -159,8 +175,9 @@ USER_WORDS = re.compile(r"(?<!\w)(user\w*|e ?mail\w*|login|log in|sign in|accoun
 # One-time-code wording only: never a bare "code", "token", "verification" or "authenticat*" (a postal code, a promo
 # code, an API token). Read over normalised names (lower case, `_ - / .` as spaces, camelCase split).
 OTP_WORDS = re.compile(r"(?<!\w)(otp|totp|2fa|mfa|one ?time( pass ?code| code| password| pin)?|passcode|"
-                       r"verification code|security code|authentication code|authenticator code|"
-                       r"(log ?in|sign ?in) code|2 ?step|two ?step|sms code|"
+                       r"verification code|security code|authentication code|authenticator( app)? code|"
+                       r"(log ?in|sign ?in) code|2 ?step|two ?step|sms code|(6|six) ?digit code|"
+                       r"two ?factor( authentication)?( code)?|auth code|google authenticator|"
                        r"bestatigungscode|einmalcode|codigo de verificacion|code de verification|"
                        r"κωδικος επαληθευσης)(?!\w)")
 
@@ -171,9 +188,33 @@ def _tokens(f: Field) -> set[str]:
 
 def challenge_form(f: Field, fields: list[Field]) -> bool:
     """A one-time code goes only into a challenge form: the code field is the only text-like input of its form (or,
-    outside any form, of its frame); hidden inputs are never surveyed. A card form's "security code" beside a card
-    number, or a search form's code field beside other inputs, is no challenge."""
-    return all(g.k == f.k for g in fields if g.form == f.form)
+    outside any form, of its frame); hidden inputs, checkboxes ("remember this device") and type=search inputs are
+    not counted (never surveyed, or no part of a challenge), nor inputs of other forms. A card form's "security
+    code" beside a card number, or a code field beside other inputs, is no challenge."""
+    return all(g.k == f.k or g.type == "search" for g in fields if g.form == f.form)
+
+
+def card_code(f: Field, fields: list[Field]) -> bool:
+    """A card's security code, not a one-time code: the field itself is a cc-* field, or another field of its form
+    is a card field (a cc-* autocomplete, or card wording: approvals.CARD_FIELD)."""
+    if any(t.startswith("cc-") for t in _tokens(f)):
+        return True
+    return any(g.k != f.k and g.form == f.form and (any(t.startswith("cc-") for t in _tokens(g))
+                                                    or bool(CARD_FIELD.search(g.text))) for g in fields)
+
+
+def code_fields(fields: list[Field], *, after_secret: bool = True) -> list[Field]:
+    """Every one-time-code field on the page, in a challenge form or not: autocomplete=one-time-code, or (once a
+    password or code was sent) OTP wording, but a card's security code. Used to judge (a sign-in with one of these
+    left on the page is never a success) and to find split code boxes; a code is typed only by FIELD_RULES."""
+    out = []
+    for f in fields:
+        if f.type == "password":
+            continue
+        if "one-time-code" in _tokens(f) or (after_secret and f.type in TEXT_TYPES and bool(OTP_WORDS.search(f.text))
+                                             and not card_code(f, fields)):
+            out.append(f)
+    return out
 
 
 @dataclass(frozen=True)
@@ -219,6 +260,7 @@ class Picked:
     password: Field | None = None
     otp: Field | None = None
     problem: str | None = None
+    split_code: bool = False            # the code is asked in several boxes of one form: a person enters it
 
 
 def pick(fields: list[Field], *, after_secret: bool) -> Picked:
@@ -246,6 +288,11 @@ def pick(fields: list[Field], *, after_secret: bool) -> Picked:
             out.password = with_user[0]
         out.username = next((u for u in users if u.form == out.password.form), None)
         return out
+    per_form: dict[tuple[int, int], int] = {}
+    for f in code_fields(fields, after_secret=after_secret):
+        per_form[f.form] = per_form.get(f.form, 0) + 1
+    if any(n > 1 for n in per_form.values()):        # split boxes (one digit each): never typed by Scout
+        return Picked(split_code=True)
     otps = fields_for("otp", fields, after_secret=after_secret)
     if otps:
         if len({f.form for f in otps}) > 1:
@@ -309,9 +356,11 @@ def submit_for(anchor: Field, buttons: list[Button], *, secret_step: bool = True
 
 # -- the outcome rules ---------------------------------------------------------------------------------------------
 
-# Error words count only (a) while a password or real code field is still on the page, (b) inside an alert region
-# (role=alert, aria-live=assertive, an element whose class or id says error, alert or invalid: Survey.alerts), or
-# (c) as a sign-in-specific phrase anywhere (SIGN_IN_ERRORS). "0 failed builds" on a dashboard is none of them.
+# Error words count only (a) while a password or code field is still on the page, (b) inside an alert region
+# (role=alert, aria-live=assertive: Survey.alerts), (c) inside an element whose class or id says error, alert or
+# invalid (Survey.class_alerts) while a password or code field is left, else only as a sign-in phrase there, or
+# (d) as a sign-in-specific phrase anywhere (SIGN_IN_ERRORS). An informational box (alert-info, alert-success,
+# notice...) is no alert region. "0 failed builds" on a dashboard is none of them.
 ERROR_WORDS = re.compile(r"(?<!\w)(incorrect|invalid|wrong|not recogni[sz]ed|does ?n[o']?t match|do ?n[o']?t match|"
                          r"try again|failed|unknown (user|account|email)|no account|could ?n[o']?t sign|unable to sign|"
                          r"falsch|ungultig|fehlgeschlagen|incorrecto|incorrecta|invalido|errato|errata|"
@@ -333,7 +382,7 @@ class Facts:
     secret_sent: bool           # a password or a one-time code was submitted in this sign-in
     password_field: bool        # a password field is still (or again) on the page
     error_text: bool            # error words appeared that were not on the page before the submit
-    otp_field: bool             # a one-time-code field is still (or again) on the page
+    otp_field: bool             # a one-time-code field is on the page (code_fields: in a challenge form or not)
     path_changed: bool          # the page moved to another path ...
     same_site: bool             # ... on the entry's domains
 
@@ -380,6 +429,7 @@ def sign_in_errors(before: "Survey", after: "Survey", *, fields_left: bool) -> b
     """Whether the page after a submit shows a sign-in error, by the three rules above (new since the submit)."""
     return ((fields_left and new_errors(before.text, after.text))
             or new_errors(before.alerts, after.alerts)
+            or new_errors(before.class_alerts, after.class_alerts, ERROR_WORDS if fields_left else SIGN_IN_ERRORS)
             or new_errors(before.text, after.text, SIGN_IN_ERRORS))
 
 
@@ -453,13 +503,22 @@ def _survey_js() -> str:
     widgets = document.querySelectorAll('.g-recaptcha, .h-captcha, .cf-turnstile, [data-sitekey], [id*=captcha i], ' +
                                         '[class*=captcha i], [name*=captcha i]').length;
   } catch (e) { widgets = 0; }
-  let alerts = '';
+  // alert regions: role=alert or aria-live=assertive (alerts), and elements whose class or id says error, alert or
+  // invalid (classAlerts); an informational one (alert-info, alert-success, notice, ...) is neither
+  const INFO = new Set(['alert-info', 'alert-success', 'alert-primary', 'alert-secondary', 'alert-light', 'alert-dark',
+                        'notice', 'info', 'success']);
+  const informational = (e) => [...e.classList].some(c => INFO.has(c.toLowerCase()));
+  let alerts = '', classAlerts = '';
   try {
-    alerts = [...document.querySelectorAll('[role=alert], [aria-live=assertive], [class*=error i], [id*=error i], ' +
-                                          '[class*=alert i], [id*=alert i], [class*=invalid i], [id*=invalid i]')]
-      .filter(vis).map(e => _text(e.innerText || '')).join(' \n ').slice(0, 4000);
-  } catch (e) { alerts = ''; }
-  return {fields, buttons, formActions, frames, widgets, alerts, title: document.title || '',
+    const strong = [...document.querySelectorAll('[role=alert], [aria-live=assertive]')]
+      .filter(e => vis(e) && !informational(e));
+    const weak = [...document.querySelectorAll('[class*=error i], [id*=error i], [class*=alert i], [id*=alert i], ' +
+                                               '[class*=invalid i], [id*=invalid i]')]
+      .filter(e => vis(e) && !informational(e) && !strong.includes(e));
+    alerts = strong.map(e => _text(e.innerText || '')).join(' \n ').slice(0, 4000);
+    classAlerts = weak.map(e => _text(e.innerText || '')).join(' \n ').slice(0, 4000);
+  } catch (e) { alerts = ''; classAlerts = ''; }
+  return {fields, buttons, formActions, frames, widgets, alerts, classAlerts, title: document.title || '',
           text: _text(document.body ? document.body.innerText : '').slice(0, 6000)};
 }
 """
@@ -470,9 +529,10 @@ SURVEY_JS = _survey_js()
 
 def _live_js() -> str:
     """Read at the moment of typing or submitting, on the element itself (its own document): the document's URL,
-    whether the element is still in it, and where and how its form submits now (the submitter's formaction and
-    formmethod, else the form's action and method, by getAttribute; a script may have changed them since the
-    survey). Never a value."""
+    whether the element is still in it, and where, how and into which window its form submits now (the submitter's
+    formaction, formmethod and formtarget, else the form's action, method and target, else <base target>, by
+    getAttribute; a script may have changed them since the survey), and the same of every submitter. Never a
+    value."""
     from .browser.agent_tools import FORM_JS
     return "(el, btn) => {" + FORM_JS + r"""
   const doc = el.ownerDocument;
@@ -494,6 +554,11 @@ def _live_js() -> str:
   const m = pick('method');
   out.method = m === null ? null : m.trim().toLowerCase();
   out.action = resolve(pick('action'));
+  // where the response opens: the submitter's formtarget, else the form's target, else the document's <base target>
+  // (a new tab is a page Scout did not open and does not watch the way it watches its own)
+  const base = doc.querySelector('base[target]');
+  const t = pick('target');
+  out.target = (t !== null ? t : (base ? (_attr(base, 'target') || '') : '')).trim().toLowerCase();
   // every submitter of the form that is not disabled, visible or not (a 1x1 button is still the default button):
   // its own formaction and formmethod, when it has them
   out.submitters = [];
@@ -503,7 +568,8 @@ def _live_js() -> str:
   for (const b of all) {
     if (!isSub(b) || _has(b, 'disabled')) continue;
     out.submitters.push({action: _has(b, 'formaction') ? resolve(_attr(b, 'formaction')) : null,
-                         method: _has(b, 'formmethod') ? (_attr(b, 'formmethod') || '').trim().toLowerCase() : null});
+                         method: _has(b, 'formmethod') ? (_attr(b, 'formmethod') || '').trim().toLowerCase() : null,
+                         target: _has(b, 'formtarget') ? (_attr(b, 'formtarget') || '').trim().toLowerCase() : null});
   }
   return out;
 }
@@ -578,6 +644,7 @@ async def survey(page: Any, domains: tuple[str, ...], *, after_secret: bool = Fa
         if fr is main:
             out.text = raw.get("text") or ""
         out.alerts += (" \n " if out.alerts else "") + str(raw.get("alerts") or "")
+        out.class_alerts += (" \n " if out.class_alerts else "") + str(raw.get("classAlerts") or "")
         for f in raw.get("fields") or []:
             out.fields.append(Field(k=str(f["k"]), type=str(f.get("type") or "text"),
                                     autocomplete=str(f.get("autocomplete") or ""),
@@ -668,7 +735,9 @@ class RequestGuard:
     """For the rest of a task once it has run sign_in for a site: any request that carries the entry's password, a
     code computed for it or its seed (never the user name: it is no secret to the site's neighbours), in its URL, its
     body or any header, raw or in any encoding (`variants`), to a host off the entry's domains (sitematch's rule,
-    `url_problem`), is aborted. A body that cannot be read counts as carrying one.
+    `url_problem`), is aborted. While a sign-in runs (`active`), a body that cannot be read counts as carrying one;
+    after it, such a body passes (the guard stays light for ordinary research: it still blocks every readable
+    secret).
 
     It runs in two places on the browser (BrowserRunner.add_guard): a route on every context the task's browser opens
     (site-profile switches too), and a CDP Fetch interception on every page, which also sees each hop of a redirect
@@ -718,23 +787,40 @@ class RequestGuard:
 
     def judge(self, url: str, headers: Any, body: str | None) -> bool:
         """True: abort this request. `headers` a dict or (name, value) pairs; `body` None when it could not be
-        read."""
+        read. A body that cannot be read counts as carrying a secret only while a sign-in is running (`active`: the
+        strict guard); afterwards it passes (an ordinary upload to another site), and the readable parts are still
+        checked."""
         try:
             off = url_problem(url, self.domains) is not None
             if not off:
                 return False
             pairs = list(headers.items()) if isinstance(headers, dict) else list(headers or [])
-            unread = body is None
+            unread = body is None and self.active
             carried = (unread or self.carries(url) or self.carries(body)
                        or any(self.carries(f"{k}: {v}") or self.carries(str(v)) for k, v in pairs))
         except Exception:  # noqa: BLE001 - a request Scout cannot judge, off the entry's domains: aborted
             carried, unread = True, True
         if carried:
-            with self._lock:
-                self.blocks += 1
-                if not self.active:
-                    self.pending.append((str(url)[:300], unread))
+            self._count(url, unread)
         return carried
+
+    def judge_socket(self, url: str) -> bool:
+        """True: close this WebSocket: its URL carries a secret (raw or decoded) to a host off the entry's domains
+        (ws and wss are checked as http and https)."""
+        try:
+            as_http = re.sub(r"(?i)^ws(s?)://", r"http\1://", str(url))
+            carried = url_problem(as_http, self.domains) is not None and self.carries(str(url))
+        except Exception:  # noqa: BLE001
+            carried = True
+        if carried:
+            self._count(url, False)
+        return carried
+
+    def _count(self, url: Any, unread: bool) -> None:
+        with self._lock:
+            self.blocks += 1
+            if not self.active:
+                self.pending.append((str(url)[:300], unread))
 
     def drain(self) -> list[tuple[str, bool]]:
         """The requests blocked outside a sign-in since the last drain: (URL, whether only because its body could
@@ -748,7 +834,11 @@ class RequestGuard:
         try:
             try:
                 buf = request.post_data_buffer
-                body = buf.decode("utf-8", "replace") if buf else ""
+                if buf is None:           # a POST (or another method with a body) whose body Playwright does not
+                    method = str(getattr(request, "method", "GET") or "GET").upper()   # have (a file, a stream)
+                    body = "" if method in ("GET", "HEAD", "OPTIONS") else None
+                else:
+                    body = buf.decode("utf-8", "replace")
             except Exception:  # noqa: BLE001 - a body that cannot be read may carry anything
                 body = None
             try:
@@ -767,17 +857,31 @@ class RequestGuard:
 
 
 def cdp_request_body(request: dict) -> str | None:
-    """A CDP Fetch request's body as text: postData, else the postDataEntries' bytes; None when it has one that CDP
-    did not include (it could carry anything)."""
-    if request.get("postData") is not None:
-        return str(request["postData"])
+    """A CDP Fetch request's body as text: the postDataEntries' bytes, else postData; None when any part of it is
+    not included (an entry without bytes: a file, a blob, a stream; or hasPostData with nothing to read): it could
+    carry anything. postData alone is not trusted while an entry lacks its bytes (Chromium leaves such parts out of
+    postData)."""
     entries = request.get("postDataEntries")
     if entries:
+        if not isinstance(entries, list) or any(not isinstance(e, dict) or e.get("bytes") is None for e in entries):
+            return None
         try:
-            return "".join(base64.b64decode(e.get("bytes") or "").decode("utf-8", "replace") for e in entries)
+            return "".join(base64.b64decode(e["bytes"]).decode("utf-8", "replace") for e in entries)
         except Exception:  # noqa: BLE001
             return None
+    if request.get("postData") is not None:
+        return str(request["postData"])
     return None if request.get("hasPostData") else ""
+
+
+def target_problem(target: Any) -> str | None:
+    """None when a form's response opens in its own window (no target, or `_self`); else why not. A new tab or
+    another window (`_blank`, a name, `_parent`, `_top`) is a page Scout did not open: its requests and redirects are
+    not watched the way Scout's own page is, so credentials are never sent into one."""
+    if target is None or str(target).strip().lower() in ("", "_self"):
+        return None
+    return f"opens its answer in another window or tab (target={str(target)[:30]!r}); Scout does not send " \
+           "credentials there"
 
 
 class SignIn:
@@ -850,6 +954,9 @@ class SignIn:
             if secret_step and live.get("method") != "post":
                 return refused("the sign-in form sends with GET (no method=\"post\"): the password or code would "
                                "go into the address, where histories and logs keep it", "hand_to_human")
+            why = target_problem(live.get("target"))
+            if why:
+                return refused(f"the sign-in form {why}", "hand_to_human")
             subs = live.get("submitters")
             if not isinstance(subs, list):
                 return refused("Scout could not read the sign-in form's buttons", "hand_to_human")
@@ -858,6 +965,9 @@ class SignIn:
                 if a is not None and url_problem(a, self.domains):
                     return refused(f"a button of the sign-in form submits to another place: "
                                    f"{url_problem(a, self.domains)}", gate="sign-in-domain")
+                why = target_problem(b.get("target") if isinstance(b, dict) else "invalid")
+                if why:
+                    return refused(f"a button of the sign-in form {why}", "hand_to_human")
                 m = b.get("method") if isinstance(b, dict) else "invalid"
                 if secret_step and m is not None and m != "post":
                     return refused("a button of the sign-in form sends with another method than POST "
@@ -1031,6 +1141,12 @@ class SignIn:
                              ["Open the URL in the live view or the browser window", "Solve the check",
                               "Sign in", "Resume the task"])
 
+    def _code_handoff(self, s: Survey, why: str = "the vault entry has no seed for one") -> Stop:
+        return self._handoff(s, f"Sign-in to {self.entry.site}: the site asks for a one-time code, and {why}. "
+                                "Enter the code sent to you.",
+                             ["Open the URL in the live view or the browser window",
+                              "Enter the code sent to you (by app, text or mail)", "Submit it", "Resume the task"])
+
     def _code(self) -> str:
         code = self.otp(self.entry)
         self.secrets.add(code, "code")
@@ -1046,11 +1162,7 @@ class SignIn:
             sent = "password"
         elif p.otp is not None:
             if not entry.otp_seed:
-                raise self._handoff(s, f"Sign-in to {entry.site}: the site asks for a one-time code, and the "
-                                       "vault entry has no seed for one. Enter the code sent to you.",
-                                    ["Open the URL in the live view or the browser window",
-                                     "Enter the code sent to you (by app, text or mail)", "Submit it",
-                                     "Resume the task"])
+                raise self._code_handoff(s)
             fill = [(p.otp, self._code, "one-time code")]
             sent = "otp"
         else:
@@ -1112,8 +1224,10 @@ class SignIn:
             if s.captcha:
                 raise self._captcha(s)
             p = pick(s.fields, after_secret=self.secret_sent)
+            if p.split_code:                  # one box per digit: a person enters the code
+                raise self._code_handoff(s, "it is asked in several boxes, which Scout does not fill")
             if before is not None:
-                left = bool(s.passwords()) or bool(fields_for("otp", s.fields, after_secret=True))
+                left = bool(s.passwords()) or bool(code_fields(s.fields))
                 errors = sign_in_errors(before, s, fields_left=left)
                 wants = (p.otp is not None and "otp" not in sent) or \
                         (p.password is not None and "password" not in sent) or \
@@ -1135,11 +1249,20 @@ class SignIn:
                       submitted=self.submitted)
 
     def _outcome(self, before: Survey, after: Survey, errors: bool) -> Result:
+        """The outcome rules. A one-time-code field left on the page (code_fields: by autocomplete or OTP wording,
+        in a challenge form or not) is never a success: with no error shown, a hand-off for the code when the entry
+        has no seed or Scout would not type into that field, else "could not confirm"."""
         same = url_problem(after.url, self.domains) is None
+        codes = code_fields(after.fields)
         facts = Facts(secret_sent=self.secret_sent, password_field=bool(after.passwords()), error_text=errors,
-                      otp_field=bool(fields_for("otp", after.fields, after_secret=True)),
+                      otp_field=bool(codes),
                       path_changed=urlsplit(after.url).path != urlsplit(before.url).path, same_site=same)
         ok, why = outcome(facts)
         if ok:
             return Result(True, "signed-in", why, submitted=True)
+        if codes and why == UNCLEAR and same and not facts.password_field:
+            if not self.entry.otp_seed:
+                return self._code_handoff(after).result
+            if not fields_for("otp", after.fields, after_secret=True):
+                return self._code_handoff(after, "its field is not one Scout types a code into").result
         return Result(False, "failed", why, NEXT_FAILED, submitted=self.submitted)
