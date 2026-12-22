@@ -1037,3 +1037,115 @@ def test_the_fake_and_executor_edges():
     result = ex.run(cmds, f.frame.mapping)
     assert result.lines[0].status == "timeout"
     ex._remaining = real
+
+
+# ================================================================================= last fixes (C1, C2: N1 to N7)
+# N1: a failed check of what is held is always reported.
+def test_n1_a_held_check_that_fails_after_a_failed_release_all_is_always_reported():
+    """ctrl is down in the backend (the executor never pressed it); release all and held() fail: shift's key-up goes
+    out, but nothing can confirm ctrl is up, so the turn says letting go failed."""
+    f = fake().fail("release_all").fail("held", times=2)
+    f.state.apply(ev.KeyDown("ctrl"))
+    result, f = run("hold shift", f)
+    assert not result.ok and result.release_error and "what is held" in result.release_error
+    assert f.state.keys == ["ctrl"]                         # the fake still holds it: the error was not hidden
+
+
+# N2: a turn never starts while a release is pending.
+def test_n2_a_failed_release_of_what_only_the_backend_held_is_let_go_before_the_next_turn_runs():
+    f = fake().fail("release_all").fail("post", after=1)    # the click goes out; the key-up for ctrl fails
+    f.state.apply(ev.KeyDown("ctrl"))
+    ex = be.Executor(f, sleep=lambda s: None)
+    first = ex.run(turn("click 1 1", f), f.frame.mapping)
+    assert first.release_error and first.released == [] and ex.held.empty and f.state.keys == ["ctrl"]
+    second = ex.run(turn("click 2 2", f), f.frame.mapping)
+    downs = [i for i, e in enumerate(f.posted) if isinstance(e, ev.MouseDown)]
+    assert len(downs) == 2 and f.posted.index(ev.KeyUp("ctrl")) < downs[1]
+    assert second.ok and "ctrl" in second.released and f.state.empty
+
+
+def test_n2_a_turn_runs_nothing_while_letting_go_still_fails():
+    f = fake().fail("release_all", times=9).fail("held", times=9)
+    ex = be.Executor(f, sleep=lambda s: None)
+    first = ex.run(turn("click 1 1", f), f.frame.mapping)
+    assert first.release_error and ex.held.empty
+    second = ex.run(turn("click 2 2", f), f.frame.mapping)
+    assert [r.status for r in second.lines] == ["skipped"] and second.release_error and not second.ok
+    assert sum(isinstance(e, ev.MouseDown) for e in f.posted) == 1
+
+
+def test_n2_a_let_go_cut_short_by_an_interrupt_is_done_again_before_the_next_turn():
+    f = fake().raise_in("release_all", KeyboardInterrupt())
+    f.state.apply(ev.KeyDown("ctrl"))
+    ex = be.Executor(f, sleep=lambda s: None)
+    with pytest.raises(KeyboardInterrupt):
+        ex.run(turn("click 1 1", f), f.frame.mapping)
+    assert f.state.keys == ["ctrl"]
+    second = ex.run(turn("click 2 2", f), f.frame.mapping)
+    downs = [i for i, e in enumerate(f.posted) if isinstance(e, ev.MouseDown)]
+    assert second.ok and f.posted.index(ev.KeyUp("ctrl")) < downs[1] and "ctrl" in second.released
+
+
+# N3: `released` names only what was really let go; the first let-go of a turn is in its result.
+def test_n3_a_failed_fallback_post_lets_go_of_nothing_and_the_next_turn_reports_what_it_let_go():
+    f = fake().fail("release_all").fail("post", after=1)
+    ex = be.Executor(f, sleep=lambda s: None)
+    first = ex.run(turn("hold shift", f), f.frame.mapping)
+    assert first.release_error and first.released == [] and ex.held.keys == ["shift"]
+    assert "let go of" not in first.text()
+    second = ex.run(turn("wait 0", f), f.frame.mapping)
+    assert second.ok and second.released == ["shift"] and f.state.empty
+
+
+def test_a_post_interrupted_part_way_by_raise_after_still_lets_go():
+    cmds, f = prepared("click 1 1")
+    f.raise_after(2, KeyboardInterrupt())                   # the move and the press go out, then the interrupt
+    with pytest.raises(KeyboardInterrupt):
+        execute(cmds, f)
+    assert f.posted[:2] == [ev.MouseMove(1.5, 1.5), ev.MouseDown()] and f.state.empty
+    assert f.released == [["mouse_left"]]
+
+
+# N4: an unknown-verb refusal never echoes quoted text.
+@pytest.mark.parametrize("line", ['"hunter2-Zq9"', '="hunter2-Zq9"', '#3"hunter2-Zq9"', "“hunter2-Zq9”",
+                                  "'hunter2-Zq9'", "”hunter2-Zq9”", 'say "hunter2-Zq9"'])
+def test_n4_an_unknown_verb_refusal_never_echoes_quoted_text(line):
+    t = c.parse(line)
+    assert len(t.refused) == 1 and not t.commands
+    r = t.refused[0]
+    for shown in (r.raw, r.reason, r.text(), *t.reasons(), repr(t), repr(r)):
+        assert "hunter2" not in shown, shown
+    with pytest.raises(c.Bad) as e:
+        c.parse_line(line, c.Context("grid", (0, 0), None))
+    assert "hunter2" not in str(e.value)
+    assert ("verb before quoted text" in r.reason) if line[0] in "\"'“”" else ("unknown verb" in r.reason)
+
+
+# N5: the seam checks an action's text and every event's class.
+def test_n5_act_takes_text_only_for_type_and_post_takes_only_the_known_event_classes():
+    f = fake()
+    for action, text in (("press", 5), ("focus", b"x"), ("press", ""), ("type", None), ("type", 5)):
+        assert f.act(FIELD, action, text).code == "refused", (action, text)
+    assert f.acted == [] and f.act(FIELD, "type", "x").ok and f.act(FIELD, "focus").ok
+
+    @dataclasses.dataclass(frozen=True)
+    class Sneaky(ev.KeyDown):
+        pass
+    for e in (ev.Event(), Sneaky("ctrl")):
+        assert be.event_problem(e) and f.post([e]).code == "refused", e
+    assert f.posted == []
+
+
+# N6: ASCII only in a wait.
+@pytest.mark.parametrize("line", ["wait 5ſ", "wait 5 s", "wait 5ｓ"])
+def test_n6_a_wait_unit_is_ascii(line):
+    assert refused(line)
+
+
+# N7: an app name is never empty or untrimmed, at the parser and again at the seam.
+def test_n7_an_app_name_is_not_empty_and_has_no_spaces_around_it():
+    f = fake()
+    for target in ("", "   ", " Firefox", "Firefox ", "\tFirefox"):
+        assert c.app_problem(target), target
+        assert f.open(target, "app").code == "refused", target
+    assert f.opened == [] and one('open " Firefox "').target == "Firefox" and f.open("Firefox", "app").ok

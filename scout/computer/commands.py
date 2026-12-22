@@ -657,7 +657,7 @@ def _p_release_mouse(rest: str, ctx: Context) -> dict:
     return {"button": _button(rest)}
 
 
-_WAIT = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(ms|s)?", re.I)
+_WAIT = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*(ms|s)?", re.I | re.A)     # ASCII: no ſ for s, no odd spaces
 
 
 def _p_wait(rest: str, ctx: Context) -> dict:
@@ -714,7 +714,11 @@ def folder_for(target: str) -> str | None:
 def app_problem(target: str) -> str | None:
     """None for an app name: letters, digits, spaces, dots, hyphens and underscores, not starting with a hyphen or a
     dot, no word starting with a hyphen, no `..`; anything else (a path, a flag, a UNC path, a drive) is refused
-    with the reason."""
+    with the reason; so is an empty name, or one with spaces around it."""
+    if not target.strip():
+        return "an app name is not empty"
+    if target != target.strip():
+        return "an app name has no spaces before or after it"
     if any(ch in "/\\" for ch in target):
         return "open takes an app name or a known folder by name, never a path (no / or \\)"
     if ":" in target:
@@ -903,7 +907,8 @@ def _all_verbs() -> list[str]:
     return seen
 
 
-_QUOTED_PART = re.compile(r"([\"'“‘]).*", re.S)
+_QUOTES = "\"'“‘”’"
+_QUOTED_PART = re.compile(f"([{_QUOTES}]).*", re.S)
 
 
 def shown_line(s: str) -> str:
@@ -960,8 +965,11 @@ def parse_line(line: str, ctx: Context, *, number: int = 1) -> Command:
     s = clean(line)
     found = _match(s)
     if found is None:
-        first = _WORD.match(s)
-        word = first.group(0).lower() if first else s.split()[0] if s.split() else s
+        shown = shown_line(s)                    # the word comes from the line as shown: never quoted text
+        first = _WORD.match(shown)
+        word = first.group(0).lower() if first else re.split(f"[\\s{_QUOTES}]", shown, maxsplit=1)[0]
+        if not word:
+            raise Bad(f"expected a verb before quoted text; a line is one of: {', '.join(_all_verbs())}")
         heads = [h for v in VERBS for h in (v.name.split()[0], *v.aliases)]
         near = difflib.get_close_matches(word, heads, n=2, cutoff=0.6)
         hint = f" (did you mean {' or '.join(dict.fromkeys(near))}?)" if near else ""

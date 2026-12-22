@@ -57,7 +57,7 @@ class FakeBackend(Backend):
         self.calls: list[str] = []
         self.posted: list[ev.Event] = []
         self.acted: list[tuple[str, int, str | None]] = []
-        self.opened: list[str] = []
+        self.opened: list[tuple[str, str]] = []
         self.released: list[list[str]] = []
         self.state = ev.Held()
         self._script: dict[str, list[tuple[str, Any]]] = {op: [] for op in OPERATIONS}

@@ -200,7 +200,7 @@ class Backend(ABC):
             return Result.fail(f"{self.name}: act needs an Element", "refused")
         if action == "type" and element.password:
             return Result.fail("typing into a password field is refused", "refused")
-        if (action == "type") != isinstance(text, str):
+        if (not isinstance(text, str)) if action == "type" else (text is not None):
             return Result.fail(f"{self.name}: {action} takes {'a text' if action == 'type' else 'no text'}",
                                "refused")
         return self._call(f"{action} #{element.id}", timeout, lambda: self._act(element, action, text, timeout),
@@ -221,10 +221,14 @@ class Backend(ABC):
                           lambda v: isinstance(v, list) and all(isinstance(k, str) for k in v))
 
 
+INPUT_EVENTS = (ev.MouseMove, ev.MouseDown, ev.MouseUp, ev.KeyDown, ev.KeyUp, ev.Text, ev.Scroll)
+
+
 def event_problem(e: Any) -> str | None:
-    """Why `post` refuses an event, or None: an input event (`posts_input`) whose fields are what they must be."""
-    if not isinstance(e, ev.Event) or not e.posts_input:
-        return f"post takes input events only, not {type(e).__name__}"
+    """Why `post` refuses an event, or None: an input event of one of the known classes (`INPUT_EVENTS`, by its
+    exact class: a bare `Event` or a subclass is refused) whose fields are what they must be."""
+    if type(e) not in INPUT_EVENTS or not e.posts_input:
+        return f"post takes input events only ({', '.join(t.__name__ for t in INPUT_EVENTS)}), not {type(e).__name__}"
     if isinstance(e, ev.MouseMove) and not (ev.finite(e.x) and ev.finite(e.y)):
         return "a pointer move takes finite numbers"
     if isinstance(e, (ev.MouseDown, ev.MouseUp)) and e.button not in c.BUTTONS:
@@ -251,8 +255,7 @@ def open_problem(target: Any, what: Any) -> str | None:
         return c.url_problem(target)
     if what == "folder":
         return None if target in c.FOLDERS else f"no known folder {target!r}; known: {', '.join(c.FOLDERS)}"
-    return c.app_problem(target) or (None if target.strip() and c.folder_for(target) is None
-                                     else "an app name is not empty and not a folder's name")
+    return c.app_problem(target) or (None if c.folder_for(target) is None else "an app name is not a folder's name")
 
 
 # ------------------------------------------------------------------------------------------------ the results
@@ -344,6 +347,7 @@ class Executor:
         self.clock = clock
         self._sleep = sleep
         self.held = ev.Held()
+        self._release_pending = False           # a let-go failed or was cut short: let go before anything runs
 
     # -- time
     def _remaining(self) -> float:
@@ -459,13 +463,24 @@ class Executor:
 
     # -- letting go
     def _let_go(self, *, back: bool = True) -> "LetGo":
+        """Let go of everything (`_let_go_once`) and remember whether that went through: `_release_pending` is set
+        before it starts and cleared only when it returns no error, so a failure or an interrupt part way leaves it
+        set, and the next turn lets go again before it runs anything."""
+        self._release_pending = True
+        done = self._let_go_once(back=back)
+        self._release_pending = done.error is not None
+        return done
+
+    def _let_go_once(self, *, back: bool = True) -> "LetGo":
         """Let go of everything: a held button first back where it went down (`back`), then the backend's release
         all; if that fails, the release events of whatever the executor holds and the backend says it holds.
 
         `held` is cleared only once letting go went through (release all, or the release events posted), or once
         the backend says nothing is held and the executor knows of nothing: when letting go fails, what may be
         down stays in `held`, so the end of the turn (or the next turn) tries again, and the error is reported.
-        A failed move back is reported on its own (`back_error`): the button then goes up where the pointer is."""
+        A failed move back is reported on its own (`back_error`): the button then goes up where the pointer is.
+        When release all failed, an answer to what is held that could not be read is always an error (something
+        the executor never knew of may still be down); `released` names only what was really let go."""
         names = self.held.names()
         back_error = None
         if back and self.held.buttons and self.held.pressed_at and self._backend_holds_a_button():
@@ -478,6 +493,8 @@ class Executor:
             return LetGo(list(dict.fromkeys(names + list(r.value))), None, back_error)
         errors = [f"release all: {r.error}"]
         reported = self.backend.held(RELEASE_TIMEOUT)
+        if not reported.ok:                             # nothing can confirm what else is down: always an error
+            errors.append(f"asking the backend what is held: {reported.error}")
         theirs = list(reported.value) if reported.ok else []
         ups, unknown = _release_events(self.held, theirs)
         if unknown:
@@ -485,17 +502,15 @@ class Executor:
         if ups:
             r2 = self.backend.post(ups, RELEASE_TIMEOUT)
             if r2.ok:
-                self.held.clear()                       # what has a release event went up; an unknown name is
-                released = list(dict.fromkeys(names + [n for n in theirs if n not in unknown]))   # still an error
-                return LetGo(released, "; ".join(errors[1:]) or None, back_error)
+                self.held.clear()                       # what has a release event went up; an unknown name, or a
+                released = list(dict.fromkeys(names + [n for n in theirs if n not in unknown]))   # held() that
+                return LetGo(released, "; ".join(errors[1:]) or None, back_error)               # failed: an error
             errors.append(f"posting the releases: {r2.error}")
-            return LetGo(names, "; ".join(errors), back_error)
+            return LetGo([], "; ".join(errors), back_error)      # nothing is known to have gone up
         if reported.ok and not theirs and not names:
             self.held.clear()                           # the backend says nothing is down, and nothing is known
             return LetGo([], None, back_error)
-        if not reported.ok:
-            errors.append(f"asking the backend what is held: {reported.error}")
-        return LetGo(names, "; ".join(errors), back_error)
+        return LetGo([], "; ".join(errors), back_error)
 
     def _backend_holds_a_button(self) -> bool:
         """True unless the backend says no button is down (a backend cut short may have let go already)."""
@@ -513,14 +528,15 @@ class Executor:
             write: Callable[[str], Any] | None = None) -> TurnResult:
         """Run commands (a turn's `Turn.runnable`) on the screenshot they were written for (`mapping`).
 
-        Something still held from an earlier turn (letting go failed then) is let go first; if that fails again,
-        nothing in this turn runs."""
+        Something still held from an earlier turn, or a let-go that failed or was cut short then, is let go first;
+        if that fails again, nothing in this turn runs. What it let go (and a failed move back) is in the result."""
         commands = list(commands)
         if dry:
             return dry_run(commands, mapping, write)
         self._deadline = self.clock() + self.turn_timeout
         results: list[LineResult] = []
-        if not self.held.empty:
+        first = LetGo([], None, None)
+        if not self.held.empty or self._release_pending:
             first = self._let_go()
             if first.error:
                 results = [LineResult(x.line, _shown(x), "skipped", "keys or buttons from the last turn may still "
@@ -553,7 +569,9 @@ class Executor:
             done = LetGo([], None, None)
             if failed or not finished or self._needs_let_go():      # not finished: an interrupt is on its way out
                 done = self._let_go()
-        return TurnResult(results, done.released, done.error, done.back_error)
+        backs = [b for b in (first.back_error, done.back_error) if b]
+        return TurnResult(results, list(dict.fromkeys(first.released + done.released)), done.error,
+                          "; ".join(backs) or None)
 
 
 @dataclass(frozen=True)
