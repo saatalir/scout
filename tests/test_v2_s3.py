@@ -664,6 +664,9 @@ def scout_on(tor: bool):
     return s, opened
 
 
+scout_on.starts_no_browser = True
+
+
 def test_a_tor_task_makes_its_site_profile_from_the_tor_route(vm_cfg):
     add_entry(domains=("bank.example",))
     s, opened = scout_on(tor=True)

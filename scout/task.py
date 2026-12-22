@@ -55,6 +55,9 @@ def task_lock(folder: Path) -> Iterator[None]:
 
 
 def tasks_dir() -> Path:
+    if os.environ.get("PYTEST_CURRENT_TEST") and not os.getenv("SCOUT_TASKS_DIR"):
+        raise RuntimeError("SCOUT_TASKS_DIR is not set in a test: tests never write into the checkout's own folder "
+                           "(tests/conftest.py sets it to a temporary folder)")
     load_dotenv(ROOT / ".env", override=False)
     return Path(os.getenv("SCOUT_TASKS_DIR") or ROOT / "tasks").expanduser()
 

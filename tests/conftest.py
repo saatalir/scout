@@ -38,10 +38,14 @@ def _private_task_and_library_folders(tmp_path, monkeypatch):
     # A sub-agent part the test gave up (Q7: a stalled part's thread runs on as a daemon) wakes up later and still
     # writes its trace into TaskRecord.dir, which reads SCOUT_TASKS_DIR at that moment: once this fixture has put the
     # setting back, into the checkout's tasks/. Its thread ends before the test's folders are undone.
-    from timing import TEST_BROWSER_TIMEOUT
-    for t in threading.enumerate():
-        if t.name.startswith("scout-sub-") and t not in before:
-            t.join(TEST_BROWSER_TIMEOUT)
+    from timing import SLOW, TEST_BROWSER_TIMEOUT
+    parts = [t for t in threading.enumerate() if t.name.startswith("scout-sub-") and t not in before]
+    for t in parts:
+        t.join(2 * SLOW)                    # one that is just ending
+    late = [t for t in parts if t.is_alive()]
+    for t in late:
+        t.join(TEST_BROWSER_TIMEOUT)
+    assert not late, f"the test left sub-agent threads running: wake and join them in the test ({[t.name for t in late]})"
 
 
 # -- nothing is left in the checkout's own folders --------------------------------------------------------------------
@@ -122,13 +126,13 @@ def _own_site_profile_ports(monkeypatch):
     listening on a profile's port is attached to (hosts.start_local). With the fixed 9400, two test runs at once on
     one machine (or a test and a real Scout) gave their site profiles the same port, and one run's task attached to
     the other run's browser: its cookies and data went into the other run's folder. Each test starts from its own
-    random free block instead (below the ephemeral range, so outgoing connections do not take it meanwhile)."""
+    random free block instead (below the ephemeral ranges of macOS and Linux, so outgoing connections do not take it meanwhile)."""
     import random
     import socket
     from scout import site_profiles
     rng = random.SystemRandom()
     for _ in range(50):
-        base = rng.randrange(20000, 45000, 20)
+        base = rng.randrange(20000, 32000, 20)
         with socket.socket() as s:
             try:
                 s.bind(("127.0.0.1", base))
@@ -176,7 +180,9 @@ def _browser_limits_for_a_loaded_machine(monkeypatch):
 # `browser` when it starts the local Chromium: when its own code, or a helper or fixture of the tests that it calls
 # (followed through the test modules' functions, to any depth), creates a BrowserRunner, calls open_browser, starts
 # Playwright, or gives a Scout a browser profile. A test the rule cannot see through (a helper imported under another
-# name inside the test) carries @pytest.mark.browser itself. A test that starts a browser without the marker is named
+# name inside the test) carries @pytest.mark.browser itself; one that only builds a runner and never starts it carries
+# @pytest.mark.no_browser, and a helper of such tests sets `starts_no_browser = True` on itself, so quick safety tests
+# stay in the quick pass. A test that starts a browser without the marker is named
 # at the end of the run (below), so the rule stays honest.
 
 BROWSER_SIGNS = re.compile(r"\bBrowserRunner\(|\bopen_browser\(|_playwright\(|browser_profile=(?!None)")
@@ -193,7 +199,7 @@ def _code_objects(code: types.CodeType):
 
 def _uses_browser(fn: Any, seen: set) -> bool:
     fn = inspect.unwrap(fn)
-    if not isinstance(fn, types.FunctionType) or fn in seen:
+    if not isinstance(fn, types.FunctionType) or fn in seen or getattr(fn, "starts_no_browser", False):
         return False
     if fn in _uses:
         return _uses[fn]
@@ -224,7 +230,8 @@ def _item_uses_browser(item: pytest.Item) -> bool:
 
 def pytest_collection_modifyitems(config, items):
     for item in items:
-        if item.get_closest_marker("browser") is None and _item_uses_browser(item):
+        if (item.get_closest_marker("browser") is None and item.get_closest_marker("no_browser") is None
+                and _item_uses_browser(item)):
             item.add_marker(pytest.mark.browser)
 
 
@@ -304,7 +311,7 @@ _note_local_browsers()
 def pytest_sessionfinish(session, exitstatus):
     import os
     import shutil
-    if _left_outside_a_test():
+    if _left_outside_a_test() or _unmarked_browser_tests:
         session.exitstatus = pytest.ExitCode.TESTS_FAILED
     elif _OUTSIDE:
         shutil.rmtree(next(iter(_OUTSIDE.values())).parent, ignore_errors=True)

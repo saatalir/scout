@@ -1416,6 +1416,7 @@ class Scout:
                     classify=_outage,
                     on_retry=self._on_outage_retry)
             except Exception as e:  # noqa: BLE001
+                self._check_stop()          # a part given up while its turn hung writes nothing more, its trace included
                 allowed = MODEL_TIMEOUT_RETRIES if not self.deadline.expired else (1 if final else 0)
                 retry = _timed_out(e) and timeouts < allowed
                 smaller = budgets.after_timeout(budget, _request_timeout(self.llm), self._tokens_per_s) if retry \
@@ -1424,7 +1425,6 @@ class Scout:
                             error=f"{type(e).__name__}: {str(e)[:300]}", max_tokens=budget,
                             **({"retry_max_tokens": smaller} if smaller is not None else {}))
                 if retry:
-                    self._check_stop()      # a part given up while its turn hung: no retry, no sign of life
                     timeouts += 1
                     wait = MODEL_TIMEOUT_BACKOFF * 2 ** (timeouts - 1)
                     fewer = f" with max_tokens={smaller}" if smaller < budget else ""
@@ -1439,6 +1439,7 @@ class Scout:
                 if is_transient(e):
                     raise ModelUnavailable(f"{type(e).__name__}: {e}") from e
                 raise
+            self._check_stop()              # the same when the hung turn answers after all
             seconds = time.perf_counter() - t0
             if timed_out_at is not None and budget < timed_out_at:
                 self._timeout_learnt = True     # later turns start at what fits (budgets.run_fit)
@@ -1847,7 +1848,8 @@ class Scout:
                 rec.save()
             raise
         finally:
-            trace.event(rec.dir, "end", status=rec.status, pause_reason=rec.pause_reason, steps=len(rec.steps), files=len(rec.files))
+            if self.stop is None or not self.stop.is_set():     # a part given up: its parent wrote its end
+                trace.event(rec.dir, "end", status=rec.status, pause_reason=rec.pause_reason, steps=len(rec.steps), files=len(rec.files))
             if self._browser is not None and rec.status == "done" and self._browser.actions:
                 try:                                   # B5: a trace of what worked, for promotion into playbooks
                     playbooks.write_trace(rec.dir / "trace.yaml", self._browser.actions, rec.objective)

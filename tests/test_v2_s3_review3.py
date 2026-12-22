@@ -292,6 +292,7 @@ def test_a_file_upload_elsewhere_goes_after_a_sign_in(site, tmp_path):
 
 
 @pytest.mark.parametrize("active,aborted", [(True, True), (False, False)])
+@pytest.mark.no_browser
 def test_a_multipart_upload_whose_file_part_cdp_left_out_is_blocked_only_during_a_sign_in(active, aborted):
     """The local Chromium includes a file's bytes; another build (or a file-backed part) gives postData for the text
     parts and an entry without bytes for the file. During a sign-in that is unreadable: blocked; after it: it goes."""
@@ -442,6 +443,7 @@ def test_scrubbing_from_many_threads_stays_correct():
 
 # -- R6: sub-agents keep the guards and the wide hiding -------------------------------------------------------------
 
+@pytest.mark.no_browser
 def test_a_sub_agent_keeps_the_task_s_guards_and_secret_domains(tasks, monkeypatch):
     from scout.subtasks import Part
     rec = TaskRecord.create("Survey.", tor=False)

@@ -29,4 +29,5 @@ testpaths = ["tests"]
 markers = [
     "slow: takes 15 s or more (a click that waits for its timeout)",
     "browser: starts the local Chromium (set by tests/conftest.py); `pytest -m \"not browser\"` is the quick offline pass",
+    "no_browser: names a browser helper but starts none (keeps the test in the quick pass)",
 ]

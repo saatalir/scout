@@ -1052,7 +1052,7 @@ class SignIn:
             self._every_filled.append(h)
             await h.fill(value(), timeout=FILL_TIMEOUT_MS)
         try:
-            self.r.run(go(), timeout=30)
+            self.r.run(go(), timeout=max(30, FILL_TIMEOUT_MS / 1000 + 10))
         except Stop:
             raise
         except Exception:  # noqa: BLE001 - never an exception's text: it could quote what was typed
@@ -1144,7 +1144,7 @@ class SignIn:
                     pass
             await asyncio.sleep(SETTLE_SECONDS)
         try:
-            self.r.run(go(), timeout=60)
+            self.r.run(go(), timeout=max(60, 3 * LOAD_TIMEOUT_MS / 1000 + 10))
         except Stop:
             raise
         except Exception:  # noqa: BLE001

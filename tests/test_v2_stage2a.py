@@ -628,6 +628,7 @@ def test_a_tor_task_does_not_move_to_a_non_tor_site_profile(site):
     assert not any((scout_home() / "site-profiles" / "alpha").iterdir())    # its data was never opened
 
 
+@pytest.mark.no_browser
 def test_a_sub_agent_does_not_move():
     sp.add("alpha", ["alpha.test"], base="local-test")
     s = scout.agent.Scout(TaskRecord.create("q", tor=False), llm=object(), browser_profile="local-test",
@@ -907,6 +908,7 @@ def test_a_move_closes_only_scouts_tabs_in_the_old_profile(site, tmp_path, monke
 
 # F9: a resumed task opens its browser in the site profile it last moved to, while that still fits.
 
+@pytest.mark.no_browser
 def test_a_resumed_task_reopens_the_site_profile_it_moved_to():
     sp.add("bank", ["bank.test"], base="research")
     sp.add("bank-tor", ["bank.test"], base="research-tor")

@@ -201,6 +201,7 @@ def test_password_steps_are_refused(isolated):
     assert out["completed"] == 1 and not any(l.startswith("2.") for l in out["log"])   # nothing was typed
 
 
+@pytest.mark.no_browser
 def test_missing_params_and_unknown_names_are_explained(isolated):
     write(isolated, BOOK)
     rec = run([[call("run_playbook", playbook="test-pizza", params={"size": "medium"})],
@@ -211,6 +212,7 @@ def test_missing_params_and_unknown_names_are_explained(isolated):
     assert "no playbook named 'nope'" in second["error"] and "test-pizza" in second["error"]
 
 
+@pytest.mark.no_browser
 def test_no_hint_without_a_matching_playbook(isolated):
     write(isolated, BOOK)
     seen = []

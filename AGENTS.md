@@ -221,3 +221,4 @@ python -m scout handoffs [<id>]                        # check the hand-offs' dr
 | `SCOUT_SIGNUP_MAILBOX` | `mailtm` / `own` | V2 S5: the mailbox for the confirmation (a key of `signup.PROVIDERS`); `own` = the vault entry marked with `--mailbox-imap`, never with Tor on |
 | `SCOUT_SIGNUP_ACCEPT_TERMS` | `yes` / `no` | V2 S5: `yes` lets `sign_up` tick a terms box; otherwise such a form is handed to the person (default no) |
 | `SCOUT_CHAOS_DOWN` | comma list of hosts | **Tests and evals only:** makes those hosts unreachable (fault injection, eval task r12) |
+| `SCOUT_TEST_SLOW` | number | **Tests only:** multiplies the tests' time limits (`tests/timing.py`), for a loaded machine |
