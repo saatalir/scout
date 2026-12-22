@@ -71,7 +71,7 @@ class Desktop:
         host = self.profile.host
         self.tunnel = subprocess.Popen(
             ["ssh", *hosts.SSH_OPTS, *host.ssh_opts, "-N", "-o", "ExitOnForwardFailure=yes",
-             "-L", f"127.0.0.1:{local}:127.0.0.1:{self.info['view_port']}", host.target],
+             "-L", f"127.0.0.1:{local}:127.0.0.1:{self.info['view_port']}", "--", host.target],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.live_view = f"http://127.0.0.1:{local}/vnc.html?autoconnect=1&resize=scale"
         return {"desktop": self.name, "size": f"{self.info['width']}x{self.info['height']}",

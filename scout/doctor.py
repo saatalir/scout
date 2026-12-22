@@ -35,6 +35,7 @@ import shutil
 import socket
 import subprocess
 import threading
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -54,11 +55,27 @@ SSH_CONNECT_SECONDS = 5         # ssh's ConnectTimeout
 SSH_SECONDS = 15.0              # one ssh call, the helper's answer included
 TOOL_SECONDS = 5.0              # tailscale status, ssh-keygen
 TOR_SECONDS = 5.0               # the SOCKS greeting through the tunnel
+STARTUP_VM_SECONDS = 10.0       # at startup, the browser host and its alternates together: a run that needs no browser
+                                # is never held up longer by a VM that is down
 
 HELPER = ROOT / "deploy" / "browser-vm" / "scout-browser"
-SETUP_FIX = ("copy deploy/browser-vm/ to the VM and rerun its setup as an admin there (docs/SETUP.md §5.4): "
-             "`scp -r deploy/browser-vm <vm-admin>@{address}:/tmp/` then "
-             "`ssh -t <vm-admin>@{address} sudo bash /tmp/browser-vm/setup.sh`")
+
+# The host-key types OpenSSH names in its warning; anything else read from an error text is not trusted (ed25519).
+KEY_TYPES = ("ed25519", "ecdsa", "rsa", "dsa")
+
+
+def cmd(*argv: str) -> str:
+    """A command the person may copy: every value through shlex (never hand-written quotes around a value)."""
+    return shlex.join([str(a) for a in argv])
+
+
+def setup_fix(address: str) -> str:
+    """Copy the helper's folder to the VM and rerun its setup there (docs/SETUP.md §5.4)."""
+    admin = f"<vm-admin>@{address}"
+    return ("copy deploy/browser-vm/ to the VM and rerun its setup as an admin there (docs/SETUP.md §5.4; "
+            f"<vm-admin> is an admin user on the VM): "
+            f"`{cmd('scp', '-r', 'deploy/browser-vm', '--', admin + ':/tmp/')}` "
+            f"then `{cmd('ssh', '-t', '--', admin, 'sudo bash /tmp/browser-vm/setup.sh')}`")
 
 # Where a command may be when it is not on PATH (the macOS Tailscale app keeps its command inside the bundle). A new
 # place is one entry; a machine without the command skips the probes that need it and says so.
@@ -119,15 +136,15 @@ CAUSES: tuple[Cause, ...] = (
     Cause("host-key-changed", r"REMOTE HOST IDENTIFICATION HAS CHANGED|Host key for \S+ has changed", ("ssh",),
           "{host} presented another host key than the one known_hosts holds for it (the VM was reinstalled, or "
           "someone is in between): expected {expected}, presented {presented}",
-          "check the key on the VM's own console (`ssh-keygen -lf /etc/ssh/ssh_host_{keytype}_key.pub` there must "
-          "print {presented}); only if it matches, run `{forget}` and connect once by hand to accept it: "
+          "check the key on the VM's own console (`{console_fp}` there must print {presented}); only if it matches, "
+          "run `{forget}` and connect once by hand to accept it: "
           "`{ssh_line}`. If it does not match, do not connect. Scout never accepts a changed key itself",
           "WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nHost key verification failed."),
     Cause("host-key-unknown", r"Host key verification failed|No \S+ host key is known for", ("ssh",),
           "known_hosts holds no key for {host} (a new or renamed VM), and Scout connects in batch mode, which never "
           "accepts a key",
           "check the key on the VM's own console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`) against what "
-          "the network shows (`ssh-keyscan -t ed25519 {host} | ssh-keygen -lf -`); only if they match, connect once "
+          "the network shows (`{keyscan} | ssh-keygen -lf -`); only if they match, connect once "
           "by hand to accept it: `{ssh_line}`",
           "No ED25519 host key is known for vm and you have requested strict checking.\nHost key verification failed."),
     Cause("tailscale-ssh-check", r"Tailscale SSH requires an additional check", ("ssh",),
@@ -141,13 +158,12 @@ CAUSES: tuple[Cause, ...] = (
           "scout@vm: Permission denied (publickey)."),
     Cause("identity-missing", r"Identity file .* not accessible|no such identity", ("ssh",),
           "Scout's SSH key {key} is not there",
-          "make it (`ssh-keygen -t ed25519 -f {key} -C scout`) and authorize it on the VM (docs/SETUP.md §4.3), or "
+          "make it (`{keygen}`) and authorize it on the VM (docs/SETUP.md §4.3), or "
           "set SCOUT_SSH_KEY in .env to where it is",
           "Warning: Identity file /k not accessible: No such file or directory."),
     Cause("tor-down", r"open failed|connect failed|answered nothing", ("tor",),
-          "the tunnel to {host} opened, but its tor service does not answer on its SOCKS port",
-          "on the VM: `systemctl status tor` (setup.sh enables it: `sudo systemctl enable --now tor`); a task with "
-          "Tor on stops until it answers and never falls back to direct",
+          "the route to {host} opened, but tor does not answer on its SOCKS port there",
+          "{tor_fix}",
           "channel 2: open failed: connect failed: Connection refused"),
     Cause("ssh-closed", r"Connection closed by|kex_exchange_identification|Connection reset by", ("ssh",),
           "{host} closed the SSH connection before login (sshd is starting or refusing, or a firewall is in between)",
@@ -177,8 +193,10 @@ CAUSES: tuple[Cause, ...] = (
           "trust)",
           "check the scheme (http or https) and the port in {var} in .env",
           "[SSL: WRONG_VERSION_NUMBER] wrong version number"),
-    Cause("model-not-loaded", r"model[^\n]{0,80}\b(?:not (?:loaded|found|available)|does not exist|is unknown)|"
-                              r"\b(?:no|unknown) model\b|not loaded", ("http",),
+    # The whole word "model" (never "models": a 404 on /v1/models is not-found), and never a server that says it is
+    # still loading (server-error)
+    Cause("model-not-loaded", r"^(?![\s\S]*\bloading\b)[\s\S]*(?:\bmodel\b[^\n]{0,80}\b(?:not (?:loaded|found)|"
+                              r"does not exist|is unknown)\b|\b(?:no such|unknown) model\b)", ("http",),
           "the server answers but does not serve the model asked for ({model}): another model is loaded",
           "load {model} in Strata, or set STRATA_MODEL in .env to the model it serves (`scout doctor` names it; "
           "then rerun the gates)",
@@ -186,7 +204,7 @@ CAUSES: tuple[Cause, ...] = (
     Cause("key", r"\b40[13]\b|Unauthorized|Forbidden|Incorrect API key|invalid api key", ("http",),
           "the server refused the key",
           "set {key_var} in .env to the key the server was started with",
-          "Error code: 401 - Unauthorized"),
+          "Error code: 401 - Unauthorized", fails=True),
     Cause("not-found", r"\b404\b|Not Found", ("http",),
           "{url} answers, but not as a model server (a wrong path, or another service on that port)",
           "check that {var} in .env names the model server and ends in /v1",
@@ -197,11 +215,11 @@ CAUSES: tuple[Cause, ...] = (
           "Error code: 503 - Service Unavailable"),
     Cause("helper-old", r"invalid choice: 'version'", ("helper",),
           "the helper on {host} is older than the repository's (it has no version command)",
-          SETUP_FIX,
+          "{setup}",
           "scout-browser: error: argument cmd: invalid choice: 'version'"),
     Cause("helper-missing", r"command not found|not found|No such file or directory", ("helper",),
           "there is no helper at {helper} on {host}",
-          SETUP_FIX,
+          "{setup}",
           "sh: /usr/local/bin/scout-browser: not found"),
     Cause("tailscale-logged-out", r"Logged out|NeedsLogin|Log in at", ("tailscale",),
           "Tailscale on this machine is logged out",
@@ -249,6 +267,8 @@ class Context:
     tor: bool | None = None                       # the Tor choice to check (--tor/--no-tor, a task's); None: SCOUT_TOR
     http_seconds: float = HTTP_SECONDS
     answer_seconds: float = ANSWER_SECONDS
+    pin_seconds: float = HTTP_SECONDS             # the fingerprint (/props, /health): short, at startup too
+    vm_seconds: float | None = None               # the browser host and its alternates together (None: no cap)
     which: Callable[[str], str | None] | None = None     # a command's path (default: find_command)
     resolve: Callable[[str], str] | None = None          # a name -> an address, raising OSError (default: getaddrinfo)
     http_client: Any = None                       # the model server's client (tests); None: Scout's own, closed after
@@ -262,6 +282,13 @@ class Context:
         if key not in self.cache:
             self.cache[key] = make()
         return self.cache[key]
+
+    def vm_left(self) -> float | None:
+        """Seconds left of vm_seconds (the clock starts at the first call); None: no cap."""
+        if self.vm_seconds is None:
+            return None
+        start = self.cache.setdefault("vm-clock", time.monotonic())
+        return self.vm_seconds - (time.monotonic() - start)
 
 
 def run(ctx: Context | None = None, probes: tuple[Probe, ...] | None = None) -> list[tuple[Probe, Result]]:
@@ -330,16 +357,37 @@ def alternates(var: str, valid: Callable[[str], bool]) -> tuple[list[str], list[
     return list(dict.fromkeys(good)), bad
 
 
+def url_problem(v: str) -> str | None:
+    """None when v is a model server URL Scout can use; else what is wrong with it (never raises)."""
+    if any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in v):
+        return "it holds a space, a line break or another control character"
+    try:
+        u = urlparse(v)
+        port = u.port
+    except ValueError as e:
+        return f"its port is not a number from 1 to 65535 ({e})"
+    if u.scheme not in ("http", "https"):
+        return "it does not begin with http:// or https://"
+    if not u.hostname:
+        return "it names no host"
+    if "@" in u.netloc:
+        return "it holds a user name or password before the host (put the key in the key variable)"
+    if port == 0:
+        return "its port is 0"
+    return None
+
+
 def _valid_url(v: str) -> bool:
-    u = urlparse(v)
-    return u.scheme in ("http", "https") and bool(u.hostname) and "@" not in u.netloc and " " not in v
+    return url_problem(v) is None
 
 
 HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.\-:]{0,252}$")
 
 
 def _valid_host(v: str) -> bool:
-    return bool(HOST_RE.match(v))
+    """A host name or address that ssh can only read as a host (never an option: no leading '-', no spaces, no shell
+    or ssh_config characters)."""
+    return bool(HOST_RE.match(v or ""))
 
 
 # -- the model server -----------------------------------------------------------------------------------------------
@@ -366,6 +414,7 @@ def model(ctx: Context) -> ModelCheck:
         s = settings(ctx)
         alts, refused = alternates("STRATA_BASE_URL_ALTERNATES", _valid_url)
         direct = s.router == "direct"
+        unused = bool(alts or refused) and not direct      # said whenever they are set: LiteLLM does not use them
         urls: list[str | None] = [None] + ([a for a in alts if a != s.strata_base_url] if direct else [])
         tried = []
         for url in urls:
@@ -373,13 +422,15 @@ def model(ctx: Context) -> ModelCheck:
             answer = startup.ask_models(cand, timeout=ctx.http_seconds, http_client=ctx.http_client)
             tried.append((cand.base_url, answer))
             if answer.kind == "ok":
-                return ModelCheck(cand, answer, True, url, tried, refused)
-        # none passed: report on the first that answered at all (it is there; its key or model is the problem)
+                return ModelCheck(cand, answer, True, url, tried, refused, unused)
+        # none passed: report on the first that answered as a model server (it is there; its key or model is the
+        # problem). An alternate that answered with an error (a 404, a 500) is no model server: the configured URL's
+        # own failure is what is reported, the alternates listed with it.
         for i, (url, answer) in enumerate(tried):
-            if answer.answered:
+            if answer.answered and (i == 0 or answer.kind != "error"):
                 cand = s if i == 0 else dataclasses.replace(s, strata_base_url=url)
-                return ModelCheck(cand, answer, False, None if i == 0 else url, tried, refused)
-        return ModelCheck(s, tried[0][1], False, None, tried, refused, unused=bool(alts) and not direct)
+                return ModelCheck(cand, answer, False, None if i == 0 else url, tried, refused, unused)
+        return ModelCheck(s, tried[0][1], False, None, tried, refused, unused)
     return ctx.memo("model", make)
 
 
@@ -393,8 +444,12 @@ def _what(s) -> tuple[str, str, str]:
 def _http_values(s, url: str) -> dict[str, str]:
     what, var, key_var = _what(s)
     u = urlparse(url)
+    try:
+        port = u.port
+    except ValueError:                    # the settings probe refuses such a URL first
+        port = None
     return dict(what=what, var=var, key_var=key_var, url=url, host=u.hostname or url,
-                where=f"{u.hostname}:{u.port or (443 if u.scheme == 'https' else 80)}", model=s.strata_model)
+                where=f"{u.hostname}:{port or (443 if u.scheme == 'https' else 80)}", model=s.strata_model)
 
 
 def _first_line(text: str) -> str:
@@ -423,6 +478,12 @@ def _p_settings(ctx: Context) -> Result:
         text = startup.settings_problem(e)
         detail, _, fix = text.partition(" Fix ")
         return Result(FAIL, detail.rstrip("."), "fix " + fix.rstrip("."))
+    _, var, _ = _what(s)
+    problem = url_problem(s.base_url)
+    if problem:
+        shown = "" if "@" in s.base_url else f"={s.base_url!r}"
+        return Result(FAIL, f"the settings could not be used: {var}{shown} is not a model server URL: {problem}",
+                      f"set {var} in .env to the server's http(s) URL, such as http://<host>:<port>/v1")
     return Result(OK, f"router {s.router}; model server {s.base_url}; STRATA_MODEL={s.strata_model}")
 
 
@@ -434,7 +495,7 @@ def _p_model_server(ctx: Context) -> Result:
     if c.refused:
         note += f" STRATA_BASE_URL_ALTERNATES: ignored {', '.join(map(repr, c.refused))} (not an http(s) URL)."
     if c.unused:
-        note += " STRATA_BASE_URL_ALTERNATES applies to SCOUT_ROUTER=direct only."
+        note += " STRATA_BASE_URL_ALTERNATES is set but ignored: it applies to SCOUT_ROUTER=direct only."
     if c.chosen and c.alternate:
         primary_url, primary = c.tried[0]
         why = primary.message.partition(" Fix: ")[0] if primary.message else primary.kind
@@ -512,8 +573,8 @@ def _p_answer_budget(ctx: Context) -> Result:
     if b.problem:
         detail, _, fix = b.problem.partition(" Fix: ")
         return Result(FAIL, detail.rstrip("."), fix.rstrip("."))
-    if "did not answer" in b.note or "could not be checked" in b.note:
-        hint = explain(b.note, "http", **_http_values(c.settings, c.settings.base_url))
+    if b.failure:                         # only the failure's own text is read for a cause (never the model's name)
+        hint = explain(b.failure, "http", **_http_values(c.settings, c.settings.base_url))
         if hint:
             return Result(FAIL if hint.fails else WARN, f"{b.note} {hint.cause[:1].upper()}{hint.cause[1:]}.",
                           hint.fix)
@@ -529,16 +590,25 @@ def _p_strata_pin(ctx: Context) -> Result:
         return Result(SKIP, "skipped: the fingerprint is read from Strata itself; through LiteLLM, run "
                             "scripts/check_connection.py with SCOUT_ROUTER=direct")
     pin = strata_info.load_pin()
-    client = ctx.http_client or httpx.Client(timeout=ctx.http_seconds)
+    client = ctx.http_client or httpx.Client(timeout=ctx.pin_seconds)
+
+    def get(url: str, **kw):
+        r = client.get(url, timeout=ctx.pin_seconds, **kw)
+        r.raise_for_status()              # an error page is no fingerprint (its fields would all be None)
+        return r
+    none = Result(WARN, "the server reports no fingerprint (/props, /health: {why}): it cannot be compared with the "
+                        "last passed gate (evals/strata_pin.json)",
+                  "rerun the gates before trusting results if the server changed")
     try:
-        fp = strata_info.current(c.settings, get=lambda url, **kw: client.get(url, **kw))
+        fp = strata_info.current(c.settings, get=get)
     except Exception as e:  # noqa: BLE001 - another server, or an older Strata: reported, never fatal
-        return Result(WARN, f"the server reports no fingerprint (/props, /health: {type(e).__name__}): it cannot be "
-                            "compared with the last passed gate (evals/strata_pin.json)",
-                      "rerun the gates before trusting results if the server changed")
+        why = f"HTTP {e.response.status_code}" if isinstance(e, httpx.HTTPStatusError) else type(e).__name__
+        return dataclasses.replace(none, detail=none.detail.format(why=why))
     finally:
         if ctx.http_client is None:
             client.close()
+    if not any(fp.get(k) for k in strata_info.FIELDS if k != "version"):
+        return dataclasses.replace(none, detail=none.detail.format(why="nothing Scout knows in them"))
     diff = strata_info.differences(fp, pin)
     if not diff:
         return Result(OK, f"matches the last passed gate ({strata_info.fingerprint_id(fp)})")
@@ -573,7 +643,7 @@ def _ssh_hosts(cfg) -> list:
 
 @dataclass
 class SshAnswer:
-    kind: str                   # ok, ssh-failed, helper-missing, helper-old, helper-error, timeout, no-ssh
+    kind: str                   # ok, ssh-failed, helper-missing, helper-old, helper-error, timeout, no-ssh, not-tried
     code: int | None = None
     err: str = ""
     info: dict = field(default_factory=dict)
@@ -611,19 +681,31 @@ class VmCheck:
     stopped: HostTry | None = None         # a changed host key: no alternate is tried
     refused: list[str] = field(default_factory=list)
     unused: list[str] = field(default_factory=list)   # alternates that change no host's address
+    bad: list[tuple[str, str, str]] = field(default_factory=list)   # (host, address, variable): not a host name
+
+    @property
+    def used(self) -> list[HostTry]:
+        """The tries of the hosts a run really uses: the alternate in use, else the hosts as configured."""
+        return [t for t in self.tries if t.vm_host == (self.chosen if self.passed else None)]
 
     @property
     def report(self) -> HostTry | None:
-        """The try the probes report on: the changed key, else the one in use, else the first that connected, else
-        the first."""
+        """The try the probes report on: the changed key, else the one in use; with nothing passed, a configured host
+        that failed (ssh first, then the helper), never an alternate the run does not use."""
         if self.stopped:
             return self.stopped
+        mine = self.used
         if self.passed:
-            return next(t for t in self.tries if t.vm_host == self.chosen and t.passed)
-        return next((t for t in self.tries if t.ssh.connected), self.tries[0] if self.tries else None)
+            return mine[0]
+        return (next((t for t in mine if not t.ssh.connected), None) or next((t for t in mine if not t.passed), None)
+                or (mine[0] if mine else None))
+
+    def try_for(self, host_name: str) -> HostTry | None:
+        """The try of this host as a run uses it."""
+        return next((t for t in self.used if t.host.name == host_name), None)
 
 
-def _resolve(ctx: Context, name: str) -> tuple[str | None, str]:
+def _resolve(ctx: Context, name: str, seconds: float = RESOLVE_SECONDS) -> tuple[str | None, str]:
     try:
         ipaddress.ip_address(name.strip("[]"))
         return name, ""
@@ -643,28 +725,31 @@ def _resolve(ctx: Context, name: str) -> tuple[str | None, str]:
             box["e"] = e
     t = threading.Thread(target=look, daemon=True)
     t.start()
-    t.join(RESOLVE_SECONDS)
+    t.join(seconds)
     if "a" in box:
         return box["a"], ""
-    return None, str(box.get("e") or f"the name lookup took longer than {RESOLVE_SECONDS:.0f}s")
+    return None, str(box.get("e") or f"the name lookup took longer than {seconds:.0f}s")
 
 
 REACHED = re.compile(r"host key|Host key verification failed|Permission denied", re.IGNORECASE)
-CHANGED_KEY = re.compile(r"REMOTE HOST IDENTIFICATION HAS CHANGED|Host key for \S+ has changed")
+CHANGED_KEY = re.compile(r"REMOTE HOST IDENTIFICATION HAS CHANGED|Host key for \S+ has changed", re.IGNORECASE)
 
 
-def _ssh_version(ctx: Context, host) -> SshAnswer:
-    """One ssh call: the helper's version. Batch mode, Scout's key, and strict host-key checking: the doctor never
-    adds or accepts a host key (whatever the user's ssh_config says)."""
+def _ssh_version(ctx: Context, host, seconds: float = SSH_SECONDS) -> SshAnswer:
+    """One ssh call: the helper's version. Scout's own options (hosts.SSH_OPTS: batch mode and strict host-key
+    checking, so the doctor never adds or accepts a host key, whatever the user's ssh_config says), Scout's key, a
+    shorter connect timeout (ssh takes an option's first value), and the target after "--"."""
+    from .browser.hosts import SSH_OPTS
     ssh = ctx.command("ssh")
     if not ssh:
         return SshAnswer("no-ssh")
-    argv = [ssh, "-o", "BatchMode=yes", "-o", f"ConnectTimeout={SSH_CONNECT_SECONDS}", "-o",
-            "StrictHostKeyChecking=yes", *host.ssh_opts, host.target, shlex.join([host.helper, "version"])]
+    connect = max(1, min(SSH_CONNECT_SECONDS, int(seconds)))
+    argv = [ssh, "-o", f"ConnectTimeout={connect}", *SSH_OPTS, *host.ssh_opts, "--", host.target,
+            shlex.join([host.helper, "version"])]
     try:
-        r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=SSH_SECONDS)
+        r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=seconds)
     except subprocess.TimeoutExpired:
-        return SshAnswer("timeout", err=f"ssh {host.target} took longer than {SSH_SECONDS:.0f}s (timed out)")
+        return SshAnswer("timeout", err=f"ssh {host.target} took longer than {seconds:.0f}s (timed out)")
     except OSError as e:
         return SshAnswer("ssh-failed", err=str(e))
     out = r.stdout.decode(errors="replace")
@@ -696,6 +781,13 @@ def vm(ctx: Context) -> VmCheck:
         alts, refused = alternates("SCOUT_VM_HOST_ALTERNATES", _valid_host)
         check = VmCheck(True, refused=refused)
         primary = {h.name: h.address for h in hosts}
+        for h in hosts:                       # a configured address ssh could read as an option, or worse: no ssh
+            if not _valid_host(h.address or ""):
+                var = ("SCOUT_VM_HOST" if h.address == os.environ.get("SCOUT_VM_HOST")
+                       else f"the address of host {h.name} in the browser config")
+                check.bad.append((h.name, h.address or "", var))
+        if check.bad:
+            return check
         for alt in [None] + alts:
             cand_hosts = hosts
             if alt is not None:
@@ -703,11 +795,25 @@ def vm(ctx: Context) -> VmCheck:
                 if {h.name: h.address for h in cand_hosts} == primary:
                     check.unused.append(alt)
                     continue
+                if not all(_valid_host(h.address or "") for h in cand_hosts):
+                    check.refused.append(alt)
+                    continue
             tries = []
             for h in cand_hosts:
-                resolved, why = _resolve(ctx, h.address)
-                tries.append(HostTry(alt, h, resolved, why, _ssh_version(ctx, h)))
+                left = ctx.vm_left()
+                if left is not None and left < 1:
+                    why = (f"not tried: the startup check gives the browser host {ctx.vm_seconds:.0f}s in all, "
+                           "and they were used")
+                    tries.append(HostTry(alt, h, None, why, SshAnswer("not-tried", err=why)))
+                    continue
+                resolved, why = _resolve(ctx, h.address, RESOLVE_SECONDS if left is None else min(RESOLVE_SECONDS,
+                                                                                                   left))
+                left = ctx.vm_left()
+                seconds = SSH_SECONDS if left is None else max(1.0, min(SSH_SECONDS, left))
+                tries.append(HostTry(alt, h, resolved, why, _ssh_version(ctx, h, seconds)))
             check.tries += tries
+            if any(t.ssh.kind == "not-tried" for t in tries):
+                return check
             changed = next((t for t in tries if CHANGED_KEY.search(t.ssh.err)), None)
             if changed:                           # a changed host key is never an alternative: it stops
                 check.stopped = changed
@@ -728,17 +834,23 @@ def _ssh_values(ctx: Context, t: HostTry) -> dict[str, str]:
             pub = Path(key + ".pub").read_text().strip()
         except OSError:
             pub = ""
+    pub = pub.splitlines()[0].strip() if pub else ""       # one key line; a comment in it is kept, quoted
+    user = h.user or "scout"
     if pub:
-        authorize = (f"add Scout's public key to {h.user or 'the user'}'s authorized_keys on the VM: on its console, "
-                     f"as an admin, run `echo '{pub}' | sudo -u {h.user or 'scout'} sh -c 'umask 077; mkdir -p ~/.ssh "
-                     "&& cat >> ~/.ssh/authorized_keys'` (or put the key in deploy/browser-vm/authorized_keys and "
-                     "rerun setup.sh, docs/SETUP.md §5.4)")
+        line = (cmd("printf", "%s\\n", pub) + " | "
+                + cmd("sudo", "-u", user, "sh", "-c", "umask 077; mkdir -p ~/.ssh && cat >> ~/.ssh/authorized_keys"))
+        authorize = (f"add Scout's public key to {user}'s authorized_keys on the VM: on its console, as an admin, run "
+                     f"`{line}` (or put the key in deploy/browser-vm/authorized_keys and rerun setup.sh, "
+                     "docs/SETUP.md §5.4)")
     else:
-        authorize = (f"print Scout's public key with `ssh-keygen -y -f {key}` and add it to "
-                     f"/home/{h.user or 'scout'}/.ssh/authorized_keys on the VM (docs/SETUP.md §5.4)")
+        authorize = (f"print Scout's public key with `{cmd('ssh-keygen', '-y', '-f', key)}` and add it to {user}'s "
+                     "~/.ssh/authorized_keys on the VM (docs/SETUP.md §5.4)")
     return dict(host=h.address, address=h.address, user=h.user or "the user", key=key, authorize=authorize,
                 helper=h.helper, target=h.target, var="SCOUT_VM_HOST", what="sshd on the browser host",
-                where=f"{h.address} port 22", ssh_line=shlex.join(["ssh", *h.ssh_opts, h.target, "true"]))
+                where=f"{h.address} port 22", ssh_line=cmd("ssh", *h.ssh_opts, "--", h.target, "true"),
+                keyscan=cmd("ssh-keyscan", "-t", "ed25519", "--", h.address),
+                keygen=cmd("ssh-keygen", "-t", "ed25519", "-f", key, "-C", "scout"),
+                setup=setup_fix(h.address))
 
 
 def _host_key_values(ctx: Context, t: HostTry) -> dict[str, str]:
@@ -748,7 +860,7 @@ def _host_key_values(ctx: Context, t: HostTry) -> dict[str, str]:
     m = re.search(r"key sent by the remote host is\s*(SHA256:[A-Za-z0-9+/=]+)", err)
     presented = m.group(1) if m else "(not in ssh's message)"
     m = re.search(r"The fingerprint for the (\S+) key", err)
-    keytype = m.group(1).lower() if m else "ed25519"
+    keytype = m.group(1).lower() if m and m.group(1).lower() in KEY_TYPES else "ed25519"
     m = re.search(r"Offending \S+ key in (.+?):(\d+)", err)
     known_hosts = m.group(1).strip() if m else ""
     keygen = ctx.command("ssh-keygen")
@@ -763,22 +875,34 @@ def _host_key_values(ctx: Context, t: HostTry) -> dict[str, str]:
         except (OSError, subprocess.TimeoutExpired) as e:
             expected = f"(ssh-keygen failed: {type(e).__name__})"
     default = str(Path("~/.ssh/known_hosts").expanduser())
-    forget = shlex.join(["ssh-keygen", "-R", address] + (["-f", known_hosts] if known_hosts and
-                                                         known_hosts != default else []))
-    return dict(presented=presented, expected=expected, keytype=keytype, forget=forget)
+    forget = cmd("ssh-keygen", "-R", address, *(["-f", known_hosts] if known_hosts and known_hosts != default else []))
+    return dict(presented=presented, expected=expected, keytype=keytype, forget=forget,
+                console_fp=cmd("ssh-keygen", "-lf", f"/etc/ssh/ssh_host_{keytype}_key.pub"))
 
 
 def _tailscale(ctx: Context) -> dict:
+    """`tailscale status`, once: its exit code (None: it did not finish), its text, and `failed`, the first line of
+    what went wrong when it timed out, could not run or exited non-zero."""
     def make() -> dict:
-        cmd = ctx.command("tailscale")
-        if not cmd:
+        tool = ctx.command("tailscale")
+        if not tool:
             return {"cmd": None}
+        left = ctx.vm_left()
+        seconds = TOOL_SECONDS if left is None else min(TOOL_SECONDS, left)
+        if seconds < 0.5:
+            return {"cmd": tool, "code": None, "text": "", "failed": "",
+                    "skipped": "not run: the startup check's time for the hosts was used"}
         try:
-            r = subprocess.run([cmd, "status"], stdin=subprocess.DEVNULL, capture_output=True, timeout=TOOL_SECONDS)
-            text = (r.stdout + r.stderr).decode(errors="replace")
-            return {"cmd": cmd, "code": r.returncode, "text": text}
-        except (OSError, subprocess.TimeoutExpired) as e:
-            return {"cmd": cmd, "code": None, "text": f"tailscale status failed: {type(e).__name__}"}
+            r = subprocess.run([tool, "status"], stdin=subprocess.DEVNULL, capture_output=True, timeout=seconds)
+        except subprocess.TimeoutExpired:
+            return {"cmd": tool, "code": None, "text": "",
+                    "failed": f"`tailscale status` did not answer within {seconds:.0f}s (timed out)"}
+        except OSError as e:
+            return {"cmd": tool, "code": None, "text": "", "failed": f"`tailscale status` could not run: {e}"}
+        text = (r.stdout + r.stderr).decode(errors="replace")
+        failed = "" if r.returncode == 0 else (f"`tailscale status` exited {r.returncode}: "
+                                               f"{_first_line(text) or 'no output'}")
+        return {"cmd": tool, "code": r.returncode, "text": text, "failed": failed}
     return ctx.memo("tailscale", make)
 
 
@@ -830,7 +954,11 @@ def _p_vm_name(ctx: Context) -> Result:
     v = vm(ctx)
     if not v.applies:
         return Result(SKIP, f"skipped: {v.reason}")
+    if v.bad:
+        return _bad_address(v)
     t = v.report
+    if t.ssh.kind == "not-tried":
+        return Result(WARN, f"{t.host.address}: {t.ssh.err}", "run `python -m scout doctor` to check it fully")
     if t.resolved == t.host.address:
         return Result(OK, f"{t.host.address} is an address (no name to look up)")
     if t.resolved:
@@ -847,10 +975,33 @@ def _p_vm_name(ctx: Context) -> Result:
     return Result(FAIL, detail, fix)
 
 
+def _bad_address(v: VmCheck) -> Result:
+    """A configured address that is no host name: ssh is never called with it (it could be read as an option)."""
+    host, address, var = v.bad[0]
+    return Result(FAIL, f"the browser host {host}'s address {address!r} (from {var}) is not a host name or address: "
+                        "ssh is not called with it (a leading '-' would be read as an option)",
+                  f"set {var} to the VM's name or address (letters, digits, '.', '-' and ':', beginning with a letter "
+                  "or digit)" + (" in .env" if var == "SCOUT_VM_HOST" else ""))
+
+
+def _alt_said(x: HostTry) -> str:
+    """One alternate that was tried and is not used, and why."""
+    said = {"helper-missing": "connects, but has no helper", "helper-error": "connects, but its helper fails"}
+    if x.ssh.kind == "not-tried":
+        why = x.ssh.err
+    elif x.ssh.kind in said:
+        why = said[x.ssh.kind]
+    else:
+        why = _first_line(x.ssh.err.splitlines()[-1] if x.ssh.err else x.ssh.kind)
+    return f"{x.vm_host} ({x.ssh.kind}): {why}"
+
+
 def _p_vm_ssh(ctx: Context) -> Result:
     v = vm(ctx)
     if not v.applies:
         return Result(SKIP, f"skipped: {v.reason}")
+    if v.bad:
+        return _bad_address(v)
     note = ""
     if v.refused:
         note += f" SCOUT_VM_HOST_ALTERNATES: ignored {', '.join(map(repr, v.refused))} (not a host name)."
@@ -869,21 +1020,22 @@ def _p_vm_ssh(ctx: Context) -> Result:
         return Result(FAIL, f"ssh {t.host.target}{alt}: {hint.cause}. No alternate is tried after a changed host "
                             f"key.{note}", hint.fix)
     if v.passed and v.chosen:
-        first = v.tries[0]
+        first = next((x for x in v.tries if x.vm_host is None and not x.passed), v.tries[0])
         why = _ssh_failure(ctx, first)[0]
         return Result(WARN, f"the browser host as configured failed: {why} The alternate SCOUT_VM_HOST={v.chosen} "
                             f"answers in batch mode with Scout's key: it is used for this run "
                             f"(SCOUT_VM_HOST_ALTERNATES).{note}",
                       f"if the VM moved for good, set SCOUT_VM_HOST={v.chosen} in .env", use={"SCOUT_VM_HOST": v.chosen})
-    if t.ssh.connected:
-        return Result(WARN if note else OK, f"ssh {t.host.target} works in batch mode with {values['key']}.{note}",
-                      "fix SCOUT_VM_HOST_ALTERNATES in .env" if v.refused else "")
+    alts = [x for x in v.tries if x.vm_host is not None]
+    tried = (" Alternates tried (SCOUT_VM_HOST_ALTERNATES), none passed, so none is used and the run uses the host "
+             "as configured: " + "; ".join(_alt_said(x) for x in alts) + ".") if alts else ""
+    if t.ssh.connected:                   # every configured host connects (a helper problem is vm-helper's)
+        return Result(WARN if note else OK, f"ssh {t.host.target} works in batch mode with {values['key']}."
+                      f"{tried}{note}", "fix SCOUT_VM_HOST_ALTERNATES in .env" if v.refused else "")
+    if t.ssh.kind == "not-tried":
+        return Result(WARN, f"ssh {t.host.target}: {t.ssh.err}.{note}", "run `python -m scout doctor` to check it")
     detail, fix = _ssh_failure(ctx, t)
-    others = [x for x in v.tries if x is not t]
-    if others:
-        detail += " Alternates tried (SCOUT_VM_HOST_ALTERNATES): " + ", ".join(
-            f"{x.vm_host} ({x.ssh.kind})" for x in others) + "."
-    return Result(FAIL, detail + note, fix)
+    return Result(FAIL, detail + tried + note, fix)
 
 
 def _ssh_failure(ctx: Context, t: HostTry) -> tuple[str, str]:
@@ -892,8 +1044,8 @@ def _ssh_failure(ctx: Context, t: HostTry) -> tuple[str, str]:
     detail = f"ssh {t.host.target} failed ({_first_line(t.ssh.err.splitlines()[-1] if t.ssh.err else t.ssh.kind)})"
     if hint:
         detail += f": {hint.cause}"
-    fix = hint.fix if hint else "run the ssh line by hand to see why: " + shlex.join(
-        ["ssh", "-o", "BatchMode=yes", *t.host.ssh_opts, t.host.target, "true"])
+    fix = hint.fix if hint else "run the ssh line by hand to see why: " + cmd(
+        "ssh", "-o", "BatchMode=yes", *t.host.ssh_opts, "--", t.host.target, "true")
     if hint is None or hint.name in ("dns", "no-route", "timeout", "refused"):
         return _with_tailscale(ctx, t.host.address, detail + ".", fix)
     return detail + ".", fix
@@ -905,8 +1057,10 @@ def _helper_sha() -> str:
 
 def _p_vm_helper(ctx: Context) -> Result:
     t = vm(ctx).report
+    if t is None or not t.ssh.connected:
+        return Result(SKIP, "skipped: the browser host was not reached (vm-ssh)")
     values = _ssh_values(ctx, t)
-    fix = SETUP_FIX.format(address=t.host.address)
+    fix = setup_fix(t.host.address)
     if t.ssh.kind in ("helper-missing", "helper-old"):
         hint = explain(t.ssh.err, "helper", **values)
         status = WARN if t.ssh.kind == "helper-old" else FAIL
@@ -922,7 +1076,7 @@ def _p_vm_helper(ctx: Context) -> Result:
 
 def _p_desktop(ctx: Context) -> Result:
     t = vm(ctx).report
-    fix = SETUP_FIX.format(address=t.host.address)
+    fix = setup_fix(t.host.address)
     if t.ssh.kind == "helper-old":
         return Result(SKIP, "skipped: the installed helper cannot tell (it is older than the repository's)")
     info = t.ssh.info
@@ -959,7 +1113,15 @@ def _socks_greets(url: str) -> str | None:
     return "it answered nothing" if not reply else f"it did not answer as SOCKS5 ({reply!r})"
 
 
+LOCAL_TOR_FIX = ("start tor on this machine (`brew services start tor` on macOS, `sudo systemctl start tor` on Linux) "
+                 "so that it listens where profile {profile}'s proxy says ({where})")
+VM_TOR_FIX = ("on the VM ({host}): `systemctl status tor` (setup.sh enables it: `sudo systemctl enable --now tor`); a "
+              "task with Tor on stops until it answers and never falls back to direct")
+
+
 def _p_tor(ctx: Context) -> Result:
+    """The Tor route, through the host a run really uses: the alternate in use, the VM as configured, or this machine
+    for a local Tor profile. Only when that host connected (vm-ssh); else skipped."""
     from .net import TorUnavailable, tor_proxy_url
     cfg = browser_config(ctx)
     on, why = _tor_choice(ctx, cfg)
@@ -968,25 +1130,42 @@ def _p_tor(ctx: Context) -> Result:
     if on is None:
         return Result(SKIP, "skipped: SCOUT_TOR=ask: the choice is made per task; `python -m scout doctor --tor` (or "
                             "--task <id>) checks the Tor route")
-    v = vm(ctx) if _ssh_hosts(cfg) else None
-    if v is not None and v.applies and (v.stopped or not (v.report and v.report.ssh.connected)):
-        return Result(SKIP, "skipped: the browser host does not answer (vm-ssh): the Tor route goes through it")
-    use = {"SCOUT_VM_HOST": v.chosen} if v is not None and v.chosen else {}
-    host = cfg.profiles[cfg.search.tor_profile].host.address if cfg.search.tor_profile else "?"
+    name = cfg.search.tor_profile
+    if not name:
+        return Result(FAIL, f"Tor is on ({why}), but no Tor profile is configured for SCOUT_WHERE={cfg.search.where}. "
+                            "A task with Tor on stops (TorUnavailable); it never falls back to direct",
+                      "set search.tor_profile (or search.local_tor_profile for SCOUT_WHERE=local) in "
+                      "config/browsers.yaml")
+    profile = cfg.profiles[name]
+    proxy = urlparse(profile.proxy or "")
+    socks_at = f"{proxy.hostname}:{proxy.port}" if proxy.hostname else "its SOCKS port"
+    use: dict[str, str] = {}
+    if profile.host.kind == "local":
+        host = "this machine"
+        tor_fix = LOCAL_TOR_FIX.format(profile=name, where=socks_at)
+    else:
+        v = vm(ctx)
+        t = v.try_for(profile.host.name) if v.applies and not v.bad else None
+        if v.stopped or t is None or not t.ssh.connected:
+            where = f": {t.host.address}" if t is not None else ""
+            return Result(SKIP, f"skipped: the browser host does not answer (vm-ssh{where}): the Tor route goes "
+                                "through it")
+        host = t.host.address
+        use = {"SCOUT_VM_HOST": v.chosen} if v.passed and v.chosen else {}
+        tor_fix = VM_TOR_FIX.format(host=host)
     try:
         with _env(use), tor_proxy_url() as url:
             problem = _socks_greets(url)
     except TorUnavailable as e:
         problem = str(e)
+    via = f"{host}'s tor" + (f", the alternate SCOUT_VM_HOST={use['SCOUT_VM_HOST']}" if use else "")
     if problem is None:
-        return Result(OK, f"the Tor route answers (SOCKS5 through {host or 'this machine'}'s tor; {why}; nothing was "
-                          "sent through it)")
-    hint = explain(problem, "tor", host=host or "this machine", var="SCOUT_VM_HOST", what="tor",
-                   where=f"{host} (tor's SOCKS port)")
-    return Result(FAIL, f"the Tor route does not answer ({_first_line(problem)})" + (f": {hint.cause}" if hint else "")
-                  + ". A task with Tor on stops (TorUnavailable); it never falls back to direct",
-                  hint.fix if hint else "on the VM: `systemctl status tor`; for SCOUT_WHERE=local, start tor on this "
-                                        "machine (`brew services start tor`)")
+        return Result(OK, f"the Tor route answers (SOCKS5 through {via}; {why}; nothing was sent through it)")
+    hint = explain(problem, "tor", host=host, var="SCOUT_VM_HOST", what="tor", where=f"{host} ({socks_at})",
+                   tor_fix=tor_fix)
+    return Result(FAIL, f"the Tor route through {via} does not answer ({_first_line(problem)})"
+                  + (f": {hint.cause}" if hint else "") + ". A task with Tor on stops (TorUnavailable); it never "
+                  "falls back to direct", tor_fix)
 
 
 def _p_local_browser(ctx: Context) -> Result:
@@ -1044,6 +1223,11 @@ def _p_tailscale(ctx: Context) -> Result:
         failed = any(ctx.results.get(n, Result(OK, "")).status == FAIL for n in ("model-server", "vm-name", "vm-ssh"))
         return Result(FAIL if failed else WARN, "; ".join(h.cause for h in dict.fromkeys(hints)),
                       "; ".join(dict.fromkeys(h.fix for h in hints)))
+    if st.get("skipped"):
+        return Result(SKIP, f"skipped: `tailscale status` {st['skipped']}")
+    if st.get("failed"):                  # a timeout or an exit code with a text no cause knows: never OK
+        return Result(WARN, f"{st['failed']}: the tailnet's state is unknown",
+                      "run `tailscale status` by hand; start or sign in to Tailscale if it says so")
     online = [a for a in addresses if _peer_line(st["text"], a)]
     return Result(OK, "running" + (f"; {', '.join(online)} online in the tailnet" if online else ""))
 
@@ -1054,12 +1238,20 @@ def _p_scout_home(ctx: Context) -> Result:
         home = scout_home(create=False)
     except HomeError as e:
         return Result(FAIL, str(e), "set SCOUT_HOME in .env to a folder outside the checkout")
-    if not home.exists():
+    if not home.exists() and not home.is_symlink():
         return Result(OK, f"{home} is not made yet: the first `scout vault add` or `scout profile add` makes it")
+    if not home.is_dir():
+        return Result(FAIL, f"{home} is there, but it is not a folder: Scout cannot keep its vault or site profiles "
+                            "in it", "move that file away, or set SCOUT_HOME in .env to a folder outside the checkout")
     mode = home.stat().st_mode & 0o777
+    wrong = []
+    if mode & 0o700 != 0o700:
+        wrong.append("Scout itself cannot read, write or enter it")
     if mode & 0o077:
-        return Result(WARN, f"{home} is mode {mode:o}: others can read Scout's personal files", f"chmod 700 {home}")
-    return Result(OK, f"{home} (mode 700)")
+        wrong.append("others can reach Scout's personal files")
+    if wrong:
+        return Result(WARN, f"{home} is mode {mode:03o}: {' and '.join(wrong)}", f"`{cmd('chmod', '700', home)}`")
+    return Result(OK, f"{home} (mode {mode:03o})")
 
 
 def _p_vault(ctx: Context) -> Result:
@@ -1094,7 +1286,7 @@ def _p_vault(ctx: Context) -> Result:
                       "keyring that holds it")
     mode = path.stat().st_mode & 0o777
     if mode & 0o077:
-        return Result(WARN, f"the vault {path} is mode {mode:o}.{tail}", f"chmod 600 {path}")
+        return Result(WARN, f"the vault {path} is mode {mode:03o}.{tail}", f"`{cmd('chmod', '600', path)}`")
     return Result(OK, f"the vault {path} is there.{tail}")
 
 
@@ -1138,6 +1330,8 @@ def startup(ctx: Context | None = None) -> StartupReport:
     in this process's environment for this run (never in .env), and a note says so."""
     from .startup import CHECK_SECONDS
     ctx = ctx or Context(http_seconds=CHECK_SECONDS)
+    if ctx.vm_seconds is None:            # a VM that is down never holds up a run that needs no browser for long
+        ctx.vm_seconds = STARTUP_VM_SECONDS
     report = StartupReport()
     chosen = tuple(p for p in PROBES if p.startup)
     for p, r in run(ctx, chosen):

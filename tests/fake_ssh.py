@@ -7,7 +7,9 @@
 Scripted failures (scout doctor's tests, V2 N9): FAKE_SSH_SAY="<host>=<case>,..." makes a connection to that host
 print what OpenSSH prints for the case on stderr and exit 255, as ssh does; any other host runs as above. The
 changed-key case names FAKE_SSH_PRESENTED (the fingerprint the host "sent") and FAKE_SSH_KNOWN_HOSTS (the file).
-FAKE_SSH_LOG: a file that gets one line per command call, the target it was for.
+FAKE_SSH_LOG: a file that gets one line per command call, the target it was for; FAKE_SSH_ARGV: one line per
+call (tunnels too), its whole argument list, the arguments joined by \x1f. "--" ends ssh's options, as in
+OpenSSH. The command runs with FAKE_SSH_HOST set to the host it was for.
 """
 import asyncio
 import os
@@ -37,9 +39,13 @@ SAYS = {
     "no-route": "ssh: connect to host {host} port 22: No route to host",
     "timeout": "ssh: connect to host {host} port 22: Operation timed out",
     "unresolved": "ssh: Could not resolve hostname {host}: nodename nor servname provided, or not known",
+    "hang": None,               # never answers (a host that drops packets): sleeps until killed
 }
 
 args = sys.argv[1:]
+if os.environ.get("FAKE_SSH_ARGV"):
+    with open(os.environ["FAKE_SSH_ARGV"], "a") as log:
+        log.write("\x1f".join(args) + "\n")
 forward, rest, i = None, [], 0
 while i < len(args):
     a = args[i]
@@ -50,7 +56,7 @@ while i < len(args):
         forward = args[i + 1]
         i += 2
         continue
-    if a in ("-N", "-T"):
+    if a in ("-N", "-T", "--"):
         i += 1
         continue
     rest.append(a)
@@ -88,10 +94,14 @@ else:
         with open(os.environ["FAKE_SSH_LOG"], "a") as log:
             log.write(target + "\n")
     script = dict(p.split("=", 1) for p in os.environ.get("FAKE_SSH_SAY", "").split(",") if "=" in p)
+    if host in script and SAYS[script[host]] is None:
+        import time
+        time.sleep(60)
+        sys.exit(255)
     if host in script:
         print(SAYS[script[host]].format(host=host, target=target,
                                         presented=os.environ.get("FAKE_SSH_PRESENTED", "SHA256:none"),
                                         known_hosts=os.environ.get("FAKE_SSH_KNOWN_HOSTS", "known_hosts")),
               file=sys.stderr)
         sys.exit(255)
-    sys.exit(subprocess.call(["sh", "-c", command]))
+    sys.exit(subprocess.call(["sh", "-c", command], env=dict(os.environ, FAKE_SSH_HOST=host)))

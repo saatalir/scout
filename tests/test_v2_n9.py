@@ -405,7 +405,7 @@ def test_an_unknown_host_key_says_how_to_check_it(env, monkeypatch):
     monkeypatch.setenv("FAKE_SSH_SAY", "vm-a=hostkey-unknown")
     s = results()["vm-ssh"]
     assert s.status == "FAIL" and "known_hosts holds no key" in s.detail
-    assert "ssh-keyscan -t ed25519 vm-a" in s.fix and f"-i {env.key}" in s.fix and "scout@vm-a true" in s.fix
+    assert "ssh-keyscan -t ed25519 -- vm-a" in s.fix and f"-i {env.key}" in s.fix and "scout@vm-a true" in s.fix
 
 
 def test_a_key_that_is_not_authorized_shows_the_public_key_and_the_command(env, monkeypatch):
@@ -639,7 +639,7 @@ def test_the_vault_and_scout_home_are_checked_without_reading_a_secret(env, monk
 # -- the CLI and the startup check ---------------------------------------------------------------------------------
 
 def test_scout_doctor_prints_one_line_per_probe_and_exits_by_failures(env, capsys, monkeypatch):
-    monkeypatch.setattr(doctor, "_resolve", lambda c, name: ("127.0.0.1", ""))
+    monkeypatch.setattr(doctor, "_resolve", lambda c, name, *a: ("127.0.0.1", ""))
     assert scout.cli.main(["doctor"]) == 1                    # the model server is a closed port
     out = capsys.readouterr().out
     lines = [ln for ln in out.splitlines() if ln.startswith("  ")]
@@ -652,7 +652,7 @@ def test_scout_doctor_prints_one_line_per_probe_and_exits_by_failures(env, capsy
 
 
 def test_scout_doctor_exits_0_when_nothing_fails(env, servers, capsys, monkeypatch):
-    monkeypatch.setattr(doctor, "_resolve", lambda c, name: ("127.0.0.1", ""))
+    monkeypatch.setattr(doctor, "_resolve", lambda c, name, *a: ("127.0.0.1", ""))
     monkeypatch.setenv("STRATA_BASE_URL", servers().url)
     assert scout.cli.main(["doctor", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["ok"] is True
@@ -660,7 +660,7 @@ def test_scout_doctor_exits_0_when_nothing_fails(env, servers, capsys, monkeypat
 
 def test_scout_doctor_takes_a_tasks_tor_choice(env, capsys, monkeypatch, tmp_path):
     monkeypatch.setenv("SCOUT_TASKS_DIR", str(tmp_path / "tasks"))
-    monkeypatch.setattr(doctor, "_resolve", lambda c, name: ("127.0.0.1", ""))
+    monkeypatch.setattr(doctor, "_resolve", lambda c, name, *a: ("127.0.0.1", ""))
     rec = TaskRecord.create("q", tor=True)
     assert scout.cli.main(["doctor", "--json", "--task", rec.id]) == 1
     tor = next(p for p in json.loads(capsys.readouterr().out)["probes"] if p["name"] == "tor")

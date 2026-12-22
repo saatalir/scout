@@ -36,8 +36,12 @@ LINUX_BINARIES = {
     "chromium": ["chromium", "chromium-browser"],
 }
 LOCAL_PROFILES = Path(os.getenv("SCOUT_LOCAL_PROFILES", Path.home() / ".scout" / "profiles"))
-SSH_OPTS = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=3"]
+# Every ssh call Scout makes (AGENTS.md rule 8): batch mode (no prompt of any kind) and strict host-key checking, so
+# no ssh_config setting (StrictHostKeyChecking=no or accept-new) can make a run accept a new or changed host key. A
+# new VM's key is added by the person, after comparing fingerprints (docs/SETUP.md §11.1). The target always comes
+# after "--", so a host or user that begins with "-" can never be read as an option.
+SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
 
 
 class BrowserHostError(RuntimeError):
@@ -219,7 +223,7 @@ async def run_helper(profile: Profile, *args: str, timeout: float = 60.0) -> dic
     host = profile.host
     remote = shlex.join([host.helper, *args])
     proc = await asyncio.create_subprocess_exec(
-        "ssh", *SSH_OPTS, *host.ssh_opts, host.target, remote,
+        "ssh", *SSH_OPTS, *host.ssh_opts, "--", host.target, remote,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)
@@ -261,7 +265,7 @@ async def start_ssh(profile: Profile) -> Endpoint:
     local_port = free_port()
     tunnel = await asyncio.create_subprocess_exec(
         "ssh", *SSH_OPTS, *profile.host.ssh_opts, "-N", "-o", "ExitOnForwardFailure=yes",
-        "-L", f"127.0.0.1:{local_port}:127.0.0.1:{profile.port}", profile.host.target,
+        "-L", f"127.0.0.1:{local_port}:127.0.0.1:{profile.port}", "--", profile.host.target,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
     try:
         ver = await wait_for_cdp(local_port, timeout=20, proc=tunnel, what=f"ssh tunnel to {profile.host.name}")
@@ -295,7 +299,7 @@ async def ssh_run(profile: Profile, argv: list[str], *, timeout: float = 120.0,
     Used for browser downloads: the browser saves the file on the VM, Scout copies it back over SSH."""
     host = profile.host
     proc = await asyncio.create_subprocess_exec(
-        "ssh", *SSH_OPTS, *host.ssh_opts, host.target, shlex.join(argv),
+        "ssh", *SSH_OPTS, *host.ssh_opts, "--", host.target, shlex.join(argv),
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout)

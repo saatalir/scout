@@ -183,6 +183,7 @@ class TokenBudget:
     source: str                # budgets.Ceiling.source: server, context, default, setting, refusal
     note: str                  # one line for the person
     problem: str | None = None
+    failure: str = ""          # what failed, alone (the error's text, the keys removed): scout doctor reads its cause
 
 
 def _cause(e: BaseException, settings: Settings | None, n: int = 120) -> str:
@@ -218,14 +219,16 @@ def token_budget(settings: Settings | None = None, *, timeout: float = CHECK_SEC
         cause = _cause(e, settings if isinstance(settings, Settings) else None)
         return TokenBudget(None, budgets.DEFAULT_MAX_TOKENS, "default",
                            f"the answer budget could not be checked ({cause}): the run uses the ceiling it finds "
-                           f"(default {budgets.DEFAULT_MAX_TOKENS}; {var} caps it).")
+                           f"(default {budgets.DEFAULT_MAX_TOKENS}; {var} caps it).", failure=cause)
     finally:
         if llm is not None and http_client is None:
             llm.client.close()
     problems = [r.problem for r in results if r.problem]
     first = results[0]
     note = " ".join(r.note for r in results)
-    return TokenBudget(first.tokens, first.ceiling, first.source, note, problem=problems[0] if problems else None)
+    failure = "\n".join(r.failure for r in results if r.failure)
+    return TokenBudget(first.tokens, first.ceiling, first.source, note, problem=problems[0] if problems else None,
+                       failure=failure)
 
 
 def _probe(llm: Any, settings: Settings, model: str, roles: list[str], timeout: float, listing: list | None,
@@ -279,4 +282,4 @@ def _probe(llm: Any, settings: Settings, model: str, roles: list[str], timeout: 
                  "refused once and retried).")
     if failed:
         note += f" The probe call did not answer ({failed}): the budget is not confirmed."
-    return TokenBudget(works, after.tokens, after.source, note)
+    return TokenBudget(works, after.tokens, after.source, note, failure=failed)

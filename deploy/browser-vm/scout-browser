@@ -329,6 +329,9 @@ def cmd_desktop_list(a) -> None:
     out({"ok": True, "desktops": [n.removeprefix("scout-desk-") for n in raw.split()]})
 
 
+VERSION_PODMAN_SECONDS = 6     # below `scout doctor`'s limit for the whole ssh call (doctor.SSH_SECONDS)
+
+
 def cmd_version(a) -> None:
     """For `scout doctor` (V2 N9): the sha256 of this file, which Scout compares with the repository's copy (any
     difference means setup.sh was not rerun after a change), and whether the disposable desktop could start (podman
@@ -338,7 +341,8 @@ def cmd_version(a) -> None:
     image = None
     if shutil.which(PODMAN):
         try:
-            image = subprocess.run([PODMAN, "image", "exists", IMAGE], capture_output=True, timeout=20).returncode == 0
+            image = subprocess.run([PODMAN, "image", "exists", IMAGE], capture_output=True,
+                                   timeout=VERSION_PODMAN_SECONDS).returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             image = None
     out({"ok": True, "sha256": digest, "podman": bool(shutil.which(PODMAN)), "desktop_image": image,
