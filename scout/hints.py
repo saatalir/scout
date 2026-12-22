@@ -6,8 +6,9 @@ A gate denial is a refusal made in code: an approval denied (by the person, by d
 rule when no person approved it, by the domain limit), a password field refused, a CAPTCHA or bot check refused, a
 cookie banner Scout would not accept, the desktop refused while Tor is on, a site profile not used because its route
 differs from the task's Tor choice (V2 S1), `save_to_library` refusing an unverified download, `sign_in` refusing a
-page or form off the vault entry's domains, or a sign-in that failed (V2 S3). A tool-usage correction
-(`browser_click` pointing to `click_submit`) is not one.
+page or form off the vault entry's domains, or a sign-in that failed (V2 S3), and `sign_up` refusing a site in
+SCOUT_SIGNUP_EXCLUDE, a page or form off the site, a second account, the own mailbox with Tor on, or a form that asks
+for personal data (V2 S5). A tool-usage correction (`browser_click` pointing to `click_submit`) is not one.
 
 "What would unlock it" names only what the person can do or set: approve it when asked, one of the user's settings,
 or a hand-off to a person. It never suggests a way around a gate. The gates and their texts are one table, GATES;
@@ -78,6 +79,36 @@ GATES: dict[str, Gate] = {
         "the sign-in with the vault entry failed, and Scout tries a site once per task",
         "The person checks the vault entry (`python -m scout vault add SITE --replace`) or signs in by hand-off "
         "(hand_to_human)."),
+    "signup-excluded": Gate(
+        "the user excluded this site from sign-ups (SCOUT_SIGNUP_EXCLUDE lists it or a parent domain of it)",
+        "If Scout should sign up on this site, the user removes it from SCOUT_SIGNUP_EXCLUDE (in .env); otherwise a "
+        "person signs up (hand_to_human)."),
+    "signup-domain": Gate(
+        "sign_up signs up only on the page's own site, over https (plain http only on a loopback host), through a "
+        "form, frame and confirmation link on that site, and never lets the new password go to another site",
+        "Open the site's own sign-up page (https) in the browser and call sign_up with that site's domain; otherwise "
+        "a person signs up (hand_to_human)."),
+    "signup-once": Gate(
+        "Scout makes one account per site: never a second one, never after a site rejected, limited or banned an "
+        "account, and never while an earlier sign-up is unfinished",
+        "Use sign_in with the site's vault entry. If Scout has no account there (the earlier attempt made none), the "
+        "user removes the register entry (`python -m scout signups remove SITE`) and the vault entry, if any."),
+    "signup-mailbox": Gate(
+        "the user's own mailbox is read over IMAP, which cannot go through Tor, and this task's Tor choice is on",
+        "The user sets SCOUT_SIGNUP_MAILBOX=mailtm (it goes through Tor), or starts a new task with Tor off."),
+    "signup-personal": Gate(
+        "Scout never invents personal data and never accepts a site's terms unless the user allowed it; payment "
+        "details and identity documents stay with the person",
+        "A person signs up (the hand-off). To let Scout tick a terms box, the user sets SCOUT_SIGNUP_ACCEPT_TERMS=yes."),
+    "signup-setup": Gate(
+        "a sign-up setting, the vault, the sign-up register or the mailbox could not be used as set up, and Scout does "
+        "not sign up while it cannot tell where it has accounts or how to read the confirmation",
+        "The user fixes what the refusal names (the setting in .env, the vault, the register file, the mailbox's "
+        "vault entry), then a task tries again."),
+    "signup-failed": Gate(
+        "the site turned the sign-up down (the address, a limit, a ban or an error), and Scout never tries again on "
+        "a site or makes a second account there",
+        "A person signs up with an address of their own (hand_to_human), or the user leaves the site out."),
     "unverified-download": Gate(
         "nothing reaches the library unverified",
         "A person gets the right file and checks it; Scout saves only a download that passes verification."),

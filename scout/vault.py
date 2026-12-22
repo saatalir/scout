@@ -222,13 +222,25 @@ class Entry:
     password: str
     otp_seed: str | None = None          # base32
     notes: str = ""
+    signup: str = ""                     # S5: "pending" (made by sign_up, not confirmed yet), "failed" (the site
+                                         # turned it down), "" (an ordinary entry, or a confirmed sign-up)
+    mail: dict = field(default_factory=dict)   # S5: an account sign_up made: the mailbox it used (provider,
+                                         # address and that provider's credentials); the user's own mailbox: its
+                                         # IMAP server ("imap": host[:port]) and address. Every value is hidden.
     extra: dict = field(default_factory=dict)
 
     REQUIRED: ClassVar[tuple[str, ...]] = ("domains", "username", "password")
 
     def __repr__(self) -> str:
         return (f"Entry(site={self.site!r}, domains={self.domains!r}, username=<hidden>, password=<hidden>, "
-                f"otp_seed={'<hidden>' if self.otp_seed else None}, notes=<hidden>)")
+                f"otp_seed={'<hidden>' if self.otp_seed else None}, notes=<hidden>"
+                + (f", signup={self.signup!r}" if self.signup else "")
+                + (f", mail=<{len(self.mail)} hidden>" if self.mail else "") + ")")
+
+    @property
+    def is_mailbox(self) -> bool:
+        """S5: the user marked this entry as their own mailbox (`vault add --mailbox-imap`)."""
+        return bool(self.mail.get("imap"))
 
     __str__ = __repr__
 
@@ -257,16 +269,26 @@ class Entry:
             raise bad("one-time-code seed")
         if not isinstance(raw.get("notes", ""), str):
             raise bad("notes")
+        if not isinstance(raw.get("signup", ""), str):
+            raise bad("sign-up mark")
+        mail = raw.get("mail", {})
+        if not isinstance(mail, dict) or not all(isinstance(k, str) and isinstance(x, (str, int, type(None)))
+                                                 for k, x in mail.items()):
+            raise bad("mailbox details")
         known = {f.name for f in dataclasses.fields(cls)} - {"site", "extra"}
         kw = {k: raw[k] for k in known if k in raw}
         kw["domains"] = tuple(kw["domains"])
         return cls(site=site, extra={k: v for k, v in raw.items() if k not in known}, **kw)
 
 
+IMAP_RE = re.compile(r"^[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$")
+
+
 def make_entry(site: str, *, domains: list[str], username: str, password: str, otp_seed: str | None = None,
-               notes: str = "") -> Entry:
+               notes: str = "", mail: dict | None = None) -> Entry:
     """A checked entry: a site name, at least one domain (each normalised, never widened), a user name and a
-    password; the seed, when given (an empty answer is an error, not "no seed"), base32."""
+    password; the seed, when given (an empty answer is an error, not "no seed"), base32. `mail` (S5) marks the
+    user's own mailbox: {"imap": "host[:port]", "address": "..."} (the address defaults to the user name)."""
     if not SITE_RE.fullmatch(site or ""):
         raise VaultError(f"bad site name {site!r}: use letters, digits, '.', '-' and '_' (up to 64)")
     doms = tuple(dict.fromkeys(normalize_domain(d) for d in domains or []))
@@ -276,8 +298,18 @@ def make_entry(site: str, *, domains: list[str], username: str, password: str, o
         raise VaultError("an entry needs a user name (--user)")
     if not password:
         raise VaultError("an entry needs a password")
+    box: dict = {}
+    if mail:
+        imap = str(mail.get("imap") or "").strip()
+        if not IMAP_RE.fullmatch(imap):
+            raise VaultError(f"bad IMAP server {imap!r}: give host or host:port (TLS, port 993 by default)")
+        address = str(mail.get("address") or username).strip()
+        if "@" not in address:
+            raise VaultError("the mailbox needs its e-mail address (--mailbox-address you@example.org) when the "
+                             "user name is not the address")
+        box = {"imap": imap, "address": address}
     return Entry(site=site, domains=doms, username=username, password=password,
-                 otp_seed=normalize_seed(otp_seed) if otp_seed is not None else None, notes=notes or "")
+                 otp_seed=normalize_seed(otp_seed) if otp_seed is not None else None, notes=notes or "", mail=box)
 
 
 # -- the file ---------------------------------------------------------------------------------------------------
@@ -433,6 +465,15 @@ class Vault:
             del entries[site]
             _atomic_write(self.path, _seal(key, entries))
             return True
+
+    def mailbox(self) -> Entry | None:
+        """S5: the entry the user marked as their own mailbox (`vault add --mailbox-imap`); None when there is none.
+        Several marked: an error (Scout does not guess which one)."""
+        marked = [e for _, e in sorted(self.entries().items()) if e.is_mailbox]
+        if len(marked) > 1:
+            raise VaultError(f"several vault entries are marked as the mailbox ({', '.join(e.site for e in marked)}): "
+                             "keep one (python -m scout vault add SITE ... --replace without --mailbox-imap)")
+        return marked[0] if marked else None
 
     def entry_for_url(self, url: str) -> Entry | None:
         """The entry for the page at `url` (sitematch.owners: its host is one of the entry's domains or a subdomain

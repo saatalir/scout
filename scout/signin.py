@@ -127,6 +127,22 @@ class Field:
     names: tuple[str, ...]
     form: tuple[int, int]       # (frame index, form index; -1: no form)
     frame: Any = None           # the Playwright Frame
+    required: bool = False      # S5: the required attribute or aria-required=true
+
+    @property
+    def text(self) -> str:
+        return normalise(" ".join(self.names))
+
+
+@dataclass
+class Box:
+    """S5: a checkbox, radio button, select or file input (never its value or whether it is checked)."""
+    k: str
+    kind: str                   # checkbox | radio | select | file
+    names: tuple[str, ...]
+    form: tuple[int, int]
+    required: bool = False
+    frame: Any = None
 
     @property
     def text(self) -> str:
@@ -154,6 +170,7 @@ class Survey:
     captcha: bool = False
     fields: list[Field] = field(default_factory=list)
     buttons: list[Button] = field(default_factory=list)
+    boxes: list[Box] = field(default_factory=list)          # S5: checkboxes, radios, selects, file inputs
     form_actions: dict[tuple[int, int], str | None] = field(default_factory=dict)
     foreign_password: bool = False           # a password field in a frame that failed the domain check
     text: str = ""
@@ -484,7 +501,20 @@ def _survey_js() -> str:
                    ..._byIds(el), _attr(el, 'title')].map(_text).filter(Boolean);
     fields.push({k: tag(el), type: el.tagName === 'INPUT' ? (_inputType(el) || 'text') : 'textarea',
                  autocomplete: _text(_attr(el, 'autocomplete')).toLowerCase(), names: [...new Set(names)],
-                 form: fIdx(el)});
+                 form: fIdx(el), required: _has(el, 'required') ||
+                   (_attr(el, 'aria-required') || '').trim().toLowerCase() === 'true'});
+  }
+  // S5: checkboxes, radios, selects and file inputs: their names and whether they are required (never a value,
+  // never whether a box is checked)
+  const boxes = [];
+  for (const el of document.querySelectorAll('input[type=checkbox i], input[type=radio i], input[type=file i], select')) {
+    if (!vis(el) || _has(el, 'disabled')) continue;
+    const labels = el.labels ? [...el.labels].map(_ownText) : [];
+    const names = [...labels, _attr(el, 'name'), _attr(el, 'id'), _attr(el, 'aria-label'), ..._byIds(el),
+                   _attr(el, 'title')].map(_text).filter(Boolean);
+    boxes.push({k: tag(el), kind: el.tagName === 'SELECT' ? 'select' : _inputType(el), names: [...new Set(names)],
+                form: fIdx(el), required: _has(el, 'required') ||
+                  (_attr(el, 'aria-required') || '').trim().toLowerCase() === 'true'});
   }
   for (const el of document.querySelectorAll('button, input[type=submit], input[type=image], input[type=button], [role=button]')) {
     if (!vis(el) || _has(el, 'disabled')) continue;
@@ -518,7 +548,7 @@ def _survey_js() -> str:
     alerts = strong.map(e => _text(e.innerText || '')).join(' \n ').slice(0, 4000);
     classAlerts = weak.map(e => _text(e.innerText || '')).join(' \n ').slice(0, 4000);
   } catch (e) { alerts = ''; classAlerts = ''; }
-  return {fields, buttons, formActions, frames, widgets, alerts, classAlerts, title: document.title || '',
+  return {fields, buttons, boxes, formActions, frames, widgets, alerts, classAlerts, title: document.title || '',
           text: _text(document.body ? document.body.innerText : '').slice(0, 6000)};
 }
 """
@@ -649,7 +679,11 @@ async def survey(page: Any, domains: tuple[str, ...], *, after_secret: bool = Fa
             out.fields.append(Field(k=str(f["k"]), type=str(f.get("type") or "text"),
                                     autocomplete=str(f.get("autocomplete") or ""),
                                     names=tuple(str(n) for n in f.get("names") or ()), form=(i, int(f.get("form", -1))),
-                                    frame=fr))
+                                    frame=fr, required=bool(f.get("required"))))
+        for b in raw.get("boxes") or []:
+            out.boxes.append(Box(k=str(b["k"]), kind=str(b.get("kind") or ""),
+                                 names=tuple(str(n) for n in b.get("names") or ()), form=(i, int(b.get("form", -1))),
+                                 required=bool(b.get("required")), frame=fr))
         for b in raw.get("buttons") or []:
             out.buttons.append(Button(k=str(b["k"]), names=tuple(str(n) for n in b.get("names") or ()),
                                       submitter=bool(b.get("submitter")), form=(i, int(b.get("form", -1))),
@@ -746,8 +780,9 @@ class RequestGuard:
     outside Tor). `judge` is the one decision; blocks are counted, and those outside a running sign-in are queued
     (`pending`) for the agent to record as denial hints."""
 
-    def __init__(self, site: str, domains: tuple[str, ...] | list[str]):
+    def __init__(self, site: str, domains: tuple[str, ...] | list[str], excluded: tuple[str, ...] | list[str] = ()):
         self.site, self.domains = site, tuple(domains)
+        self.excluded = tuple(excluded)      # S5: subdomains the user excluded (SCOUT_SIGNUP_EXCLUDE): off-site too
         self._values: set[str] = set()
         self._codes: set[str] = set()
         self._code_rx: re.Pattern | None = None
@@ -785,13 +820,21 @@ class RequestGuard:
                 return True
         return False
 
+    def off_site(self, url: str) -> bool:
+        """The request goes off the entry's domains (`url_problem`), or to one of `excluded` or a subdomain of one
+        (S5: an excluded subdomain of the site counts as another site)."""
+        if url_problem(url, self.domains) is not None:
+            return True
+        host = sitematch.host_of(str(url))
+        return any(sitematch.host_matches(host, x) for x in self.excluded)
+
     def judge(self, url: str, headers: Any, body: str | None) -> bool:
         """True: abort this request. `headers` a dict or (name, value) pairs; `body` None when it could not be
         read. A body that cannot be read counts as carrying a secret only while a sign-in is running (`active`: the
         strict guard); afterwards it passes (an ordinary upload to another site), and the readable parts are still
         checked."""
         try:
-            off = url_problem(url, self.domains) is not None
+            off = self.off_site(url)
             if not off:
                 return False
             pairs = list(headers.items()) if isinstance(headers, dict) else list(headers or [])
@@ -809,7 +852,7 @@ class RequestGuard:
         (ws and wss are checked as http and https)."""
         try:
             as_http = re.sub(r"(?i)^ws(s?)://", r"http\1://", str(url))
-            carried = url_problem(as_http, self.domains) is not None and self.carries(str(url))
+            carried = self.off_site(as_http) and self.carries(str(url))
         except Exception:  # noqa: BLE001
             carried = True
         if carried:
@@ -1123,12 +1166,20 @@ class SignIn:
                                     if n))
         from .browser.agent_tools import form_facts
         caption = button.names[0] if button is not None and button.names else "Enter"
-        action = Action(summary=f'Sign in to {self.entry.site} ("{caption}") on {s.url}', url=s.url, names=names,
-                        form=form_facts(facts.get("form")), kind="sign-in")
+        action = Action(summary=self._summary(caption, s.url), url=s.url, names=names,
+                        form=form_facts(facts.get("form")), kind=self.KIND)
         action = page_action(action, facts.get("page"))
         if not self.approve(action):
-            raise Stop(refused("the approval gate did not approve the sign-in's submit (a payment or identity page "
-                               "goes to the person)", "hand_to_human, or ask the person to approve it when asked"))
+            raise Stop(self._not_approved())
+
+    KIND = "sign-in"                     # the action class the submit declares (scout/approvals.py)
+
+    def _summary(self, caption: str, url: str) -> str:
+        return f'Sign in to {self.entry.site} ("{caption}") on {url}'
+
+    def _not_approved(self) -> Result:
+        return refused("the approval gate did not approve the sign-in's submit (a payment or identity page goes to "
+                       "the person)", "hand_to_human, or ask the person to approve it when asked")
 
     def _handoff(self, s: Survey, reason: str, steps: list[str]) -> Stop:
         return Stop(Result(False, "handed-off", reason, "a person takes over (the task waits for them)",

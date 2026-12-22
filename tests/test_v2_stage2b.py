@@ -36,6 +36,8 @@ ACTIONS = {
     "payment": Action("Place order", "https://shop.example/cart", names=("Place order",), form=POST_FORM),
     "identity": Action("Upload your passport", "https://bank.example/kyc", names=("Upload",), form=POST_FORM),
     "sign-in": Action("Sign in to example.org", "https://example.org/login", kind="sign-in"),
+    "sign-up": Action("Sign up on example.org", "https://example.org/join", names=("Create account",),
+                      form=POST_FORM, kind="sign-up"),
     "no-change": Action("Search for hydrogen", "https://example.org/", names=("Search",), form=GET_SEARCH),
     "irreversible": Action("Delete the account", "https://example.org/account", names=("Delete account",),
                            form=POST_FORM),
@@ -45,13 +47,15 @@ EXPECTED = {
     "payment": {"auto": (True, True), "ask": (True, True), "deny": (False, False)},
     "identity": {"auto": (True, True), "ask": (True, True), "deny": (False, False)},
     "sign-in": {"auto": (True, False), "ask": (True, False), "deny": (True, False)},
+    "sign-up": {"auto": (True, False), "ask": (True, True), "deny": (False, False)},       # S5: like irreversible
     "no-change": {"auto": (True, False), "ask": (True, False), "deny": (True, False)},
     "irreversible": {"auto": (True, False), "ask": (True, True), "deny": (False, False)},
 }
 
 
 def test_the_table_has_every_class_in_order():
-    assert [c.name for c in ACTION_CLASSES] == ["payment", "identity", "sign-in", "no-change", "irreversible"]
+    assert [c.name for c in ACTION_CLASSES] == ["payment", "identity", "sign-in", "sign-up", "no-change",
+                                                 "irreversible"]
     assert all(set(c.rule) == {"auto", "ask", "deny"} for c in ACTION_CLASSES)
 
 
