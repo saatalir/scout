@@ -20,7 +20,7 @@ On 2026-12-22 the user said to start Stage 2 (Strata comes later) and decided th
 | --- | --- | --- | --- | --- |
 | A | S2 vault, S1 site profiles | [V2-brief-s1-s2.md](V2-brief-s1-s2.md) | `t3/stage2-vault-site-profiles` (from `c92dd5f`); builder done: `a086053` S2, `45df26f` S1, 862 tests | **Merged** `3e5f5b3` (978 tests) |
 | B | S4 approvals (with the user's decision), S6 hand-off contract | [V2-brief-s4-s6.md](V2-brief-s4-s6.md) | `t3/s4-approvals-s6-handoff` (from `c92dd5f`); builder done: `ee0b19b` S4, `b78c4e0` S6, 882 tests | **Merged** (1263 tests) |
-| C | S3 `sign_in` | [V2-brief-s3.md](V2-brief-s3.md) | `t3/v2-s3-sign-in-builder` (from `9f9faf3`); builder done: `9b3aa14`, 1299 tests | Reviewed (11 findings); fixes building on `t3/v2-s3-review-fixes` |
+| C | S3 `sign_in` | [V2-brief-s3.md](V2-brief-s3.md) | `t3/v2-s3-sign-in-builder` (from `9f9faf3`); builder done: `9b3aa14`, 1299 tests | Fixes `25169b4` on `t3/v2-s3-review-fixes` (1322 tests); in re-review |
 | D | S5 sign-up | [V2-brief-s5.md](V2-brief-s5.md) (drafted; checked against S3 before it is sent) | — | Waits for C |
 
 Each group: one builder (Claude Opus, own worktree), a review by Gemini Neon, fixes, a fresh review after substantive fixes, the full suite, a merge commit into `v2`, push.
@@ -178,3 +178,5 @@ See the State section above; each group gets its own section here when it starts
 | F5 | Medium: user names and codes re-rendered without autocomplete, or echoed by the site, reached snapshots, screenshots, messages and evidence | **Structural:** every secret used in a task (in memory only) is scrubbed at the choke points of everything recorded or shown to the model; field hiding widened on sign-in pages |
 | F6–F8 | Medium: a rejected code with unknown wording read as success (and a dead outcome rule); a failed submit did not count toward the attempt limit; two password fields outside a form passed | Fixed as proposed |
 | F9–F11, I1, I2 | Low and improvements: a duplicate hint, a multi-domain entry, test gaps, one old refusal text | Taken |
+- **Fixes:** a Claude Opus fix builder, `25169b4` on `t3/v2-s3-review-fixes` (1322 tests): `scout/redact.py` (the per-task scrubber, in memory only; choke points `TaskRecord.save`, `trace.event`, `evidence.add`, the step log, tool results, messages before each model turn, `notify`, the approval question; re-armed from the vault on resume), a request guard during the sign-in, checks at the moment of each fill and press. On `9b3aa14` the reviewer's probes 4a and 4b delivered the password to the other site; with the fixes they do not. Left open by design: a script on the entry's own domain can read a filled value; a password printed as page text shows in screenshot pixels; the stricter success rule ends an account page with a field named like "code" as "could not confirm".
+- **Re-review:** Gemini Neon, `9b3aa14..25169b4`, running.
