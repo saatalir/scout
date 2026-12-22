@@ -566,16 +566,29 @@ python -m scout resume <id> --no-tor                # a flag equal to the record
                                                     # a different value exits with status 2 and names the record's value
 ```
 
-**The approval mode of a resumed task.** The record keeps the mode the task started with (`--approvals`, else
-`SCOUT_APPROVALS`), and a flag on `resume` cannot change it. Each run then uses the stricter of that mode and the
-current `SCOUT_APPROVALS` (`deny` over `ask` over `auto`), and prints a note when the setting is the stricter one.
-So tightening `SCOUT_APPROVALS` reaches tasks that were already started, and loosening it does not: start a new
-task for that.
+**Approvals (S4).** A task's approval mode is its own, from its first run to its last: `--approvals` on `run`,
+else `SCOUT_APPROVALS`, else `auto`. The record keeps it, a flag on `resume` cannot change it, and changing
+`SCOUT_APPROVALS` later changes nothing for a task already started (attended or unattended): start a new task for
+another mode. What an action is decides before the mode:
+
+| Class | What it is | `auto` | `ask` | `deny` |
+| --- | --- | --- | --- | --- |
+| `payment` | pay, buy, checkout, order, subscribe and pay, donate, billing, card numbers (in the summary, the element's names, the form's names or fields) | the person | the person | denied |
+| `identity` | a passport, an identity card, a driving licence, a national insurance or social security number, a selfie, "verify your identity" | the person | the person | denied |
+| `sign-in` | signing in on a vaulted site (declared by the `sign_in` tool) | no approval | no approval | no approval |
+| `no-change` | a GET or search form (`role=search`, `input type=search`) with no inline script, no password or file input, and no name of the button or form that says send, post, delete, apply, submit, register, confirm or the like | no approval | no approval | no approval |
+| `irreversible` | everything else | Scout approves (within `SCOUT_AUTO_APPROVE_DOMAINS`) | the person | denied |
+
+"The person" is asked on the terminal; without one (an unattended run) the action is denied. `click_submit` reads
+the button's names and its form's facts from the page itself; the vision tools pass every name of the target but
+no form facts, so nothing they do counts as changing nothing. Every decision is in the record
+(`state.approvals`: the action, the URL, approved or not, by whom, the class) and logged as a `request_approval`
+step. `SCOUT_AUTO_APPROVE_PAYMENTS` is retired: when it is still set, `run` and `resume` print a note.
 A record made before Version 2 stored these values has none: `--tor`/`--no-tor` and `--approvals` on `resume` then
 set them, but only when the run starts, so a run that is refused or skipped fixes nothing. Such a task with no Tor
 choice is always skipped by `resume --unattended`: run it once by hand, and Scout asks the Tor question (or takes
 `--tor`/`--no-tor`) before anything is written. Calling `Scout` directly without a policy
-follows the same rule: the stricter of the record's mode and `SCOUT_APPROVALS`.
+follows the same rule: the record's mode, else (an older record) `SCOUT_APPROVALS`.
 
 **Startup check.** Before the first step, `run` and `resume` (also `--unattended`) ask the model server for its
 model list. It must answer and list `STRATA_MODEL` (with `STRATA_MODEL=auto` it only has to answer; with
@@ -640,12 +653,13 @@ that saved nothing is asked about only when its report has a word of saving, fil
 languages, accents ignored); the record line at the end of every report shows the count of items saved in any case.
 
 **Denial hints.** Every refusal by a safety gate is kept in the record (`denial_hints`): an approval denied (by
-the person, by `SCOUT_APPROVALS=deny`, by the payment rule, by `SCOUT_AUTO_APPROVE_DOMAINS`), a password field, a
+the person, by the task's `deny` mode, a payment or identity action no person approved, by
+`SCOUT_AUTO_APPROVE_DOMAINS`), a password field, a
 CAPTCHA or a bot check on every search engine, a cookie banner Scout would not accept, the desktop while Tor is on,
 and `save_to_library` refusing an unverified download. Each hint says when, the step, the tool, what was refused
 (the action, never a typed value), the site, why, and what would unlock it: only something the person does or sets
-(approve it when asked, a setting such as `SCOUT_APPROVALS`, `SCOUT_AUTO_APPROVE_DOMAINS`,
-`SCOUT_AUTO_APPROVE_PAYMENTS`, the Tor choice, or a hand-off for a sign-in or a CAPTCHA). When the task runs again,
+(approve it when asked, a new task with another approval mode, `SCOUT_AUTO_APPROVE_DOMAINS`, the Tor choice,
+or a hand-off for a sign-in or a CAPTCHA). When the task runs again,
 the model is told them once, before its first turn, with the instruction not to retry them as they are; a
 campaign's next session gets them in its compacted transcript. `python -m scout show <id>` prints them.
 

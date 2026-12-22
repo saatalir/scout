@@ -141,7 +141,7 @@ def test_vision_gates_on_the_desktop(vm):
     try:
         asked = []
         vt = vision.VisionTools(llm=Eyes(where={"x": 100, "y": 200, "label": "Send"}), screen=d.screen,
-                                approve=lambda s: asked.append(s) or False)
+                                approve=lambda s: asked.append(s.summary) or False)
         assert vt.call("vision_click", {"target": "the Send button"})["decision"] == "denied" and asked
         vt.llm.where = {"x": 100, "y": 200, "label": "Accept all"}
         assert "never accepts cookies" in vt.call("vision_click", {"target": "the cookie banner's button"})["error"]

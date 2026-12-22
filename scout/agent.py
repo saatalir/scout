@@ -15,13 +15,14 @@ import asyncio
 import json
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable
 
 import httpx
 
 from . import playbooks
-from .approvals import ApprovalPolicy, stricter
+from .approvals import Action, ApprovalPolicy
 from .library import Item, find_existing, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
@@ -263,12 +264,9 @@ def _timed_out(e: BaseException) -> bool:
 
 
 def _policy_for(record: TaskRecord) -> ApprovalPolicy:
-    """The approval policy when the caller gives none: the stricter of the record's mode and the current
-    SCOUT_APPROVALS, as the command line does (Q1), so no caller approves more than the task allows."""
-    current = ApprovalPolicy.from_env()
-    if not getattr(record, "approvals", None):
-        return current
-    return ApprovalPolicy.from_env(stricter(record.approvals, current.mode))
+    """The approval policy when the caller gives none (S4): the task's own mode, from its record, as the command
+    line does; a record without one (made before Q1) takes the current SCOUT_APPROVALS."""
+    return ApprovalPolicy.from_env(getattr(record, "approvals", None) or None)
 
 
 def _outage(e: BaseException) -> bool:
@@ -338,7 +336,7 @@ class Scout:
         self._browser: BrowserRunner | None = None
         self._vision: VisionTools | None = None
         self._desktop: Desktop | None = None
-        self.approvals = approvals or _policy_for(record)              # ask (default) | auto | deny
+        self.approvals = approvals or _policy_for(record)              # auto (default) | ask | deny
         self.rigor = evidence.normalize_rigor(self.rec.state.get("rigor"))   # quick (default) | standard | thorough
         if self.rigor == "quick":             # G4: quick keeps the exact tool schemas the gates G1-G3 measured
             self.tools = [_without_purpose(t) for t in self.tools]
@@ -712,15 +710,22 @@ class Scout:
         self.downloads[d.path] = d
         return d.for_model()
 
-    def _gate(self, summary: str) -> bool:
-        """The approval gate for click_submit: decided here and logged as its own step, before the click."""
+    def _gate(self, action: "Action | str") -> bool:
+        """The approval gate of click_submit, the vision tools and the playbooks' submit step (through
+        click_submit): decided here and logged as its own step, before the action. The tools pass an Action with
+        what they know (the element's names, the form's facts); a plain summary is an Action with nothing more."""
+        if isinstance(action, str):
+            action = Action(summary=action)
         # The site is the browser's page only while the browser is the screen: on the desktop there is no URL, so
         # SCOUT_AUTO_APPROVE_DOMAINS can never approve a desktop action on the strength of an old browser page.
-        url = (self._browser.view.url if self._desktop is None and self._browser and self._browser.view else None)
-        out = self._approval({"action_summary": summary}, url=url)
-        self.rec.log("request_approval", {"action_summary": summary, "url": url}, True,
-                     f"{out['decision']} ({out['by']})")
-        self.notify(f"approval for {summary!r}: {out['decision']} ({out['by']})")
+        url = None
+        if self._desktop is None:
+            url = action.url or (self._browser.view.url if self._browser and self._browser.view else None)
+        action = replace(action, url=url)
+        out = self._approval({"action_summary": action.summary}, url=url, action=action)
+        self.rec.log("request_approval", {"action_summary": action.summary, "url": url}, True,
+                     f"{out['decision']} ({out['by']}; {out['class']})")
+        self.notify(f"approval for {action.summary!r}: {out['decision']} ({out['by']}; {out['class']})")
         return out["decision"] == "approved"
 
     def _deny(self, gate: str, refused: str, *, url: str | None = None, why: str | None = None,
@@ -746,19 +751,22 @@ class Scout:
         self._hints_shown = True
         self._nudge(hints.render(self.rec.denial_hints))
 
-    def _approval(self, a: dict, url: str | None = None) -> Any:
-        """Who approves depends on SCOUT_APPROVALS: the human (ask), Scout itself within limits (auto), or no one (deny)."""
-        summary = a.get("action_summary", "").strip()
+    def _approval(self, a: dict, url: str | None = None, action: Action | None = None) -> Any:
+        """S4: what the action is (scout.approvals.ACTION_CLASSES) and the task's approval mode decide: no approval
+        needed, the person, Scout itself within limits (auto), or no one (deny). Every decision is recorded with
+        its class."""
+        summary = str(a.get("action_summary") or "").strip()
+        action = action or Action(summary=summary, url=url)
         self.rec.pending_approval = summary
         self.rec.save()
-        d = self.approvals.decide(summary, url, self.ask_approval)
+        d = self.approvals.decide(action, url, self.ask_approval)
         self.rec.pending_approval = None
-        self.rec.state.setdefault("approvals", []).append({"action": summary, "url": url,
-                                                           "approved": d.approved, "by": d.how})
+        self.rec.state.setdefault("approvals", []).append({"action": summary, "url": url, "approved": d.approved,
+                                                           "by": d.how, "class": d.cls})
         if not d.approved:
             self._deny(d.gate or "approval-person", summary, url=url,
                        why=None if d.how == "human" else d.how.removeprefix("denied: "))
-        return {"decision": "approved" if d.approved else "denied", "by": d.how}
+        return {"decision": "approved" if d.approved else "denied", "by": d.how, "class": d.cls}
 
     def call(self, client: httpx.Client, name: str, a: dict) -> Any:
         if name == "search_papers":

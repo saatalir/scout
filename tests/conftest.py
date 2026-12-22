@@ -7,7 +7,7 @@ import pytest
 def _neutral_policy_env(monkeypatch):
     monkeypatch.setenv("SCOUT_APPROVALS", "ask")
     monkeypatch.setenv("SCOUT_AUTO_APPROVE_DOMAINS", "")
-    monkeypatch.setenv("SCOUT_AUTO_APPROVE_PAYMENTS", "no")
+    monkeypatch.setenv("SCOUT_AUTO_APPROVE_PAYMENTS", "")    # retired (S4): when set, run/resume print a note
     monkeypatch.delenv("SCOUT_CHAOS_DOWN", raising=False)
     monkeypatch.setenv("SCOUT_CONSENT_WAIT", "0")          # no waiting for late consent banners (tests that need it set it)
 

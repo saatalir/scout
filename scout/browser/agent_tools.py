@@ -7,8 +7,10 @@ call there.
 
 Gates (B4), enforced here, never left to the prompt:
 - `click_submit` is the only way to submit a form or press an irreversible
-  button. It always asks the human first (logged as its own request_approval
-  step); `browser_click` refuses submit-like elements and points to it.
+  button. It always goes through the approval gate first (logged as its own
+  request_approval step), telling it the element's names and its form's facts
+  (scout/approvals.py decides: a GET search needs no approval, a payment always
+  asks the person); `browser_click` refuses submit-like elements and points to it.
 - `browser_type` refuses password fields: sign-ins go to the human.
 Resilience (B3): navigation is retried on timeouts and network errors; after a
 click the page is re-read; a stale or unknown element id gets a clear "re-read
@@ -39,6 +41,7 @@ from typing import Any, Awaitable, Callable
 from playwright.async_api import Error as PWError
 from playwright.async_api import TimeoutError as PWTimeout
 
+from ..approvals import Action, FormFacts
 from ..tools import web
 from . import hosts
 from .config import BrowserConfig, load_browser_config
@@ -56,6 +59,36 @@ NO_SAFE_CHOICE = ("A consent banner is open and offers no reject or necessary-on
                   "(fetch_page, another source) or hand_to_human.")
 CONSENT_WAIT_S = 3.0          # after browser_open: how long to wait for a consent banner to be injected
                               # (SCOUT_CONSENT_WAIT overrides; the offline tests set 0)
+# S4: what click_submit tells the approval gate about the element and its form, read from the live page just before
+# the gate. Names and labels only: no field's value is ever read.
+FORM_FACTS_JS = r"""
+(el) => {
+  const text = (s) => (s || '').replace(/\s+/g, ' ').trim();
+  const own = (n) => [n.getAttribute('aria-label'), n.getAttribute('title'), n.getAttribute('alt'),
+                      (n.tagName === 'INPUT' ? n.value : n.innerText)].map(text).filter(Boolean);
+  const names = own(el);
+  const form = el.form || el.closest('form');
+  if (!form) return {names, form: null};
+  const labelled = (form.getAttribute('aria-labelledby') || '').split(/\s+/).map(id => document.getElementById(id))
+                   .filter(Boolean).map(n => text(n.innerText));
+  const formNames = [form.getAttribute('aria-label'), form.getAttribute('name'), form.id, form.getAttribute('title'),
+                     el.hasAttribute('formaction') ? el.getAttribute('formaction') : form.getAttribute('action'),
+                     ...labelled].map(text).filter(Boolean);
+  const controls = [...form.elements];
+  const fields = [];
+  for (const c of controls) {
+    const labels = c.labels ? [...c.labels].map(l => text(l.innerText)) : [];
+    fields.push(...labels, text(c.getAttribute('name')), text(c.getAttribute('placeholder')),
+                text(c.getAttribute('autocomplete')), text(c.getAttribute('aria-label')));
+  }
+  const method = (el.hasAttribute('formmethod') ? el.formMethod : form.method || 'get').toLowerCase();
+  const search = form.getAttribute('role') === 'search' || !!form.closest('[role=search], search') ||
+                 !!form.querySelector('input[type=search]');
+  return {names, form: {method, search, input_types: controls.map(c => (c.type || c.tagName).toLowerCase()),
+          names: formNames, fields: fields.filter(Boolean).slice(0, 80),
+          scripted: form.hasAttribute('onsubmit') || el.hasAttribute('onclick')}};
+}
+"""
 REMOTE_DOWNLOADS = "/tmp/scout-downloads"     # on the VM; one folder per profile, emptied after each copy
 MAX_DOWNLOAD_BYTES = 200_000_000
 
@@ -362,7 +395,35 @@ class BrowserRunner:
         return bool(SUBMIT_WORDS.search(el.name or ""))
 
     # -- tool entry points (sync) ------------------------------------------------------------------
-    def call(self, name: str, a: dict, approve: Callable[[str], bool]) -> Any:
+    async def _form_facts(self, eid: str) -> dict:
+        """S4: the element's names and its form's facts, from the live page; {} when they cannot be read (then the
+        gate knows only the summary, and nothing counts as changing nothing)."""
+        page = await self._ensure()
+        loc = locator_for(page, eid)
+        try:
+            if await loc.count() == 0:
+                return {}
+            return await loc.first.evaluate(FORM_FACTS_JS) or {}
+        except PWError:
+            return {}
+
+    def _action(self, eid: str, el: Any, summary: str) -> Action:
+        """What click_submit tells the approval gate: the summary, the page, every name of the element and, when it
+        could be read, its form's facts."""
+        try:
+            facts = self.run(self._form_facts(eid), timeout=20)
+        except Exception:  # noqa: BLE001 - unknown facts only make the gate stricter
+            facts = {}
+        names = tuple(dict.fromkeys(n for n in (el.name, *(facts.get("names") or [])) if n))
+        f = facts.get("form")
+        form = None
+        if isinstance(f, dict):
+            form = FormFacts(method=f.get("method"), search=f.get("search"),
+                             input_types=tuple(f.get("input_types") or ()), names=tuple(f.get("names") or ()),
+                             fields=tuple(f.get("fields") or ()), scripted=f.get("scripted"))
+        return Action(summary=summary, url=self.view.url if self.view else None, names=names, form=form)
+
+    def call(self, name: str, a: dict, approve: Callable[[Action], bool]) -> Any:
         el = self.view.element(str(a.get("element_id", "")).strip()) if self.view and "element_id" in a else None
         out = self._call(name, a, approve)
         ok = not (isinstance(out, dict) and (out.get("error") or out.get("decision") == "denied"))
@@ -371,7 +432,7 @@ class BrowserRunner:
                                  "kind": (el.type or el.role) if el else None})
         return out
 
-    def _call(self, name: str, a: dict, approve: Callable[[str], bool]) -> Any:
+    def _call(self, name: str, a: dict, approve: Callable[[Action], bool]) -> Any:
         if name == "browser_open":
             return self.run(self._goto(a["url"]))
         if name == "browser_read":
@@ -413,7 +474,7 @@ class BrowserRunner:
             return self.run(self._download(eid, a), timeout=240)
         if name == "click_submit":
             summary = str(a.get("action_summary") or f'Click "{el.name}" on {self.view.url}')
-            if not approve(summary):
+            if not approve(self._action(eid, el, summary)):
                 return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
             self.accept_confirms = True                # the approved action's own "are you sure?" dialog
             try:

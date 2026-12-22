@@ -181,11 +181,11 @@ def test_a_submit_found_by_vision_needs_approval(runner):
     runner.call("browser_open", {"url": "https://v.test/form"}, approve=lambda s: False)
     go = centre(runner, "#go")
     asked = []
-    vt = tools(runner, Eyes(where=lambda p: {**go, "label": "Go"}), approve=lambda s: asked.append(s) or False)
+    vt = tools(runner, Eyes(where=lambda p: {**go, "label": "Go"}), approve=lambda s: asked.append(s.summary) or False)
     out = vt.call("vision_click", {"target": "the grey button under the fields"})     # innocent words, but a submit
     assert out["decision"] == "denied" and len(asked) == 1
     assert runner.screen().state()["title"] == "Order"                                # nothing was clicked
-    vt.approve = lambda s: asked.append(s) or True
+    vt.approve = lambda s: asked.append(s.summary) or True
     out = vt.call("vision_click", {"target": "the Go button", "action_summary": "Place the order"})
     assert out["decision"] == "approved" and asked[-1] == "Place the order" and out["title"] == "Done"
 
@@ -194,7 +194,7 @@ def test_enter_in_a_form_needs_approval(runner):
     runner.call("browser_open", {"url": "https://v.test/form"}, approve=lambda s: False)
     name = centre(runner, "#name")
     asked = []
-    vt = tools(runner, Eyes(where=lambda p: {**name, "label": "Your name"}), approve=lambda s: asked.append(s) or False)
+    vt = tools(runner, Eyes(where=lambda p: {**name, "label": "Your name"}), approve=lambda s: asked.append(s.summary) or False)
     assert vt.call("vision_type", {"target": "the name field", "text": "Test User"})["typed"] == 9
     out = vt.call("vision_key", {"key": "Enter"})
     assert out["decision"] == "denied" and asked and runner.screen().state()["title"] == "Order"

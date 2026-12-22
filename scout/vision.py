@@ -16,7 +16,8 @@ first; the cookie and approval gates after, so an approval is never asked for a 
 
 Gates, enforced here in code for every screen:
 - A click whose target, or the element found at the point, looks like it submits or commits something goes
-  through the same approval gate as `click_submit` (`approve(summary)`); denied → nothing is clicked.
+  through the same approval gate as `click_submit` (`approve(Action)`, with every name of the target); denied →
+  nothing is clicked.
 - Typing is refused for passwords: when the target mentions a password/PIN, or the focused element after the
   click is a password field (the browser can tell; a desktop cannot, so the description rule applies there).
 - CAPTCHAs and bot checks are never solved: a target that names one is refused, and when the vision role reports
@@ -36,6 +37,7 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 from . import vision_coords
+from .approvals import Action
 from .browser.agent_tools import SUBMIT_WORDS   # one rule for what counts as submitting
 from .config import vision_coords_setting
 
@@ -246,7 +248,7 @@ class VisionTools:
     """The vision tools on whichever screen is current (`screen()`)."""
     llm: Any
     screen: Callable[[], Screen]
-    approve: Callable[[str], bool]
+    approve: Callable[[Action], bool]        # S4: the approval gate, given what is known of the action
     shots_dir: Path | None = None
     actions: list[dict] | None = None
     coords: str | None = None           # the position convention; None = the setting (`coords_for(llm)`)
@@ -334,7 +336,7 @@ class VisionTools:
             shown = label or target
             summary = str(a.get("action_summary") or f'Click "{shown}" on {scr.state().get("url", scr.name)}')
             summary += self._reads(shown, seen)
-            if not self.approve(summary):
+            if not self.approve(self._action(scr, summary, target, label, *seen)):
                 return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
             decision = "approved"
         scr.click(x, y)
@@ -362,6 +364,17 @@ class VisionTools:
         """The cookie gate over every name: the model's label and each name of the element, in the element's context."""
         context = " ".join(seen)
         return any(self._accepts_cookies(target, n, context) for n in (label or (seen[0] if seen else ""), *seen))
+
+    @staticmethod
+    def _action(scr: "Screen", summary: str, *names: str) -> Action:
+        """S4: what the approval gate is told: the summary, the screen's page (if it has one) and every name the
+        target was given (the planner's description, the vision role's label, the element's own names). Vision
+        knows no form facts, so nothing it does counts as changing nothing."""
+        try:
+            url = scr.state().get("url")
+        except Exception:  # noqa: BLE001
+            url = None
+        return Action(summary=summary, url=url, names=tuple(dict.fromkeys(n for n in names if n)))
 
     @staticmethod
     def _reads(shown: str, seen: list[str]) -> str:
@@ -446,7 +459,7 @@ class VisionTools:
                 if SUBMIT_WORDS.search(" ".join(said + [target])):
                     summary = (f'Click "{label or target}" to type into it on {scr.state().get("url", scr.name)}'
                                + self._reads(label or target, seen))
-                    if not self.approve(summary):
+                    if not self.approve(self._action(scr, summary, target, label, *seen)):
                         return {"decision": "denied", "note": "The human did not approve; nothing was clicked or typed."}
             scr.click(where["x"], where["y"])
         focus = scr.focused()
@@ -472,7 +485,7 @@ class VisionTools:
                 where = f' into "{names[0]}"{self._reads(names[0], names)}' if names else ""
                 summary = (f"Type text with a line break{where} (it may submit the form) on "
                            f"{scr.state().get('url', scr.name)}")
-                if not self.approve(summary):
+                if not self.approve(self._action(scr, summary, target, *names)):
                     return {"decision": "denied", "note": "The human did not approve; nothing was typed."}
         scr.type_text(text)
         self._record("vision_type", {"target": target, "text": text}, target)
@@ -492,7 +505,7 @@ class VisionTools:
             if el is None or el.get("in_form") or el.get("submit_like"):    # a screen that cannot tell: ask
                 summary = str(a.get("action_summary") or f"Press Enter to submit the form on "
                                                           f"{scr.state().get('url', scr.name)}")
-                if not self.approve(summary):
+                if not self.approve(self._action(scr, summary, *self._names(el or {}))):
                     return {"decision": "denied", "note": "The human did not approve; Enter was not pressed."}
         scr.key(k)
         self._record("vision_key", {"key": k}, None)

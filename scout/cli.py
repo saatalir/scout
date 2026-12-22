@@ -17,9 +17,10 @@
 Tor (SCOUT_TOR): "ask" asks once at the start of the task; "on"/"off" decide;
 --tor/--no-tor override. The Tor choice and the approval mode are stored in the record: on `resume`,
 --tor/--no-tor/--approvals equal to the record are ignored with a note, a different value exits with status 2.
-A resumed run uses the stricter of the record's approval mode and the current SCOUT_APPROVALS.
+A task's approval mode decides from its first run to its last (S4): SCOUT_APPROVALS (default auto) is only the
+default for a new task; a resumed run uses the record's mode.
 Before the first step, run and resume check that the model server answers and lists STRATA_MODEL (Q1). --where overrides SCOUT_WHERE for this task. Approval
-gates ask on the terminal; without a terminal every approval is denied.
+gates ask on the terminal; without a terminal every approval that needs the person is denied.
 
 A schedule is only ever installed by the user's own `schedule` command; Scout never
 schedules itself. Scheduled sessions run `resume --unattended`: a session is skipped
@@ -256,7 +257,8 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--no-tor", dest="tor", action="store_false")
     run.add_argument("--max-steps", type=int, default=40)
     run.add_argument("--approvals", choices=["ask", "auto", "deny"],
-                     help="who approves irreversible actions (default: SCOUT_APPROVALS, else ask)")
+                     help="who approves irreversible actions, for this task's every run (default: SCOUT_APPROVALS, "
+                          "else auto); payments and identity documents always ask the person")
     run.add_argument("--where", choices=["vm", "local"], default=None, help=where_help)
     run.add_argument("--rigor", choices=["quick", "standard", "thorough"], default=None, help=rigor_help)
     run.add_argument("--log", metavar="FILE", help=log_help)
@@ -356,7 +358,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"error: {e}", file=sys.stderr)
         return 2
     from . import campaign, liveness
-    from .approvals import ApprovalPolicy, stricter
+    from .approvals import ApprovalPolicy, retired_payments_note, setting
     unattended = getattr(a, "unattended", False)
     # Campaign settings are checked before a record is made or changed: a bad value leaves nothing behind.
     try:
@@ -375,7 +377,10 @@ def main(argv: list[str] | None = None) -> int:
         if campaign_given:
             campaign.configure(rec.state, minutes=session, until=a.until, max_sessions=a.max_sessions)
 
-    rec, flags, stricter_note = None, None, None
+    retired = retired_payments_note()
+    if retired:
+        print(retired)
+    rec, flags = None, None
     if a.cmd == "resume":
         try:
             rec = TaskRecord.load(a.task_id)
@@ -408,18 +413,14 @@ def main(argv: list[str] | None = None) -> int:
             if why:
                 return _skip(rec, why, session)
     try:
-        current = ApprovalPolicy.from_env(None).mode             # the user's SCOUT_APPROVALS now
+        # S4: a task's own mode decides, from its first run to its last. A new task: --approvals, else the setting
+        # (SCOUT_APPROVALS, default auto). A resumed one: its record's mode and nothing else; a record made before
+        # the mode was stored takes the flag, else the current setting.
         if rec is None:
-            task_mode = mode = a.approvals or current            # a new task: --approvals, else the setting
+            task_mode = a.approvals or setting()
         else:
-            # Q1: the mode in the record is fixed; a run uses the stricter of it and the current setting, so
-            # tightening SCOUT_APPROVALS reaches tasks already started and loosening it does not.
-            task_mode = rec.approvals or flags.takes.get("approvals") or current
-            mode = stricter(task_mode, current)
-            if mode != task_mode:                                # printed when the run starts, after the flags' notes
-                stricter_note = (f"note: SCOUT_APPROVALS={current} is stricter than this task's approval mode "
-                                 f"({task_mode}): this run uses {mode}.")
-        policy = ApprovalPolicy.from_env(mode)
+            task_mode = rec.approvals or flags.takes.get("approvals") or setting()
+        policy = ApprovalPolicy.from_env(task_mode)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -466,13 +467,12 @@ def main(argv: list[str] | None = None) -> int:
                 print(n)
         if rec.tor is None:                   # an older record with no Tor choice and no flag: ask now (rule 3)
             rec.tor = decide_tor(None)
-        if stricter_note:
-            print(stricter_note)
         rec.approvals = task_mode
         rec.save()
         print(f"Task {rec.id} (Tor {'on' if rec.tor else 'off'}, rigor {rec.state.get('rigor', 'quick')})")
-        if policy.mode != "ask":
-            print(f"Approvals: {policy.mode}" + (" (no human in the loop)" if policy.mode == "auto" else " (dry run)"))
+        print(f"Approvals: {policy.mode}" + {
+            "auto": " (Scout approves; payments and identity documents still ask the person)",
+            "ask": " (the person approves)", "deny": " (dry run)"}[policy.mode])
         if steplog is not None:
             rec.on_step = steplog                         # Q4: one flushed line per step
         try:

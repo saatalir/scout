@@ -254,6 +254,7 @@ def run_playbook(pb: Playbook, params: dict, call: Callable[[str, dict], Any], v
             elif kind == "click":
                 last = call("browser_click", {"element_id": el.id})
             elif kind == "submit":
+                # S4: through click_submit, which tells the approval gate the element's names and its form's facts
                 last = call("click_submit", {"element_id": el.id,
                                              "action_summary": a.get("summary") or f'Click "{el.name}"'})
                 if isinstance(last, dict) and last.get("decision") == "denied":

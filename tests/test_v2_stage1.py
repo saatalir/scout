@@ -107,28 +107,27 @@ def test_resume_uses_the_stored_approval_mode(stub_scout, monkeypatch):
     assert stub_scout.made[0]["approvals"].mode == "deny"
 
 
-def test_a_tightened_setting_reaches_a_task_already_started(stub_scout, monkeypatch, capsys):
+def test_the_setting_never_changes_a_task_already_started(stub_scout, monkeypatch, capsys):
+    """S4 (the user's decision of 2026-12-22): a task's own mode decides on every run; the setting changes nothing
+    for it, tighter or looser. (Stage 1 used the stricter of the two.)"""
     rec = paused_task(approvals="auto")
-    monkeypatch.setenv("SCOUT_APPROVALS", "deny")           # the user tightened the setting after the task started
+    monkeypatch.setenv("SCOUT_APPROVALS", "deny")           # the user changed the setting after the task started
     assert scout.cli.main(["resume", rec.id]) == 0
-    assert stub_scout.made[0]["approvals"].mode == "deny"
-    assert "SCOUT_APPROVALS=deny is stricter" in capsys.readouterr().out
+    assert stub_scout.made[0]["approvals"].mode == "auto"
+    assert "stricter" not in capsys.readouterr().out
     assert TaskRecord.load(rec.id).approvals == "auto"      # the record keeps the task's own mode
     monkeypatch.setenv("SCOUT_APPROVALS", "ask")
-    assert scout.cli.main(["resume", rec.id, "--approvals", "auto"]) == 0     # equal to the record: ignored,
-    assert stub_scout.made[1]["approvals"].mode == "ask"                      # so it loosens nothing
-    monkeypatch.setenv("SCOUT_APPROVALS", "auto")
+    assert scout.cli.main(["resume", rec.id, "--approvals", "auto"]) == 0     # equal to the record: ignored
+    assert stub_scout.made[1]["approvals"].mode == "auto"
+    rec = paused_task(approvals="deny")
+    monkeypatch.setenv("SCOUT_APPROVALS", "auto")           # loosening the setting does not loosen the task either
     assert scout.cli.main(["resume", rec.id]) == 0
-    assert stub_scout.made[2]["approvals"].mode == "auto"
+    assert stub_scout.made[2]["approvals"].mode == "deny"
 
 
-def test_the_stricter_mode():
-    from scout.approvals import stricter
-    assert stricter("auto", "ask") == stricter("ask", "auto") == "ask"
-    assert stricter("deny", "auto") == stricter("ask", "deny") == "deny"
-    assert stricter("auto", "auto") == "auto"
-    with pytest.raises(ValueError):
-        stricter("auto", "sometimes")
+def test_the_stricter_rule_is_gone():
+    import scout.approvals
+    assert not hasattr(scout.approvals, "stricter")
 
 
 @pytest.mark.parametrize("extra", [["--session", "bogus"], ["--session", "1h", "--until", "someday"],
@@ -923,13 +922,14 @@ def test_a_local_browser_gets_its_temp_folder_only_where_it_fits(monkeypatch, tm
     assert (tmpdir is not None and tmpdir.startswith(str(tmp_path / "scratch"))) if fits else tmpdir is None
 
 
-def test_unattended_runs_use_the_stricter_mode_too(stub_scout, monkeypatch, capsys):
+def test_unattended_runs_use_the_tasks_own_mode_too(stub_scout, monkeypatch, capsys):
+    """S4: unattended or not, the record's mode alone applies (Stage 1: the stricter of record and setting)."""
     rec = stored("paused", None)
     rec.approvals = "auto"
     rec.save()
     monkeypatch.setenv("SCOUT_APPROVALS", "deny")
     assert scout.cli.main(["resume", rec.id, "--unattended"]) == 0
-    assert stub_scout.made[0]["approvals"].mode == "deny" and "is stricter" in capsys.readouterr().out
+    assert stub_scout.made[0]["approvals"].mode == "auto" and "stricter" not in capsys.readouterr().out
     assert TaskRecord.load(rec.id).approvals == "auto"
 
 
@@ -970,8 +970,8 @@ def test_an_approval_left_pending_is_cleared_when_the_campaign_ends_at_session_s
     assert TaskRecord.load(rec.id).pending_approval is None
 
 
-def test_a_direct_caller_is_bounded_by_the_record(monkeypatch):
-    """R6: Scout(record) without a policy uses the stricter of the record and SCOUT_APPROVALS."""
+def test_a_direct_caller_uses_the_records_mode(monkeypatch):
+    """R6, S4: Scout(record) without a policy uses the record's mode; a record without one, the setting."""
     monkeypatch.setenv("SCOUT_APPROVALS", "auto")
     rec = TaskRecord.create("q", tor=False)
     rec.approvals = "deny"
@@ -980,20 +980,22 @@ def test_a_direct_caller_is_bounded_by_the_record(monkeypatch):
     assert Scout(rec, llm=Fake([]), client_factory=mock_client).approvals.mode == "auto"
     monkeypatch.setenv("SCOUT_APPROVALS", "ask")
     rec.approvals = "auto"
-    assert Scout(rec, llm=Fake([]), client_factory=mock_client).approvals.mode == "ask"
+    assert Scout(rec, llm=Fake([]), client_factory=mock_client).approvals.mode == "auto"   # Stage 1: ask
 
 
-def test_the_stricter_note_comes_only_when_the_run_starts_and_after_the_flag(stub_scout, monkeypatch, capsys):
+def test_a_record_without_a_mode_takes_the_flag_only_when_the_run_starts(stub_scout, monkeypatch, capsys):
+    """Q1, S4: the flag is taken when the run starts, and that run uses it (Stage 1: the stricter of it and the
+    setting, with a note)."""
     rec = paused_task(approvals=None)
     monkeypatch.setenv("SCOUT_APPROVALS", "deny")
     monkeypatch.setattr(scout.cli, "startup_check", lambda: "the model server did not answer")
     assert scout.cli.main(["resume", rec.id, "--approvals", "auto"]) == 1
-    assert "is stricter" not in capsys.readouterr().out and TaskRecord.load(rec.id).approvals is None
+    assert "sets it" not in capsys.readouterr().out and TaskRecord.load(rec.id).approvals is None
     monkeypatch.setattr(scout.cli, "startup_check", lambda: None)
     assert scout.cli.main(["resume", rec.id, "--approvals", "auto"]) == 0
     out = capsys.readouterr().out
-    assert out.index("sets it: approvals auto") < out.index("is stricter")
-    assert stub_scout.made[0]["approvals"].mode == "deny" and TaskRecord.load(rec.id).approvals == "auto"
+    assert "sets it: approvals auto" in out and "stricter" not in out
+    assert stub_scout.made[0]["approvals"].mode == "auto" and TaskRecord.load(rec.id).approvals == "auto"
 
 
 def test_an_older_record_without_a_tor_choice_asks_before_anything_is_written(stub_scout, monkeypatch):
