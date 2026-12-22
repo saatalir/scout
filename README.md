@@ -86,7 +86,13 @@ docs/PHASE3.md          Phase 3: vision, the disposable desktop, playbook promot
 deploy/desktop/         the desktop container image (built on the VM by setup.sh)
 results/                eval output (not committed)
 tasks/, library-inbox/  task records and the default library inbox (not committed)
+scout/computer/         computer use (V2 Stage 3, the Freefall port): command lines, keys; not wired to the agent yet
+LICENSES/               licences of work Scout ports
 ```
+
+## Credits
+
+`scout/computer/` ports the design of [Freefall](https://github.com/walidboulanouar/freefall) (its command grammar, key names, planned events and backend seam) into Scout's own Python. Freefall is MIT-licensed; its licence is in [LICENSES/freefall-MIT.txt](LICENSES/freefall-MIT.txt), and every ported file carries a credit line.
 
 ## Evals
 
