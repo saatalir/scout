@@ -8,7 +8,9 @@ ids. Alongside the elements: title, URL, a main-text excerpt, forms, and
 whether a cookie/consent banner or a dialog seems to be open.
 
 Safety: password fields are listed (the agent must know they exist so it can
-hand sign-ins to the human) but their values are never read.
+use sign_in or hand sign-ins to the human) but their values are never read; nor
+are the values of one-time-code and sign-in user-name fields, or of any field
+sign_in filled (S3).
 """
 
 from __future__ import annotations
@@ -79,7 +81,12 @@ SNAPSHOT_JS = r"""
     const item = {id, tag, role: el.getAttribute('role') || null, type, name: labelFor(el),
                   disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true'};
     if (tag === 'a') item.href = el.href;
-    if (type === 'password') item.value = el.value ? '(filled)' : '';
+    // S3: a password, a one-time code, a sign-in user name or any field sign_in filled (data-scout-secret): only
+    // whether it is filled, never its value.
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/);
+    const secret = type === 'password' || el.hasAttribute('data-scout-secret') ||
+                   ['username', 'one-time-code', 'current-password', 'new-password'].some(t => ac.includes(t));
+    if (secret) item.value = el.value ? '(filled)' : '';
     else if (tag === 'input' && ['checkbox', 'radio'].includes(type)) item.checked = el.checked;
     else if ((tag === 'input' && type !== 'image') || tag === 'textarea') item.value = (el.value || '').slice(0, 200);
     if (tag === 'select') {
@@ -187,7 +194,8 @@ class PageView:
         if self.dialog_open:
             out["dialog_open"] = True
         if self.has_password_field():
-            out["sign_in"] = "This page asks for a password: hand sign-ins to the human (hand_to_human)."
+            out["sign_in"] = ("This page asks for a password: for a site in the vault use sign_in; otherwise hand the "
+                              "sign-in to the human (hand_to_human).")
         if self.truncated:
             out["note"] = "Only the first elements are listed; scroll or read for more."
         if self.visual:

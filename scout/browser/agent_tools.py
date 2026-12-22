@@ -14,7 +14,9 @@ Gates (B4), enforced here, never left to the prompt:
   and sends any other click that speaks of paying or of an identity document,
   or any click but a pure field interaction on a payment or identity page (R0),
   through the same gate (`approvals.needs_person`); so does `browser_download`.
-- `browser_type` refuses password fields: sign-ins go to the human.
+- `browser_type` refuses password fields: a site in the vault signs in with `sign_in` (scout/signin.py: Scout's
+  code fills it, the model never sees it); any other sign-in goes to the human. Every screenshot masks password,
+  one-time-code and sign_in-filled fields (`secret_masks`).
 Resilience (B3): navigation is retried on timeouts and network errors; after a
 click the page is re-read; a stale or unknown element id gets a clear "re-read
 the page" error rather than a crash. A link or script that opens a new tab or
@@ -221,6 +223,39 @@ FORM_FACTS_JS = "(el) => {" + FORM_JS + r"""
   return {names: ownNames(el), form: formFacts(el), scripted: elScripted(el), page: pageFacts()};
 }
 """
+# S3: what every screenshot masks (Playwright `mask=`): password fields, one-time-code fields (by autocomplete, and by
+# the names sites give them), sign-in user-name fields (autocomplete=username), and every field sign_in filled (`data-scout-secret`), in every frame. A property of the
+# screenshot functions (browser_screenshot, the vision screen), not of sign_in: a later screenshot of the page is
+# masked too. Masking more than needed costs nothing; masking less would leak.
+SECRET_FIELDS = ", ".join((
+    "input[type=password i]", "[data-scout-secret]", "input[autocomplete~='one-time-code' i]",
+    "input[autocomplete~='current-password' i]", "input[autocomplete~='new-password' i]",
+    "input[autocomplete~='username' i]",
+    *(f"input[{a}*='{w}' i]" for a in ("name", "id") for w in ("otp", "totp", "2fa", "mfa", "one-time", "onetime",
+                                                               "passcode", "password")),
+))
+
+
+def secret_masks(page: Any) -> list:
+    """S3: a locator of the secret fields in every frame of the page, for `screenshot(mask=…)`."""
+    out = []
+    try:
+        frames = list(page.frames)
+    except Exception:  # noqa: BLE001 - a page that went away: the main frame only
+        frames = [page.main_frame]
+    for f in frames:
+        try:
+            out.append(f.locator(SECRET_FIELDS))
+        except Exception:  # noqa: BLE001
+            continue
+    return out
+
+
+async def masked_screenshot(page: Any, **kw: Any) -> bytes:
+    """Every screenshot of a browser page: with the secret fields masked (SECRET_FIELDS)."""
+    return await page.screenshot(mask=secret_masks(page), **kw)
+
+
 REMOTE_DOWNLOADS = "/tmp/scout-downloads"     # on the VM; one folder per profile, emptied after each copy
 MAX_DOWNLOAD_BYTES = 200_000_000
 
@@ -682,7 +717,8 @@ class BrowserRunner:
         if name == "browser_type":
             if el.type == "password":
                 self._denied("password", f'type into "{el.name or eid}" (a password field)', self.view.url)
-                return {"error": "this is a password field: Scout never enters passwords. Use hand_to_human so the "
+                return {"error": "this is a password field: the agent never enters passwords. For a site in "
+                                 "the vault use sign_in (Scout fills it from the vault); otherwise hand_to_human so the "
                                  "person signs in through the live view."}
             return self.run(self._act(eid, lambda loc: loc.fill(str(a.get("text", "")), timeout=15000)))
         if name == "browser_select":
@@ -807,7 +843,7 @@ class BrowserRunner:
         d = self.screens_dir or self.downloads_dir or Path(".")
         d.mkdir(parents=True, exist_ok=True)
         path = d / f"screenshot-{len(list(d.glob('screenshot-*.png'))) + 1}.png"
-        await page.screenshot(path=str(path))
+        await masked_screenshot(page, path=str(path))         # S3: secret fields masked
         return {"screenshot": str(path), "url": page.url}
 
     async def _scroll(self, sign: int) -> dict:
@@ -931,7 +967,7 @@ class BrowserScreen:
 
     def shot(self) -> bytes:
         async def go():
-            return await (await self._page()).screenshot(scale="css")
+            return await masked_screenshot(await self._page(), scale="css")     # S3: secret fields masked
         return self.r.run(go())
 
     def click(self, x: int, y: int) -> None:

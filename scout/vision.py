@@ -323,7 +323,7 @@ class VisionTools:
         seen = self._names(el)                        # every name of the element at the point; each gate reads all
         if el.get("password"):
             self._denied("password", f'click "{target}" (a password field)', scr)
-            return {"error": "that is a password field: Scout never enters passwords. Use hand_to_human."}
+            return {"error": "that is a password field: Scout never types passwords here. For a site in the vault use sign_in; otherwise hand_to_human."}
         if el.get("captcha") or any(CAPTCHA_WORDS.search(n) for n in [label, *seen]):
             self._denied("captcha", f'click "{target}"', scr)
             return {"error": "that is a CAPTCHA or bot check: Scout never solves it. Use hand_to_human."}
@@ -450,7 +450,7 @@ class VisionTools:
         target, text = str(a.get("target") or "").strip(), str(a.get("text") or "")
         if PASSWORD_WORDS.search(target):
             self._denied("password", f'type into "{target}"')
-            return {"error": "Scout never types passwords or PINs: use hand_to_human so the person signs in."}
+            return {"error": "Scout never types passwords or PINs here: for a site in the vault use sign_in; otherwise hand_to_human so the person signs in."}
         if CAPTCHA_WORDS.search(target):
             self._denied("captcha", f'type into "{target}"')
             return {"error": "Scout never solves CAPTCHAs or bot checks: use hand_to_human."}
@@ -475,7 +475,7 @@ class VisionTools:
             if (el or {}).get("password") or any(PASSWORD_WORDS.search(n) for n in said) or (
                     el is None and self._password_on_screen(before, where["x"], where["y"])):
                 self._denied("password", f'type into "{target}" (a password field)', scr)
-                return {"error": "that is a password field: Scout never enters passwords. Use hand_to_human."}
+                return {"error": "that is a password field: Scout never types passwords here. For a site in the vault use sign_in; otherwise hand_to_human."}
             miss = self._label_miss(where.get("label", ""), el or {}, where["x"], where["y"], "typed")
             if miss:
                 return miss
@@ -510,7 +510,7 @@ class VisionTools:
         names = self._names(focus)
         if focus.get("password") or any(PASSWORD_WORDS.search(n) for n in names):
             self._denied("password", f'type into "{target or "the focused field"}" (a password field)', scr)
-            return {"error": "the focused field is a password field: nothing was typed. Use hand_to_human."}
+            return {"error": "the focused field is a password field: nothing was typed. For a site in the vault use sign_in; otherwise hand_to_human."}
         if focus.get("captcha") or any(CAPTCHA_WORDS.search(n) for n in names):
             self._denied("captcha", "type into the focused field (a CAPTCHA)", scr)
             return {"error": "the focused field belongs to a CAPTCHA or bot check: Scout never solves it. Use "

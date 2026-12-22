@@ -215,7 +215,7 @@ was not tried (no tor installed here).
 
 Scout keeps the credentials of the sites it may sign in to in one encrypted file on this machine, the vault
 (`$SCOUT_HOME/vault`, or `SCOUT_VAULT_FILE`; `SCOUT_HOME` defaults to `~/.online-scout`, mode 0700). Only the
-`sign_in` tool (V2 S3) will read it, and it types the password itself: the model never sees it.
+`sign_in` tool (V2 S3, §4.6) reads it, and Scout's own code fills the password: the model never sees it.
 
 **Add a site.** The password is asked twice, without echo; with `--otp` the one-time-code seed is asked too (the
 base32 key a site shows under "can't scan the code? enter it by hand"). A secret is never given as an argument or
@@ -260,6 +260,45 @@ python -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).dec
 
 Anyone who can read `.env` can then open the vault, so keep `.env` private (mode 0600). To move the vault to
 another machine, copy the file and supply the same key there (keyring entry or `SCOUT_VAULT_KEY`).
+
+### 4.6 Signing in (`sign_in`)
+
+When a task reaches the sign-in page of a site that is in the vault, the agent calls `sign_in` (with the entry's
+name, or with none: the entry for the page's own domain). Scout's code does the rest; the model only learns
+"signed in", or "not signed in" with the reason and what to do next. It never sees the user name, the password,
+the one-time code or the notes.
+
+1. **The domain check.** The page's real address (after redirects) must be on one of the entry's domains or a
+   subdomain of one (the vault's rule, §4.5), over `https`; plain `http` only on a loopback host (`127.0.0.1`,
+   `localhost`, a name under `.localhost`). The same holds for a frame that holds the form and for the address the
+   form submits to. A look-alike, another site, a frame of another site or a form that posts elsewhere is refused
+   before anything is typed, and kept as a denial hint (`sign-in-domain`).
+2. **The site profile.** The browser moves to the site profile for the site (§6.1), so the sign-in is kept for
+   later tasks. When there is none, Scout makes one for the entry's domains, named after the entry, based on the
+   profile the task runs in, and says so (`state.site_profiles_made`). A task never leaves its Tor choice: when the
+   only site profile for the site goes the other way, the sign-in is refused with the reason (add one for the
+   task's route with `python -m scout profile add … --base research-tor`, or the reverse).
+3. **The fields and steps.** Scout finds the user-name field, the password field and the form's submit button
+   (`FIELD_RULES`, `SUBMIT_RULES` in `scout/signin.py`), and follows a sign-in in several steps (user name, Next,
+   password; a one-time code), up to four submits. A form with two password fields or a "new password" field
+   (sign-up, password change) is not a sign-in and is refused.
+4. **One-time codes.** With a seed in the entry (`vault add --otp`), Scout computes the current code and enters
+   it. Without one, the task stops in a hand-off: *enter the code sent to you* (`python -m scout handoffs`, §12 "Running tasks"),
+   with the page where to enter it; resume the task when done.
+5. **CAPTCHAs and bot checks** are never solved: a page that shows one, before or during the sign-in, ends the task
+   in a hand-off to you, at that page.
+6. **Approvals.** The submit goes through the approval gate as a sign-in, which needs no approval in any mode. A
+   sign-in form on a payment or identity page still asks you.
+7. **The outcome.** Signed in: the password field is gone and no error shows. Not signed in: the page shows an
+   error (such as "incorrect password"), or Scout cannot confirm it. A failed sign-in is not retried in the same
+   task: the next `sign_in` for that site is refused with the first reason, and `scout show` lists the hint (check
+   the entry with `python -m scout vault add <site> --replace`, or sign in yourself through a hand-off).
+
+**What you see.** A note for each step on the terminal (`sign-in to mybank: signed-in`, a site profile made, a
+move), and in the record only the site, the outcome and the reason (`state.sign_ins`). The credentials never enter
+the task record, `events.jsonl`, the evidence, a page listing or a screenshot: every screenshot masks password,
+one-time-code and user-name fields, and any field Scout filled. They do reach the browser profile like any sign-in
+(the site's own cookies, and whatever the browser itself keeps); keep site profiles on the VM or under `SCOUT_HOME`.
 
 ## 5. The browser VM
 
@@ -444,9 +483,10 @@ python -m scout profile remove mybank        # removes the entry; prints where t
   for the site based on the profile of its route (`--base research-tor`) unlocks it. A `--slot` that contradicts the task's Tor choice, or names no site
   profile, is refused before the task starts.
 
-**Signing in once:** start the site profile and sign in through the live view (on the VM) or the browser window
-(local), as for any profile: `python scripts/browser_check.py mybank`. Or let a task hand the sign-in to you: the
-task is then already in the site profile, and the sign-in stays there for the next task.
+**Signing in once:** put the site in the vault and let a task sign in (`sign_in`, §4.6): it moves to the site
+profile (or makes one) first. Or start the site profile and sign in through the live view (on the VM) or the browser
+window (local), as for any profile: `python scripts/browser_check.py mybank`. Or let a task hand the sign-in to you:
+the task is then already in the site profile, and the sign-in stays there for the next task.
 
 ---
 

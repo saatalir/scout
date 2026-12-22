@@ -127,6 +127,8 @@ def _norm(s: str) -> str:
 
 
 def _fits(el, kind: str) -> bool:
+    if kind == "password":                     # S3: only to say that a type step met a password field
+        return el.tag == "input" and el.type == "password"
     if kind == "type":
         return (el.tag == "textarea" or (el.tag == "input" and el.type in TEXT_INPUTS)
                 or el.role == "textbox") and el.type != "password"
@@ -242,7 +244,11 @@ def run_playbook(pb: Playbook, params: dict, call: Callable[[str, dict], Any], v
             a = arg if isinstance(arg, dict) else {"field": arg, "element": arg}
             label = a.get("field") or a.get("element") or ""
             el = find_element(view(), label, {"submit": "click"}.get(kind, kind))
-            if el is None:
+            if el is None and kind == "type" and find_element(view(), label, "password") is not None:
+                # S3: a playbook never types into a password field; sign_in fills one from the vault
+                error = (f"no type element labelled {label!r} on the page: it is a password field, and a playbook "
+                         "never types passwords. For a site in the vault use sign_in; otherwise hand_to_human")
+            elif el is None:
                 error = f"no {kind} element labelled {label!r} on the page"
             elif kind == "type":
                 last = call("browser_type", {"element_id": el.id, "text": str(a.get("text", ""))})
