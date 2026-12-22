@@ -13,6 +13,8 @@ dependencies = [
     "playwright>=1.45",
     "trafilatura>=2.0",
     "pypdf>=5.0",
+    "cryptography>=42",   # V2 S2: the vault (AES-GCM)
+    "keyring>=25",        # V2 S2: the vault key in the OS keyring
 ]
 
 [project.optional-dependencies]

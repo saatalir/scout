@@ -4,20 +4,28 @@ The orchestrator keeps this file current on `v2` and pushes it whenever it chang
 
 **If the build is stopped and started again:** read this file, then `git log v2`, then the builder's branch named below, and carry on from the next step. A package that already has commits is not started again unless the commits are unusable; if they are, say so here.
 
-Last updated: 2026-12-22.
+Last updated: 2026-12-22 (Stage 2 started).
 
-## State: Stage 1 is merged (2026-12-22); the build stops here
+## State: Stage 2 under way (started 2026-12-22)
 
-All of Stage 1 (Q1–Q9) is merged into `v2` and pushed: group 1 (Q1–Q4) in `fa4c0d7`, Q9 in `ec8d5d6`, group 2 (Q5–Q8) in `5f703f1`. 803 tests pass on `v2`. Nothing is running. Stage 2 changes invariants: it starts only on the user's word.
+Stage 1 (Q1–Q9) is merged into `v2` and pushed: group 1 (Q1–Q4) in `fa4c0d7`, Q9 in `ec8d5d6`, group 2 (Q5–Q8) in `5f703f1`; 803 tests pass on `v2`.
 
-On 2026-12-21 the user said to continue and asked that everything be built modular and extensible, so cases can be added later; each package keeps its varying parts in one table, and AGENTS.md §5 has a row per extension point (values fixed per task, pause reasons, file types, claim checks, sub-task repairs, denial gates, vision coordinate conventions, the element check, eval cases kept out of a gate).
+On 2026-12-22 the user said to start Stage 2 (Strata comes later) and decided the approval question: **each task decides** (a task's own mode applies on every run; the stricter rule goes), and they want **fewer approvals and less strict modes in general**. Recorded in V2.md §2 and §3; it is built in S4.
 
-**Left for the user:**
-- The engine check of Q9: `python -m evals.run --suites vision --repeats 3` on the engine (grid is the default convention); the orchestrator ran nothing against the model server. The rest of V0 (the third repeat, the thorough part G4, the pin) also runs on the engine.
-- The approval question below (the build went on with the stricter rule).
-- Recorded gaps for later packages (below, under Q9 and group 2).
+**Dependencies added** (2026-12-22, by the orchestrator, for S2's encrypted vault and OS keyring as V2.md §2 decided): `cryptography` and `keyring`, in `pyproject.toml` and installed into the virtualenv (`uv pip install`).
 
-**Open question for the user (approval mode on resume).** Q1 makes `resume` compare `--approvals` with the record, so the record now stores the mode a task started with. The builder made the record the only source on resume. Then a task started under `auto` keeps approving its own actions after the user tightens `SCOUT_APPROVALS`, and AGENTS.md rule 18 says a scheduled session follows `SCOUT_APPROVALS`. The fix commit (`6a4ae4b`) therefore uses, on each resumed run, the stricter of the record's mode and the current `SCOUT_APPROVALS` (deny over ask over auto) and prints a note. The catch: a task started with `run --approvals auto` while `SCOUT_APPROVALS=ask` goes back to `ask` on resume, as in Version 1; to resume it under `auto` the setting must allow `auto` too. The other choice is that the record alone decides. The user has not answered; on 2026-12-21 the build continued with the stricter rule.
+**Groups of Stage 2** (V2.md §6 order S2 → S1 → S3 → S4 → S6 → S5; S4's policy part and S6 do not need the vault, so they run beside it):
+
+| Group | Packages | Brief | Builder branch | State |
+| --- | --- | --- | --- | --- |
+| A | S2 vault, S1 site profiles | [V2-brief-s1-s2.md](V2-brief-s1-s2.md) | (set when it starts) | Starting |
+| B | S4 approvals (with the user's decision), S6 hand-off contract | [V2-brief-s4-s6.md](V2-brief-s4-s6.md) | (set when it starts) | Starting |
+| C | S3 `sign_in` | to be written after A and B merge | — | Waits for A, B |
+| D | S5 sign-up | to be written after C merges | — | Waits for C |
+
+Each group: one builder (Claude Opus, own worktree), a review by Gemini Neon, fixes, a fresh review after substantive fixes, the full suite, a merge commit into `v2`, push.
+
+**Left for the user (unchanged):** the engine check of Q9 (`python -m evals.run --suites vision --repeats 3`) and the rest of V0 on the engine; open question 2 of V2.md §7 (which sites go on the sign-up list; S5 builds the mechanism with `SCOUT_SIGNUP_DOMAINS` empty by default); S5's live check of the mailbox provider. Recorded gaps for later packages are below, under Q9 and group 2.
 
 ## Stage 1, group 1: Q1–Q4 (run control) — merged into `v2` on 2026-12-21 (`fa4c0d7`)
 
@@ -102,6 +110,6 @@ Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md]
 - **Merged** with a merge commit, `ec8d5d6`; with the merge the startup check names `SCOUT_VISION_COORDS` when that setting is bad (the orchestrator's own finding). 677 tests passed on the merge.
 - **Left for the user:** the engine check (the vision suite over 3 repeats under `grid`); the orchestrator runs nothing against the model server.
 
-## Stage 2 and later
+## Stage 2
 
-Not started. **Next step when work continues:** the user decides whether Stage 2 begins; the briefs for Stage 1 (`V2-brief-q5-q8.md`, `V2-brief-q9.md`) are the pattern for its briefs. Stage 2 is the first stage that changes invariants: the user decides when it begins.
+See the State section above; each group gets its own section here when it starts.
