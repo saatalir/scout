@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -203,11 +204,19 @@ def _handoffs(a) -> int:
     """S6: check the drop folders of open hand-offs (never of a task running live), then list those still open."""
     from . import handoffs
     from .task import tasks_dir
+    only = None                                       # a hand-off id (<task id>-h<n>): that hand-off alone
     try:
         ids = [a.task_id] if a.task_id else TaskRecord.list_ids()
+        if a.task_id and not (tasks_dir() / a.task_id / "task.json").exists():
+            m = re.fullmatch(r"(.+)-h\d+", a.task_id)
+            if m and (tasks_dir() / m.group(1) / "task.json").exists():
+                ids, only = [m.group(1)], a.task_id
         recs = [TaskRecord.load(i) for i in ids]
     except FileNotFoundError:
-        print(f"error: no task {a.task_id!r} in {tasks_dir()}", file=sys.stderr)
+        print(f"error: no task or hand-off {a.task_id!r} in {tasks_dir()}", file=sys.stderr)
+        return 2
+    if only and not any(h.get("id") == only for h in recs[0].handoffs):
+        print(f"error: task {recs[0].id} has no hand-off {only!r}", file=sys.stderr)
         return 2
     shown = 0
     for r in recs:
@@ -220,9 +229,13 @@ def _handoffs(a) -> int:
         if events and r.status == "paused" and not handoffs.open_ones(r):
             print(f"Task {r.id} no longer waits for a person: continue with `python -m scout resume {r.id}`.")
         for h in handoffs.open_ones(r):
+            if only and h.get("id") != only:
+                continue
             shown += 1
             print(f"\nTask {r.id} ({r.status}): {r.objective[:80]}")
             print("\n".join(handoffs.describe(h)))
+    if only and not shown:                            # the hand-off asked for is closed: say how
+        print("\n".join(handoffs.describe(next(h for h in recs[0].handoffs if h.get("id") == only))))
     print(f"\n{shown} open hand-off(s)." if shown else "No open hand-offs.")
     return 0
 
@@ -331,7 +344,7 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--live", action="store_true", help="exit 0 when a run is live on this host (prints the ids)")
     st.add_argument("--fix", action="store_true", help="correct a stale `running` record so it can be resumed")
     hof = sub.add_parser("handoffs", help="check the drop folders of open hand-offs, then list them (S6)")
-    hof.add_argument("task_id", nargs="?")
+    hof.add_argument("task_id", nargs="?", help="a task id, or a hand-off id (<task id>-h<n>)")
     show = sub.add_parser("show", help="print a task record")
     show.add_argument("task_id")
     sub.add_parser("list", help="list tasks")
@@ -429,9 +442,10 @@ def main(argv: list[str] | None = None) -> int:
             campaign.configure(rec.state, minutes=session, until=a.until, max_sessions=a.max_sessions)
 
     retired = retired_payments_note()
-    if retired:
+    if retired and a.cmd != "resume":
         print(retired)
     rec, flags = None, None
+    locked = False                                    # the campaign session lock, once this process holds it
     if a.cmd == "resume":
         try:
             rec = TaskRecord.load(a.task_id)
@@ -444,6 +458,8 @@ def main(argv: list[str] | None = None) -> int:
             for e in flags.errors:
                 print(e, file=sys.stderr)
             return 2
+        if retired:                                   # the task is there and its flags are valid
+            print(retired)
         for n in flags.notes:
             print(n)
         kind, detail = liveness.classify(rec)
@@ -456,17 +472,38 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
             print(f"error: task {rec.id}: {why}", file=sys.stderr)
             return 1
-        # S6: files a person dropped for this task's hand-offs, checked before anything else of the run; a task
-        # whose last hand-off closes this way is paused, so even an unattended run may carry on.
-        from . import handoffs
-        drops, _ = handoffs.check_task(rec)
-        _print_drops(drops)
+        # A campaign session owns the task before anything else of the run (its lock), so the hand-off check
+        # below never works on a task another session is about to run.
+        minutes = session or rec.state.get("campaign", {}).get("session_minutes")
+        if minutes:
+            if not campaign.acquire_lock(rec.dir):
+                if unattended:
+                    return _skip(rec, "another session of this task is running", minutes)
+                print(f"error: another session of task {rec.id} is running", file=sys.stderr)
+                return 1
+            locked = True
+        try:
+            # S6: files a person dropped for this task's hand-offs, checked under the task's lock (liveness asked
+            # again and the record read again inside it); a task whose last hand-off closes this way is paused, so
+            # even an unattended run may carry on. The record is read again afterwards: the check wrote its own.
+            from . import handoffs
+            drops, why = handoffs.check_task(rec)
+            if why:
+                print(f"note: {why}")
+            _print_drops(drops)
+            rec = TaskRecord.load(rec.id)
+        except BaseException:
+            if locked:
+                campaign.release_lock(rec.dir)
+            raise
         given_settings(rec)
         if unattended:
             # Q2 and rule 18: unattended, a task goes on after a model-timeout pause and never after a hand-off.
             # Decided before the model server is asked and before anything is written for this run.
             why = campaign.blocked_reason(rec)
             if why:
+                if locked:
+                    campaign.release_lock(rec.dir)
                 return _skip(rec, why, session)
     try:
         # S4: a task's own mode decides, from its first run to its last. A new task: --approvals, else the setting
@@ -478,6 +515,8 @@ def main(argv: list[str] | None = None) -> int:
             task_mode = rec.approvals or flags.takes.get("approvals") or setting()
         policy = ApprovalPolicy.from_env(task_mode)
     except ValueError as e:
+        if locked:
+            campaign.release_lock(rec.dir)
         print(f"error: {e}", file=sys.stderr)
         return 2
     # Q1: the model server must answer before the first step; for `run` before the record exists.
@@ -486,6 +525,8 @@ def main(argv: list[str] | None = None) -> int:
         if rec is not None and unattended and _is_campaign(rec, session):
             campaign.skip(rec.state, f"startup check failed: {problem}")     # the record says why it was skipped
             rec.save()
+        if locked:
+            campaign.release_lock(rec.dir)
         print(f"error: startup check failed: {problem}", file=sys.stderr)
         return 1
     steplog = None
@@ -494,9 +535,10 @@ def main(argv: list[str] | None = None) -> int:
         try:
             steplog = StepLog(a.log)
         except OSError as e:
+            if locked:
+                campaign.release_lock(rec.dir)
             print(f"error: cannot open the log file {a.log}: {e}", file=sys.stderr)
             return 2
-    locked = False
     try:
         if rec is None:
             rec = TaskRecord.create(a.objective, tor=decide_tor(a.tor))
@@ -504,7 +546,7 @@ def main(argv: list[str] | None = None) -> int:
         # a campaign task keeps its session length: a plain `resume` runs its next session
         minutes = session or rec.state.get("campaign", {}).get("session_minutes")
         if minutes:
-            if not campaign.acquire_lock(rec.dir):
+            if not locked and not campaign.acquire_lock(rec.dir):     # a resume took it before its hand-off check
                 if unattended:
                     return _skip(rec, "another session of this task is running", minutes)
                 print(f"error: another session of task {rec.id} is running", file=sys.stderr)

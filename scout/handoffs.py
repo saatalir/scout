@@ -22,6 +22,7 @@ closes). A new field or a new way of closing is one entry.
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import time
 from dataclasses import dataclass
@@ -29,7 +30,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import filecheck, liveness
-from .library import Item, find_existing, library_dir, read_front_matter, save_item
+from .library import Item, find_existing, library_dir, norm_arxiv, norm_doi, read_front_matter, save_item
 from .tools import web
 
 DROP = "human-drop"
@@ -72,7 +73,7 @@ def _expected_file(v: Any) -> dict | None:
     if isinstance(v, str):
         v = {"title": v}
     if not isinstance(v, dict):
-        return {}
+        return None                           # malformed (a number, a list): left out, no drop folder
     out = {k: re.sub(r"\s+", " ", str(v[k])).strip()[:300] for k in EXPECTED_PARTS if v.get(k) not in (None, "")}
     if out.get("kind"):
         out["kind"] = out["kind"].lower().lstrip(".")
@@ -175,6 +176,11 @@ def drop_folder(hid: str) -> Path:
     return drop_root() / hid                  # Scout's own id: never the person's file name
 
 
+def _drop_dir(h: dict) -> Path:
+    """The hand-off's drop folder: the one recorded when it was made, else the one its id names."""
+    return Path(h["drop"]) if h.get("drop") else drop_folder(h["id"])
+
+
 def make(rec: Any, args: dict, *, browser_url: str | None = None, step: int | None = None) -> dict:
     """A new hand-off from hand_to_human's arguments, kept in the record (the caller saves it). Its drop folder is
     made at once when it expects a file."""
@@ -236,7 +242,7 @@ def candidates(h: dict) -> list[Path]:
     """Files the person dropped for this hand-off, oldest first. Hidden files and downloads still being written
     are left alone."""
     found: list[Path] = []
-    d = Path(h["drop"]) if h.get("drop") else drop_folder(h["id"])
+    d = _drop_dir(h)
     places = [(d, lambda n: True), (d.parent, lambda n: _belongs(n, h["id"]))]
     for folder, wanted in places:
         if not folder.is_dir():
@@ -252,7 +258,7 @@ def candidates(h: dict) -> list[Path]:
 def _unique(folder: Path, name: str) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     path, n = folder / name, 2
-    while path.exists() or (folder / f"{path.name}.reason.txt").exists():
+    while path.exists() or path.is_symlink() or (folder / f"{path.name}.reason.txt").exists():
         path = folder / f"{Path(name).stem}-{n}{Path(name).suffix}"
         n += 1
     return path
@@ -286,10 +292,30 @@ def _ids(identifier: str | None) -> dict:
 def _refuse(h: dict, src: Path, reason: str) -> dict:
     """A dropped file that fails: moved to refused/ with its reason beside it; the reason kept in the hand-off."""
     name = src.name
-    dest = _set_aside(src, Path(h["drop"]) / REFUSED, f"refused for hand-off {h['id']}: {reason}")
+    dest = _set_aside(src, _drop_dir(h) / REFUSED, f"refused for hand-off {h['id']}: {reason}")
     h["refused"].append({"file": name[:200], "reason": reason[:500], "at": round(time.time(), 3),
                          "moved_to": str(dest)})
     return {"ok": False, "file": name, "reason": reason, "moved_to": str(dest)}
+
+
+def _same_title(a: str | None, b: str | None) -> bool:
+    words = lambda t: re.findall(r"\w+", filecheck._fold(t or ""))   # noqa: E731
+    return bool(words(a)) and words(a) == words(b)
+
+
+def _url_names_another_item(url: str, title: str, ids: dict) -> bool:
+    """Whether the library already holds an item with this source URL that is not this one (another title, another
+    DOI or arXiv id)."""
+    existing = find_existing(url=url)
+    if existing is None:
+        return False
+    if ids.get("doi") and existing.get("doi") == norm_doi(ids["doi"]):
+        return False
+    if ids.get("arxiv") and existing.get("arxiv") == norm_arxiv(ids["arxiv"]):
+        return False
+    if (ids.get("doi") or ids.get("arxiv")) and (existing.get("doi") or existing.get("arxiv")):
+        return True                                       # both identified, differently
+    return not _same_title(existing.get("title"), title)
 
 
 def check_file(rec: Any, h: dict, src: Path) -> dict:
@@ -323,7 +349,12 @@ def check_file(rec: Any, h: dict, src: Path) -> dict:
     if e.get("edition"):
         extra["edition"] = e["edition"]
     title = e.get("title") or dl.pdf_title or Path(src.name).stem
-    item = Item(title=title, source_url=h.get("url"), doi=ids.get("doi"), arxiv=ids.get("arxiv"),
+    source_url = h.get("url")
+    if source_url and _url_names_another_item(source_url, title, ids):
+        # The hand-off's page (a shop, a catalogue) is the source of another item already: used as this item's
+        # source_url, deduplication by URL would take this file for that item. Kept beside it instead.
+        extra["handoff_url"], source_url = source_url, None
+    item = Item(title=title, source_url=source_url, doi=ids.get("doi"), arxiv=ids.get("arxiv"),
                 kind="paper" if ids.get("doi") or ids.get("arxiv") else "other", source="web", extra=extra)
     path = Path(dl.path)
     was_there = find_existing(sha256=dl.sha256) is not None
@@ -340,7 +371,7 @@ def check_file(rec: Any, h: dict, src: Path) -> dict:
         if was_there:
             note = "the library already held this file"
     else:                                                  # the library holds this item with another file
-        dest = _set_aside(src, Path(h["drop"]) / KEPT,
+        dest = _set_aside(src, _drop_dir(h) / KEPT,
                           f"kept for hand-off {h['id']}: it passed verification, but the library already holds "
                           f"this item ({md.name}) with another file")
         note = f"the library already held this item with another file; the dropped file is kept in {dest}"
@@ -351,8 +382,9 @@ def check_file(rec: Any, h: dict, src: Path) -> dict:
 def check(rec: Any) -> list[dict]:
     """Check the drop folders of the task's open hand-offs that expect a file. Files that pass are filed and close
     their hand-off; files that fail are refused. When a task that waited for a person has no hand-off left open, it
-    becomes `paused` (no pause reason) and its next run is told what arrived. Saves the record when anything
-    happened. The caller makes sure the task is not running live."""
+    becomes `paused` (no pause reason) and its next run is told what arrived. Saves the record only when something
+    changed it (a file that could not be read, e.g. one another check has just moved, changes nothing). The caller
+    makes sure the task is not running live (check_task holds the task's lock for it)."""
     events: list[dict] = []
     for h in open_ones(rec):
         if not expects_file(h):
@@ -361,14 +393,14 @@ def check(rec: Any) -> list[dict]:
             try:
                 ev = check_file(rec, h, src)
             except OSError as e:                          # a file that cannot be read now is tried next time
-                ev = {"ok": False, "file": src.name, "reason": f"could not read it: {e}"[:300], "kept": True}
+                ev = {"ok": False, "file": src.name, "reason": f"could not read it: {e}"[:300], "unread": True}
             events.append({"handoff": h["id"], **ev})
             if h["status"] == "closed":
                 rec.state.setdefault("handoff_news", []).append(
                     {"handoff": h["id"], "reason": h.get("reason"), "file": ev["file"], "item": ev.get("item"),
                      "note": ev.get("note"), "url": h.get("url")})
                 break
-    if events:
+    if any(not e.get("unread") for e in events):
         if rec.status == "needs_human" and not open_ones(rec) and any(e["ok"] for e in events):
             rec.status, rec.pause_reason = "paused", None
             rec.state.pop("handed_over", None)            # the person's part is done: a resume carries on
@@ -376,15 +408,35 @@ def check(rec: Any) -> list[dict]:
     return events
 
 
+def _refresh(rec: Any, fresh: Any) -> None:
+    """The caller's record object takes what is on disk now (another process may have changed it)."""
+    for f in dataclasses.fields(fresh):
+        setattr(rec, f.name, getattr(fresh, f.name))
+
+
 def check_task(rec: Any) -> tuple[list[dict], str | None]:
     """`scout handoffs` and `scout resume`: check a task's drop folders unless it runs live (or cannot be checked
-    from this host); then its record is left alone and the reason returned."""
+    from this host); then its record is left alone and the reason returned. The whole check holds the task's lock
+    (task.task_lock): inside it, liveness is asked again and the record is read again from disk, so two checks never
+    work from the same stale record and a run that started meanwhile is left alone. The caller's `rec` is refreshed
+    from disk afterwards."""
+    from .task import TaskRecord, task_lock
     if not any(expects_file(h) for h in open_ones(rec)):
         return [], None
     kind, detail = liveness.classify(rec)
     if kind in (liveness.LIVE, liveness.UNKNOWN):
         return [], f"task {rec.id} is {kind} ({detail}): its hand-offs are checked when it is not running"
-    return check(rec), None
+    with task_lock(rec.dir):
+        kind, detail = liveness.classify(rec)
+        if kind in (liveness.LIVE, liveness.UNKNOWN):
+            return [], f"task {rec.id} is {kind} ({detail}): its hand-offs are checked when it is not running"
+        try:
+            fresh = TaskRecord.load(rec.id)
+        except (OSError, ValueError):
+            return [], f"task {rec.id}: its record could not be read now"
+        events = check(fresh)
+    _refresh(rec, fresh)
+    return events, None
 
 
 def news_for_model(rec: Any) -> str | None:

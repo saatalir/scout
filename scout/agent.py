@@ -786,7 +786,12 @@ class Scout:
         if name == "save_to_library":
             return self._save(a)
         if name == "request_approval":
-            return self._approval(a)
+            # The site is the browser's page while the browser is the screen (never on the desktop): the domain
+            # limit of auto approvals then judges the page the action is on.
+            url = None
+            if self._desktop is None and self._browser is not None and self._browser.view is not None:
+                url = self._browser.view.url
+            return self._approval(a, url=url)
         if name == "research_subtasks":
             return self._subtasks(a)
         if name in BROWSER_TOOL_NAMES:
@@ -1339,14 +1344,20 @@ class Scout:
         if rec.status == "needs_human" and rec.state.get("handed_over"):
             # B4: the person did what was handed over (a sign-in, a CAPTCHA, a two-factor prompt); carry on.
             h = rec.state.pop("handed_over")
-            handoffs.close_on_resume(rec)            # S6: hand-offs that expect no file close by this resume
+            closed = handoffs.close_on_resume(rec)   # S6: hand-offs that expect no file close by this resume
             waiting = [x for x in handoffs.open_ones(rec) if handoffs.expects_file(x)]
-            self._nudge(f"The person has finished what you handed over ({h['reason']}). Continue the task"
-                        + (f": the browser was at {h['url']}; open it again with browser_open (the sign-in is kept "
-                           "in the browser profile) and read the page." if h.get("url") else ".")
-                        + " If it still needs the person, hand over again."
-                        + "".join(f" The file of hand-off {x['id']} ({handoffs.expected_text(x)})"
-                                  " has not arrived in its drop folder." for x in waiting))
+            not_arrived = "".join(f" The file of hand-off {x['id']} ({handoffs.expected_text(x)}) has not arrived "
+                                  "in its drop folder." for x in waiting)
+            if closed or not waiting:
+                self._nudge(f"The person has finished what you handed over ({h['reason']}). Continue the task"
+                            + (f": the browser was at {h['url']}; open it again with browser_open (the sign-in is "
+                               "kept in the browser profile) and read the page." if h.get("url") else ".")
+                            + " If it still needs the person, hand over again." + not_arrived)
+            else:                                    # only a file was asked for, and it is not there yet
+                self._nudge(f"The task was resumed by hand, but the file you handed over ({h['reason']}) has not "
+                            "arrived:" + not_arrived + " Do not assume the person has it. Continue with what can be "
+                            "done without it, or finish and say the file is still awaited; the hand-off stays open "
+                            "and `python -m scout handoffs` checks the drop folder.")
             self.notify("resumed after the hand-off to a person")
         news = handoffs.news_for_model(rec)          # S6: files a person dropped, told once
         if news:

@@ -259,6 +259,8 @@ def run_playbook(pb: Playbook, params: dict, call: Callable[[str, dict], Any], v
                                              "action_summary": a.get("summary") or f'Click "{el.name}"'})
                 if isinstance(last, dict) and last.get("decision") == "denied":
                     error = "the approval was denied: nothing was submitted"
+        if error is None and isinstance(last, dict) and last.get("decision") == "denied":
+            error = "the approval was denied: nothing was clicked"   # S4: a click that pays or shows an ID, too
         if error is None and isinstance(last, dict) and last.get("error"):
             error = str(last["error"])
         if error:

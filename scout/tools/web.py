@@ -163,9 +163,19 @@ class ClaimContext:
     gzip_encoded: bool = False          # the transport decoded a gzip Content-Encoding: a gzip claim is moot
 
 
+def signature_kind(kind: str | None) -> str | None:
+    """The SIGNATURES kind a named kind stands for: itself, or the kind whose name endings include it (an epub,
+    docx, xlsx, odt… is a ZIP archive by its bytes). None when no signature covers it (csv, json, text…)."""
+    k = (kind or "").strip().lower().lstrip(".")
+    if not k:
+        return None
+    return k if k in SIGNATURES else extension_kind("." + k)
+
+
 def _claim_expected(ctx: ClaimContext) -> list[tuple[str, str]]:
     k = (ctx.expected_kind or "").lower()
-    return [(k, f"the expected kind ({k})")] if k in SIGNATURES else []
+    sig = signature_kind(k)
+    return [(sig, f"the expected kind ({k})")] if sig else []
 
 
 def _claim_content_type(ctx: ClaimContext) -> list[tuple[str, str]]:
@@ -407,14 +417,28 @@ def fetch_range(client: httpx.Client, url: str, start: int, end: int, total: int
                          content_range=cr)
 
 
+SAFE_NAME_MAX = 120
+
+
 def safe_name(name: str | None, kind: str) -> str:
+    """A file name safe in a path: odd characters as _, the kind's extension added unless the name already ends
+    with one of that kind's endings (book.epub stays book.epub for a ZIP body), at most SAFE_NAME_MAX characters
+    with the extension kept (the stem is shortened)."""
     name = re.sub(r"[^\w.\-]+", "_", name or "").strip("._") or "download"
-    has_ext = re.search(r"\.[A-Za-z0-9]{1,5}$", name) is not None
+    m = re.search(r"\.[A-Za-z0-9]{1,5}$", name)
+    has_ext = m is not None
     if kind in ("csv", "text", "json") and has_ext:
         pass                                   # text sniffing is weak: notes.txt stays notes.txt
+    elif has_ext and kind in SIGNATURES and extension_kind(m.group(0)) == kind:
+        pass                                   # an ending of the same signature (.epub for a ZIP): kept as it is
     elif _ext(kind) and not name.lower().endswith(_ext(kind)):
         name += _ext(kind)
-    return name[:120]
+    m = re.search(r"\.[A-Za-z0-9]{1,5}$", name)
+    ext = m.group(0) if m else ""
+    if len(name) > SAFE_NAME_MAX:
+        stem = name[:len(name) - len(ext)] if ext else name
+        name = (stem[:SAFE_NAME_MAX - len(ext)].rstrip("._") or "download") + ext
+    return name
 
 
 def verify_bytes(data: bytes, url: str, ctype: str, name: str, dest_dir: Path, *, kind: str | None = None,
@@ -439,7 +463,8 @@ def verify_bytes(data: bytes, url: str, ctype: str, name: str, dest_dir: Path, *
     ctx = ClaimContext(expected_kind=expected_kind, content_type=(ctype or "").split(";")[0].strip().lower(),
                        names=(url, *(n for n in (names or ()) if n)), gzip_encoded=gzip_encoded)
     problems += claim_problems(kind, ctx)
-    if expected_kind and expected_kind != "any" and expected_kind not in SIGNATURES and kind != expected_kind:
+    if (expected_kind and expected_kind != "any" and signature_kind(expected_kind) is None
+            and kind != expected_kind):
         problems.append(f"expected a {expected_kind} file, got {kind}")     # text kinds: today's rule
     structure = SIGNATURES[kind].trailer_problem(data) if kind in SIGNATURES else None
     if structure:

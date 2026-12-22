@@ -66,7 +66,9 @@ SNAPSHOT_JS = r"""
     }
     if (el.required) item.required = true;
     const form = el.form || el.closest('form');
-    if (form) { if (!form.hasAttribute('data-scout-form')) form.setAttribute('data-scout-form', 'f' + (document.querySelectorAll('form[data-scout-form]').length + 1)); item.form = form.getAttribute('data-scout-form'); }
+    // A form's own methods and properties can be shadowed by its controls' names (<input name="method">):
+    // read them through the prototypes.
+    if (form) { const E = Element.prototype; if (!E.hasAttribute.call(form, 'data-scout-form')) E.setAttribute.call(form, 'data-scout-form', 'f' + (document.querySelectorAll('form[data-scout-form]').length + 1)); item.form = E.getAttribute.call(form, 'data-scout-form'); }
     elements.push(item);
   }
   document.documentElement.setAttribute('data-scout-next', String(next));
@@ -88,8 +90,11 @@ SNAPSHOT_JS = r"""
   }
   return {url: location.href, title: document.title, elements,
           text: text(main ? main.innerText : '').slice(0, 6000),
-          forms: [...document.querySelectorAll('form[data-scout-form]')].map(f => ({id: f.getAttribute('data-scout-form'),
-                  action: f.action || null, method: (f.method || 'get').toLowerCase()})),
+          forms: [...document.querySelectorAll('form[data-scout-form]')].map(f => {
+                  const attr = (a) => Element.prototype.getAttribute.call(f, a);
+                  let action = null;
+                  try { action = new URL(attr('action') || '', document.baseURI).href; } catch (e) { action = null; }
+                  return {id: attr('data-scout-form'), action, method: (attr('method') || 'get').toLowerCase()}; }),
           cookie_banner: banner, dialog_open: dialog, truncated: elements.length >= maxElements, visual};
 }
 """

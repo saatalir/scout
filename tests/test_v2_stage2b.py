@@ -29,7 +29,7 @@ def isolated(tmp_path, monkeypatch):
 # -- S4: the classes through the policy ------------------------------------------------------------------------
 
 GET_SEARCH = FormFacts(method="get", search=True, input_types=("search", "submit"), names=("/search",),
-                       fields=("q",), scripted=False)
+                       fields=("q",), scripted=False, submitter=True, action_url="https://example.org/search")
 POST_FORM = FormFacts(method="post", search=False, input_types=("submit",), names=("/account/delete",),
                       scripted=False)
 ACTIONS = {
@@ -93,10 +93,12 @@ def test_unknown_or_changing_facts_never_make_an_action_change_nothing(action):
     assert not ApprovalPolicy("deny").decide(action, None).approved
 
 
-def test_a_search_form_that_posts_still_changes_nothing():
-    a = Action("Search the catalogue", names=("Search",),
-               form=FormFacts(method="post", search=True, input_types=("search",), scripted=False))
-    assert classify(a).name == "no-change"
+def test_a_search_form_that_posts_is_irreversible():
+    """F3: a search form must also be an explicit GET to change nothing (a POST search can change things)."""
+    a = Action("Search the catalogue", "https://example.org/", names=("Search",),
+               form=FormFacts(method="post", search=True, input_types=("search",), scripted=False, submitter=True,
+                              action_url="https://example.org/search"))
+    assert classify(a).name == "irreversible"
 
 
 @pytest.mark.parametrize("text, cls", [
@@ -114,7 +116,8 @@ def test_payment_and_identity_words(text, cls):
 def test_card_number_fields_make_a_payment_and_a_page_address_does_not():
     card = FormFacts(method="post", input_types=("text",), fields=("cc-number",), scripted=False)
     assert classify(Action("Continue", names=("Continue",), form=card)).name == "payment"
-    search = Action('Click "Search" on https://shop.example/checkout/pay', names=("Search",), form=GET_SEARCH)
+    search = Action('Click "Search" on https://shop.example/checkout/pay', "https://example.org/checkout/pay",
+                    names=("Search",), form=GET_SEARCH)
     assert classify(search).name == "no-change"
 
 

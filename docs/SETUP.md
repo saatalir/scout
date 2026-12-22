@@ -573,15 +573,23 @@ another mode. What an action is decides before the mode:
 
 | Class | What it is | `auto` | `ask` | `deny` |
 | --- | --- | --- | --- | --- |
-| `payment` | pay, buy, checkout, order, subscribe and pay, donate, billing, card numbers (in the summary, the element's names, the form's names or fields) | the person | the person | denied |
-| `identity` | a passport, an identity card, a driving licence, a national insurance or social security number, a selfie, "verify your identity" | the person | the person | denied |
+| `payment` | pay, buy, checkout, order, PayPal, bank transfer, donate, billing, card data (`cc-*` fields, card number, security code, expiry), an amount on the button ("Confirm €49.00"); German, French, Spanish, Italian, Greek, Portuguese and Dutch words too (in the summary, the element's names, the form's names or fields) | the person | the person | denied |
+| `identity` | a passport, an identity card or government ID, a driving licence, a residence permit, a tax id, a national insurance or social security number, biometrics, a selfie, "verify your identity" (and the same in the languages above) | the person | the person | denied |
 | `sign-in` | signing in on a vaulted site (declared by the `sign_in` tool) | no approval | no approval | no approval |
-| `no-change` | a GET or search form (`role=search`, `input type=search`) with no inline script, no password or file input, and no name of the button or form that says send, post, delete, apply, submit, register, confirm or the like | no approval | no approval | no approval |
+| `no-change` | the submit button of a form whose method attribute says `get` (on the button's `formmethod` or the form; an absent attribute is not enough), with no inline or htmx script and no `javascript:` action, no password, file, text area or editable area, submitting to the page's own host, and no name of the button or form (its action URL included) that says send, post, delete, apply, submit, register, confirm or the like, in any of the languages above | no approval | no approval | no approval |
 | `irreversible` | everything else | Scout approves (within `SCOUT_AUTO_APPROVE_DOMAINS`) | the person | denied |
 
-"The person" is asked on the terminal; without one (an unattended run) the action is denied. `click_submit` reads
-the button's names and its form's facts from the page itself; the vision tools pass every name of the target but
-no form facts, so nothing they do counts as changing nothing. Every decision is in the record
+"The person" is asked on the terminal; without one (an unattended run) the action is denied. Words are matched
+after normalising (camelCase split, `_ - / .` as spaces, accents folded), so `cardNumber`, `billing_address` and
+`/api/delete_account` count. `click_submit` reads the button's names and its form's facts from the page itself;
+the vision tools pass every name of the target and the enclosing form's names and fields, but never its method,
+so nothing they do counts as changing nothing. A payment or identity action reaches the person whatever is
+clicked: `browser_click` on a plain button ("Complete payment" outside any form), a vision click, Enter or Space.
+A field (a checkbox, a radio, a text box) commits nothing when clicked, so it is judged by its own names only:
+ticking "Mushrooms" in an order form needs no approval, a box labelled "I authorise the payment" asks. A playbook
+step whose click is denied stops the playbook.
+With `SCOUT_AUTO_APPROVE_DOMAINS`, an auto approval needs both the page and the site the form submits to on the
+list. `request_approval` names the browser's page (not on the desktop). Every decision is in the record
 (`state.approvals`: the action, the URL, approved or not, by whom, the class) and logged as a `request_approval`
 step. `SCOUT_AUTO_APPROVE_PAYMENTS` is retired: when it is still set, `run` and `resume` print a note.
 A record made before Version 2 stored these values has none: `--tor`/`--no-tor` and `--approvals` on `resume` then
@@ -627,17 +635,24 @@ directly in `human-drop/` whose name begins with the hand-off id counts too). Pu
 ```bash
 python -m scout handoffs            # checks the drop folders of open hand-offs, then lists those still open
 python -m scout handoffs <id>       # one task
+python -m scout handoffs <id>-h2    # one hand-off
 ```
 
-`resume` checks the task's own drop folders before anything else. Nothing watches the folders in the background,
+`resume` checks the task's own drop folders before its run starts (a campaign session first takes its session
+lock). The check holds a per-task lock (`<task folder>/.task.lock`), asks again inside it whether the task runs,
+and reads the record again, so two checks never file one file twice or write back an old record. Nothing watches the folders in the background,
 and a task that runs live is left alone (`handoffs` says so). A dropped file passes the same checks as a download
 (kind, size, a PDF's structure and its title; the named edition against the file's own text). One that passes is
 filed in the library (deduplicated), leaves the drop folder, joins the task's items and closes the hand-off as
 `file`; when no other hand-off of the task is open, a task that waited for a person becomes `paused`, its next run
 is told once which file arrived, and an unattended campaign no longer skips it. One that fails is moved to
 `human-drop/<hand-off id>/refused/` with a `.reason.txt` beside it, never deleted, and the hand-off stays open.
-Hidden files and downloads still being written (`.crdownload`, `.part`) are left alone. A hand-off that expects
-no file (a sign-in, a CAPTCHA) closes as `resume` when the person resumes the task.
+Hidden files and downloads still being written (`.crdownload`, `.part`) are left alone. An e-book or office file
+is checked as the ZIP archive it is (`.epub`, `.docx`… keep their names), and a long file name keeps its extension.
+When the hand-off's page is already another item's source in the library (one shop page, two books), the new item
+keeps that page as `handoff_url` instead of `source_url`, so it is not taken for the other item. A hand-off that
+expects no file (a sign-in, a CAPTCHA) closes as `resume` when the person resumes the task; a resume while only a
+file is awaited tells the run the file has not arrived.
 
 **Is it running?** A run writes `run.json` in its task folder (pid, the process's start time, host, command) and
 removes it when it ends, also on an error or Ctrl-C. A live pid whose start time differs is a reused pid, not the

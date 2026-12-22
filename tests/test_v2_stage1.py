@@ -897,7 +897,9 @@ def test_the_log_is_closed_when_a_run_ends_early(stub_scout, monkeypatch, tmp_pa
         campaign.release_lock(busy.dir)
     monkeypatch.setattr(campaign, "preflight", lambda rec, **kw: "the browser host did not answer")
     assert scout.cli.main(["resume", campaign_task().id, "--unattended", "--log", str(tmp_path / "b.log")]) == 0
-    assert ClosingLog.closed == [str(tmp_path / "a.log"), str(tmp_path / "b.log")]
+    # A busy campaign session now stops the resume before the log is opened (S6 review F4: the session lock is
+    # taken before the hand-off check), so a.log is never opened; b.log was opened and is closed.
+    assert ClosingLog.closed == [str(tmp_path / "b.log")] and not (tmp_path / "a.log").exists()
     assert stub_scout.made == []
 
 

@@ -13,11 +13,19 @@ sites and their subdomains (empty = any site).
 What an action is decides more than the mode. ACTION_CLASSES is one ordered table; the first class that matches
 an `Action` decides, and its rule says what happens under each mode:
 
-    payment       pay, buy, checkout, order, donate, billing, card numbers: the person, in every mode
-    identity      a passport, an identity card, a selfie, "verify your identity": the person, in every mode
+    payment       pay, buy, checkout, order, billing, card data, an amount on a button (several languages):
+                  the person, in every mode
+    identity      a passport, an identity card, a selfie, "verify your identity" (several languages): the
+                  person, in every mode
     sign-in       declared by the caller (S3's sign_in, after its own domain check): no approval, in any mode
-    no-change     a GET or search form whose names say nothing like send, delete or confirm: no approval
+    no-change     the submit button of a form with an explicit method="get", no script, no password, file or
+                  text area, submitting to the page's own host, whose names say nothing like send, delete or
+                  confirm: no approval
     irreversible  everything else: approved (auto, within the domain limit), asked (ask) or denied (deny)
+
+Payment and identity must not escape the person because a word was missed, so they are read broadly (every text
+of the action, normalised, word tables per language) and asked of every click, submit-like or not
+(`needs_person`). No-change must not be reached by default values, so it needs every fact positively.
 
 "The person" means asked on the terminal: with no terminal (an unattended run) it is denied. In deny mode a payment
 or identity action is denied without asking. Hard limits that no mode or class lifts: Scout never types passwords
@@ -28,6 +36,7 @@ from __future__ import annotations
 
 import os
 import re
+import unicodedata
 from dataclasses import dataclass, field, replace
 from typing import Callable
 from urllib.parse import urlparse
@@ -39,40 +48,160 @@ from .config import ROOT
 MODES = ("ask", "auto", "deny")
 DEFAULT_MODE = "auto"
 
+# -- words --------------------------------------------------------------------------------------------------------
+# Every text is normalised before it is matched (`normalise`): camelCase split, _ - / . as spaces, accents folded,
+# lower case. So "cardNumber", "card_number", "cc-number", "/api/delete_account" and "Πληρωμή" all read as words.
+# The word lists are tables, one entry per language: another wording or language is one line. Entries are regular
+# expressions over normalised text (no accents, lower case), matched as whole words.
+
+def normalise(text: str) -> str:
+    """Lower case, accents folded, camelCase split, `_ - / .` and other punctuation as spaces (an apostrophe and the
+    currency signs are kept)."""
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", text or "")          # cardNumber -> card Number
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", s)                # APIKey -> API Key
+    s = "".join(c for c in unicodedata.normalize("NFD", s) if not unicodedata.combining(c)).lower()
+    s = s.replace("’", "'").replace("‘", "'")
+    s = re.sub(r"[_\-/.:;,!?()\[\]{}<>|\"*+=#@&%~^\\]+", " ", s)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _table(words: dict[str, tuple[str, ...]]) -> re.Pattern:
+    return re.compile(r"(?<!\w)(" + "|".join(w for ws in words.values() for w in ws) + r")(?!\w)")
+
+
 # Payment: in any of the action's texts (summary, the element's names, the form's names and fields).
-PAYMENT = re.compile(
-    r"\b(pay|payment|pay now|purchase|buy|buy now|checkout|check out|place (the |your |my )?order|order now|"
-    r"(?<!sort )(?<!in )order(?! by\b)(?! to\b)|subscribe and pay|donate|donation|billing|transfer money|"
-    r"(credit|debit|bank|payment|gift|prepaid)[- ]?cards?|cards? (number|details|holder|info)|cardholder|"
-    r"save (my |this |the )?card|add (a |new |my )?card|cvv|cvc|iban|cc-(number|csc|exp)\w*)\b", re.I)
+PAYMENT_WORDS: dict[str, tuple[str, ...]] = {
+    "en": (r"pay", r"payments?", r"paying", r"paid", r"pay now", r"purchases?", r"purchasing", r"buy", r"buying",
+           r"buy now", r"check ?out", r"paypal", r"pay pal", r"stripe", r"klarna", r"apple pay", r"google pay",
+           r"(wire|bank|money) transfer", r"transfer money", r"direct debit", r"security code", r"expiry( date)?",
+           r"expiration( date)?", r"billing\w*", r"(credit|debit|bank|payment|gift|prepaid) ?cards?",
+           r"cards? ?(number|details|holder|info|expiry|expiration|exp)", r"card ?holder", r"card ?no",
+           r"save (my |this |the )?card", r"add (a |new |my )?card", r"cvv\d?", r"cvc\d?", r"csc", r"iban",
+           r"donate", r"donation", r"subscribe and pay", r"(place|confirm|submit|complete) (the |your |my )?order",
+           r"order now", r"order"),
+    "de": (r"bezahlen", r"zahlung\w*", r"zahlen", r"jetzt kaufen", r"kaufen", r"kauf", r"kasse", r"zur kasse",
+           r"bestellen", r"bestellung\w*", r"zahlungspflichtig bestellen", r"kreditkarte\w*", r"lastschrift",
+           r"uberweisung", r"ueberweisung", r"kartennummer", r"rechnungsadresse"),
+    "fr": (r"payer", r"paiement", r"payez", r"acheter", r"achat", r"achetez", r"commander", r"commande",
+           r"passer (la )?commande", r"carte (bancaire|de credit)", r"numero de carte", r"regler", r"virement",
+           r"prelevement"),
+    "es": (r"pagar", r"pago", r"paga", r"comprar", r"compra", r"compre", r"finalizar (la )?compra",
+           r"(realizar|tramitar|confirmar) (el )?pedido", r"tarjeta de (credito|debito)", r"numero de tarjeta",
+           r"transferencia"),
+    "it": (r"pagare", r"pagamento", r"paga", r"acquista", r"acquistare", r"acquisto", r"ordina", r"ordinare",
+           r"carta di credito", r"numero (della )?carta", r"bonifico", r"cassa"),
+    "el": (r"πληρωμ\w*", r"πληρωσ\w*", r"πληρων\w*", r"αγορα\w*", r"αγορασ\w*", r"παραγγελι\w*", r"ταμειο",
+           r"πιστωτικη καρτα", r"αριθμος καρτας"),
+    "pt": (r"pagar", r"pagamento", r"comprar", r"compra", r"finalizar compra", r"cartao de (credito|debito)",
+           r"numero do cartao", r"encomendar", r"encomenda"),
+    "nl": (r"betalen", r"betaling", r"betaal\w*", r"kopen", r"koop nu", r"bestellen", r"bestelling", r"afrekenen",
+           r"creditcard", r"kaartnummer"),
+}
+PAYMENT = _table(PAYMENT_WORDS)
+# "order" means something else in these: they are taken out before PAYMENT is matched.
+NOT_PAYMENT = re.compile(r"(?<!\w)(sort order|order by|in order to)(?!\w)")
+# An autocomplete token for card data (cc-number, cc-exp, cc-csc…), read before normalising.
+CARD_TOKEN = re.compile(r"(?<![\w-])cc-[a-z]", re.I)
+# A currency amount: read on the summary and the element's names (a button "Confirm €49.00"), not on form fields
+# (a price filter in a search form is not a payment).
+AMOUNT = re.compile(r"[€$£¥]\s?\d|\d\s?[€$£¥]|(?<!\w)(eur|usd|gbp|chf|jpy|sek|nok|dkk|pln)\s?\d|"
+                    r"\d\s?(eur|usd|gbp|chf|jpy|sek|nok|dkk|pln)(?!\w)")
+
 # Identity documents and identity checks.
-IDENTITY = re.compile(
-    r"\b(passport|identity (card|document|check|verification)|id (card|document|check|verification)|"
-    r"national id|proof of identity|verify (your |my )?identity|identity verify|driving licen[cs]e|"
-    r"driver'?s licen[cs]e|national insurance|social security|ssn|selfie|kyc)\b", re.I)
-# Words that make a GET or search form something other than a lookup (checked in the element's and the form's
-# names only, never the model's summary, which often says "submit"). Plain "submit" counts: a form whose button
-# says only that is not known to change nothing.
-CHANGES = re.compile(
-    r"\b(send|post|publish|delete|remove|erase|apply|submit|register|sign ?up|join|log ?in|sign ?in|confirm|"
-    r"accept|agree|approve|book|reserve|subscribe|unsubscribe|cancel|save|update|upload|create|add|edit|change|"
-    r"reset|comment|reply|vote|rate|review|report|share|invite|follow|claim|redeem|request|contact|message|"
-    r"transfer|order|pay|buy|purchase|checkout|donate)\b", re.I)
+IDENTITY_WORDS: dict[str, tuple[str, ...]] = {
+    "en": (r"passports?", r"passport (number|no)", r"national (id|identity|identification)( number| card)?",
+           r"government( issued)? id", r"photo id", r"upload (your |my |a )?id", r"id (card|document|verification|"
+           r"check|scan|photo|number)", r"identity (card|document|check|verification)", r"identity verif\w*",
+           r"proof of identity", r"verify (your |my )?identity", r"residence permit", r"tax (id|identification)\w*",
+           r"biometric\w*", r"driver'?s licen[cs]e", r"drivers licen[cs]e", r"driving licen[cs]e", r"ssn",
+           r"social security", r"national insurance", r"selfie", r"kyc"),
+    "de": (r"personalausweis\w*", r"reisepass\w*", r"ausweis\w*", r"fuhrerschein", r"fuehrerschein",
+           r"identitat\w*", r"aufenthaltstitel", r"steuer ?id", r"steueridentifikationsnummer"),
+    "fr": (r"piece d'identite", r"carte d'identite", r"passeport", r"permis de conduire", r"titre de sejour",
+           r"verifi\w* (votre |mon )?identite", r"numero fiscal"),
+    "es": (r"dni", r"pasaporte", r"documento (de identidad|nacional)", r"carnet de conducir",
+           r"permiso de residencia", r"verifica\w* (tu |su )?identidad"),
+    "it": (r"carta d'identita", r"passaporto", r"patente di guida", r"codice fiscale", r"permesso di soggiorno",
+           r"verifica (la tua |l')?identita"),
+    "el": (r"διαβατηρι\w*", r"ταυτοτητ\w*", r"δελτιο ταυτοτητας", r"διπλωμα οδηγησης", r"αφμ"),
+    "pt": (r"passaporte", r"documento de identi\w*", r"carteira de identidade", r"bilhete de identidade",
+           r"carta de conducao", r"cartao de cidadao"),
+    "nl": (r"paspoort", r"identiteitskaart", r"identiteitsbewijs", r"rijbewijs", r"legitimatie\w*", r"bsn"),
+}
+IDENTITY = _table(IDENTITY_WORDS)
+
+# Words that make a GET form something other than a lookup (checked in the element's and the form's names only,
+# never the model's summary, which often says "submit"). Plain "submit" counts: a form whose button says only that
+# is not known to change nothing.
+CHANGE_WORDS: dict[str, tuple[str, ...]] = {
+    "en": (r"send", r"post", r"publish", r"delete", r"remove", r"erase", r"apply", r"submit", r"register",
+           r"sign ?up", r"join", r"log ?in", r"sign ?in", r"confirm", r"accept", r"agree", r"approve", r"book",
+           r"reserve", r"subscribe", r"unsubscribe", r"cancel", r"save", r"update", r"upload", r"create", r"add",
+           r"edit", r"change", r"reset", r"comment", r"reply", r"vote", r"rate", r"review", r"report", r"share",
+           r"invite", r"follow", r"claim", r"redeem", r"request", r"contact", r"message", r"transfer", r"order",
+           r"pay", r"buy", r"purchase", r"check ?out", r"donate", r"destroy", r"close account", r"deactivate"),
+    "de": (r"loschen", r"loeschen", r"losch\w*", r"entfernen", r"senden", r"absenden", r"versenden", r"speichern",
+           r"bestatigen", r"bestaetigen", r"anmelden", r"registrieren", r"abonnieren", r"kundigen", r"kuendigen",
+           r"hochladen", r"bestellen", r"kaufen", r"zahlen", r"buchen", r"veroffentlichen", r"andern", r"aendern"),
+    "fr": (r"supprimer", r"effacer", r"envoyer", r"enregistrer", r"valider", r"confirmer", r"s'inscrire",
+           r"inscription", r"publier", r"commander", r"acheter", r"payer", r"reserver", r"modifier", r"annuler"),
+    "es": (r"eliminar", r"borrar", r"enviar", r"guardar", r"confirmar", r"registrar\w*", r"publicar", r"comprar",
+           r"pagar", r"reservar", r"cancelar", r"modificar", r"suscribir\w*"),
+    "it": (r"cancella", r"elimina", r"invia", r"salva", r"conferma", r"registrati", r"pubblica", r"acquista",
+           r"paga", r"prenota", r"modifica", r"iscriviti", r"annulla"),
+    "el": (r"διαγραφ\w*", r"αποστολ\w*", r"αποθηκευσ\w*", r"επιβεβαιωσ\w*", r"εγγραφ\w*", r"υποβολ\w*",
+           r"δημοσιευσ\w*", r"ακυρωσ\w*", r"κρατησ\w*"),
+    "pt": (r"excluir", r"apagar", r"enviar", r"salvar", r"guardar", r"confirmar", r"registrar", r"publicar",
+           r"comprar", r"cancelar"),
+    "nl": (r"verwijderen", r"wissen", r"verzenden", r"versturen", r"opslaan", r"bevestigen", r"registreren",
+           r"aanmelden", r"publiceren", r"bestellen", r"annuleren"),
+}
+CHANGES = _table(CHANGE_WORDS)
 URL = re.compile(r"\b(https?://|www\.)\S+", re.I)
 # Inputs that never belong to a lookup.
-NOT_LOOKUP_INPUTS = ("password", "file")
+NOT_LOOKUP_INPUTS = ("password", "file", "textarea", "contenteditable")
+
+
+def payment_text(text: str, *, amounts: bool = False) -> bool:
+    """Whether one text speaks of paying (an amount counts only where `amounts` says: a button or a summary)."""
+    if CARD_TOKEN.search(text or ""):
+        return True
+    n = normalise(text)
+    return bool(PAYMENT.search(NOT_PAYMENT.sub(" ", n)) or (amounts and AMOUNT.search(n)))
+
+
+def identity_text(text: str) -> bool:
+    return bool(IDENTITY.search(normalise(text)))
+
+
+def change_text(text: str) -> bool:
+    return bool(CHANGES.search(normalise(text)))
+
+
+def same_host(a: str | None, b: str | None) -> bool:
+    """Both http(s) and on exactly the same host (a subdomain is another host)."""
+    pa, pb = urlparse(a or ""), urlparse(b or "")
+    return (pa.scheme in ("http", "https") and pb.scheme in ("http", "https") and bool(pa.hostname)
+            and pa.hostname == pb.hostname)
 
 
 @dataclass(frozen=True)
 class FormFacts:
     """What the caller found out about the form an action submits. None = not known; unknown never makes an
     action `no-change`."""
-    method: str | None = None                 # "get", "post", "dialog" (the submitter's formmethod if it has one)
+    method: str | None = None                 # the effective method ATTRIBUTE ("get", "post", "dialog"): the
+                                              # submitter's formmethod, else the form's method; None when neither
+                                              # attribute is there (the DOM's default "get" does not count)
     search: bool | None = None                # role=search (on it or around it), <search>, or an input type=search
-    input_types: tuple[str, ...] | None = None  # the types of the form's controls
+                                              # (reported; it never makes an action change nothing by itself)
+    input_types: tuple[str, ...] | None = None  # the types of the form's controls (and "contenteditable")
     names: tuple[str, ...] = ()               # the form's own names: aria-label, name, id, title, its action URL
     fields: tuple[str, ...] = ()              # its fields' labels, names, placeholders, autocomplete (never values)
-    scripted: bool | None = None              # an inline onsubmit on the form or onclick on the element
+    scripted: bool | None = None              # inline handlers (onsubmit, onclick), hx-post/put/patch/delete, or a
+                                              # javascript: action
+    submitter: bool | None = None             # the element is the form's submit button (button type submit or no
+                                              # type, input type submit or image)
+    action_url: str | None = None             # where it submits: formaction, else the form's action, else the page
 
 
 @dataclass(frozen=True)
@@ -91,13 +220,24 @@ class Action:
         f = self.form or FormFacts()
         return [t for t in (URL.sub(" ", self.summary), *self.names, *f.names, *f.fields) if t.strip()]
 
+    def own_texts(self) -> list[str]:
+        """The summary and the element's names: where an amount ("Confirm €49.00") makes a payment."""
+        return [t for t in (URL.sub(" ", self.summary), *self.names) if t.strip()]
+
 
 def _payment(a: Action) -> bool:
-    return any(PAYMENT.search(t) for t in a.texts())
+    own = set(a.own_texts())
+    return any(payment_text(t, amounts=t in own) for t in a.texts())
 
 
 def _identity(a: Action) -> bool:
-    return any(IDENTITY.search(t) for t in a.texts())
+    return any(identity_text(t) for t in a.texts())
+
+
+def needs_person(action: Action) -> bool:
+    """A payment or an identity document: the person decides, in every mode. The browser and the vision tools ask
+    this of every click (not only submits), so such a click always goes through the approval gate."""
+    return _payment(action) or _identity(action)
 
 
 def _sign_in(a: Action) -> bool:
@@ -105,16 +245,20 @@ def _sign_in(a: Action) -> bool:
 
 
 def _changes_nothing(a: Action) -> bool:
-    """Only positive facts: a GET or search form, no inline script, no password or file input, and no name of the
-    element or of the form that says it sends, deletes, confirms or the like."""
+    """Only positive facts, all of them: the element is the form's submitter; the method attribute says GET; no
+    inline or framework script and no javascript: action; the input types are known and none is a password, a
+    file, a textarea or an editable area; it submits to the page's own host over http(s); and no name of the element
+    or of the form says it sends, deletes, confirms or the like. Anything unknown makes it irreversible."""
     f = a.form
-    if f is None or f.input_types is None or f.scripted is not False:
+    if f is None or f.input_types is None or f.scripted is not False or f.submitter is not True:
         return False
-    if not (f.method == "get" or f.search is True):
+    if f.method != "get":
         return False
     if any(t in NOT_LOOKUP_INPUTS for t in f.input_types):
         return False
-    return not any(CHANGES.search(t) for t in (*a.names, *f.names))
+    if not same_host(f.action_url, a.url):
+        return False
+    return not any(change_text(t) for t in (*a.names, *f.names))
 
 
 def _always(a: Action) -> bool:
@@ -217,7 +361,11 @@ class ApprovalPolicy:
         if what == PERSON:
             ok = bool(ask_human(action.summary))
             return Decision(ok, "human", None if ok else c.gate, c.name)
-        if not self._domain_ok(action.url):
-            return Decision(False, f"denied: {urlparse(action.url).hostname if action.url else 'unknown site'} is "
-                                   "not in SCOUT_AUTO_APPROVE_DOMAINS", "approval-domain", c.name)
+        # The domain limit holds for the page and, when known, for where the form submits (a form on an allowed
+        # page that posts to another site is that other site's action).
+        target = action.form.action_url if action.form else None
+        for where in (action.url, *([target] if target else [])):
+            if not self._domain_ok(where):
+                return Decision(False, f"denied: {urlparse(where).hostname if where else 'unknown site'} is "
+                                       "not in SCOUT_AUTO_APPROVE_DOMAINS", "approval-domain", c.name)
         return Decision(True, "auto", None, c.name)
