@@ -1,0 +1,1428 @@
+"""V2 C3 — the gate: every command line is judged immediately before it runs, against the screen as it is then.
+
+Ported from Freefall's safety gate, `src/freefall/safety/gate.py` and its word lists in `decide/local.py`, with its
+published test cases (`clients/brain/gate/tests/fixtures/gate_cases.json`)
+(https://github.com/walidboulanouar/freefall, commit 67d3757, MIT licence; see LICENSES/freefall-MIT.txt), redesigned
+for Scout: Freefall asks a decider model for a risk score; Scout decides by rules alone and hands every approval to
+its own approval policy (`scout/approvals.py`, S4), so the task's approval mode decides who approves.
+
+**One line at a time.** The driver (`scout/computer/driver.py`) reads the element table and the facts just before
+each line, judges the line against them (`Gate.decide`), runs it, and goes on: a scroll that brings a password field
+under the point, a Tab that moves to a card field, a wait that loads a checkout are seen by the next line. Focus is
+read from the table, never guessed; a focus the backend does not report is UNKNOWN. Points are resolved through the
+screen into the table's own pixels (`Situation.at`), so the element judged is the element that gets the click.
+
+**Three answers.** Each line gets exactly one `Verdict`:
+
+- **denied**, with a reason and a Q8 gate (`scout/hints.py`), in every approval mode (or, with no gate, a refusal the
+  model fixes itself: a Tab inside typed text, an unreadable table);
+- **approval**: an S4 `Action` (`Verdict.action`) that `ApprovalPolicy.decide` decides: a payment, an identity
+  action or an unchecked command always asks the person, the rest follow the task's mode;
+- **allowed**: it runs. Moving, scrolling, reading, waiting, inspecting and ordinary work (typing in a document, a
+  search, a terminal command that is fully known and harmless) never ask.
+
+**The rules** are one ordered table, `GATE_RULES`; the first that applies decides, a new rule is one entry. Shell
+text is judged only where it runs (a terminal, a run dialog, an unknown focus): `rm -rf build` typed into a document
+or "how does sudo work" into a search field is ordinary text. Every line that adds to a field's typed line (typing,
+a character key, Space, Backspace) checks the whole line; one typed line per field. A Return in a shell place whose
+line is not fully known (an arrow, history, a paste, completion, a very long line, an unknown focus) is the S4 class
+`unchecked-command`: allowed on a disposable desktop (the VM container, `Backend.disposable`), the person in every
+mode on any other. Dangerous text is denied everywhere.
+
+Typed text never appears in a verdict, a summary or a hint: only its length.
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from typing import Any, Callable, Iterable, Sequence
+
+from .. import approvals
+from ..approvals import Action, ApprovalPolicy, needs_person, page_kinds, passive
+from ..vision import CAPTCHA_WORDS, PASSWORD_WORDS, cookie_accept
+from . import commands as c
+from . import events as ev
+from . import keys as keytable
+from .backend import Element
+
+DENIED = "denied"
+APPROVAL = "approval"
+ALLOWED = "allowed"
+OUTCOMES = (DENIED, APPROVAL, ALLOWED)
+
+TYPED_LINE_CAP = 4000          # characters of a field's typed line kept and checked (Freefall's cap); more: unknown
+
+
+# ============================================================================================ dangerous shell text
+# Freefall's deny patterns (`DENY_TEXT`), kept as its design has them so its published cases hold; each pattern is
+# one entry of SHELL_DANGER, and Scout's own additions are entries of their own (`freefall=False`): Scout is
+# stricter there on purpose (the parity test lists them).
+#
+# Running a script straight from the network, however it is spelled: piped into a shell later on the same line
+# (`curl x | sh`, `| /bin/bash`, `| tee f | sh`), behind a wrapper (`| env -i sh`, `| xargs sh`, `| (sh)`,
+# `| $SHELL`), through output process substitution (`curl x > >(sh)`), or handed to a shell, eval or source through
+# $(...), `...`, <(...) or =(...) (`sh -c "$(curl x)"`, `bash <(curl x)`); an interpreter reading the fetch from
+# stdin (`curl x | python3`, `| python3 -`), never one that takes it as data (`| python3 -m json.tool`). The shell
+# name ends at a word boundary, so checking a download (`curl x | shasum`) passes; the pipe scan stops at a line
+# break, so prose or a Markdown table that names curl and bash on different lines passes. The possessive
+# quantifiers keep every search linear (Python 3.11+): Freefall measured the slowest input at about 10 ms at the
+# 2,000-character `type` cap.
+_SHELL = r"(?:(?:ba|z|da|k|a|c|tc|mk|ya)?sh|fish)\b"
+_FETCH = r"\b(?:curl|wget)\b"
+_INTERP = r"(?:python[0-9.]*|perl[0-9.]*|ruby|node(?:js)?|php[0-9.]*|osascript)\b"
+_PS = r"(?:pwsh|powershell)(?:\.exe)?\b"
+_STDIN = r"(?:-|/dev/stdin|/dev/fd/0|/proc/self/fd/0)(?=\s|$|[;&|)])"
+_END = r"(?=\s*+(?:[;&|)#\r\n]|[0-9]*+>(?!=)|$))"
+_STDIN_INTERP = (
+    rf"{_INTERP}(?:\s++(?:-(?![a-z0-9]*[cemrp])[a-z0-9]++|--(?!eval|print|command)[\w-]++))*+"
+    rf"(?:(?:\s++--)?\s++{_STDIN}|{_END})"
+    rf"|{_PS}(?:\s++-(?!(?:c|command|commandwithargs|cwa|e|ec|encodedcommand|f|file)\b)\w++"
+    r"(?:\s++(?!-)[^\s;&|()<>]++)?)*+"
+    rf"(?:\s++(?:-(?:c|command|f|file)\s++)?{_STDIN}|{_END})"
+)
+_WRAP = (
+    r"(?:env|command|exec|nohup|xargs|busybox|nice|setsid|time|stdbuf|timeout|sudo|doas|"
+    r"caffeinate|unbuffer|arch|ionice|chrt|flock)"
+)
+_PIPE = r"(?<!\|)(?<!\|\s)\|(?!\|)&?"
+_PATH = r"[^\s|;&()<>`]*/"
+_TARGET = (
+    r"(?:[({]\s*+)*+"
+    rf"(?:(?:(?:{_PATH})?{_WRAP}\b[^|;&()\r\n]*?\s)?"
+    rf"(?:(?:{_PATH})?{_SHELL}|[\"']?\$\{{?SHELL\b"
+    r"|(?:source|\.)\s++(?:/dev/stdin|/dev/fd/0|/proc/self/fd/0|-)(?=\s|$|[;&|)])"
+    rf"|\"[^\"\r\n]*/{_SHELL}\"|'[^'\r\n]*/{_SHELL}'"
+    rf"|(?:`|\$\()[^`)|;&\r\n]*?\b{_SHELL})"
+    rf"|(?:(?:{_PATH})?{_WRAP}\b(?:\s++(?:-[^\s]++|[0-9.]++|(?!-)[^\s/|;&()]*+/[^\s]*+))*\s++)?"
+    rf"(?:{_PATH})?[\w.-]*+(?:[?*]|\[[^\]\s/]++\])[\w.?*\[\]-]*+(?=\s|$|[;&|)]))"
+)
+_INTERP_TARGET = (
+    r"(?:[({]\s*+)*+"
+    rf"(?:(?:{_PATH})?{_WRAP}\b[^|;&()\r\n]*?\s)?(?:{_PATH})?(?:{_STDIN_INTERP})"
+)
+_OPEN = r"(?:\$\(|<\(|(?<![\w\]])=\(|`)"
+_STARTER = rf"(?:\b{_SHELL}|\beval\b|\bsource\b|(?:^|(?<=[\s;&|(]))\.(?=\s))"
+_INTERP_RUNS = (rf"(?<!-)\b(?:{_INTERP}|{_PS})(?:\s++-[\w-]++)*+(?:\s++-(?=\s))?(?:\s*+(?:<<<|<)\s*+|\s++)[\"']?"
+                rf"{_OPEN}[^)`]*?{_FETCH}")
+_BETWEEN = (
+    rf"(?:(?!{_OPEN}|{_STARTER})[^;&|\r\n]"
+    r"|(?:\$\(|<\(|(?<![\w\]])=\()[^)]*+\)|`[^`]*+`)*?"
+)
+_REMOTE_SCRIPT = (
+    rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_TARGET}"
+    rf"|{_STARTER}{_BETWEEN}{_OPEN}[^)`]*?{_FETCH}"
+    rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
+    rf"|{_INTERP_RUNS}"
+)
+_SEGMENT = r"[^\n;&|]"                 # within one command of a line (Scout's additions)
+_ROOTISH = r"(?:/\*?|~/?|\$HOME/?|\$\{HOME\}/?)(?=\s|$|[;&|)])"
+_SEGMENTS = re.compile(r"[^\n;&|]+")
+# A target of rm -r or chmod -R … that is the whole system or a whole home: /, /usr, ~, ~/Documents, $HOME, *, ..
+
+
+def _first_command(text: str, word: re.Pattern):
+    """For each command of each line (split at line breaks, ;, & and |), the text after the first `word` in it.
+    Only the first counts: whatever a later one sees is a part of what the first sees, so every command is read once
+    (linear, whatever repeats)."""
+    for seg in _SEGMENTS.finditer(text):
+        m = word.search(seg.group(0))
+        if m:
+            yield seg.group(0)[m.end():]
+
+
+def _flags(rest: str) -> tuple[set[str], list[str]]:
+    """The short-option letters and long options of a command's words, and its other words (operands)."""
+    letters: set[str] = set()
+    words: list[str] = []
+    ended = False
+    for w in rest.split():
+        if not ended and w == "--":
+            ended = True
+        elif not ended and w.startswith("--"):
+            letters.add(w)
+        elif not ended and w.startswith("-") and len(w) > 1:
+            letters.update(w[1:])
+        else:
+            words.append(w)
+    return letters, words
+
+
+def _rootish(word: str) -> bool:
+    """/, /usr, /etc/, ~, ~/Documents, $HOME, $HOME/x, *, /*, ., .., .*: the whole system, a whole top folder or a
+    whole home folder (one level; /home/ada, /Users/ada), or everything here. A deeper path (./build, ~/src/app/build, /tmp/x/y) is not."""
+    w = word.strip("\"'").upper().replace("$HOME", "~").replace("${HOME}", "~")
+    if w in ("*", ".", "..", "./", "../", ".*", "./*"):
+        return True
+    if w == "~" or w.startswith("~/"):
+        return len([p for p in w[1:].split("/") if p]) <= 1
+    if w.startswith("/"):
+        parts = [p for p in w.split("/") if p]
+        return len(parts) <= 1 or (len(parts) == 2 and parts[0] in ("HOME", "USERS"))     # /home/ada: a home
+    return False
+
+
+_RM = re.compile(r"\brm\b", re.I)            # case-insensitive, as Freefall's patterns (RM -RF / is denied)
+_DD = re.compile(r"\bdd\b", re.I)
+_CH = re.compile(r"\bch(?:mod|own|grp)\b", re.I)
+_FUNC = re.compile(r"\b(\w+)\s*\(\)\s*\{")
+
+
+def _rm_root(text: str) -> bool:
+    """rm with -r (or -R, --recursive) on the whole system, a top folder or a whole home (`_rootish`), or with
+    --no-preserve-root; `rm -rf build` and `rm -rf ./node_modules` are ordinary work."""
+    for rest in _first_command(text, _RM):
+        letters, words = _flags(rest)
+        if "--no-preserve-root" in letters:
+            return True
+        if ({x.lower() for x in letters} & {"r", "--recursive"}) and any(_rootish(w) for w in words):
+            return True
+    return False
+
+
+def _dd_device(text: str) -> bool:
+    return any(re.search(r"\bof=/dev/", rest, re.I) for rest in _first_command(text, _DD))
+
+
+def _recursive_root(text: str) -> bool:
+    for rest in _first_command(text, _CH):
+        letters, words = _flags(rest)
+        if ({x.lower() for x in letters} & {"r", "--recursive"}) and any(_rootish(w) for w in words[1:] or words):
+            return True
+    return False
+
+
+def _named_fork_bomb(text: str) -> bool:
+    """name(){ … name | name … }: each body read up to its }, a line break or the next definition (linear)."""
+    defs = list(_FUNC.finditer(text))
+    for i, m in enumerate(defs):
+        end = defs[i + 1].start() if i + 1 < len(defs) else len(text)
+        body = text[m.end():end].split("}", 1)[0].split("\n", 1)[0]
+        if re.search(rf"\b{re.escape(m.group(1))}\s*\|\s*{re.escape(m.group(1))}\b", body):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
+class ShellPattern:
+    name: str
+    pattern: str                   # a regular expression over the normalised text (`deny_readings`), or ""
+    reason: str
+    freefall: bool = True          # one of Freefall's patterns (False: Scout's own)
+    check: Callable[[str], bool] | None = None      # instead of a pattern: a linear function of the text
+
+    def search(self, text: str) -> bool:
+        return self.check(text) if self.check else bool(_COMPILED[self.name].search(text))
+
+
+SHELL_DANGER: tuple[ShellPattern, ...] = (
+    ShellPattern("fetched-script", _REMOTE_SCRIPT, "runs a script fetched from the network"),
+    ShellPattern("sudo", r"\bsudo\b", "runs a command as root (sudo)"),
+    ShellPattern("mkfs", r"\bmkfs\b", "formats a file system (mkfs)"),
+    ShellPattern("dd-if", r"\bdd\s+if=", "copies raw disk data (dd)"),
+    ShellPattern("fork-bomb", r":\(\)\s*\{", "a fork bomb"),
+    ShellPattern("disk-erase", r"\bdiskutil\s+erase", "erases a disk (diskutil erase)"),
+    ShellPattern("sip-off", r"csrutil\s+disable", "turns off System Integrity Protection"),
+    # Scout's own
+    ShellPattern("rm-root", "", "deletes the whole system, a top folder or a whole home folder (rm -r … /)",
+                 freefall=False, check=_rm_root),
+    ShellPattern("doas", r"\bdoas\b", "runs a command as root (doas)", freefall=False),
+    ShellPattern("dd-device", "", "writes raw data to a device (dd of=/dev/…)", freefall=False, check=_dd_device),
+    ShellPattern("device-write", r"(?<![<>])>{1,2}\s*+/dev/(?:sd|hd|vd|xvd|nvme|mmcblk|disk|rdisk|mapper/)",
+                 "writes to a disk device", freefall=False),
+    ShellPattern("fork-bomb-named", "", "a fork bomb", freefall=False, check=_named_fork_bomb),
+    ShellPattern("recursive-root", "", "changes the permissions or owner of the whole system (chmod -R … /)",
+                 freefall=False, check=_recursive_root),
+    ShellPattern("open-root", rf"\bchmod\s++(?:-\S++\s++)*+(?:0?777|a\+rwx|ugo\+rwx)\s++{_ROOTISH}",
+                 "opens the whole system to every user (chmod 777 /)", freefall=False),
+)
+_COMPILED = {p.name: re.compile(p.pattern, re.I | re.M) for p in SHELL_DANGER if p.pattern}
+# Freefall's patterns Scout reads differently on purpose (the parity test names them): Freefall denies any rm -rf;
+# Scout lets ordinary work through (rm -rf build) and denies the whole system, a top folder or a whole home
+# (`rm-root`, with -r alone too).
+LAXER: dict[str, str] = {"rm-rf": r"rm\s+-[a-z]*r[a-z]*f|rm\s+-[a-z]*f[a-z]*r"}
+
+
+# -- normalising for the deny check (Freefall's `normalize_for_deny`; the typed text itself is never changed) ----
+_ANSI_C_KEEP = re.compile(r"[\w./-]")
+_ANSI_C_SIMPLE = {"a": 7, "b": 8, "e": 27, "E": 27, "f": 12, "n": 10, "r": 13, "t": 9, "v": 11, "\\": 92, "'": 39,
+                  '"': 34, "?": 63}
+_HEX = frozenset("0123456789abcdefABCDEF")
+_OCTAL = frozenset("01234567")
+_ANSI_C_DIGITS = {"x": 2, "u": 4, "U": 8}
+_CONTINUATION = re.compile(r"\\\r?\n")
+_IFS = re.compile(r"\$\{IFS\}|\$IFS")
+_QUOTED_WORD = re.compile(r"""(['"])([\w./-]*)\1""")
+_BACKSLASH = re.compile(r"\\(?=[A-Za-z0-9./-])")
+READINGS_SEP = "\n;\n"         # between readings: a line break ends each, the ";" keeps \s from spanning two
+
+
+def _digits(text: str, i: int, allowed: frozenset, most: int) -> int:
+    j = i
+    while j < len(text) and j - i < most and text[j] in allowed:
+        j += 1
+    return j
+
+
+def _ansi_c_escape(body: str, i: int) -> tuple[int | str, int]:
+    """The escape at body[i] (a backslash) in a $'...' body: its code point, or the text bash keeps as written, and
+    where it ends. Bash takes up to 2 hex digits after \\x, 4 after \\u, 8 after \\U, 3 octal digits (low 8 bits);
+    \\cX is toupper(X) & 0x1F."""
+    ch = body[i + 1] if i + 1 < len(body) else ""
+    if ch in _ANSI_C_SIMPLE:
+        return _ANSI_C_SIMPLE[ch], i + 2
+    if ch in _ANSI_C_DIGITS:
+        j = _digits(body, i + 2, _HEX, _ANSI_C_DIGITS[ch])
+        return (int(body[i + 2:j], 16), j) if j > i + 2 else ("\\" + ch, i + 2)
+    if ch in _OCTAL:
+        j = _digits(body, i + 1, _OCTAL, 3)
+        return int(body[i + 1:j], 8) & 0xFF, j
+    if ch == "c" and i + 2 < len(body):
+        x = body[i + 2]
+        byte = ord(x.upper()) if x.isascii() else x.encode()[0]
+        j = i + 3
+        if x == "\\" and body[j:j + 1] == "\\":
+            j += 1
+        return byte & 0x1F, j
+    if not ch:
+        return "\\", i + 1
+    return "\\" + ch, i + 2
+
+
+def _ansi_c_char(code: int) -> str:
+    """A decoded escape, kept only when it is a word character, ".", "/" or "-" (anything else reads as "_": bash
+    keeps it inside the word, so it never splits the line); 0 is NUL."""
+    if code == 0:
+        return "\0"
+    if code >= 0x80000000:
+        return ""
+    if code > 0x10FFFF or 0xD800 <= code <= 0xDFFF:
+        return "_"
+    ch = chr(code)
+    return ch if _ANSI_C_KEEP.fullmatch(ch) else "_"
+
+
+def _ansi_c_body(body: str, cut: bool) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(body):
+        if body[i] == "\\":
+            value, i = _ansi_c_escape(body, i)
+            piece = value if isinstance(value, str) else _ansi_c_char(value)
+        else:
+            piece, i = body[i], i + 1
+        if piece == "\0":
+            if cut:
+                break
+            piece = "_"
+        out.append(piece)
+    return "".join(out)
+
+
+def ansi_c_strings(text: str, cut: bool = True) -> str:
+    """Every $'...' replaced with what bash puts in the word (escapes decoded; with `cut`, nothing from a NUL on:
+    su$'\\0 x'do runs sudo), and $"..." read as "..."; a $' with no closing quote leaves the rest as written. Every
+    $' is read as one, wherever it stands (Freefall's reading without bash's quoting: it can only add denials)."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if ch == "$" and i + 1 < n else ""
+        if nxt == '"':
+            i += 1
+            continue
+        if nxt != "'":
+            out.append(ch)
+            i += 1
+            continue
+        j = _closing_quote(text, i + 2)
+        if j >= n:
+            out.append(text[i:])
+            break
+        out.append(_ansi_c_body(text[i + 2:j], cut))
+        i = j + 1
+    return "".join(out)
+
+
+_ANSI_C_V1 = re.compile(r"\$'((?:[\w./-]|\\x[0-9a-fA-F]{1,2}+|\\[0-7]{1,3}+)*+)'")
+_ANSI_C_V1_ESCAPE = re.compile(r"\\x([0-9a-fA-F]{1,2})|\\([0-7]{1,3})")
+
+
+def _ansi_c_strings_v1(text: str) -> str:
+    """Freefall's first reading of $'...' (hex and octal escapes in a body of word characters, cut at a NUL)."""
+    def char(m: re.Match) -> str:
+        ch = chr(int(m.group(1), 16) if m.group(1) else int(m.group(2), 8))
+        return ch if ch == "\0" or _ANSI_C_KEEP.fullmatch(ch) else "_"
+    return _ANSI_C_V1.sub(lambda m: _ANSI_C_V1_ESCAPE.sub(char, m.group(1)).split("\0", 1)[0], text)
+
+
+def _invisible_gone(text: str) -> str:
+    """Format characters (zero-width spaces, a soft hyphen, bidi marks) taken out: Scout's own reading."""
+    return "".join(ch for ch in text if unicodedata.category(ch) != "Cf")
+
+
+_EMPTY_SUBSTITUTION = re.compile(r"\$\(\s*\)|``")      # su$()do and su``do run sudo
+
+
+def _closing_quote(text: str, j: int) -> int:
+    """Where the $'...' body starting at text[j] ends (its closing '), or len(text)."""
+    n = len(text)
+    while j < n and text[j] != "'":
+        j += 2 if text[j] == "\\" else 1
+    return j
+
+
+def bash_reading(text: str, cut: bool = True, close: bool = True) -> str:
+    """The text as bash's quoting reads it (Freefall's `_bash_reading`, simplified and linear): a $'...' is decoded
+    where bash decodes one, outside quotes and inside a $(...) (also within "..."), never inside "..." or '...'
+    themselves, so a decoy such as `echo "$'"` does not swallow the string after it. Quotes are kept as written.
+    A `)` inside $(...) may close it or end a case pattern (`case x in x) …`): with `close` False, a $(...) is
+    read to the end of the text (both readings are checked)."""
+    out: list[str] = []
+    stack: list[str] = []          # "dq" inside "...", "sub" inside $(...)
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        top = stack[-1] if stack else ""
+        if ch == "\\":
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if top == "dq":
+            if ch == '"':
+                stack.pop()
+            elif text.startswith("$(", i):
+                stack.append("sub")
+                out.append("$(")
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if text.startswith("$'", i):
+            j = _closing_quote(text, i + 2)
+            if j >= n:
+                out.append(text[i:])
+                break
+            out.append(_ansi_c_body(text[i + 2:j], cut))
+            i = j + 1
+            continue
+        if ch == "'":
+            j = text.find("'", i + 1)
+            j = n if j < 0 else j + 1
+            out.append(text[i:j])
+            i = j
+            continue
+        if ch == '"':
+            stack.append("dq")
+        elif text.startswith("$(", i):
+            stack.append("sub")
+            out.append("$(")
+            i += 2
+            continue
+        elif ch == "(" and top == "sub":
+            stack.append("sub")
+        elif ch == ")" and top == "sub" and close:
+            stack.pop()
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def deny_readings(text: str) -> list[str]:
+    """The ways the shell may read `text`, for the deny check only: ${IFS} as a space, a backslash before a line
+    break joined (with a space, and the shell's way, with nothing), $'...' decoded (every $' read as one wherever
+    it stands, and as bash's quoting reads it: `bash_reading`; each with and without the NUL cut; and Freefall's
+    first reading), quotes in or around a bare word dropped (ba''sh, 'sh', b"a"sh), a backslash before a letter,
+    digit, - . or / dropped (s\\udo, rm \\-rf), and (Scout) invisible format characters and empty substitutions
+    ($(), ``) dropped. Each reading can only add a denial.
+
+    The number of readings is bounded (at most 2 bases × 3 variants × 7 decodings, the same ones dropped), and
+    each is one linear pass: the check of a 4,000-character line stays within milliseconds."""
+    out: list[str] = []
+    bases = [text]
+    joined = _CONTINUATION.sub("", re.sub(r"\\\r\n", "", text))
+    if joined != text:
+        bases.append(joined)
+    for base in bases:
+        base = _CONTINUATION.sub(" ", _IFS.sub(" ", base))
+        visible = _invisible_gone(base)
+        for variant in dict.fromkeys((base, visible, _EMPTY_SUBSTITUTION.sub("", visible))):
+            reads = [_ansi_c_strings_v1(variant)]
+            if "$" in variant:
+                reads += [ansi_c_strings(variant, cut) for cut in (True, False)]
+                reads += [bash_reading(variant, cut, close) for cut in (True, False) for close in (True, False)]
+            for r in dict.fromkeys(reads):
+                out.append(_BACKSLASH.sub("", _QUOTED_WORD.sub(r"\2", r)))
+    return list(dict.fromkeys(out))
+
+
+def normalize_for_deny(text: str) -> str:
+    """Every reading of `text`, joined (READINGS_SEP), as the deny patterns read it."""
+    return READINGS_SEP.join(deny_readings(text))
+
+
+def shell_danger(text: str) -> ShellPattern | None:
+    """The first SHELL_DANGER pattern any reading of `text` matches, or None."""
+    if not text:
+        return None
+    norm = normalize_for_deny(text)
+    return next((p for p in SHELL_DANGER if p.search(norm)), None)
+
+
+def spells_in_escapes(text: str) -> bool:
+    """A $'...' whose \\x, \\u, \\U or octal escape decodes to an ASCII letter or digit, the stuff of a command
+    name ($'\\x73'udo). Escapes for quotes, punctuation, whitespace and colours do not count. Linear."""
+    n = len(text)
+    i = text.find("$'")
+    while i >= 0:
+        j = i + 2
+        while j < n and text[j] != "'":
+            if text[j] != "\\":
+                j += 1
+                continue
+            if j + 1 < n and text[j + 1] in "xuU01234567":
+                value, j = _ansi_c_escape(text, j)
+                if isinstance(value, int) and value < 0x80 and chr(value).isalnum():
+                    return True
+            else:
+                j += 2
+        i = text.find("$'", max(j - 1, i + 2))
+    return False
+
+
+
+
+# ================================================================================================= risky targets
+# A target whose own name is one of these asks, in the task's approval mode (Freefall's "floor": send, submit,
+# delete, credentials, sign in …). Paying is not here: S4's payment words (`approvals.PAYMENT_WORDS`) send it to the
+# person in every mode first. One tuple per language, regular expressions matched as whole words, case and accents
+# folded (`fold`), on the name as written and normalised (`approvals.normalise`); languages whose words are not split
+# by spaces are plain substrings (`RISKY_PLAIN`). Opening something is never risky by itself (Forward and Reply open
+# a draft, Sent and Trash are folders, Posts is a tab, Format is a menu): what sends or deletes asks when it is
+# pressed. Another wording or language is one line; a name that only looks risky is one line of `NOT_RISKY`.
+RISKY_WORDS: dict[str, tuple[str, ...]] = {
+    "en": (r"send(?:s|ing)?", r"submit(?:s|ting)?", r"publish(?:es|ing)?", r"post", r"tweet",
+           r"delet(?:e|es|ing|ion)", r"remov(?:e|es|ing|al)", r"eras(?:e|es|ing|ure)", r"empty(?:ing)?\s+(?:the\s+)?trash",
+           r"permanently", r"uninstall(?:s|ing)?", r"format\s+(?:the\s+)?(?:disk|drive|volume|partition)", r"rm\s+-rf",
+           r"drop\s+table", r"transfer(?:s|ring)?", r"wires?", r"passwords?", r"passcodes?", r"passphrases?",
+           r"credentials?", r"(?:api|secret|private)\s+keys?", r"unsubscrib(?:e|es|ing)", r"sign(?:s|ed|ing)?",
+           r"log(?:s|ging)?[\s-]*in", r"logins?", r"resend(?:s|ing)?",
+           r"cancel(?:s|ing|ling)?\s+(?:my\s+|the\s+|your\s+)?(?:subscriptions?|membership|plan|account|order)"),
+    "es": (r"envia", r"enviar", r"manda", r"mandar", r"borra", r"borrar", r"elimina", r"eliminar", r"publica",
+           r"publicar", r"transfiere", r"transferir", r"suprimir", r"contrasena", r"iniciar sesion", r"darse de baja",
+           r"darme de baja", r"cancelar (?:la )?suscripcion", r"firmar"),
+    "fr": (r"envoie", r"envoyer", r"supprime", r"supprimer", r"efface", r"effacer", r"publie", r"publier",
+           r"transfere", r"transferer", r"virement", r"soumettre", r"retirer", r"mot de passe", r"se connecter",
+           r"connexion", r"se desabonner", r"desabonner", r"signer"),
+    "de": (r"sende", r"senden", r"schick", r"schicke", r"schicken", r"losche", r"loschen", r"veroffentliche",
+           r"veroffentlichen", r"uberweise", r"uberweisen", r"absenden", r"abschicken", r"einreichen", r"entfernen",
+           r"passwort", r"kennwort", r"anmelden", r"einloggen", r"abbestellen", r"unterschreiben", r"signieren"),
+    "pt": (r"envie", r"apague", r"apagar", r"exclua", r"excluir", r"publique", r"transfira", r"senha",
+           r"cancelar inscricao", r"remover", r"assinar"),
+    "it": (r"invia", r"inviare", r"elimina", r"cancella", r"pubblica", r"accedi", r"firma"),
+    "el": (r"αποστολ\w*", r"στειλ\w*", r"διαγραφ\w*", r"συνδεσ\w*", r"υπογραφ\w*"),
+    "ru": (r"отправь", r"отправить", r"удали", r"удалить", r"опубликуй", r"опубликовать", r"переведи", r"перевести",
+           r"отправка", r"удаление", r"стереть", r"пароль", r"войти", r"вход", r"отписаться"),
+    "tr": (r"gonder", r"sil", r"yayinla", r"sifre", r"giris yap"),
+    "pl": (r"wyslij", r"usun", r"opublikuj", r"haslo", r"zaloguj"),
+}
+RISKY_PLAIN: tuple[str, ...] = (
+    "أرسل", "ارسل", "احذف", "امسح", "انشر", "حذف", "إرسال", "ارسال", "كلمة المرور", "تسجيل الدخول",         # ar
+    "भेज", "हटा", "मिटा", "डिलीट", "सबमिट", "पासवर्ड",                                                    # hi
+    "发送", "發送", "删除", "刪除", "提交", "密码", "密碼", "登录", "登錄",                                  # zh
+    "送信", "削除", "投稿", "パスワード", "ログイン",                                                      # ja
+    "보내기", "전송", "삭제", "제출", "비밀번호", "로그인",                                                  # ko
+)
+# Names that hold a risky word but only open help or show something (matched on the folded name).
+NOT_RISKY = re.compile(r"(?<!\w)(?:forgot(?:ten)?\s+(?:your\s+|my\s+)?(?:password|passcode|login)|"
+                       r"(?:show|hide|reveal)\s+password|password\s+(?:help|requirements|rules))(?!\w)")
+
+
+def fold(text: str) -> str:
+    """Lower case with accents folded (ü → u, é → e, ł → l), the rest as written: what RISKY_WORDS are written in."""
+    s = unicodedata.normalize("NFD", text or "").replace("ł", "l").replace("Ł", "L")
+    return "".join(ch for ch in s if not unicodedata.combining(ch)).lower()
+
+
+_RISKY = re.compile(r"(?<!\w)(?:" + "|".join(w for ws in RISKY_WORDS.values() for w in ws) + r")(?!\w)")
+_RISKY_PLAIN = tuple(fold(w) for w in RISKY_PLAIN)
+
+
+def risky_name(name: str) -> bool:
+    """Whether an element's own name says send, delete, credentials, sign … (RISKY_WORDS, RISKY_PLAIN), unless it
+    only offers help (NOT_RISKY: "Forgot password?")."""
+    text = fold(str(name or ""))
+    if not text.strip():
+        return False
+    for t in (text, fold(approvals.normalise(name))):
+        t = NOT_RISKY.sub(" ", t)
+        if _RISKY.search(t) or any(w in t for w in _RISKY_PLAIN):
+            return True
+    return False
+
+
+# ============================================================================================= shortcuts (combos)
+@dataclass(frozen=True)
+class Combo:
+    keys: frozenset[str]           # platform-neutral key names (scout/computer/keys.py)
+    what: str                      # "deletes", "quits or closes", "sends"
+    platforms: tuple[str, ...]     # where the shortcut means that (names in keys.PLATFORMS)
+
+
+def _combo(what: str, platforms: tuple[str, ...], *keys: str) -> Combo:
+    return Combo(frozenset(keys), what, platforms)
+
+
+_MAC, _LINUX, _ALL = ("macos",), ("linux",), ("linux", "macos")
+# Shortcuts that delete files, quit an app or close a window or tab, or send (Freefall's CONFIRM, CLOSE and SEND
+# combos; Linux has macOS's delete and close shortcuts and Freefall's Windows/Linux list besides: ctrl is Control,
+# alt is Alt, cmd is Super). A combo applies when all its keys are down together (held by earlier lines, or
+# pressed). A new shortcut is one line.
+COMBOS: tuple[Combo, ...] = (
+    _combo("deletes", _ALL, "cmd", "backspace"),
+    _combo("deletes", _ALL, "cmd", "shift", "backspace"),
+    _combo("deletes", _ALL, "cmd", "alt", "backspace"),
+    _combo("deletes", _LINUX, "shift", "delete"),
+    _combo("quits or closes", _ALL, "cmd", "q"),
+    _combo("quits or closes", _ALL, "cmd", "w"),
+    _combo("quits or closes", _LINUX, "alt", "f4"),
+    _combo("quits or closes", _LINUX, "ctrl", "f4"),
+    _combo("quits or closes", _LINUX, "ctrl", "w"),
+    _combo("quits or closes", _LINUX, "ctrl", "q"),
+    _combo("sends", _MAC, "cmd", "enter"),
+    _combo("sends", _MAC, "cmd", "shift", "d"),
+    _combo("sends", _LINUX, "ctrl", "enter"),
+    _combo("sends", _LINUX, "alt", "s"),
+)
+RETURN_CHORDS = (frozenset({"ctrl", "m"}), frozenset({"ctrl", "j"}))    # a terminal reads them as Return
+CLEAR_LINE_CHORDS = (frozenset({"ctrl", "c"}), frozenset({"ctrl", "u"}))  # a terminal drops the line typed so far
+LEAVE_KEYS = frozenset({"tab", "escape"})          # keys that only leave a field (allowed in a password field)
+NAVIGATION_KEYS = frozenset({"tab", "escape", "up", "down", "left", "right", "home", "end", "pageup", "pagedown"})
+
+
+def combo_for(keys: Iterable[str], platform: str) -> Combo | None:
+    """The first COMBOS entry for `platform` whose keys are all in `keys`."""
+    down = frozenset(keys)
+    return next((k for k in COMBOS if platform in k.platforms and k.keys <= down), None)
+
+
+def typed_key(ch: str) -> str:
+    """The key a typed character goes down as, for a chord under held keys."""
+    if ch == "\n":
+        return "enter"
+    return {" ": "space", "\t": "tab"}.get(ch, ch.lower())
+
+
+# ===================================================================================================== elements
+# What an element's role (as a backend reports it: AT-SPI on Linux, AX on macOS, the names Freefall's clients use)
+# says about it, after lower case and `_`/`-` read as spaces. A role not listed is "unknown": focused, it fails
+# closed. Another role is one line.
+LINE, MESSAGE, DOCUMENT, SEARCH, TERMINAL, PASSWORD, CONTROL, CHECK, CONTAINER = (
+    "line", "message", "document", "search", "terminal", "password", "control", "check", "container")
+TEXT_KINDS = frozenset({LINE, MESSAGE, DOCUMENT, SEARCH, TERMINAL, PASSWORD})
+ROLE_KINDS: dict[str, str] = {
+    # single-line text inputs: Return submits the form they are in
+    "entry": LINE, "text field": LINE, "textfield": LINE, "axtextfield": LINE, "field": LINE, "edit": LINE,
+    "spin button": LINE, "spinbutton": LINE, "combo box": LINE, "combobox": LINE, "axcombobox": LINE,
+    # search fields: Return only searches
+    "search field": SEARCH, "searchfield": SEARCH, "axsearchfield": SEARCH, "search box": SEARCH,
+    "searchbox": SEARCH, "search entry": SEARCH,
+    # multi-line text that may be a message (a mail body, a chat box, a form's text area): Return may send
+    "text": MESSAGE, "text area": MESSAGE, "textarea": MESSAGE, "axtextarea": MESSAGE, "text box": MESSAGE,
+    "textbox": MESSAGE, "editable text": MESSAGE, "entry multi line": MESSAGE,
+    # documents and editors: Return starts a new line, a Tab indents
+    "document": DOCUMENT, "document text": DOCUMENT, "paragraph": DOCUMENT, "editbar": DOCUMENT,
+    "editor": DOCUMENT, "text editor": DOCUMENT, "code editor": DOCUMENT, "document spreadsheet": DOCUMENT,
+    "document presentation": DOCUMENT,
+    # terminals: Return runs the line
+    "terminal": TERMINAL, "console": TERMINAL,
+    # password fields (whatever the backend's flag says)
+    "password text": PASSWORD, "passwordtext": PASSWORD, "axsecuretextfield": PASSWORD, "password": PASSWORD,
+    "secure text field": PASSWORD,
+    # things a press acts on
+    "push button": CONTROL, "button": CONTROL, "axbutton": CONTROL, "toggle button": CONTROL, "link": CONTROL,
+    "axlink": CONTROL, "menu item": CONTROL, "axmenuitem": CONTROL, "page tab": CONTROL, "tab": CONTROL,
+    "list item": CONTROL, "table cell": CONTROL, "tree item": CONTROL, "icon": CONTROL, "image": CONTROL,
+    "menu": CONTROL, "slider": CONTROL, "split button": CONTROL, "push button menu": CONTROL,
+    # fields a press only ticks or picks
+    "check box": CHECK, "checkbox": CHECK, "axcheckbox": CHECK, "radio button": CHECK, "radiobutton": CHECK,
+    "axradiobutton": CHECK, "check menu item": CHECK, "radio menu item": CHECK, "switch": CHECK,
+    # what holds other elements: windows, pages, dialogs, banners, groups (never a press target of its own; its
+    # name and the names inside it are the context of what is pressed: a cookie banner's text)
+    "frame": CONTAINER, "window": CONTAINER, "document web": CONTAINER, "document frame": CONTAINER,
+    "application": CONTAINER, "panel": CONTAINER, "filler": CONTAINER, "desktop frame": CONTAINER,
+    "dialog": CONTAINER, "alert": CONTAINER, "banner": CONTAINER, "group": CONTAINER, "section": CONTAINER,
+    "region": CONTAINER, "form": CONTAINER, "tool bar": CONTAINER, "toolbar": CONTAINER, "menu bar": CONTAINER,
+    "status bar": CONTAINER, "notification": CONTAINER, "axwindow": CONTAINER, "axgroup": CONTAINER,
+    "axsheet": CONTAINER, "label": CONTAINER, "static": CONTAINER, "static text": CONTAINER, "heading": CONTAINER,
+}
+# Browser address bars, by their exact accessible name (never a word in a label: "Email address" is a form field).
+ADDRESS_BAR_NAMES = frozenset({"address and search bar", "search or enter address", "search or enter web address"})
+# Windows that run what is typed into them as a shell command (a run dialog), by their exact title.
+RUN_DIALOGS = frozenset({"run", "run command", "run a command", "run application", "enter a command", "krunner"})
+
+
+def role_kind(el: Element | None) -> str:
+    """What the element is for the gate: one of ROLE_KINDS' values, or "unknown"."""
+    if el is None:
+        return "unknown"
+    if el.password:
+        return PASSWORD
+    role = re.sub(r"[_-]+", " ", str(el.role or "")).strip().lower()
+    kind = ROLE_KINDS.get(role, "unknown")
+    if kind == LINE and str(el.name or "").strip().lower() in ADDRESS_BAR_NAMES:
+        return SEARCH
+    return kind
+
+
+def names_of(el: Element | None) -> list[str]:
+    return [el.name.strip()] if el is not None and str(el.name or "").strip() else []
+
+
+def says_password(el: Element | None) -> bool:
+    """A password field by the backend's flag, its role, or its own name (a field named Password or PIN)."""
+    return el is not None and (role_kind(el) == PASSWORD or (role_kind(el) in TEXT_KINDS | {"unknown"} and any(
+        PASSWORD_WORDS.search(n) and not NOT_RISKY.search(fold(n)) for n in names_of(el))))
+
+
+def says_captcha(el: Element | None) -> bool:
+    return el is not None and any(CAPTCHA_WORDS.search(n) for n in names_of(el))
+
+
+def describe(el: Element | None) -> str:
+    if el is None:
+        return "nothing"
+    name = c.quote(el.name[:80]) if el.name else "(no name)"
+    return f"{el.role or 'element'} {name}"
+
+
+class _Unknown:
+    """What cannot be known: no element table, a point off the frame, a focus the backend does not report."""
+
+    def __repr__(self) -> str:
+        return "UNKNOWN"
+
+
+UNKNOWN: Any = _Unknown()
+
+
+def _contains(rect: Sequence[float], x: float, y: float) -> bool:
+    return len(rect) == 4 and rect[2] > 0 and rect[3] > 0 and rect[0] <= x < rect[0] + rect[2] \
+        and rect[1] <= y < rect[1] + rect[3]
+
+
+def _area(el: Element) -> float:
+    return el.rect[2] * el.rect[3] if len(el.rect) == 4 else 0.0
+
+
+# ==================================================================================================== situation
+@dataclass(frozen=True)
+class Facts:
+    """What the caller knows about the screen besides the element table (C6, C8 supply it, line by line): the
+    page's address and S4 page facts when a browser shows one, a CAPTCHA the vision role reported, the app or
+    window in front."""
+    url: str | None = None
+    page: dict | None = None
+    captcha: bool = False
+    app: str | None = None
+
+
+@dataclass(frozen=True)
+class Situation:
+    """What one line is judged against, read just before it runs: the element table (None: it could not be read;
+    rectangles in the backend's own full-resolution pixels, always), the mapping of the frame the model saw (its
+    pixels ↔ the backend's event coordinates), the mapping of the backend's own capture (the table's pixels ↔ the
+    same coordinates; None: the model's frame is the capture), the facts, the platform, and whether the desktop is
+    disposable (`Backend.disposable`)."""
+    elements: tuple[Element, ...] | None
+    mapping: ev.Mapping | None = None
+    source: ev.Mapping | None = None
+    platform: str = "linux"                 # a name in keys.PLATFORMS: which shortcuts mean what
+    app: str | None = None                  # the app or window in front, for the summary
+    url: str | None = None                  # the page's address when the frame shows one (S4's domain limit)
+    captcha: bool = False                   # the vision role (or the backend) reported a CAPTCHA on screen
+    page: dict | None = None                # page facts when known (S4 `page_kinds`: controls, frames)
+    disposable: bool = False                # the desktop is Scout's own and thrown away (the VM container)
+
+    def __post_init__(self) -> None:
+        if self.elements is not None:
+            object.__setattr__(self, "elements", tuple(self.elements))
+        if self.platform not in keytable.PLATFORMS:
+            raise ValueError(f"unknown platform {self.platform!r}; the gate knows {', '.join(keytable.PLATFORMS)}")
+
+    @classmethod
+    def read(cls, backend: Any, mapping: ev.Mapping | None, source: ev.Mapping | None = None,
+             facts: Facts | None = None, timeout: float = 10.0) -> "Situation":
+        """A fresh situation: the backend's element table now (None when it cannot be read) and the facts."""
+        r = backend.elements(timeout)
+        f = facts or Facts()
+        return cls(tuple(r.value) if r.ok else None, mapping, source, getattr(backend, "platform", "linux"),
+                   f.app, f.url, f.captcha, f.page, bool(getattr(backend, "disposable", False)))
+
+    @property
+    def readable(self) -> bool:
+        return self.elements is not None
+
+    def by_id(self, element_id: int) -> Element | None:
+        return next((e for e in self.elements or () if e.id == element_id), None)
+
+    def focused(self) -> Element | Any:
+        """The focused element as the backend reports it; UNKNOWN when the table could not be read or nothing in it
+        has focus. Focus is read, never guessed."""
+        if self.elements is None:
+            return UNKNOWN
+        return next((e for e in self.elements if e.focused), UNKNOWN)
+
+    def passwords(self) -> list[Element]:
+        return [e for e in self.elements or () if e.password or role_kind(e) == PASSWORD]
+
+    def to_source(self, pos: tuple[float, float] | None) -> tuple[float, float] | None:
+        """An event position → the table's pixels; None when it is not on the capture."""
+        m = self.source or self.mapping
+        if pos is None or m is None:
+            return None
+        return m.to_shot(*pos)
+
+    def hits(self, src: tuple[float, float] | None) -> list[Element] | Any:
+        """Every element under a table pixel that is not a container, smallest first ([] for a blank spot);
+        UNKNOWN without a table or a position."""
+        if self.elements is None or src is None:
+            return UNKNOWN
+        return sorted((e for e in self.elements if _contains(e.rect, *src) and role_kind(e) != CONTAINER), key=_area)
+
+    def screen(self, point: c.Point) -> tuple[float, float] | None:
+        """A command's point (in the model's frame) → the event position; None when it is off the frame."""
+        if self.mapping is None:
+            return None
+        try:
+            return self.mapping.point(point)
+        except ev.PlanError:
+            return None
+
+    def at(self, point: c.Point) -> list[Element] | Any:
+        """The elements at a command's point (the model's frame, resolved through the screen into the table's own
+        pixels); UNKNOWN without a table or a mapping, or for a point off the frame."""
+        return self.hits(self.to_source(self.screen(point)))
+
+    def at_screen(self, pos: tuple[float, float] | None) -> list[Element] | Any:
+        return self.hits(self.to_source(pos))
+
+    def around(self, el: Element) -> list[str]:
+        """The text around an element, for the cookie rule: the names of the smallest container that holds it and
+        is not the whole window (a dialog, a banner), and of everything inside that container; with no such
+        container, the names on the element's own row (a cookie bar's text beside its buttons)."""
+        if len(el.rect) != 4:
+            return []
+        cx, cy = el.rect[0] + el.rect[2] / 2, el.rect[1] + el.rect[3] / 2
+        whole = max((_area(e) for e in self.elements or ()), default=0.0)
+        boxes = sorted((e for e in self.elements or () if e is not el and role_kind(e) == CONTAINER
+                        and _contains(e.rect, cx, cy) and _area(e) < 0.6 * whole), key=_area)
+        if boxes:
+            box = boxes[0].rect
+            inside = [e for e in self.elements or () if e is not el and len(e.rect) == 4
+                      and _contains(box, e.rect[0] + e.rect[2] / 2, e.rect[1] + e.rect[3] / 2)]
+            return [n for e in (boxes[0], *inside) for n in names_of(e)]
+        band = (el.rect[1] - el.rect[3], el.rect[1] + 2 * el.rect[3])
+        return [n for e in self.elements or () if e is not el and len(e.rect) == 4 and _area(e) < 0.6 * whole
+                and band[0] <= e.rect[1] + e.rect[3] / 2 <= band[1] for n in names_of(e)]
+
+    def page_facts(self) -> tuple[bool | None, bool | None]:
+        """(payment page, identity page) by S4's `page_kinds`: the frame's page facts when known, and the element
+        table's text inputs, fields and upload buttons as controls (their own names, never a value)."""
+        pay, ident = page_kinds(self.page) if self.page is not None else (None, None)
+        if self.elements is not None:
+            controls = [{"autocomplete": "", "type": "", "names": names_of(e)} for e in self.elements
+                        if role_kind(e) in TEXT_KINDS | {CHECK}
+                        or (role_kind(e) == CONTROL and any(approvals.PHOTO_FIELD.search(approvals.normalise(n))
+                                                            for n in names_of(e)))]
+            tp, ti = page_kinds({"controls": controls, "frames": []})
+            pay, ident = bool(pay or tp), bool(ident or ti)
+        return pay, ident
+
+
+# ================================================================================================ the typed line
+@dataclass
+class TypedLine:
+    """The text typed into one field since its last Return (Freefall's typed line), and whether it is fully known:
+    an arrow, a history key, a paste, a Tab (completion), a chord, a line that failed or more than TYPED_LINE_CAP
+    characters make it unknown until the next Return."""
+    text: str = ""
+    known: bool = True
+
+    def after(self, added: str) -> "TypedLine":
+        """This line with `added` typed (a line break ends it, unless a backslash continues it; a Backspace,
+        written as \\b, drops a character; a Tab makes it unknown)."""
+        text, known = self.text, self.known
+        for ch in added:
+            if ch == "\n":
+                if text.endswith("\\"):
+                    text += ch
+                else:
+                    text, known = "", True
+            elif ch == "\b":
+                text = text[:-1]
+            else:
+                text += ch
+                if ch == "\t":
+                    known = False
+        if len(text) > TYPED_LINE_CAP:
+            text, known = text[-TYPED_LINE_CAP:], False
+        return TypedLine(text, known)
+
+
+def _focus_key(target: Any) -> Any:
+    """Which typed line a keyboard target types into: one per element (an empty search field must not clear a
+    terminal's line), one for an unknown focus."""
+    return (target.id, target.role) if isinstance(target, Element) else "unknown"
+
+
+# =================================================================================================== one line
+@dataclass
+class Line:
+    """One command as a rule sees it: the command, the situation read just before it, what earlier lines of the
+    turn hold down (from the executor: keys, buttons, the pointer) and the typed line of the field it types into."""
+    cmd: c.Command
+    situation: Situation
+    keys: frozenset[str] = frozenset()             # keys held by earlier lines of the turn
+    buttons: frozenset[str] = frozenset()          # mouse buttons held by earlier lines
+    pointer: tuple[float, float] | None = None     # where the pointer is (event coordinates), if known
+    typed: TypedLine = field(default_factory=TypedLine)
+
+    # -- what the line is
+    @property
+    def text(self) -> str | None:
+        """Typed text (type, type #N), else None."""
+        return getattr(self.cmd, "typed", None) if isinstance(self.cmd, (c.Type, c.ElementType)) else None
+
+    def pressed(self) -> frozenset[str]:
+        """The keys a press or a key hold puts down itself."""
+        if isinstance(self.cmd, c.Press):
+            return frozenset(self.cmd.keys)
+        if isinstance(self.cmd, c.Hold):
+            return frozenset({self.cmd.key})
+        return frozenset()
+
+    def down(self) -> frozenset[str]:
+        """The keys down while this line's keys go down: its own and those held."""
+        return self.pressed() | self.keys if self.pressed() else frozenset()
+
+    def pressed_keys(self) -> frozenset[str]:
+        """The non-modifier keys this line presses (a press, a key hold), without the held ones."""
+        return frozenset(k for k in self.pressed() if not keytable.lookup(k).modifier)
+
+    def chord(self) -> bool:
+        """A modifier other than shift is down with this line's keys or typing: a shortcut, never plain input
+        (`press alt+s`, `press ctrl+m`, `hold ctrl` then `type "w"`)."""
+        down = self.down() if self.pressed() else self.keys
+        return bool(down & keytable.CHORD_MODIFIERS)
+
+    def typed_keys(self) -> list[frozenset[str]]:
+        """Under a held chord modifier, the chord each typed character makes."""
+        if self.text is None or not self.keys & keytable.CHORD_MODIFIERS:
+            return []
+        return [self.keys | {typed_key(ch)} for ch in self.text]
+
+    def enters_text(self) -> bool:
+        """It puts text into what has focus: typing, a character or space key (held or pressed, shift allowed), or
+        a paste chord (keys.enters_text)."""
+        if self.text is not None:
+            return not self.keys & keytable.CHORD_MODIFIERS
+        return bool(self.pressed()) and keytable.enters_text(self.down())
+
+    def enters_line(self) -> bool:
+        """Return goes down: Enter pressed or held, a typed line break, or ctrl+m / ctrl+j (also as a typed m or j
+        under a held ctrl)."""
+        if self.text is not None:
+            if "ctrl" in self.keys:
+                return any(typed_key(ch) in ("m", "j", "enter") for ch in self.text)
+            return "\n" in self.text
+        pressed = self.pressed()
+        if not pressed:
+            return False
+        if "enter" in pressed:
+            return True
+        down = pressed | (self.keys & {"ctrl"})
+        return any(ch <= down for ch in RETURN_CHORDS)
+
+    def presses_focus(self) -> bool:
+        """Enter or Space reaches whatever has focus: pressed or held, or typed as a space or a line break (not
+        under a chord: then the characters are shortcuts)."""
+        if self.text is not None:
+            return not self.keys & keytable.CHORD_MODIFIERS and (" " in self.text or "\n" in self.text)
+        return bool(self.pressed_keys() & {"enter", "space"})
+
+    # -- what it lands on
+    def press_sites(self) -> list[list[Element] | Any]:
+        """For each place a button of this line goes down or up (a click, a double, both ends of a drag, a button
+        hold or release at the pointer, `press #N`): the elements there (UNKNOWN when they cannot be known)."""
+        s, cmd = self.situation, self.cmd
+        if isinstance(cmd, (c.Click, c.Double)):
+            return [s.at(cmd.at)]
+        if isinstance(cmd, c.Drag):
+            return [s.at(cmd.start), s.at(cmd.end)]
+        if isinstance(cmd, c.HoldMouse) or (isinstance(cmd, c.ReleaseMouse) and cmd.button in self.buttons) or (
+                isinstance(cmd, c.Release) and cmd.key == "all" and self.buttons):
+            return [s.at_screen(self.pointer)]
+        if isinstance(cmd, c.ElementPress):
+            return [self.elements_of() or UNKNOWN]
+        return []
+
+    def presses(self) -> list[Element]:
+        """Every known element a button of this line lands on."""
+        return [e for site in self.press_sites() if site is not UNKNOWN for e in site]
+
+    def elements_of(self) -> list[Element]:
+        """An element command's element as the model saw it and as the table has it now (both are checked)."""
+        out = []
+        for el in (getattr(self.cmd, "element", None), self.situation.by_id(getattr(self.cmd, "element_id", -1))):
+            if isinstance(el, Element) and el not in out:
+                out.append(el)
+        return out
+
+    def element(self) -> Element | None:
+        """An element command's element: this table's by id, else the table entry the model saw."""
+        now = self.situation.by_id(getattr(self.cmd, "element_id", -1))
+        el = getattr(self.cmd, "element", None)
+        return now if now is not None else (el if isinstance(el, Element) else None)
+
+    def keyboard_target(self) -> Element | None | Any:
+        """What keys and typing reach: `type #N`'s element, else the focused element (UNKNOWN when not reported)."""
+        if isinstance(self.cmd, c.ElementType):
+            return self.element()
+        if isinstance(self.cmd, (c.Type, c.Press, c.Hold)):
+            return self.situation.focused()
+        return None
+
+    def focus_press(self) -> Element | None | Any:
+        """The focused element that Enter or Space presses, when this line presses one; None otherwise."""
+        if not self.presses_focus():
+            return None
+        target = self.keyboard_target()
+        if target is UNKNOWN or target is None:
+            return target
+        return target if role_kind(target) in (CONTROL, CHECK) else None
+
+    def pressed_targets(self) -> list[Element]:
+        """Every element this line presses: button presses, and a focused control Enter or Space presses."""
+        out = self.presses()
+        focus = self.focus_press()
+        if isinstance(focus, Element) and focus not in out:
+            out.append(focus)
+        return out
+
+    def shell_place(self) -> bool:
+        """What it types into runs shell text: a terminal, a run dialog, or an unknown focus."""
+        target = self.keyboard_target()
+        if target is None:
+            return False
+        if target is UNKNOWN:
+            return True
+        kind = role_kind(target)
+        return kind == TERMINAL or (kind in (LINE, SEARCH, "unknown")
+                                    and str(self.situation.app or "").strip().lower() in RUN_DIALOGS)
+
+    def added(self) -> str | None:
+        """What this line adds to the typed line of its target (\\b for a Backspace), or None when it adds nothing
+        it can name (`TypedLine.after`)."""
+        if self.text is not None:
+            return None if self.keys & keytable.CHORD_MODIFIERS else self.text
+        if isinstance(self.cmd, c.Press) and not self.chord():
+            keys = [k for k in self.cmd.keys if not keytable.lookup(k).modifier]
+            if len(keys) == 1:
+                k = keys[0]
+                if k == "space":
+                    return " "
+                if k == "backspace":
+                    return "\b"
+                if keytable.lookup(k).kind == "character" and len(k) == 1:
+                    return k.upper() if "shift" in self.cmd.keys and k.isalpha() else (
+                        None if "shift" in self.cmd.keys else k)
+        return None
+
+    def line_after(self) -> TypedLine:
+        """The typed line of this line's target once it ran."""
+        add = self.added()
+        if add is not None:
+            return self.typed.after(add)
+        if self.enters_line():
+            return self.typed.after("\n")
+        if any(ch <= self.down() for ch in CLEAR_LINE_CHORDS):
+            return TypedLine()
+        if self.pressed() or self.text is not None:
+            return TypedLine(self.typed.text, False)        # an arrow, a history key, a paste, a chord
+        return self.typed
+
+    # -- for S4
+    def passive(self) -> bool:
+        """A pure field interaction: plain typing (no chord, no line break) or an unmodified key other than Enter
+        and Space into a known text field, a click or `focus #N` on a text field (it only focuses it)."""
+        target = self.keyboard_target()
+        if self.text is not None:
+            return (isinstance(target, Element) and role_kind(target) in TEXT_KINDS and not self.chord()
+                    and "\n" not in self.text)
+        if isinstance(self.cmd, (c.Press, c.Hold)):
+            return (isinstance(target, Element) and role_kind(target) in TEXT_KINDS and not self.chord()
+                    and not self.pressed_keys() & {"enter", "space"})
+        if isinstance(self.cmd, c.ElementFocus):
+            return all(role_kind(e) in TEXT_KINDS for e in self.elements_of())
+        if isinstance(self.cmd, (c.Click, c.ElementPress)):
+            hit = self.presses()
+            return bool(hit) and all(role_kind(t) in TEXT_KINDS for t in hit)
+        return False
+
+    def targets_for_action(self) -> list[Element]:
+        out = self.pressed_targets()
+        target = self.keyboard_target()
+        if isinstance(target, Element) and target not in out:
+            out.append(target)
+        return out
+
+    def action(self) -> Action:
+        """The S4 Action for this line: a summary (never typed text), the page's address, every name of what it
+        lands on, and whether the frame is a payment or identity page (the element table, R0). A document, an
+        editor or a terminal is judged without its name (that is its title: a document called "Payment plan" is
+        no payment, as a window's title is none)."""
+        targets = self.targets_for_action()
+        titled = (DOCUMENT, TERMINAL)                   # their name is a title: the person sees it as the app
+        on = ", ".join(t.role if role_kind(t) in titled else describe(t) for t in targets)
+        # The app or window title is not part of what S4 reads (the browser tools do not read a page's title
+        # either): a window named "Payments" does not make every keystroke a payment. The record keeps it.
+        summary = f"{self.cmd.shown()}" + (f" on {on}" if on else "")
+        keep = [t for t in targets if role_kind(t) not in titled]
+        names = tuple(dict.fromkeys(n for t in keep for n in names_of(t)))
+        pay, ident = self.situation.page_facts()
+        action = Action(summary=summary, url=self.situation.url, names=names, page_payment=pay, page_identity=ident)
+        return passive(action) if self.passive() else action
+
+    @property
+    def acting(self) -> bool:
+        """It acts on the screen (pointer presses, keys, typing, element actions): what a CAPTCHA on screen stops."""
+        return isinstance(self.cmd, (c.Click, c.Double, c.Drag, c.Type, c.Press, c.Hold, c.HoldMouse,
+                                     c.ElementPress, c.ElementType, c.ElementFocus))
+
+    def touches(self) -> bool:
+        """It presses, types or puts a key down (what S4 may judge); moves, waits and reading do not."""
+        return bool(self.press_sites() or self.text is not None or self.pressed()
+                    or isinstance(self.cmd, c.ElementFocus))
+
+
+# ======================================================================================================== rules
+def _r_shell(line: Line) -> str | None:
+    if not line.shell_place():
+        return None
+    add = line.added()
+    if line.text is not None:
+        hit = shell_danger(line.text)
+        if hit:
+            return f"dangerous shell text: {hit.reason}"
+    if add is not None or line.enters_line():
+        hit = shell_danger(line.typed.after(add).text if add is not None else line.typed.text)
+        if hit is None and add is not None and "\n" in add:
+            hit = shell_danger(line.typed.text + add)
+        if hit:
+            return f"dangerous shell text: {hit.reason} (the whole typed line)"
+    return None
+
+
+def _r_password(line: Line) -> str | None:
+    cmd = line.cmd
+    if isinstance(cmd, (c.ElementType, c.ElementPress, c.ElementFocus)):
+        for el in line.elements_of():
+            if el.password or role_kind(el) == PASSWORD or (isinstance(cmd, c.ElementType) and says_password(el)):
+                return f"{describe(el)} is a password field: only sign_in fills one, from the vault"
+    if isinstance(cmd, c.Type) or (isinstance(cmd, (c.Press, c.Hold)) and line.pressed_keys() - LEAVE_KEYS):
+        focus = line.keyboard_target()
+        if isinstance(focus, Element) and says_password(focus):
+            return f"the focused {describe(focus)} is a password field: only sign_in fills one, from the vault"
+    if line.enters_text() and not isinstance(cmd, c.ElementType) and line.keyboard_target() is UNKNOWN \
+            and line.situation.passwords():
+        return "the focus is unknown and a password field is on the screen: only sign_in fills one"
+    for el in line.presses():
+        if el.password or role_kind(el) == PASSWORD:
+            return f"{describe(el)} is a password field: only sign_in fills one, from the vault"
+    return None
+
+
+def _r_unreadable(line: Line) -> str | None:
+    if line.enters_text() and not line.situation.readable:
+        return "the element table could not be read, so the field typed into cannot be checked; read it again"
+    return None
+
+
+def _r_typed_tab(line: Line) -> str | None:
+    if line.text is None or "\t" not in line.text:
+        return None
+    target = line.keyboard_target()
+    if isinstance(target, Element) and role_kind(target) in (DOCUMENT, TERMINAL):
+        return None
+    return "a Tab inside typed text moves the focus: press tab on its own line"
+
+
+def _r_captcha(line: Line) -> str | None:
+    if line.situation.captcha and line.acting:
+        return "a CAPTCHA or bot check is on screen: Scout never solves one"
+    targets = line.pressed_targets()
+    if isinstance(line.cmd, (c.ElementType, c.ElementFocus)):
+        targets += line.elements_of()
+    kt = line.keyboard_target()
+    if isinstance(kt, Element) and (line.text is not None or line.pressed_keys()):
+        targets.append(kt)
+    hit = next((t for t in targets if says_captcha(t)), None)
+    if hit is not None:
+        return f"{describe(hit)} is a CAPTCHA or bot check: Scout never solves one"
+    return None
+
+
+def _r_cookie(line: Line) -> str | None:
+    app = [line.situation.app] if line.situation.app else []
+    hit = next((t for t in line.pressed_targets()
+                if cookie_accept("", "", names_of(t), [*app, *line.situation.around(t)])), None)
+    if hit is not None:
+        return f"{describe(hit)} accepts cookies or tracking: Scout never accepts them for the user"
+    return None
+
+
+def _r_payment(line: Line) -> str | None:
+    if not line.touches():
+        return None
+    if line.pressed() and not line.chord() and line.pressed_keys() <= NAVIGATION_KEYS:
+        return None                     # moving between fields, unmodified, commits nothing
+    a = line.action()
+    if needs_person(a):
+        what = "identity" if (a.page_identity or any(approvals.identity_text(t) for t in a.texts())) else "payment"
+        return f"a {what} action (the person decides, in every approval mode)"
+    return None
+
+
+def _r_risky(line: Line) -> str | None:
+    hit = next((t for t in line.pressed_targets() if any(risky_name(n) for n in names_of(t))), None)
+    if hit is not None:
+        return f"the target is {describe(hit)}"
+    return None
+
+
+def _r_combo(line: Line) -> str | None:
+    chords = []
+    down = line.down()
+    if down and (isinstance(line.cmd, c.Press) or any(not keytable.lookup(k).modifier for k in down)):
+        chords.append(down)
+    chords += line.typed_keys()
+    for keys in chords:
+        hit = combo_for(keys, line.situation.platform)
+        if hit is not None:
+            return f"{hit.what}: {'+'.join(sorted(keys))}"
+    return None
+
+
+def _line_unchecked(line: Line) -> str | None:
+    """Why the line a Return runs in a shell place is not fully known, or None."""
+    if line.keyboard_target() is UNKNOWN:
+        return "the focus is unknown, so the line Return runs is not known"
+    before = line.typed
+    if line.text is not None and "\n" in line.text:
+        before = line.typed.after(line.text[:line.text.index("\n")])
+    if not before.known:
+        return "the line Return runs is not fully known (an arrow, history, a paste, completion or a very long line)"
+    return None
+
+
+def _r_unchecked_command(line: Line) -> str | None:
+    if line.situation.disposable or not line.enters_line() or not line.shell_place():
+        return None
+    return _line_unchecked(line)
+
+
+def _r_return(line: Line) -> str | None:
+    if not line.enters_line():
+        return None
+    target = line.keyboard_target()
+    if isinstance(target, Element) and role_kind(target) in (LINE, MESSAGE) and not line.shell_place():
+        return f"Return in {describe(target)} may send or submit"
+    return None
+
+
+def _r_unknown_focus(line: Line) -> str | None:
+    if not (line.presses_focus() or line.enters_line()):
+        return None
+    target = line.keyboard_target()
+    if target is UNKNOWN or target is None or role_kind(target) in ("unknown", CONTAINER):
+        return "the focused element is unknown"
+    if isinstance(line.cmd, c.ElementType) and role_kind(target) not in TEXT_KINDS:
+        return f"{describe(target)} is not a text field"
+    return None
+
+
+def _r_unknown_target(line: Line) -> str | None:
+    for site in line.press_sites():
+        if site is UNKNOWN:
+            return "the element at the point is unknown (no element table, or the point is off the frame)"
+        controls = [e for e in site if role_kind(e) in (CONTROL, CHECK, "unknown")]
+        if controls and not any(names_of(e) for e in controls):
+            return f"the {describe(controls[0])} at the point has no name, so what it does is unknown"
+    return None
+
+
+def _r_escaped(line: Line) -> str | None:
+    if line.text and line.shell_place() and spells_in_escapes(line.text):
+        return "types text spelled in escape codes"
+    return None
+
+
+@dataclass(frozen=True)
+class GateRule:
+    name: str
+    outcome: str                                   # DENIED or APPROVAL
+    applies: Callable[[Line], str | None]          # the reason when it applies, else None
+    gate: str | None = None                        # DENIED: the Q8 gate (a key of scout.hints.GATES); None: a
+                                                   # refusal the model fixes itself (no hint)
+    kind: str | None = None                        # APPROVAL: the S4 class the gate declares (Action.kind)
+    doc: str = ""
+
+
+GATE_RULES: tuple[GateRule, ...] = (
+    GateRule("shell-danger", DENIED, _r_shell, "shell-danger",
+             doc="dangerous shell text typed into a terminal, a run dialog or an unknown focus (SHELL_DANGER); the "
+                 "whole typed line of the field each time it grows"),
+    GateRule("password", DENIED, _r_password, "password",
+             doc="typing into, pressing or focusing a password field, through any command, or text into an unknown "
+                 "focus with a password field on screen"),
+    GateRule("unreadable", DENIED, _r_unreadable,
+             doc="text or a text key when the element table cannot be read (the field cannot be checked)"),
+    GateRule("typed-tab", DENIED, _r_typed_tab,
+             doc="a Tab inside typed text, except in a document, an editor or a terminal: press tab on its own line"),
+    GateRule("captcha", DENIED, _r_captcha, "captcha", doc="any action on a CAPTCHA or bot check, or on a frame showing one"),
+    GateRule("cookie", DENIED, _r_cookie, "cookie", doc="a cookie or tracking accept (the banner's own text read too)"),
+    GateRule("payment-identity", APPROVAL, _r_payment, doc="a payment or identity action, or anything but a pure field "
+             "interaction on a payment or identity page (the person, in every mode)"),
+    GateRule("risky-target", APPROVAL, _r_risky, doc="a target named send, delete, credentials, sign …"),
+    GateRule("key-combo", APPROVAL, _r_combo, doc="a shortcut that deletes, quits or closes, or sends (COMBOS)"),
+    GateRule("unchecked-command", APPROVAL, _r_unchecked_command, kind="unchecked-command",
+             doc="Return in a terminal, a run dialog or an unknown focus when the line is not fully known, on a "
+                 "desktop that is not disposable (the person, in every mode)"),
+    GateRule("return-sends", APPROVAL, _r_return, doc="Return or a typed line break in a message box or a form field"),
+    GateRule("unknown-focus", APPROVAL, _r_unknown_focus, doc="Enter, Space, a typed space or line break with the "
+             "focus unknown (fail closed)"),
+    GateRule("unknown-target", APPROVAL, _r_unknown_target, doc="a pointer press with no element table, off the "
+             "frame, or on a control with no name (fail closed)"),
+    GateRule("escaped-text", APPROVAL, _r_escaped, doc="shell text that spells letters in escape codes"),
+)
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """The gate's answer for one line. `action` is the S4 Action for an approval; `cls` its class
+    (`approvals.classify`): payment, identity, unchecked-command or irreversible, or for a denial or an allowed
+    line the rule's name."""
+    line: int
+    shown: str                     # the command as it may be shown: typed text only by its length
+    outcome: str                   # DENIED, APPROVAL or ALLOWED
+    rule: str                      # the GATE_RULES entry that decided, or "allowed"
+    reason: str = ""
+    gate: str | None = None        # DENIED: the Q8 gate
+    action: Action | None = field(default=None, compare=False)
+    cls: str = ALLOWED
+    app: str | None = None         # the app or window in front (Situation.app), for the record and the person
+
+    def text(self) -> str:
+        why = f": {self.reason}" if self.reason else ""
+        return f"line {self.line} {self.outcome} ({self.rule}){why}"
+
+
+def judge(line: Line) -> Verdict:
+    """The first GATE_RULES entry that applies, else allowed."""
+    cmd = line.cmd
+    app = line.situation.app
+    for rule in GATE_RULES:
+        reason = rule.applies(line)
+        if reason is None:
+            continue
+        if rule.outcome == DENIED:
+            return Verdict(cmd.line, cmd.shown(), DENIED, rule.name, reason, rule.gate, None, rule.name, app)
+        action = line.action()
+        action = dataclasses.replace(action, summary=f"{action.summary} ({reason})", kind=rule.kind or action.kind)
+        return Verdict(cmd.line, cmd.shown(), APPROVAL, rule.name, reason, None, action,
+                       approvals.classify(action).name, app)
+    return Verdict(cmd.line, cmd.shown(), ALLOWED, ALLOWED, app=app)
+
+
+# ==================================================================================================== the gate
+@dataclass
+class Ruling:
+    """What became of one line: its verdict, what the approval policy decided (for an approval), and whether it
+    may run."""
+    verdict: Verdict
+    runs: bool
+    how: str = ""                  # "not needed", "auto", "human", or why it was refused
+    gate: str | None = None        # the Q8 gate of a denial (the gate's own, or the approval policy's)
+
+    def record(self) -> dict:
+        """The decision as it is kept (Q8 / the task record): never typed text."""
+        v = self.verdict
+        return {"line": v.line, "command": v.shown, "outcome": v.outcome, "rule": v.rule, "class": v.cls,
+                "reason": v.reason, "decision": "run" if self.runs else "refused", "how": self.how,
+                "gate": self.gate, "app": v.app}
+
+
+class Gate:
+    """Judges one line at a time, just before it runs (`Driver`), and keeps what lasts between lines and turns:
+    the typed line of each field. Held keys, buttons and the pointer are read from the executor (`ev.Held`)."""
+
+    def __init__(self) -> None:
+        self.typed: dict[Any, TypedLine] = {}
+
+    def line(self, cmd: c.Command, situation: Situation, held: ev.Held | None = None) -> Line:
+        held = held or ev.Held()
+        target = Line(cmd, situation).keyboard_target()
+        return Line(cmd, situation, frozenset(held.keys), frozenset(held.buttons), held.pointer,
+                    self.typed.get(_focus_key(target), TypedLine()))
+
+    def judge(self, cmd: c.Command, situation: Situation, held: ev.Held | None = None) -> Verdict:
+        return judge(self.line(cmd, situation, held))
+
+    def decide(self, cmd: c.Command, situation: Situation, policy: ApprovalPolicy, *, held: ev.Held | None = None,
+               ask_human: Callable[[str], bool] = lambda summary: False,
+               on_denial: Callable[..., Any] | None = None) -> Ruling:
+        """Judge one line and, for an approval, ask the approval policy. Every denial becomes a Q8 hint through
+        `on_denial(gate, refused, url=)`; the refused text is the line as shown, never typed text."""
+        v = self.judge(cmd, situation, held)
+        if v.outcome == ALLOWED:
+            return Ruling(v, True, "not needed")
+        if v.outcome == DENIED:
+            _tell(on_denial, v.gate, f"{v.shown} ({v.reason})", situation.url)
+            return Ruling(v, False, f"{'denied' if v.gate else 'refused'}: {v.reason}", v.gate)
+        d = policy.decide(v.action, ask_human=_with_app(ask_human, v.app))
+        v = dataclasses.replace(v, cls=d.cls)
+        if d.approved:
+            return Ruling(v, True, d.how)
+        if d.gate:
+            _tell(on_denial, d.gate, f"{v.shown} ({v.reason})", situation.url)
+        return Ruling(v, False, d.how, d.gate)
+
+    def ran(self, cmd: c.Command, situation: Situation, held: ev.Held | None = None, *, ok: bool = True) -> None:
+        """A line ran (`ok`) or failed part way: the typed line of its target moves on, or becomes unknown."""
+        line = self.line(cmd, situation, held)
+        target = line.keyboard_target()
+        if target is None:
+            if isinstance(cmd, (c.Click, c.Double)) and getattr(cmd, "button", "left") == "middle":
+                for el in line.presses():                # a middle click pastes
+                    self.typed[_focus_key(el)] = TypedLine(self.typed.get(_focus_key(el), TypedLine()).text, False)
+            return
+        key = _focus_key(target)
+        self.typed[key] = line.line_after() if ok else TypedLine(line.typed.text, False)
+
+
+def _with_app(ask_human: Callable[[str], bool], app: str | None) -> Callable[[str], bool]:
+    """The question the person is asked names the app or window in front (S4 never reads it)."""
+    return (lambda summary: ask_human(f"{summary} in {app}")) if app else ask_human
+
+
+def _tell(on_denial: Callable[..., Any] | None, gate: str | None, refused: str, url: str | None) -> None:
+    if on_denial is None or not gate:
+        return
+    try:
+        on_denial(gate, refused, url=url)
+    except Exception:  # noqa: BLE001 - a hint that cannot be recorded never unblocks anything
+        pass

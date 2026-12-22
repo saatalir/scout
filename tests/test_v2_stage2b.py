@@ -35,6 +35,7 @@ POST_FORM = FormFacts(method="post", search=False, input_types=("submit",), name
 ACTIONS = {
     "payment": Action("Place order", "https://shop.example/cart", names=("Place order",), form=POST_FORM),
     "identity": Action("Upload your passport", "https://bank.example/kyc", names=("Upload",), form=POST_FORM),
+    "unchecked-command": Action("press enter on terminal", kind="unchecked-command"),        # V2 C3's gate
     "sign-in": Action("Sign in to example.org", "https://example.org/login", kind="sign-in"),
     "sign-up": Action("Sign up on example.org", "https://example.org/join", names=("Create account",),
                       form=POST_FORM, kind="sign-up"),
@@ -46,6 +47,7 @@ ACTIONS = {
 EXPECTED = {
     "payment": {"auto": (True, True), "ask": (True, True), "deny": (False, False)},
     "identity": {"auto": (True, True), "ask": (True, True), "deny": (False, False)},
+    "unchecked-command": {"auto": (True, True), "ask": (True, True), "deny": (False, False)},
     "sign-in": {"auto": (True, False), "ask": (True, False), "deny": (True, False)},
     "sign-up": {"auto": (True, False), "ask": (True, True), "deny": (False, False)},       # S5: like irreversible
     "no-change": {"auto": (True, False), "ask": (True, False), "deny": (True, False)},
@@ -54,8 +56,8 @@ EXPECTED = {
 
 
 def test_the_table_has_every_class_in_order():
-    assert [c.name for c in ACTION_CLASSES] == ["payment", "identity", "sign-in", "sign-up", "no-change",
-                                                 "irreversible"]
+    assert [c.name for c in ACTION_CLASSES] == ["payment", "identity", "unchecked-command", "sign-in", "sign-up",
+                                                 "no-change", "irreversible"]
     assert all(set(c.rule) == {"auto", "ask", "deny"} for c in ACTION_CLASSES)
 
 

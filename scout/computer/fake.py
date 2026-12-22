@@ -11,7 +11,10 @@ It can be scripted to:
   backend whose input is cut short must; or be interrupted part way (`raise_after(n, exc)`): n events go out and
   stay down, then `exc` (a KeyboardInterrupt, say) is raised;
 - change an element between reading the table and acting (`change(id, when="after-read" | "before-act", …)`);
-- report a password field (`Element(…, password=True)` or `change(id, password=True)`).
+- report a password field (`Element(…, password=True)` or `change(id, password=True)`);
+- change the screen once an operation went through (`then("post", fn)`: a scroll that brings a password field under
+  the point, an open that loads a checkout; `fn(fake)` edits `table` with `put`, `drop`, `focus`);
+- be a disposable desktop (`disposable=True`, the VM container) or a person's own (the default).
 
 Everything it was asked is in `calls`; everything posted in `posted` (release events included); every element action
 in `acted`; every open in `opened` (`(what, target)`: "url", "app" or "folder"); every release-all in `released`.
@@ -50,8 +53,9 @@ class FakeBackend(Backend):
 
     def __init__(self, width: int = 1280, height: int = 800, *, elements: list[Element] | None = None,
                  region: tuple[float, float, float, float] | None = None, scale: float = 1.0,
-                 platform: str = "linux"):
+                 platform: str = "linux", disposable: bool = False):
         self.platform = platform
+        self.disposable = disposable
         self.frame = Frame(blank_png(width, height), width, height, region, scale)
         self.table: dict[int, Element] = {e.id: e for e in elements or []}
         self.calls: list[str] = []
@@ -62,6 +66,66 @@ class FakeBackend(Backend):
         self.state = ev.Held()
         self._script: dict[str, list[tuple[str, Any]]] = {op: [] for op in OPERATIONS}
         self._changes: list[tuple[str, int, dict]] = []
+        self._shows: list[Frame] = []
+        self._then: list[tuple[str, int, Any]] = []
+
+    def show(self, *frames: Frame) -> "FakeBackend":
+        """The next captures return these frames in order (C5's tests); the last one then stays on screen."""
+        self._shows.extend(frames)
+        return self
+
+    # -- the screen changing
+    def then(self, op: str, fn: Any, *, after: int = 0) -> "FakeBackend":
+        """Once the next call of `op` (after `after` more of them) went through, call `fn(self)`."""
+        if op not in OPERATIONS:
+            raise ValueError(f"unknown operation {op!r}; the fake scripts {', '.join(OPERATIONS)}")
+        self._then.append((op, _count(after), fn))
+        return self
+
+    def put(self, *elements: Element) -> "FakeBackend":
+        """Elements appear (or replace those with their ids)."""
+        self.table.update({e.id: e for e in elements})
+        return self
+
+    def drop(self, *ids: int) -> "FakeBackend":
+        for i in ids:
+            self.table.pop(i, None)
+        return self
+
+    def focus(self, element_id: int | None) -> "FakeBackend":
+        """Focus moves to `element_id` (None: nothing reports focus)."""
+        for i, e in self.table.items():
+            self.table[i] = dataclasses.replace(e, focused=(i == element_id))
+        return self
+
+    def _after(self, op: str, result: Result) -> Result:
+        keep, due = [], []
+        for o, n, fn in self._then:
+            if o != op:
+                keep.append((o, n, fn))
+            elif n:
+                keep.append((o, n - 1, fn))
+            else:
+                due.append(fn)
+        self._then = keep
+        for fn in due:
+            fn(self)
+        return result
+
+    def capture(self, timeout: float = 10.0) -> Result:
+        return self._after("capture", super().capture(timeout))
+
+    def elements(self, timeout: float = 10.0) -> Result:
+        return self._after("elements", super().elements(timeout))
+
+    def post(self, events: list[ev.Event], timeout: float = 10.0) -> Result:
+        return self._after("post", super().post(events, timeout))
+
+    def act(self, element: Element, action: str, text: str | None = None, timeout: float = 10.0) -> Result:
+        return self._after("act", super().act(element, action, text, timeout))
+
+    def open(self, target: str, what: str = "app", timeout: float = 10.0) -> Result:
+        return self._after("open", super().open(target, what, timeout))
 
     # -- scripting
     def _queue(self, op: str, what: str, arg: Any, times: int, after: int) -> "FakeBackend":
@@ -125,6 +189,8 @@ class FakeBackend(Backend):
     # -- the backend
     def _capture(self, timeout: float) -> Frame | Result:
         scripted = self._scripted("capture", timeout)
+        if scripted is None and self._shows:
+            self.frame = self._shows.pop(0)
         return self.frame if scripted is None else scripted
 
     def _elements(self, timeout: float) -> list[Element] | Result:

@@ -170,3 +170,21 @@ def platform_name(key: str, platform: str) -> str | None:
     if platform not in PLATFORMS:
         raise ValueError(f"unknown platform {platform!r}; the key table knows {', '.join(PLATFORMS)}")
     return lookup(key).on.get(platform)
+
+
+# What makes a key line a shortcut rather than input: a modifier other than shift down with it.
+CHORD_MODIFIERS = frozenset({"ctrl", "alt", "cmd"})
+# Chords that paste (the clipboard goes into what has focus, as typing would).
+PASTE_CHORDS = (frozenset({"ctrl", "v"}), frozenset({"cmd", "v"}), frozenset({"shift", "insert"}),
+                frozenset({"ctrl", "shift", "v"}), frozenset({"cmd", "shift", "v"}), frozenset({"cmd", "alt", "shift", "v"}))
+
+
+def enters_text(names) -> bool:
+    """Whether keys down together put text into what has focus: a paste chord, or a character key or Space with
+    no modifier but shift (C3 and the executor check these as they check `type`)."""
+    down = frozenset(names)
+    if any(p <= down for p in PASTE_CHORDS):
+        return True
+    if down & CHORD_MODIFIERS:
+        return False
+    return any(k == "space" or lookup(k).kind == "character" for k in down)

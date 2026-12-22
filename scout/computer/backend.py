@@ -11,8 +11,11 @@ methods, and the base class turns anything they raise or return wrongly into a `
 be finite, an ok `Result`'s value is checked like a plain return, and `post` and `open` check what they are given
 (`event_problem`, `open_problem`) before a backend sees it.
 
-- `Element`: id, role, name, value, enabled, rectangle (screenshot pixels), password flag, focused. A password
-  field's value is never read: `Element` drops it, whatever the backend passed.
+- `Element`: id, role, name, value, enabled, rectangle (the backend's own full-resolution capture pixels, always:
+  a frame scaled down for the model never changes them), password flag, focused. A password field's value is never
+  read: `Element` drops it, whatever the backend passed.
+- `disposable`: the desktop is Scout's own and is thrown away when the task ends (the VM container, C4); a person's
+  own session (C11, C12) is not. The gate lets an unchecked terminal command run only on a disposable desktop.
 - `act` re-checks, at the moment of acting, that the element is still the one the table showed (`Element.same`);
   a backend answers code `changed` when it is not.
 
@@ -24,14 +27,17 @@ short by an interrupt counts what it may have pressed as held; `held` is forgott
 is reported (`release_error`), tried again at the end of the turn, and before the next turn runs anything. A failed
 move back is reported on its own (`back_error`). Refusals in code, at the moment of use:
 
-- `type` (or `type #N`) into a field the backend reports as a password field is refused, whatever the line says;
-  for a plain `type` the focused element is checked, and when the elements cannot be read the typing is refused
-  (fail closed). Only `sign_in` reaches password fields (C3 adds the rule layer).
+- `type` (or `type #N`), and every key that enters text (a character, Space, a paste chord: `keys.enters_text`,
+  pressed or held), into a field the backend reports as a password field is refused, whatever the line says; for a
+  plain `type` or a key the focused element is checked, typing with no focused element while a password field is on
+  the screen is refused, and when the elements cannot be read the typing is refused (fail closed). Only `sign_in`
+  reaches password fields (C3 is the rule layer before this one).
 - Acting on an element that changed since the table was read: "the element changed; read the table again".
 
 **Dry run** (`dry_run`): prints the planned events and posts nothing; it never touches a backend.
 
-Nothing here weakens a gate: the approval gate (C3) decides before a turn reaches the executor.
+Nothing here weakens a gate: the approval gate (C3) decides each line just before the executor runs it (the driver,
+`scout/computer/driver.py`, through `run`'s `before` hook).
 """
 
 from __future__ import annotations
@@ -93,7 +99,8 @@ class Frame:
 
 @dataclass(frozen=True)
 class Element:
-    """One entry of the element table. `rect` is (x, y, w, h) in screenshot pixels."""
+    """One entry of the element table. `rect` is (x, y, w, h) in the backend's own full-resolution capture pixels
+    (C5 maps the model's points into them; a scaled frame only changes how the rectangles are listed)."""
     id: int
     role: str
     name: str = ""
@@ -128,6 +135,7 @@ class Backend(ABC):
     """One desktop. Implement the `_` methods; callers use the public ones, which never raise."""
     name: str = "backend"
     platform: str = "linux"               # a name in scout.computer.keys.PLATFORMS: how keys are named there
+    disposable: bool = False              # Scout's own desktop, thrown away with the task (the VM container)
 
     # -- what a backend implements: each gets the timeout it must honour; each may raise, or return a Result with
     #    the error (its code one of CODES), and the seam turns either into the caller's Result
@@ -324,6 +332,15 @@ def dry_run(commands: Iterable[c.Command], mapping: ev.Mapping | None,
 
 
 # ------------------------------------------------------------------------------------------------- the executor
+class _Refused(Exception):
+    """`before` refused a line: its result is recorded, the rest of the turn is skipped."""
+
+
+def _tell_after(after: Callable[[c.Command, LineResult], Any] | None, cmd: c.Command, result: LineResult) -> None:
+    if after is not None:
+        after(cmd, result)
+
+
 class _Abort(Exception):
     def __init__(self, status: str, detail: str):
         super().__init__(detail)
@@ -417,11 +434,14 @@ class Executor:
         return r.value
 
     def _type_check(self, cmd: c.Command) -> None:
-        """Before plain typing: the focused field must not be a password field (fail closed)."""
-        focused = [e for e in self._current() if e.focused]
-        if any(e.password for e in focused):
+        """Before plain typing or a key that enters text: the focused field must not be a password field, and with
+        nothing focused no password field may be on the screen (fail closed; the table must be readable)."""
+        table = self._current()
+        focused = [e for e in table if e.focused]
+        if any(e.password for e in focused) or (not focused and any(e.password for e in table)):
             self._refuse("typing into a password field is refused (only sign_in fills one, from the vault)",
-                         "password", f"{cmd.verb} into the focused password field")
+                         "password", f"{cmd.verb} into the focused password field" if focused else
+                         f"{cmd.verb} with no focused field and a password field on the screen")
 
     def _element_act(self, e: ev.ElementAct) -> None:
         shown = e.element
@@ -440,7 +460,8 @@ class Executor:
         self._check(self.backend.act(shown, e.action, e.text, self._budget(f"acting on #{e.element_id}")))
 
     def _run_one(self, cmd: c.Command, events: list[ev.Event]) -> None:
-        if isinstance(cmd, c.Type):
+        if isinstance(cmd, c.Type) or (isinstance(cmd, c.Press) and keytable.enters_text(cmd.keys)) or (
+                isinstance(cmd, c.Hold) and keytable.enters_text([cmd.key, *self.held.keys])):
             self._type_check(cmd)
         batch: list[ev.Event] = []
         for e in events:
@@ -525,8 +546,14 @@ class Executor:
 
     # -- a turn
     def run(self, commands: Iterable[c.Command], mapping: ev.Mapping | None, *, dry: bool = False,
-            write: Callable[[str], Any] | None = None) -> TurnResult:
+            write: Callable[[str], Any] | None = None,
+            before: Callable[[c.Command], LineResult | None] | None = None,
+            after: Callable[[c.Command, LineResult], Any] | None = None) -> TurnResult:
         """Run commands (a turn's `Turn.runnable`) on the screenshot they were written for (`mapping`).
+
+        `before(cmd)` is asked just before each line runs (the gate, through the driver): a LineResult it returns
+        is that line's result and the line does not run, nor any after it. `after(cmd, result)` is told each
+        line's result. Keys and buttons held by one line stay held for the next lines of the turn.
 
         Something still held from an earlier turn, or a let-go that failed or was cut short then, is let go first;
         if that fails again, nothing in this turn runs. What it let go (and a failed move back) is in the result."""
@@ -545,11 +572,18 @@ class Executor:
         failed = finished = False
         try:
             for i, cmd in enumerate(commands):
+                ran = True                      # it was tried: `after` hears of it (a refused line was not)
                 try:
                     if self.stop.is_set():
                         raise _Abort("stopped", "the run was stopped")
+                    refused = before(cmd) if before is not None else None
+                    if refused is not None:
+                        results.append(refused)
+                        raise _Refused()
                     events = ev.plan(cmd, mapping)
                     self._run_one(cmd, events)
+                except _Refused:
+                    ran = False
                 except ev.PlanError as e:
                     results.append(LineResult(cmd.line, _shown(cmd), "failed", str(e)))
                 except _Abort as a:
@@ -559,7 +593,10 @@ class Executor:
                 else:
                     results.append(LineResult(cmd.line, _shown(cmd), "done" if events else "no-input", "",
                                               [x.describe() for x in events]))
+                    _tell_after(after, cmd, results[-1])
                     continue
+                if ran:
+                    _tell_after(after, cmd, results[-1])
                 failed = True
                 for rest in commands[i + 1:]:
                     results.append(LineResult(rest.line, _shown(rest), "skipped", "an earlier line did not run"))

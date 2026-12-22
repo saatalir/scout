@@ -4,11 +4,12 @@ one (package N5, `scout complete`) starts knowing what not to retry.
 
 A gate denial is a refusal made in code: an approval denied (by the person, by deny mode, by the payment or identity
 rule when no person approved it, by the domain limit), a password field refused, a CAPTCHA or bot check refused, a
-cookie banner Scout would not accept, the desktop refused while Tor is on, a site profile not used because its route
-differs from the task's Tor choice (V2 S1), `save_to_library` refusing an unverified download, `sign_in` refusing a
-page or form off the vault entry's domains, or a sign-in that failed (V2 S3), and `sign_up` refusing a site in
-SCOUT_SIGNUP_EXCLUDE, a page or form off the site, a second account, the own mailbox with Tor on, or a form that asks
-for personal data (V2 S5). A tool-usage correction (`browser_click` pointing to `click_submit`) is not one.
+cookie banner Scout would not accept, dangerous shell text a desktop command would type (V2 C3), the desktop
+refused while Tor is on, a site profile not used because its route differs from the task's Tor choice (V2 S1),
+`save_to_library` refusing an unverified download, `sign_in` refusing a page or form off the vault entry's domains,
+or a sign-in that failed (V2 S3), and `sign_up` refusing a site in SCOUT_SIGNUP_EXCLUDE, a page or form off the
+site, a second account, the own mailbox with Tor on, or a form that asks for personal data (V2 S5). A tool-usage
+correction (`browser_click` pointing to `click_submit`) is not one.
 
 "What would unlock it" names only what the person can do or set: approve it when asked, one of the user's settings,
 or a hand-off to a person. It never suggests a way around a gate. The gates and their texts are one table, GATES;
@@ -59,6 +60,10 @@ GATES: dict[str, Gate] = {
     "bot-check": Gate(
         "every search engine showed a bot check, and Scout never gets past one",
         "A person solves the check in the browser (hand_to_human)."),
+    "shell-danger": Gate(
+        "Scout never types dangerous shell text on a desktop (a script fetched from the network piped to a shell, "
+        "rm -rf, sudo, formatting or overwriting a disk, a fork bomb, opening the whole system to every user)",
+        "A person runs the command themselves, if it is really wanted (hand_to_human)."),
     "cookie": Gate(
         "Scout never accepts cookies or tracking for the user, and the banner offered no reject choice",
         "A person decides on the banner themselves (hand_to_human)."),
