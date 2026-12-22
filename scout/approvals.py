@@ -17,6 +17,8 @@ an `Action` decides, and its rule says what happens under each mode:
                   the person, in every mode
     identity      a passport, an identity card, a selfie, "verify your identity" (several languages): the
                   person, in every mode
+    unchecked-command  declared by the caller (V2 C3's gate): Return runs a terminal line Scout cannot fully
+                  know, on a desktop that is a person's own: the person, in every mode (deny mode denies)
     sign-in       declared by the caller (S3's sign_in, after its own domain check): no approval, in any mode
     sign-up       declared by the caller (S5's sign_up, after its own checks): like irreversible (auto approves
                   it within the domain limit, ask asks, deny denies)
@@ -103,8 +105,24 @@ PAYMENT_WORDS: dict[str, tuple[str, ...]] = {
            r"numero do cartao", r"encomendar", r"encomenda"),
     "nl": (r"betalen", r"betaling", r"betaal\w*", r"kopen", r"koop nu", r"bestellen", r"bestelling", r"afrekenen",
            r"creditcard", r"kaartnummer"),
+    "ru": (r"оплат\w*", r"купить", r"купи", r"покупк\w*", r"оформить заказ", r"заказать", r"номер карты",
+           r"(банковск|кредитн|дебетов)\w* карт\w*"),
+    "tr": (r"odeme\w*", r"ode", r"sat[iı]n al\w*", r"hemen al", r"siparis\w* (ver|tamamla|onayla)\w*",
+           r"kredi kart\w*", r"banka kart\w*", r"kart numaras[iı]"),
+    "pl": (r"zap[lł]ac\w*", r"p[lł]atnosc\w*", r"kup teraz", r"kupuje", r"zamawiam", r"zamow\w*", r"do kasy",
+           r"przelew\w*", r"karta (kredytowa|platnicza|p[lł]atnicza)", r"numer karty"),
 }
 PAYMENT = _table(PAYMENT_WORDS)
+# Languages whose words are not split by spaces (or carry prefixes, as Arabic's al-): plain substrings of the
+# normalised text, written as they are (normalised when compiled). Another one is one line.
+PAYMENT_PLAIN: dict[str, tuple[str, ...]] = {
+    "ja": ("購入", "支払", "支払い", "お支払い", "決済", "注文する", "注文を確定", "レジに進む", "カード番号",
+           "クレジットカード", "代金"),
+    "zh": ("支付", "付款", "购买", "購買", "结算", "結算", "结账", "結帳", "下单", "下單", "提交订单", "信用卡",
+           "银行卡", "卡号", "卡號"),
+    "ko": ("결제", "구매", "구입", "주문하기", "카드 번호", "카드번호", "신용카드"),
+    "ar": ("ادفع", "الدفع", "دفع", "شراء", "اشتر", "إتمام الطلب", "اتمام الطلب", "بطاقة الائتمان", "رقم البطاقة"),
+}
 # "order" means something else in these: they are taken out before PAYMENT is matched. "order by" stays a payment
 # after a committing verb ("place your order by Friday": `ORDER_VERB_BEFORE`).
 NOT_PAYMENT = re.compile(r"(?<!\w)(sort order|order by|in order to)(?!\w)")
@@ -316,7 +334,8 @@ def payment_text(text: str, *, amounts: bool = False, field: bool = False) -> bo
     n = _without_other_orders(normalise(text))
     if field:
         n = BARE_ORDER.sub(" ", n)
-    return bool(PAYMENT.search(n) or (amounts and AMOUNT.search(normalise(text))))
+    return bool(PAYMENT.search(n) or any(w in n for w in _PAYMENT_PLAIN)
+                or (amounts and AMOUNT.search(normalise(text))))
 
 
 def identity_text(text: str) -> bool:
@@ -423,6 +442,9 @@ def _payment(a: Action) -> bool:
     return any(payment_text(t, amounts=t in own, field=t in fields) for t in a.texts())
 
 
+_PAYMENT_PLAIN = tuple(normalise(w) for ws in PAYMENT_PLAIN.values() for w in ws)
+
+
 def _identity(a: Action) -> bool:
     return bool(a.page_identity) or any(identity_text(t) for t in a.texts())
 
@@ -433,6 +455,10 @@ def needs_person(action: Action) -> bool:
     identity page (R0) that is every action but a pure field interaction, whatever the element's words: the callers
     pass `passive(action)` for those."""
     return _payment(action) or _identity(action)
+
+
+def _unchecked_command(a: Action) -> bool:
+    return a.kind == "unchecked-command"
 
 
 def _sign_in(a: Action) -> bool:
@@ -483,6 +509,7 @@ class ActionClass:
 ACTION_CLASSES: tuple[ActionClass, ...] = (
     ActionClass("payment", _payment, {"auto": PERSON, "ask": PERSON, "deny": DENY}, "approval-payment"),
     ActionClass("identity", _identity, {"auto": PERSON, "ask": PERSON, "deny": DENY}, "approval-identity"),
+    ActionClass("unchecked-command", _unchecked_command, {"auto": PERSON, "ask": PERSON, "deny": DENY}),
     ActionClass("sign-in", _sign_in, {"auto": ALLOW, "ask": ALLOW, "deny": ALLOW}),
     ActionClass("sign-up", _sign_up, {"auto": AUTO, "ask": PERSON, "deny": DENY}),
     ActionClass("no-change", _changes_nothing, {"auto": ALLOW, "ask": ALLOW, "deny": ALLOW}),

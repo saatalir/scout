@@ -8,15 +8,18 @@ writes PNG with the standard library alone (`zlib`, `struct`).
 **The change test** (Freefall's `ChangeGate`): two frames whose PNG bytes are equal are unchanged, with no decoding.
 Otherwise the new frame is decoded *against the previous one* (`decode`: a row whose filtered bytes and whose row
 above are the same as before is the same row, copied without work, so a blinking cursor costs a few rows, not the
-screen), reduced to a small thumbnail (`THUMB` cells, each colour channel's mean over every pixel) and compared with Freefall's
+screen), reduced to a thumbnail (cells of at most `CELL_PX` pixels a side, at least `THUMB` of them, each colour
+channel's mean over every pixel; only the bands of rows that changed are summed again) and compared with Freefall's
 score reduced to a tile diff: the largest change of one cell's mean in one colour channel (0–255), at or over the
 threshold, is a change (`tile_change`; Freefall's whole-frame mean is reported as `score`). Scout departs from
 Freefall here on purpose: Freefall's mean misses a small change and relies on a 2 s heartbeat that a turn-based loop
-does not have.
+does not have; and cells bounded in pixels keep a small dot visible on a 4K screen. A change that is only a thin
+upright bar (`caret_only`: a blinking text caret) is no change.
 
-**Settled.** After an action the screen is captured every `poll_ms` until it stays quiet (no change by the test above
-between two captures) for `quiet_ms`, or `settle_ms` has passed (then the newest frame is used and marked unsettled:
-an animation that never stops does not stall the task).
+**Settled.** After an action the screen is captured every `poll_ms` until it stays quiet for `quiet_ms` (no change
+by the test above from the frame that began the quiet period: a slow fade, each step below the threshold, does not
+settle half way), or `settle_ms` has passed (then the newest frame is used and marked unsettled: an animation that
+never stops does not stall the task).
 
 **Frames only when changed.** `Capturer.frame()` compares the settled frame with the last one sent to the model: when
 it has not changed, the result says so (`Shot.changed` False) and carries the frame sent before, so the caller (C6)
@@ -25,8 +28,10 @@ tells the model "the screen did not change" instead of sending the same image ag
 **Maximum image quality** (V2.md §7 question 4). By default the frame sent is the backend's own PNG, untouched: the
 full screen at full resolution. `SCOUT_COMPUTER_FRAME` (`full`, or a maximum width in pixels) lets a slower engine
 take less: the frame is then scaled down by box averages (every source pixel counts; aspect kept; never scaled up)
-and its mapping and the element table's rectangles follow (`Shot.mapping`, `Shot.elements`). The engine's own image
-cap is a Strata setting outside this repository (docs/SETUP.md).
+and its mapping follows (`Shot.mapping`). The element table stays in the backend's own full-resolution pixels,
+always (the gate maps the model's points into them, `gate.Situation`); only its listing for the model shows the
+rectangles on the frame (`Shot.listing`). The engine's own image cap is a Strata setting outside this repository
+(docs/SETUP.md).
 
 **`inspect X Y W H`** (C1's command) crops the region from the full-resolution capture behind the last frame sent,
 in the model's coordinate convention on that frame (C2's `Mapping.shot_rect`: clipped to the frame; W or H ≤ 0 or a
@@ -36,8 +41,10 @@ returns it with its own `Mapping`, so a point found on the crop maps back to the
 **The ring** (Freefall's `FrameRing`) keeps the last few frames in memory only; nothing here writes a file.
 
 **Varied setups.** Capture goes through the C2 `Backend` seam (`Backend.capture`): the VM container, local X11, macOS
-and Wayland each bring their own `_capture`. A backend that cannot capture, or sends a frame Scout cannot read, stops
-with a `CaptureError` naming the cause and the fix (`FIXES`, by the seam's error code).
+and Wayland each bring their own `_capture`. A backend that cannot capture, or sends a frame Scout cannot read (any
+malformed PNG, one larger than `MAX_SIDE` or `MAX_DECODED` bytes), stops with a `CaptureError` naming the cause and
+the fix (`FIXES`, by the seam's error code). Decoding costs least when a backend writes rows with filter None or Sub
+(the Average and Paeth filters are undone byte by byte).
 """
 
 from __future__ import annotations
@@ -61,7 +68,12 @@ from . import events as ev
 from .backend import Backend, Element, Frame
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-THUMB = (96, 60)                    # Freefall's thumbnail size for the change test
+THUMB = (96, 60)                    # the fewest thumbnail cells (Freefall's thumbnail size)
+CELL_PX = 20                        # a thumbnail cell is at most this many pixels a side (a small dot at 4K counts)
+CARET_MAX_WIDTH = 3                 # a change no wider than this …
+CARET_HEIGHT = (8, 64)              # … and this tall is a blinking text caret, not a change
+MAX_SIDE = 16384                    # a frame's width and height, in pixels, at most
+MAX_DECODED = 512 * 1024 * 1024     # a frame's decoded bytes at most (a decompression bomb stops here)
 _EPS = 1e-9
 _MS_EPS = 1e-6                     # clock slack when quiet_ms or settle_ms falls exactly on a poll
 
@@ -117,6 +129,7 @@ def _score(text: str) -> float:
         v = float(text)
     except ValueError:
         v = -1.0
+    v = v if math.isfinite(v) else -1.0
     if not 0 < v < 255:
         raise ValueError("a change of one cell's mean in one colour channel, between 0 and 255 (exclusive)")
     return v
@@ -160,6 +173,17 @@ class CaptureSettings:
     ring: int = 8
     inspect_edge: int = 768
     inspect_zoom: int = 4
+
+    def __post_init__(self) -> None:
+        """Every value within its setting's bounds (the same parser as the environment's): a ValueError naming the
+        field and what it accepts."""
+        for s in SETTINGS:
+            v = getattr(self, s.field)
+            try:
+                if isinstance(v, bool) or s.parse("full" if v is None else str(v)) != v:
+                    raise ValueError("a value of another type")
+            except ValueError as e:
+                raise ValueError(f"CaptureSettings.{s.field} is {v!r}, which is not {e}") from None
 
     @classmethod
     def from_env(cls, environ: MappingType[str, str] | None = None) -> "CaptureSettings":
@@ -215,27 +239,48 @@ class Image:
             raise ValueError("shrink makes an image smaller only")
         return Image(width, height, self.channels, tuple(_box(self, width, height, self.channels)))
 
-    def thumbnail(self, size: tuple[int, int] = THUMB) -> tuple[float, ...]:
-        """The image as a small picture: for each cell of a `size` grid, the mean of each colour channel (alpha left
-        out) over every pixel of the cell, cell by cell."""
-        tw, th = min(size[0], self.width), min(size[1], self.height)
+    def thumbnail(self, size: tuple[int, int] | None = None) -> tuple[float, ...]:
+        """The image as a small picture: for each cell of the grid (`grid`), the mean of each colour channel (alpha
+        left out) over every pixel of the cell, cell by cell."""
+        return tuple(v for band in self.bands(size) for v in band)
+
+    def grid(self, size: tuple[int, int] | None = None) -> tuple[int, int]:
+        """The thumbnail's cells across and down: `size`, else at least THUMB and cells of at most CELL_PX pixels."""
+        tw, th = size or (max(THUMB[0], -(-self.width // CELL_PX)), max(THUMB[1], -(-self.height // CELL_PX)))
+        return min(tw, self.width), min(th, self.height)
+
+    def band_rows(self, size: tuple[int, int] | None = None) -> list[range]:
+        _, th = self.grid(size)
+        ys = [j * self.height // th for j in range(th + 1)]
+        return [range(ys[j], ys[j + 1]) for j in range(th)]
+
+    def bands(self, size: tuple[int, int] | None = None, before: "Image | None" = None,
+              old: tuple[tuple[float, ...], ...] | None = None) -> tuple[tuple[float, ...], ...]:
+        """The thumbnail band by band (one band per row of cells). With the image `before` it was decoded against
+        and that image's bands `old` (same size), a band whose rows are all the same objects as before is taken
+        from `old`: only the bands that changed are summed again."""
+        tw, _ = self.grid(size)
         ch = self.channels
         colour = ch - 1 if ch in (2, 4) else ch
-        xs = [(i * self.width // tw) * ch for i in range(tw + 1)]
-        sums = [0] * (tw * th * colour)
-        counts = [0] * (tw * th)
-        for y, row in enumerate(self.rows):
-            cell = (y * th // self.height) * tw
-            for i in range(tw):
-                seg = row[xs[i]:xs[i + 1]]
-                at = (cell + i) * colour
-                if colour == 1 and ch == 1:
-                    sums[at] += sum(seg)
-                else:
-                    for k in range(colour):
-                        sums[at + k] += sum(seg[k::ch])
-                counts[cell + i] += len(seg) // ch
-        return tuple(v / counts[j // colour] if counts[j // colour] else 0.0 for j, v in enumerate(sums))
+        xs = [(i * self.width // tw) for i in range(tw + 1)]
+        spans = [(xs[i], xs[i + 1]) for i in range(tw)]
+        reuse = before is not None and old is not None and (before.width, before.height, before.channels) == (
+            self.width, self.height, self.channels) and len(old) == len(self.band_rows(size))
+        out: list[tuple[float, ...]] = []
+        for j, rows in enumerate(self.band_rows(size)):
+            if reuse and all(self.rows[y] is before.rows[y] for y in rows):
+                out.append(old[j])
+                continue
+            sums = [0] * (tw * colour)
+            for y in rows:
+                row = self.rows[y]
+                for k in range(colour):
+                    plane = row[k::ch]
+                    for i, (a, b) in enumerate(spans):
+                        sums[i * colour + k] += sum(plane[a:b])
+            n = len(rows)
+            out.append(tuple(v / ((spans[i // colour][1] - spans[i // colour][0]) * n) for i, v in enumerate(sums)))
+        return tuple(out)
 
 
 def _box(img: Image, width: int, height: int, ch: int) -> list[bytes]:
@@ -271,6 +316,13 @@ class Decoded:
     stored: tuple[bytes, ...] = field(repr=False)       # the unfiltered rows as stored (palette indices unexpanded)
     palette: bytes | None = field(default=None, repr=False)
     digest: bytes = b""
+    colour: int = 2                                     # the PNG colour type
+
+    def same_shape(self, width: int, height: int, colour: int, palette: bytes | None) -> bool:
+        return (self.image.width, self.image.height, self.colour, self.palette) == (width, height, colour, palette)
+
+
+_SEND_WHOLE = "Fix: the backend must send a whole, valid PNG file."
 
 
 def _chunks(png: bytes):
@@ -286,7 +338,7 @@ def _chunks(png: bytes):
         i += 12 + n
         if kind == b"IEND":
             return
-    raise CaptureError("the frame's PNG is cut short. Fix: the backend must send the whole file.")
+    raise CaptureError(f"the frame's PNG is cut short. {_SEND_WHOLE}")
 
 
 def _swar_add(a: int, b: int, high: int, low: int) -> int:
@@ -296,7 +348,19 @@ def _swar_add(a: int, b: int, high: int, low: int) -> int:
 
 def decode(png: bytes, previous: Decoded | None = None) -> Decoded:
     """The PNG's pixels (8-bit grey, grey+alpha, RGB, RGBA or palette; not interlaced). With `previous` (the frame
-    before, of the same shape), a row whose filtered bytes and whose row above are unchanged is taken from it."""
+    before, of the same width, height, colour type and palette), a row whose filtered bytes and whose row above are
+    unchanged is taken from it. Anything malformed is a CaptureError with the fix."""
+    try:
+        return _decode(png, previous)
+    except CaptureError:
+        raise
+    except (struct.error, ValueError, IndexError, OverflowError, MemoryError) as e:
+        raise CaptureError(f"the frame's PNG cannot be read ({type(e).__name__}: {e}). {_SEND_WHOLE}") from None
+
+
+def _decode(png: bytes, previous: Decoded | None) -> Decoded:
+    if not isinstance(png, (bytes, bytearray)):
+        raise CaptureError(f"the frame is {type(png).__name__}, not PNG bytes. {_SEND_WHOLE}")
     digest = hashlib.blake2b(png, digest_size=16).digest()
     if previous is not None and previous.digest == digest:
         return previous
@@ -304,31 +368,40 @@ def decode(png: bytes, previous: Decoded | None = None) -> Decoded:
     idat: list[bytes] = []
     for kind, data in _chunks(png):
         if kind == b"IHDR":
-            header = struct.unpack(">IIBBBBB", data[:13])
+            if len(data) != 13 or header is not None:
+                raise CaptureError(f"the frame's PNG header is malformed ({len(data)} bytes, not 13). {_SEND_WHOLE}")
+            header = struct.unpack(">IIBBBBB", data)
         elif kind == b"PLTE":
-            palette = data
+            palette = bytes(data)
         elif kind == b"IDAT":
             idat.append(data)
     if header is None:
-        raise CaptureError("the frame's PNG has no header. Fix: the backend must send a whole PNG file.")
+        raise CaptureError(f"the frame's PNG has no header. {_SEND_WHOLE}")
     width, height, depth, colour, _, _, interlace = header
+    if not (1 <= width <= MAX_SIDE and 1 <= height <= MAX_SIDE):
+        raise CaptureError(f"the frame's PNG says {width}x{height} pixels; Scout reads 1 to {MAX_SIDE} a side. Fix: "
+                           "the backend must send the screen as it is (a smaller region for a larger screen).")
     if depth != 8 or colour not in _CHANNELS or interlace or (colour == 3 and not palette):
         raise CaptureError(f"the frame is a PNG of bit depth {depth}, colour type {colour}"
                            f"{', interlaced' if interlace else ''}, which Scout does not read. Fix: the backend "
                            "must send 8-bit RGB or RGBA (grey or a palette also work), not interlaced.")
     bpp = _CHANNELS[colour]
     stride = width * bpp
+    expected = height * (stride + 1)
+    if expected > MAX_DECODED:
+        raise CaptureError(f"the frame's PNG would decode to {expected} bytes, more than Scout reads "
+                           f"({MAX_DECODED}). Fix: the backend must send a smaller region of the screen.")
     try:
-        raw = zlib.decompress(b"".join(idat))
+        inflater = zlib.decompressobj()
+        raw = inflater.decompress(b"".join(idat), expected + 1)
     except zlib.error as e:
-        raise CaptureError(f"the frame's PNG data is damaged ({e}). Fix: the backend must send the whole file.") \
-            from None
-    if len(raw) < height * (stride + 1):
-        raise CaptureError("the frame's PNG holds fewer rows than its header says. Fix: the backend must send the "
-                           "whole file.")
+        raise CaptureError(f"the frame's PNG data is damaged ({e}). {_SEND_WHOLE}") from None
+    if len(raw) > expected or inflater.unconsumed_tail:
+        raise CaptureError(f"the frame's PNG holds more data than its header says. {_SEND_WHOLE}")
+    if len(raw) < expected:
+        raise CaptureError(f"the frame's PNG holds fewer rows than its header says. {_SEND_WHOLE}")
     filtered = tuple(raw[y * (stride + 1):(y + 1) * (stride + 1)] for y in range(height))
-    same_shape = (previous is not None and len(previous.filtered) == height and height > 0
-                  and len(previous.filtered[0]) == stride + 1 and previous.palette == palette)
+    same_shape = previous is not None and previous.same_shape(width, height, colour, palette)
     high = int.from_bytes(b"\x80" * stride, "little")
     low = int.from_bytes(b"\x7f" * stride, "little")
     full = (1 << (8 * stride)) - 1
@@ -349,8 +422,8 @@ def decode(png: bytes, previous: Decoded | None = None) -> Decoded:
         colours = [palette[i * 3:i * 3 + 3].ljust(3, b"\0") for i in range(256)]
         pixels = tuple(previous.image.rows[y] if same_shape and stored[y] == previous.stored[y]
                        else b"".join(colours[i] for i in r) for y, r in enumerate(stored))
-        return Decoded(Image(width, height, 3, pixels), filtered, stored, palette, digest)
-    return Decoded(Image(width, height, bpp, stored), filtered, stored, palette, digest)
+        return Decoded(Image(width, height, 3, pixels), filtered, stored, palette, digest, colour)
+    return Decoded(Image(width, height, bpp, stored), filtered, stored, palette, digest, colour)
 
 
 def _unfilter(kind: int, f: bytes, prior: bytes, bpp: int, stride: int, high: int, low: int, full: int) -> bytes:
@@ -424,6 +497,32 @@ def tile_change(a: tuple[float, ...] | None, b: tuple[float, ...]) -> float:
     return max(abs(x - y) for x, y in zip(a, b))
 
 
+def diff_box(a: Image, b: Image) -> tuple[int, int, int, int] | None:
+    """The smallest rectangle (x, y, w, h) holding every pixel that differs between two images of one shape; None
+    when none does. Rows are compared whole first (equal rows cost a comparison)."""
+    ch = a.channels
+    x0 = y0 = None
+    x1 = y1 = -1
+    for y, (ra, rb) in enumerate(zip(a.rows, b.rows)):
+        if ra is rb or ra == rb:
+            continue
+        d = int.from_bytes(ra, "little") ^ int.from_bytes(rb, "little")
+        lo = ((d & -d).bit_length() - 1) // 8 // ch
+        hi = (d.bit_length() - 1) // 8 // ch
+        x0 = lo if x0 is None else min(x0, lo)
+        x1 = max(x1, hi)
+        y0 = y if y0 is None else y0
+        y1 = y
+    if x0 is None or y0 is None:
+        return None
+    return x0, y0, x1 - x0 + 1, y1 - y0 + 1
+
+
+def caret_only(box: tuple[int, int, int, int] | None) -> bool:
+    """A change that is only a thin upright bar: a text caret blinking (CARET_MAX_WIDTH, CARET_HEIGHT)."""
+    return box is not None and box[2] <= CARET_MAX_WIDTH and CARET_HEIGHT[0] <= box[3] <= CARET_HEIGHT[1]
+
+
 # ======================================================================================================== frames
 @dataclass(frozen=True)
 class Grab:
@@ -432,6 +531,7 @@ class Grab:
     decoded: Decoded = field(repr=False)
     thumb: tuple[float, ...] = field(repr=False)
     t: float = 0.0
+    bands: tuple[tuple[float, ...], ...] = field(default=(), repr=False)
 
     @property
     def size(self) -> tuple[int, int]:
@@ -458,18 +558,17 @@ class Shot:
     def scaled(self) -> bool:
         return (self.width, self.height) != self.source.size
 
-    def elements(self, table: list[Element]) -> list[Element]:
-        """The element table (rectangles in the full-resolution capture's pixels, as the backend reports them) in
-        this frame's pixels."""
-        return scale_elements(table, self.source.size, (self.width, self.height))
+    def display_rect(self, rect: tuple[float, float, float, float]) -> tuple[int, int, int, int]:
+        """A rectangle of the element table (the backend's full-resolution pixels) as it shows on this frame."""
+        sw, sh = self.source.size
+        fx, fy = self.width / sw, self.height / sh
+        x, y, w, h = rect
+        return round(x * fx), round(y * fy), max(1, round(w * fx)) if w > 0 else 0, max(1, round(h * fy)) if h > 0 else 0
 
-
-def scale_elements(table: list[Element], source: tuple[int, int], target: tuple[int, int]) -> list[Element]:
-    """Element rectangles from screenshot pixels of size `source` to size `target`."""
-    if source == target:
-        return list(table)
-    fx, fy = target[0] / source[0], target[1] / source[1]
-    return [replace(e, rect=(e.rect[0] * fx, e.rect[1] * fy, e.rect[2] * fx, e.rect[3] * fy)) for e in table]
+    def listing(self, table: list[Element]) -> list[tuple[Element, tuple[int, int, int, int]]]:
+        """The element table for the model's listing: each element as the backend reports it (unchanged: what the
+        parser, the gate and the executor use) with its rectangle on this frame (what the model reads)."""
+        return [(e, self.display_rect(e.rect)) for e in table]
 
 
 @dataclass(frozen=True)
@@ -564,8 +663,12 @@ class Capturer:
         if (img.width, img.height) != (frame.width, frame.height):
             raise CaptureError(f"{self.backend.name} reported a {frame.width}x{frame.height} frame whose PNG is "
                                f"{img.width}x{img.height}. Fix: the backend's Frame must give the PNG's own size.")
-        thumb = self._last.thumb if self._last and decoded is self._last.decoded else img.thumbnail()
-        g = Grab(frame, decoded, thumb, self.clock())
+        last = self._last
+        if last is not None and decoded is last.decoded:
+            bands = last.bands
+        else:
+            bands = img.bands(None, last.decoded.image if last else None, last.bands if last else None)
+        g = Grab(frame, decoded, tuple(v for b in bands for v in b), self.clock(), bands)
         self._last = g
         return g
 
@@ -577,29 +680,30 @@ class Capturer:
             return True, 255.0                         # the same pixels mapped elsewhere: the mapping changed
         if a.decoded.digest == b.decoded.digest:
             return False, 0.0
-        if a.size != b.size:
+        if a.size != b.size or a.decoded.image.channels != b.decoded.image.channels:
             return True, 255.0
-        return tile_change(a.thumb, b.thumb) >= self.settings.threshold, diff_score(a.thumb, b.thumb)
+        score = diff_score(a.thumb, b.thumb)
+        if tile_change(a.thumb, b.thumb) < self.settings.threshold:
+            return False, score
+        return not caret_only(diff_box(a.decoded.image, b.decoded.image)), score
 
     def settle(self) -> tuple[Grab, bool]:
         """Capture until the screen has been quiet for `quiet_ms`, or `settle_ms` ran out: (newest, settled)."""
         s = self.settings
         start = self.clock()
-        g = self.grab()
-        quiet_since = g.t
+        g = anchor = self.grab()                     # the frame that began the quiet period
         polls = 0
         most = s.settle_ms // s.poll_ms + 1          # however the clock behaves, the wait ends
         while True:
-            if (g.t - quiet_since) * 1000 >= s.quiet_ms - _MS_EPS:
+            if (g.t - anchor.t) * 1000 >= s.quiet_ms - _MS_EPS:
                 return g, True
             if (self.clock() - start) * 1000 >= s.settle_ms - _MS_EPS or polls >= most:
                 return g, False
             polls += 1
             self.sleep(s.poll_ms / 1000)
-            nxt = self.grab()
-            if self.changed(g, nxt)[0]:
-                quiet_since = nxt.t
-            g = nxt
+            g = self.grab()
+            if self.changed(anchor, g)[0]:
+                anchor = g
 
     # -- a frame for the model
     def frame(self, *, force: bool = False) -> Shot:
