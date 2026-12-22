@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
 """Stand-in for `podman` on the "VM" in tests of the disposable desktop (D1).
 
-State lives in $FAKE_PODMAN_DIR: `image` (exists = the image is built), `containers/<name>/` (a running
-container; `run.json` keeps the argv it was started with, `actions.jsonl` what was done in it, `Downloads/` its
-downloads). Screenshots are real PNGs whose bytes change after every action.
+State lives in $FAKE_PODMAN_DIR: `image` (exists = the image is built; its text is the image's
+`scout.desktop.hash` label), `containers/<name>/` (a running container; `run.json` keeps the argv it was started
+with, `actions.jsonl` what was done in it, `Downloads/` its downloads). Screenshots are real PNGs whose bytes
+change after every action.
+
+V2 C4: `image inspect --format …` prints the label; `build --label scout.desktop.hash=H -t NAME DIR` checks DIR
+holds the Containerfile and every file it COPYs, then writes H into `image` and one line into `builds.log`
+($FAKE_PODMAN_BUILD_FAIL: the build prints that text on stderr and fails); `exec -i <container> desk-helper` runs
+tests/fake_desk_helper.py (the real helper on a fake screen and bus) in the container.
 """
 import json
 import os
@@ -33,8 +39,32 @@ def name_filter() -> str | None:
 
 
 cmd = args[0]
+if cmd == "image" and args[1:2] == ["inspect"]:
+    if not (ROOT / "image").exists():
+        print(f"Error: {args[-1]}: image not known", file=sys.stderr)
+        sys.exit(125)
+    print((ROOT / "image").read_text().strip() or "<no value>")
+    sys.exit(0)
 if cmd == "image":
     sys.exit(0 if (ROOT / "image").exists() else 1)
+if cmd == "build":
+    import re
+    label = args[args.index("--label") + 1]
+    folder = Path(args[-1])
+    with (ROOT / "builds.log").open("a") as log:
+        log.write(json.dumps(args[:-1] + [sorted(p.name for p in folder.iterdir())]) + "\n")
+    if os.environ.get("FAKE_PODMAN_BUILD_FAIL"):
+        print("STEP 2/6: RUN apt-get update", file=sys.stderr)
+        print(os.environ["FAKE_PODMAN_BUILD_FAIL"], file=sys.stderr)
+        sys.exit(1)
+    spec = (folder / "Containerfile").read_text()
+    for name in re.findall(r"^COPY\s+(\S+)", spec, re.M):
+        if not (folder / name).is_file():
+            print(f"Error: COPY {name}: no such file or directory", file=sys.stderr)
+            sys.exit(1)
+    (ROOT / "image").write_text(label.split("=", 1)[1])
+    print("COMMIT scout-desktop")
+    sys.exit(0)
 if cmd == "ps":
     names = sorted(p.name for p in CONTAINERS.iterdir()) if CONTAINERS.exists() else []
     want = name_filter()
@@ -53,11 +83,17 @@ if cmd == "rm":
     shutil.rmtree(CONTAINERS / args[-1], ignore_errors=True)
     sys.exit(0)
 if cmd == "exec":
-    d = CONTAINERS / args[1]
+    i = 1
+    while args[i] in ("-i", "-d", "-t"):
+        i += 1
+    d = CONTAINERS / args[i]
     if not d.is_dir():
-        print(f"Error: no container with name or ID {args[1]!r} found", file=sys.stderr)
+        print(f"Error: no container with name or ID {args[i]!r} found", file=sys.stderr)
         sys.exit(125)
-    rest = args[2:]
+    rest = args[i + 1:]
+    if rest == ["desk-helper"]:
+        helper = Path(__file__).resolve().parent / "fake_desk_helper.py"
+        os.execv(sys.executable, [sys.executable, str(helper)])
     log = d / "actions.jsonl"
     done = len(log.read_text().splitlines()) if log.exists() else 0
     if rest[:2] == ["xdotool", "search"]:
