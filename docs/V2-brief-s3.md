@@ -83,7 +83,7 @@ The first command must print a path inside your checkout, not the main one. All 
 **Typing and submitting**
 
 - Values are filled by code: Playwright `fill` on the located element. They go through no agent tool and into no log.
-- The submit goes through the S4 policy as `Action(kind="sign-in")`, which approves it in every mode. Record the decision as every decision is recorded.
+- The submit goes through the S4 policy (`scout/approvals.py`) as an `Action` with `kind="sign-in"`, built like `BrowserRunner._action` builds one (the element's names, the form's and the page's facts), so the classes before `sign-in` in `ACTION_CLASSES` (payment, identity, including a payment or identity page) still send it to the person; an ordinary sign-in is approved in every mode. Record the decision as every decision is recorded. Never read a field's value to build the Action (the S4 rule: only a button's caption).
 
 **Did it work**
 
