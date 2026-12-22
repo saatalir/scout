@@ -526,7 +526,9 @@ def test_a_dry_run_prints_the_planned_events_and_posts_nothing():
 
 # ------------------------------------------------------------------------------- every command on the fake (C2)
 def test_every_command_runs_against_the_fake():
-    result, f = run('move 10 20\nclick 10 20\ndouble 30 40\nscroll 50 60 0 120\ntype "hi"\npress ctrl+a')
+    # the field typed into has focus (with nothing focused and a password field on screen, typing is refused)
+    result, f = run('move 10 20\nclick 10 20\ndouble 30 40\nscroll 50 60 0 120\ntype "hi"\npress ctrl+a',
+                    fake().focus(3))
     assert result.ok and [r.status for r in result.lines] == ["done"] * 6
     assert kinds(f.posted) == ["mouse_move 10.5 20.5", "mouse_move 10.5 20.5", "mouse_down left", "mouse_up left",
                                "mouse_move 30.5 40.5", "mouse_down left", "mouse_up left", "mouse_down left",

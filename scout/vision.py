@@ -38,7 +38,7 @@ import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Protocol, Sequence
 
 from . import budgets, vision_coords
 from .approvals import Action, FormFacts, needs_person, page_action, passive
@@ -375,8 +375,7 @@ class VisionTools:
 
     def _cookie_accept(self, target: str, label: str, seen: list[str]) -> bool:
         """The cookie gate over every name: the model's label and each name of the element, in the element's context."""
-        context = " ".join(seen)
-        return any(self._accepts_cookies(target, n, context) for n in (label or (seen[0] if seen else ""), *seen))
+        return cookie_accept(target, label, seen)
 
     @staticmethod
     def _blank(el: dict | None) -> bool:
@@ -586,6 +585,15 @@ class VisionTools:
         fn = {"vision_look": self.look, "vision_click": self.click, "vision_type": self.type,
               "vision_key": self.key, "vision_scroll": self.scroll}[name]
         return fn(a)
+
+
+def cookie_accept(target: str, label: str, seen: list[str], around: Sequence[str] = ()) -> bool:
+    """The cookie rule, one place for every screen (the vision tools, and the desktop gate of V2 C3): whether
+    pressing what is described (`target`), read (`label`) or named (`seen`: every name of the element) accepts
+    cookies or tracking. Each name is judged in the context of the others and of `around` (the window or dialog it
+    is in: an "OK" in a window titled "Cookie notice" accepts); `around` is never judged as a label itself."""
+    context = " ".join([*seen, *around])
+    return any(VisionTools._accepts_cookies(target, n, context) for n in (label or (seen[0] if seen else ""), *seen))
 
 
 def _tool(name: str, description: str, properties: dict, required: list[str] | None = None) -> dict:
