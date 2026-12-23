@@ -275,7 +275,7 @@ def read_file(path: Path) -> Reading:
         r.read_from = "none"
     if JUNK_TITLES.match(r.title or ""):
         r.title = ""
-    r.title = (r.title or _first_line(r.text))[:TITLE_CHARS]
+    r.title = (r.title or _first_line(r.body))[:TITLE_CHARS]
     r.editions = sorted(filecheck.editions_in(r.text))
     isbns = [n for v in meta.get("identifier", []) if (n := isbn13(re.sub(r"(?i)^urn:isbn:", "", v)))]
     r.isbns = list(dict.fromkeys([*isbns, *isbns_in(r.text)]))
