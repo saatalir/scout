@@ -142,6 +142,7 @@ def test_an_outage_lead_is_written_retried_and_closed(monkeypatch, capsys):
     assert len(after.files) == 1 and after.steps[-1].tool == "save_to_library" and after.steps[-1].ok
     assert "retry-leads l1" in after.steps[-1].summary
     assert [r["ok"] for r in after.state["lead_retries"]] == [False, True]
+    assert after.report.count("_retry-leads ") == 2 and "1 lead(s) retried, 1 closed" in after.report
     assert not (after.dir / "run.json").exists()        # run.json only while it ran
     capsys.readouterr()
     assert scout.cli.main(["leads", rec.id]) == 0

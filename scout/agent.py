@@ -641,9 +641,9 @@ class Scout:
     def _leads_filed(self, a: dict, md: Path, d: "web.Download | None") -> None:
         """N4: what was just filed closes the open leads on it."""
         try:
+            asked = self.__dict__.get("_asked_for", {}).get(a.get("download_path"))
             with self._files_lock:
-                asked = self.__dict__.get("_asked_for", {}).get(a.get("download_path"))
-            leads.filed(self.rec, urls=[a.get("url"), a.get("source_url"), d.url if d else None, asked],
+                leads.filed(self.rec, urls=[a.get("url"), a.get("source_url"), d.url if d else None, asked],
                             doi=a.get("doi"), arxiv=a.get("arxiv"), item=md.name)
         except Exception:  # noqa: BLE001
             pass

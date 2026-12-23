@@ -556,6 +556,10 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
             rec.save()
             say(describe(ld))
             results.append(entry)
+    closed = sum(r["status"] == "closed" for r in results)
+    rec.report = (rec.report or "") + (f"\n\n_retry-leads {time.strftime('%Y-%m-%d %H:%M')}: {len(results)} lead(s) "
+                                       f"retried, {closed} closed; the outcomes now: `python -m scout show {rec.id}`._")
+    rec.save()
     return results
 
 
