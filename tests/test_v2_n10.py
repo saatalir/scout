@@ -396,6 +396,20 @@ def test_each_fallback(probing):
     assert ab.sources["coords"].startswith("skipped") and "reads no images" in ab.sources["coords"]
 
 
+def test_an_engine_that_does_not_answer_is_asked_once_not_once_per_ability(probing):
+    import openai
+    calls = []
+
+    class Hung:
+        def chat(self, *a, **k):
+            calls.append(1)
+            raise openai.APITimeoutError(request=httpx.Request("POST", "http://x"))
+    ab = models.probe(Hung(), "m")
+    assert len(calls) == 1 and ab.problem is None
+    assert ab.sources["images"].startswith("skipped") and "did not answer the tools probe" in ab.sources["images"]
+    assert models.cached("m") is None
+
+
 def test_no_tools_cannot_run(probing):
     gw = Gateway({"m": {**GOOD, "tools": False}})
     llm = llm_on(gw, strata_model="m")

@@ -570,6 +570,13 @@ def fingerprint_id(fp: dict | None) -> str | None:
     return strata_info.fingerprint_id(fp)
 
 
+def _no_answer(e: BaseException) -> bool:
+    import openai
+    from .resilience import is_transient
+    return isinstance(e, (openai.APITimeoutError, openai.APIConnectionError, TimeoutError, ConnectionError)) or \
+        is_transient(e)
+
+
 def probe(llm: Any, model: str, *, role: str = "planner", fingerprint: dict | None = None,
           force: bool = False, only: tuple[str, ...] | None = None) -> Abilities:
     """The abilities of `model` (the one `llm` sends for `role`): what models.json holds for it, the missing ones
@@ -584,6 +591,7 @@ def probe(llm: Any, model: str, *, role: str = "planner", fingerprint: dict | No
                     probed_at=(entry or {}).get("probed_at"))
     ctx = Probing(llm, role, fingerprint)
     fresh = False
+    silent = ""                                        # the model did not answer a probe: no more calls are made
     for a in ABILITIES:
         if only is not None and a.name not in only:
             continue
@@ -595,6 +603,8 @@ def probe(llm: Any, model: str, *, role: str = "planner", fingerprint: dict | No
         try:
             if missing:
                 raise Skip(f"needs {', '.join(missing)}")
+            if silent and a.calls:
+                raise Skip(f"the model did not answer the {silent} probe")
             value = a.probe(ctx)
         except Skip as e:
             out.values[a.name] = ctx.values[a.name] = a.fallback
@@ -603,6 +613,8 @@ def probe(llm: Any, model: str, *, role: str = "planner", fingerprint: dict | No
         except NoModel:
             raise
         except Exception as e:  # noqa: BLE001 - a failed probe: its fallback, this time only
+            if _no_answer(e):
+                silent = a.name                        # a hung or unreachable engine is not asked six times
             out.values[a.name] = ctx.values[a.name] = a.fallback
             out.sources[a.name] = f"fallback: {type(e).__name__}: {str(e).splitlines()[0][:120] if str(e) else ''}"
             continue

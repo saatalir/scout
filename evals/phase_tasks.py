@@ -288,7 +288,8 @@ def main(argv: list[str] | None = None) -> int:
         tasks = [t for t in tasks if t["id"] in wanted]
     skip = {s for s in a.skip_needs.split(",") if s}
     llm = LLM()
-    note = llm.pick_model()                  # V2 N10: the model the engine serves (STRATA_MODEL when it is served)
+    pick_model = getattr(llm, "pick_model", None)      # V2 N10: the model the engine serves (STRATA_MODEL first)
+    note = pick_model() if callable(pick_model) else None
     if note:
         print(f"note: {note}")
     print(f"Model {llm.model_for('planner')}; {len(tasks)} task(s); writing to {out_dir}")
