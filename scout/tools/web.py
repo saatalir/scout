@@ -15,6 +15,7 @@ import logging
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from typing import Any
 from urllib.parse import unquote, urlparse
 
 import httpx
@@ -84,12 +85,17 @@ class Download:
     pdf_title: str | None = None
     first_text: str = ""               # opening text of a PDF, to identify it
     cut_off: bool = False              # Q5: the body ended short of its Content-Length (worth one more try)
+    http_status: int | None = None     # F2: the status of a refusing answer (403, 401…), when there was one
+    published_hash: dict | None = None  # F1: the hash the source published and the file matched (scout/tools/fetch.py)
+    truncated: bool = False            # F4: no trailer, and the location had no more bytes when asked
+    kept_partial: bool = False         # F1: the bytes so far are kept in the task's scratch/ to resume
 
     def for_model(self) -> dict:
         d = asdict(self)
         d["first_text"] = d["first_text"][:400]
-        if not d["cut_off"]:
-            del d["cut_off"]
+        for flag in ("cut_off", "truncated", "kept_partial"):
+            if not d[flag]:
+                del d[flag]
         return {k: v for k, v in d.items() if v not in (None, "", [])}
 
 
@@ -131,7 +137,9 @@ _ODF = "application/vnd.oasis.opendocument."
 SIGNATURES: dict[str, Signature] = {
     "pdf": Signature("PDF", (b"%PDF-",), trailer=b"%%EOF", trailer_window=1024,
                      content_types=("application/pdf", "application/x-pdf"), extensions=(".pdf",)),
+    # F4: a ZIP ends with its end-of-central-directory record, at most 22 bytes plus a 65,535-byte comment from the end
     "zip": Signature("ZIP archive", (b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08"),
+                     trailer=b"PK\x05\x06", trailer_window=22 + 65535,
                      content_types=("application/zip", "application/x-zip-compressed", "application/epub+zip",
                                     _OOXML + "wordprocessingml.document", _OOXML + "spreadsheetml.sheet",
                                     _OOXML + "presentationml.presentation", _ODF + "text", _ODF + "spreadsheet",
@@ -290,10 +298,12 @@ def _content_length(resp: httpx.Response) -> int | None:
 
 def download_file(client: httpx.Client, url: str, dest_dir: Path, *, filename: str | None = None,
                   expected_title: str | None = None, expected_kind: str | None = None,
-                  max_bytes: int = MAX_BYTES) -> Download:
+                  max_bytes: int = MAX_BYTES, deadline: Any = None) -> Download:
     """One whole-file GET, then verify_bytes. Q5: the HTTP answer is checked too: a 206 (a part) to a request for
     the whole file is refused, and the bytes received on the wire must equal the Content-Length when the server
-    sends one. A body cut off short comes back as a refusal with cut_off=True; nothing is written for it."""
+    sends one. A body cut off short comes back as a refusal with cut_off=True; nothing is written for it.
+    F1: `deadline` (a resilience.Deadline) ends a body still arriving when its time is up, as a refusal that says so
+    (a host that allows no ranges cannot be resumed)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     with client.stream("GET", url) as r:
         r.raise_for_status()
@@ -316,6 +326,11 @@ def download_file(client: httpx.Client, url: str, dest_dir: Path, *, filename: s
                 buf.write(chunk)
                 if buf.tell() > max_bytes:
                     return refused(f"too large: over {max_bytes} bytes", got=buf.tell())
+                if deadline is not None and deadline.expired:
+                    of = f" of {declared}" if declared is not None else ""
+                    return refused(f"the whole file did not arrive within the step's time limit ({buf.tell()}{of} "
+                                   f"bytes in {deadline.seconds:.0f}s), and this host allows no resuming",
+                                   got=buf.tell())
         except httpx.DecodingError as e:
             return refused(f"the body could not be decoded as its Content-Encoding "
                            f"({r.headers.get('content-encoding')!r}): {type(e).__name__}", got=r.num_bytes_downloaded)
@@ -358,6 +373,8 @@ class RangePart:
     status: int | None = None
     content_range: str | None = None
     problem: str | None = None
+    headers: dict = field(default_factory=dict)    # F1: the answer's headers (validators, digests), lower-case names
+    cut_off: bool = False                          # F1: the connection ended inside the part (worth trying again)
 
 
 def content_range_problem(header: str | None, start: int, end: int, total: int | None) -> tuple[str | None, int, int]:
@@ -385,12 +402,14 @@ def fetch_range(client: httpx.Client, url: str, start: int, end: int, total: int
         raise ValueError(f"bad range {start}-{end}")
     with client.stream("GET", url, headers={"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}) as r:
         cr = r.headers.get("content-range")
+        heads = {k.lower(): v for k, v in r.headers.items()}
 
-        def refused(problem: str) -> RangePart:
-            return RangePart("refused", start, status=r.status_code, content_range=cr, problem=problem)
+        def refused(problem: str, cut_off: bool = False) -> RangePart:
+            return RangePart("refused", start, status=r.status_code, content_range=cr, problem=problem,
+                             headers=heads, cut_off=cut_off)
 
         if r.status_code == 200:
-            return RangePart("whole", start, status=200, content_range=cr,
+            return RangePart("whole", start, status=200, content_range=cr, headers=heads,
                              problem="the host ignores ranges (it answered 200 with the whole file)")
         if r.status_code != 206:
             return refused(f"HTTP {r.status_code} to a request for bytes {start}-{end}"
@@ -409,12 +428,13 @@ def fetch_range(client: httpx.Client, url: str, start: int, end: int, total: int
                 if buf.tell() > want:
                     break
         except (httpx.RemoteProtocolError, httpx.ReadError) as e:
-            return refused(f"cut off after {buf.tell()} of {want} bytes (Content-Range {cr!r}; {type(e).__name__})")
+            return refused(f"cut off after {buf.tell()} of {want} bytes (Content-Range {cr!r}; {type(e).__name__})",
+                           cut_off=True)
         if buf.tell() != want:
             return refused(f"the body is {buf.tell()} bytes{' or more' if buf.tell() > want else ''}; "
-                           f"Content-Range {cr!r} announces {want}")
+                           f"Content-Range {cr!r} announces {want}", cut_off=buf.tell() < want)
         return RangePart("ok", start, end=got_end, total=got_total, data=buf.getvalue(), status=206,
-                         content_range=cr)
+                         content_range=cr, headers=heads)
 
 
 SAFE_NAME_MAX = 120
