@@ -208,10 +208,14 @@ def test_paper_search_reports_when_every_source_fails():
 
 
 def test_pdf_download_falls_back_to_openalex_location():
+    """V2 F2 changed the order: with a DOI known, the free copy OpenAlex lists comes before the publisher's URL, so
+    the paywalled page is never asked."""
     pdf = make_pdf("Hydrogen Blending Study")
+    asked = []
 
     def h(request):
         u = request.url
+        asked.append(u.path)
         if u.path == "/paywalled.pdf":
             return httpx.Response(200, text="<!doctype html><html><title>Sign in</title>" + "x" * 400,
                                   headers={"content-type": "text/html"})
@@ -226,8 +230,9 @@ def test_pdf_download_falls_back_to_openalex_location():
                   [call("finish", report="[done]")]], transport_handler=h)
     s = rec.steps[0]
     assert s.ok, s.summary
-    assert "repo.example/oa.pdf" in s.summary and "failed_first" in s.summary
-    assert list((rec.dir / "downloads").glob("*.html")) == []          # the unverified page was not kept
+    assert "repo.example/oa.pdf" in s.summary and "failed_first" not in s.summary
+    assert "/paywalled.pdf" not in asked                                # the free copy first: the publisher not asked
+    assert list((rec.dir / "downloads").glob("*.html")) == []
 
 
 def test_pdf_found_via_landing_page_citation_meta():

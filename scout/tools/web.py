@@ -375,6 +375,7 @@ class RangePart:
     problem: str | None = None
     headers: dict = field(default_factory=dict)    # F1: the answer's headers (validators, digests), lower-case names
     cut_off: bool = False                          # F1: the connection ended inside the part (worth trying again)
+    final_url: str | None = None                   # F2: where the answer came from, after redirects
 
 
 def content_range_problem(header: str | None, start: int, end: int, total: int | None) -> tuple[str | None, int, int]:
@@ -403,13 +404,14 @@ def fetch_range(client: httpx.Client, url: str, start: int, end: int, total: int
     with client.stream("GET", url, headers={"Range": f"bytes={start}-{end}", "Accept-Encoding": "identity"}) as r:
         cr = r.headers.get("content-range")
         heads = {k.lower(): v for k, v in r.headers.items()}
+        final = str(r.url)
 
         def refused(problem: str, cut_off: bool = False) -> RangePart:
             return RangePart("refused", start, status=r.status_code, content_range=cr, problem=problem,
-                             headers=heads, cut_off=cut_off)
+                             headers=heads, cut_off=cut_off, final_url=final)
 
         if r.status_code == 200:
-            return RangePart("whole", start, status=200, content_range=cr, headers=heads,
+            return RangePart("whole", start, status=200, content_range=cr, headers=heads, final_url=final,
                              problem="the host ignores ranges (it answered 200 with the whole file)")
         if r.status_code != 206:
             return refused(f"HTTP {r.status_code} to a request for bytes {start}-{end}"
@@ -434,7 +436,7 @@ def fetch_range(client: httpx.Client, url: str, start: int, end: int, total: int
             return refused(f"the body is {buf.tell()} bytes{' or more' if buf.tell() > want else ''}; "
                            f"Content-Range {cr!r} announces {want}", cut_off=buf.tell() < want)
         return RangePart("ok", start, end=got_end, total=got_total, data=buf.getvalue(), status=206,
-                         content_range=cr, headers=heads)
+                         content_range=cr, headers=heads, final_url=final)
 
 
 SAFE_NAME_MAX = 120

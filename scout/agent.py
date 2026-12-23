@@ -34,6 +34,7 @@ from . import stop as stopping
 from .subtasks import Part, PartStopped
 from .task import TaskRecord
 from .tools import academic, web
+from .tools import fetch as fetching, locations
 
 MAX_STEPS = 40
 TOOL_RESULT_CHARS = 7000
@@ -92,12 +93,18 @@ TOOLS = [
            "expected_title": {"type": "string", "description": "For papers: the title, checked against the PDF. Always give it when known: if the url fails, Scout finds other copies by title."},
            "expected_kind": {"type": "string", "enum": ["pdf", "zip", "csv", "json", "any"]},
            "filename": {"type": "string"},
-           "doi": {"type": "string", "description": "If known: lets Scout try other locations when this URL fails."},
-           "arxiv": {"type": "string", "description": "If known: arXiv id, same purpose."}},
+           "doi": {"type": "string", "description": "If known: lets Scout try free copies (arXiv, Europe PMC, "
+                                                   "open-access repositories) before the publisher, and other "
+                                                   "locations when this URL fails."},
+           "arxiv": {"type": "string", "description": "If known: arXiv id, same purpose."},
+           "sha256": {"type": "string", "description": "The SHA-256 the page the link came from publishes for the "
+                                                      "file, if it shows one: the file must match it."}},
           ["url"]),
     _tool("save_to_library",
-          "Hand one item to the knowledge library: metadata, optional notes (Markdown), optional downloaded file. "
-          "Save every paper, dataset or page the task collects. Duplicates are detected automatically.",
+          "Hand one item to the knowledge library: metadata, optional notes (Markdown), optional file. Save every "
+          "paper, dataset or page the task collects. Duplicates are detected automatically. To file a file in one "
+          "step, give its url: Scout downloads it (free copies first for a paper with a doi or arxiv id), verifies "
+          "it and files it, or files nothing.",
           {"title": {"type": "string"},
            "kind": {"type": "string", "enum": ["paper", "dataset", "page", "other"]},
            "source_url": {"type": "string"},
@@ -108,6 +115,11 @@ TOOLS = [
            "licence": {"type": "string"},
            "cited_by": {"type": "integer"},
            "download_path": {"type": "string", "description": "The path download_file returned, if any."},
+           "url": {"type": "string", "description": "The file to download, verify and file in this one step "
+                                                    "(instead of download_file then download_path)."},
+           "expected_kind": {"type": "string", "enum": ["pdf", "zip", "csv", "json", "any"],
+                             "description": "With url: the kind of file expected."},
+           "sha256": {"type": "string", "description": "With url: the SHA-256 the source publishes, if shown."},
            "notes": {"type": "string", "description": "Markdown: abstract, summary or the page text to keep."}},
           ["title", "kind"]),
     _tool("research_subtasks",
@@ -178,7 +190,9 @@ How to work
   fetch_page for a URL you know; web_search only for pages the APIs do not cover. Download a PDF only when the
   objective asks for files, using the pdf_url from search results.
 - Save every item the objective asks for with save_to_library, with full metadata (title, authors, year, doi or
-  arxiv id, source_url, source) and short notes (abstract or summary). Pass download_path when you downloaded a file.
+  arxiv id, source_url, source) and short notes (abstract or summary). To file a PDF or dataset, give save_to_library
+  its url: Scout downloads, verifies and files it in one step (or pass download_path after download_file).
+  A large file may need several calls: when a result says partial, call the same tool again with the same arguments.
 - Check results: a download counts only if verified is true; if not, try another URL or report the failure.
   If a tool says an item is already in the library, that part is done: do not fetch, save or open it again; say
   "already in the library" in the report. If you saved a paper first and download its PDF later, call
@@ -238,6 +252,7 @@ PAPER_FALLBACK = ("openalex", "crossref", "semantic_scholar", "arxiv")   # pubme
 TASK_MINUTES = 45                  # wall-clock budget per task (R3)
 THOROUGH_STEPS, THOROUGH_MINUTES = 80, 90   # the default budget at rigor thorough (docs/RIGOR.md)
 TOOL_SECONDS = 240                 # one tool call may not block the loop longer than this
+FETCH_SHARE = 0.8                  # F1: a download ends its call itself after this share of the tool's time
 STUCK_WINDOW = 10                  # steps without new library items before a reflection
 FAIL_STREAK = 3                    # consecutive failed steps before a reflection
 MODEL_OUTAGE_MINUTES = 10          # keep retrying an unreachable model this long, then pause as "waiting"
@@ -305,6 +320,11 @@ def _outage(e: BaseException) -> bool:
     """What the outage policy retries: transient errors other than a timeout. A timed-out turn has its own
     schedule in Scout._model_turn; were the policy to retry it too, the two would multiply."""
     return is_transient(e) and not _timed_out(e)
+
+
+def _partial_progress(result: Any) -> bool:
+    """F1: a download that ran out of its step's time after it got more bytes (fetch.Unfinished)."""
+    return isinstance(result, dict) and bool(result.get("partial")) and (result.get("this_call_bytes") or 0) > 0
 
 
 def _signature(name: str, args: dict) -> str:
@@ -493,14 +513,18 @@ class Scout:
             res["needs_human"] = f"Every search engine showed a bot check. A person can solve it " + (f"at {out.live_view}." if out.live_view else "in the browser window on this machine.")
         return res
 
-    def _try_download(self, client: httpx.Client, url: str, a: dict) -> web.Download:
-        # One retry of the whole download covers a connection lost mid-body (the transport retries the rest).
-        # Q5: a body cut off short of its Content-Length comes back refused (cut_off); it is raised as CutOff so
-        # the same policy tries it once more, and its refusal is what is reported if that fails too.
-        def attempt() -> web.Download:
-            d = web.download_file(client, url, self.rec.downloads, filename=a.get("filename"),
-                                  expected_title=a.get("expected_title"), expected_kind=a.get("expected_kind"))
-            if d.cut_off:
+    def _fetch_one(self, client: httpx.Client, url: str, a: dict, dest: Path, deadline: Deadline) -> Any:
+        """F1: one location, resumable (scout/tools/fetch.py): a Download, or fetch.Unfinished when the call's time is
+        up (the bytes so far kept in scratch/). Q5: a body cut off short comes back refused (cut_off); it is raised as
+        CutOff so the same policy tries it once more (a kept partial is resumed), and its refusal is what is reported
+        if that fails too."""
+        def attempt() -> Any:
+            left = deadline.remaining()
+            d = fetching.fetch(client, url, dest, state_dir=self.rec.scratch / fetching.STATE_FOLDER,
+                               seconds=None if left == float("inf") else max(0.0, left),
+                               filename=a.get("filename"), expected_title=a.get("expected_title"),
+                               expected_kind=a.get("expected_kind"), sha256=a.get("sha256"))
+            if isinstance(d, web.Download) and d.cut_off:
                 raise web.CutOff(d)
             return d
         try:
@@ -508,46 +532,93 @@ class Scout:
         except web.CutOff as e:
             return e.download
 
+    def _fetch_from_locations(self, client: httpx.Client, a: dict, dest: Path) -> dict:
+        """F2: the locations of `locations.plan` in order (free copies first for a paper), each fetched by F1, until
+        one is verified; F4: a truncated file (no trailer, nothing more to resume) moves on to the next location.
+        Hosts that refused twice in the task are skipped and named. Returns {"download"} (verified), {"unfinished"}
+        (call again) or {"failed"}, each with what was tried and skipped."""
+        fetching.normalise_sha256(a.get("sha256"))            # a malformed hash: an error before any request
+        url = a["url"]
+        pdfish = (a.get("expected_kind") in (None, "pdf")) and (
+            a.get("doi") or a.get("arxiv") or url.lower().split("?")[0].endswith(".pdf")
+            or a.get("expected_kind") == "pdf")
+        ids = locations.Ids(url=url, doi=a.get("doi"), arxiv=a.get("arxiv"), title=a.get("expected_title"))
+        progress = self.rec.state.setdefault("downloads_in_progress", {})
+        refusals = locations.Refusals(self.rec.state)
+        budget = None if self.tool_seconds is None else self.tool_seconds * FETCH_SHARE
+        deadline = Deadline(budget)
+        tried: list[dict] = []
+        skipped: list[dict] = []
+        out: dict = {"tried": tried, "skipped": skipped}
+        for loc in locations.plan(client, ids, alternatives=bool(pdfish), first=progress.get(url)):
+            if len(tried) >= locations.MAX_LOCATIONS:
+                break
+            why = refusals.skip(loc.url)
+            if why:
+                skipped.append({"url": loc.url, "why": why})
+                continue
+            if deadline.expired:
+                out["out_of_time"] = True
+                break
+            try:
+                d = self._fetch_one(client, loc.url, a, dest, deadline)
+            except Exception as e:  # noqa: BLE001
+                final = str(e.response.url) if isinstance(e, httpx.HTTPStatusError) else loc.url
+                tried.append({"url": loc.url, "source": loc.source,
+                              "problem": f"{type(e).__name__}: {str(e)[:120]}"})
+                refusals.note(final, e)
+                continue
+            if isinstance(d, fetching.Unfinished):
+                progress[url] = loc.url                         # the next call starts where this one is
+                out["unfinished"] = d
+                return out
+            progress.pop(url, None)
+            if d.verified:
+                out["download"], out["source"] = d, loc.source
+                return out
+            tried.append({"url": loc.url, "source": loc.source, "problem": "; ".join(d.problems)[:400],
+                          **({"truncated": True} if d.truncated else {})})
+            refusals.note(d.url or loc.url, d)
+            if d.path:
+                Path(d.path).unlink(missing_ok=True)       # unverified files are not kept
+        return out
+
+    @staticmethod
+    def _not_fetched(a: dict, out: dict) -> dict:
+        res: dict = {"verified": False, "error": "no verified download from any location", "tried": out["tried"]}
+        if out["skipped"]:
+            res["skipped"] = out["skipped"]
+        if out.get("out_of_time"):
+            res["error"] = "the step's time was up before every location was tried"
+            res["next"] = "Call the same tool again with the same arguments to try the locations left."
+        elif not (a.get("expected_title") or a.get("doi") or a.get("arxiv")):
+            res["next"] = ("Call the same tool again with the same url plus expected_title (and doi or arxiv "
+                           "if known): Scout then looks the work up and tries its other copies. Do not explore "
+                           "the site that failed.")
+        else:
+            res["next"] = ("Find another copy with search_papers or web_search, then try it; do not explore the "
+                           "site that failed.")
+        return res
+
+    @staticmethod
+    def _with_attempts(res: dict, out: dict, d: Any) -> dict:
+        if out["tried"]:
+            res["fallback"] = {"failed_first": out["tried"], "used_url": d.url}
+        if out["skipped"]:
+            res["skipped"] = out["skipped"]
+        return res
+
     def _download(self, client: httpx.Client, a: dict) -> Any:
         existing = find_existing(url=a["url"])
         if existing:
             return {"already_in_library": True, "item": existing["path"], "title": existing.get("title"),
                     "has_file": bool(existing.get("file")), "note": DONE_NOTE}
-        tried: list[dict] = []
-        urls = [a["url"]]
-        d = None
-        i = 0
-        while i < len(urls) and i < 6:
-            url = urls[i]
-            try:
-                d = self._try_download(client, url, a)
-            except Exception as e:  # noqa: BLE001
-                d = None
-                tried.append({"url": url, "problem": f"{type(e).__name__}: {str(e)[:120]}"})
-            else:
-                if d.verified:
-                    break
-                tried.append({"url": url, "problem": "; ".join(d.problems)})
-                if d.path:
-                    Path(d.path).unlink(missing_ok=True)       # unverified files are not kept
-            if i == 0:                                         # R2: look for the same file elsewhere
-                pdfish = (a.get("expected_kind") in (None, "pdf")) and (
-                    a.get("doi") or a.get("arxiv") or url.lower().split("?")[0].endswith(".pdf")
-                    or a.get("expected_kind") == "pdf")
-                if pdfish:
-                    urls += web.pdf_candidates(client, url, doi=a.get("doi"), arxiv=a.get("arxiv"),
-                                               title=a.get("expected_title"))
-            i += 1
-        if d is None or not d.verified:
-            out = {"verified": False, "error": "no verified download from any location", "tried": tried}
-            if not (a.get("expected_title") or a.get("doi") or a.get("arxiv")):
-                out["next"] = ("Call download_file again with the same url plus expected_title (and doi or arxiv "
-                               "if known): Scout then looks the work up and tries its other copies. Do not explore "
-                               "the site that failed.")
-            else:
-                out["next"] = ("Find another copy with search_papers or web_search, then download_file it; do not "
-                               "explore the site that failed.")
-            return out
+        out = self._fetch_from_locations(client, a, self.rec.downloads)
+        if "unfinished" in out:
+            return {**out["unfinished"].for_model(), **({"skipped": out["skipped"]} if out["skipped"] else {})}
+        d = out.get("download")
+        if d is None:
+            return self._not_fetched(a, out)
         if d.sha256:
             dup = find_existing(sha256=d.sha256)
             if dup:
@@ -555,12 +626,51 @@ class Scout:
                 return {"already_in_library": True, "item": dup["path"], "title": dup.get("title"),
                         "has_file": True, "note": DONE_NOTE}
         self.downloads[d.path] = d
-        out = d.for_model()
-        if tried:
-            out["fallback"] = {"failed_first": tried, "used_url": d.url}
-        return out
+        return self._with_attempts(d.for_model(), out, d)
 
-    def _save(self, a: dict) -> Any:
+    def _file_from_url(self, client: httpx.Client, a: dict) -> Any:
+        """F2: download, verify and file in one step. The file waits in the task's scratch/filing/ only while it is
+        filed; it goes into the library only verified (library.save_item, atomic), and whatever happens it does not
+        stay outside the library: a filing that fails leaves nothing behind but the error."""
+        if a.get("download_path"):
+            return {"error": "give url or download_path, not both"}
+        existing = find_existing(doi=a.get("doi"), arxiv=a.get("arxiv"), url=a.get("source_url") or a["url"])
+        if existing is None:
+            existing = find_existing(url=a["url"])
+        if existing and existing.get("file"):
+            return {"saved": False, "already_in_library": True, "item": Path(existing["path"]).name, "has_file": True,
+                    "note": DONE_NOTE}
+        title = a.get("title", "").strip()
+        fa = {**a, "expected_title": a.get("expected_title") or (title if a.get("kind") == "paper" else None)}
+        out = self._fetch_from_locations(client, fa, self.rec.scratch / "filing")
+        if "unfinished" in out:
+            return {"saved": False, **out["unfinished"].for_model(),
+                    **({"skipped": out["skipped"]} if out["skipped"] else {})}
+        d = out.get("download")
+        if d is None:
+            return {"saved": False, **self._not_fetched(fa, out)}
+        self.downloads[d.path] = d
+        try:
+            meta = {k: v for k, v in a.items() if k not in ("url", "expected_kind", "sha256", "expected_title")}
+            meta.setdefault("source_url", a["url"] if out.get("source") in (None, "asked", "in progress") else d.url)
+            try:
+                res = self._save({**meta, "download_path": d.path})
+            except Exception as e:  # noqa: BLE001 - the library left nothing half written (save_item is atomic)
+                return {"saved": False, "error": f"filing failed: {type(e).__name__}: {str(e)[:200]}; nothing "
+                                                 "was kept (the file was verified; call again to file it)"}
+        finally:
+            Path(d.path).unlink(missing_ok=True)
+            self.downloads.pop(d.path, None)
+        res = self._with_attempts(res, out, d)
+        if res.get("saved"):
+            res.update({"verified": True, "bytes": d.bytes, "sha256": d.sha256, "used_url": d.url})
+            if d.published_hash:
+                res["published_hash"] = d.published_hash["source"]
+        return res
+
+    def _save(self, a: dict, client: httpx.Client | None = None) -> Any:
+        if a.get("url") and client is not None:
+            return self._file_from_url(client, a)
         file = None
         dp = a.get("download_path")
         if dp:
@@ -574,6 +684,9 @@ class Scout:
                         "problems": d.problems}
             file = Path(dp)
         extra = {"cited_by": a["cited_by"]} if a.get("cited_by") is not None else {}
+        published = self.downloads[dp].published_hash if file is not None else None
+        if published:                    # F1: the file matched the hash its source published (and where it was)
+            extra["hash_published_by"] = published["source"]
         item = Item(title=a["title"].strip(), source_url=a.get("source_url"), authors=a.get("authors") or [],
                     year=a.get("year"), doi=a.get("doi"), arxiv=a.get("arxiv"), kind=a.get("kind", "other"),
                     source=a.get("source") or "web", licence=a.get("licence"), extra=extra)
@@ -1369,7 +1482,7 @@ class Scout:
         if name == "download_file":
             return self._download(client, a)
         if name == "save_to_library":
-            return self._save(a)
+            return self._save(a, client)
         if name == "request_approval":
             # The site is the browser's page while the browser is the screen (never on the desktop): the domain
             # limit of auto approvals then judges the page the action is on.
@@ -1850,7 +1963,8 @@ class Scout:
     def _after_step(self, name: str, ok: bool, result: Any) -> None:
         st = self.rec.state
         st["fail_streak"] = 0 if ok else st["fail_streak"] + 1
-        progressed = name == "save_to_library" and isinstance(result, dict) and result.get("saved")
+        progressed = (name == "save_to_library" and isinstance(result, dict) and result.get("saved")) \
+            or _partial_progress(result)
         st["steps_since_progress"] = 0 if progressed else st["steps_since_progress"] + 1
         if st["fail_streak"] >= FAIL_STREAK:
             st["fail_streak"] = 0
@@ -2419,6 +2533,8 @@ class Scout:
                     result, ok = {"error": f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"}, False
                 finally:
                     self._tool_now = None       # a timed-out tool still running must not name the next one
+                if sig is not None and _partial_progress(result):
+                    st["calls"][sig] = 1        # F1: a download that moved on is called again, as it asks
                 self._guard_hints(name)
                 if name in ("sign_in", "sign_up") and isinstance(result, dict):
                     handoff = result.pop("_handoff", None)

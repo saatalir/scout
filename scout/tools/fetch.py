@@ -82,7 +82,7 @@ class Partial:
     def fresh(cls, url: str, old: "Partial | None" = None) -> "Partial":
         p = cls(url=url)
         if old is not None:
-            p.speed, p.calls, p.restarts = old.speed, old.calls, old.restarts
+            p.speed, p.calls, p.restarts, p.final_url = old.speed, old.calls, old.restarts, old.final_url
         return p
 
 
@@ -424,7 +424,7 @@ class _Call:
 
     def given_up(self, problem: str, **kw: Any) -> web.Download:
         self.store.drop(self.url)
-        return _refused(self.url, problem, ctype=self.p.content_type, **kw)
+        return _refused(self.p.final_url or self.url, problem, ctype=self.p.content_type, **kw)
 
     def restart(self, why: str) -> bool:
         self.restarts += 1
@@ -468,6 +468,7 @@ class _Call:
                 return self.stopped(f"the host stopped answering at byte {start} ({type(e).__name__}: "
                                     f"{str(e)[:120]})")
             first, resuming = False, False
+            self.p.final_url = part.final_url or self.p.final_url
             if part.outcome == "whole":
                 if self.p.have:
                     self.notes.append(f"the host stopped allowing ranges at byte {self.p.have}; fetched whole")
