@@ -227,6 +227,11 @@ class ComputerSession:
             return None
         return next((w for w in r.value if isinstance(w, dict) and w.get("focused")), None)
 
+    def _front_app(self) -> str | None:
+        """The app of the window in front (its app name, never its title), for the turn's record (C9)."""
+        front = self.window()
+        return (plain(front.get("app") or "", 80) or None) if front else None
+
     def _front(self) -> str | None:
         front = self.window()
         if front is None:
@@ -318,7 +323,8 @@ class ComputerSession:
         out: dict[str, Any] = {}
         images: list[tuple[str, str]] = []
         self._screen_out(obs, out, images, "the desktop as it opened")
-        return TurnOutput(out, images, {"turn": 0, "frame": out.get("frame"), "screen": out["screen"]})
+        return TurnOutput(out, images, {"turn": 0, "frame": out.get("frame"), "screen": out["screen"],
+                                        "app": self._front_app()})
 
     # -- C8: described targets and point
     def _resolve(self, cmd: c.Command, situation: g.Situation) -> "c.Command | LineResult":
@@ -440,7 +446,7 @@ class ComputerSession:
                               for r in drive.turn.lines],
                   "decisions": drive.records, "acted": list(self.gate.acted), "found": list(self.found),
                   "questions": list(self.asked), "frame": out.get("frame"), "screen": out.get("screen"),
-                  "calls": dict(self.calls)}
+                  "calls": dict(self.calls), "app": self._front_app()}
         return TurnOutput(out, images, record, not refused)
 
     def _inspect(self, cmd: c.Inspect, obs: Observation, out: dict, images: list[tuple[str, str]]) -> None:

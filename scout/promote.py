@@ -357,5 +357,12 @@ def write_proposals(proposals: list[dict], out_dir: Path | None = None,
 def promote(tasks_dir: Path | None = None, min_runs: int = 2, out_dir: Path | None = None,
             active_dir: Path | None = None) -> list[Path]:
     traces = load_traces(tasks_dir)
-    proposals = propose(traces, min_runs=min_runs)
-    return write_proposals(proposals, out_dir=out_dir, active_dir=active_dir)
+    proposals = propose([t for t in traces if t[1].get("kind", "browser") == "browser"], min_runs=min_runs)
+    written = write_proposals(proposals, out_dir=out_dir, active_dir=active_dir)
+    # V2 C9: desktop flows (computer/routines.py), the same way: proposed, never activated here
+    from .computer import routines
+    base = tasks_dir if tasks_dir is not None else _tasks_dir()
+    active = load_playbooks(active_dir if active_dir is not None else _playbooks_dir())
+    desktop = routines.propose(routines.load_traces(base), min_runs=min_runs)
+    return written + routines.write_proposals(desktop, out_dir if out_dir is not None else _playbooks_dir() / "proposed",
+                                              active)

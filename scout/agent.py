@@ -137,6 +137,7 @@ from .desktop import DESKTOP_TOOL_NAMES, DESKTOP_TOOLS, Desktop, desktop_name  #
 from .computer import loop as computer_loop  # noqa: E402
 from .computer import prompt as computer_prompt  # noqa: E402
 from .computer import recording as computer_recording  # noqa: E402
+from .computer import routines as computer_routines  # noqa: E402
 from .computer.commands import MAX_LINES as COMPUTER_MAX_LINES  # noqa: E402
 
 COMPUTER_TOOL = _tool(
@@ -1128,6 +1129,11 @@ class Scout:
             self._pending_frames.append({"role": "user", "content": f"[Scout] The desktop's screen: {what}.",
                                          "scout_frame": {"paths": [path], "what": what}})
         self.rec.state.setdefault("desktop_turns", []).append(self._secrets.scrub_obj(t.record))
+        for d in t.record.get("decisions") or []:                 # every approval, with its class (rule 5)
+            if d.get("outcome") == "approval":
+                self.rec.state.setdefault("approvals", []).append(
+                    {"action": d.get("command"), "url": None, "approved": d.get("decision") == "run",
+                     "by": d.get("how"), "class": d.get("class")})
 
     def _computer_act(self, a: dict) -> Any:
         if self._computer is None:
@@ -1140,11 +1146,6 @@ class Scout:
         except computer_loop.DesktopLost as e:
             return self._desktop_lost(str(e))
         self._remember_turn(t)
-        for d in t.record.get("decisions") or []:
-            if d.get("outcome") == "approval":
-                self.rec.state.setdefault("approvals", []).append(
-                    {"action": d.get("command"), "url": None, "approved": d.get("decision") == "run",
-                     "by": d.get("how"), "class": d.get("class")})
         return t.result if t.ok else {**t.result, "error": "a line did not run; read its reason"}
 
     def _desktop_lost(self, cause: str) -> dict:
@@ -1209,10 +1210,27 @@ class Scout:
             except ValueError:
                 return {"error": "params must be an object of the values the playbook asks for",
                         "params": pb.for_model()["params"]}
+        if pb.kind == computer_routines.KIND:          # V2 C9: a routine, through computer_act's path
+            return self._desktop_playbook(pb, params if isinstance(params, dict) else {})
         out = playbooks.run_playbook(pb, params, call=self._browser_call, view=lambda: self.browser.view)
         self.rec.state.setdefault("playbooks", []).append(
             {"name": pb.name, "params": params, "log": out.get("log", []), "done": bool(out.get("done")),
              "failed_step": out.get("failed_step")})
+        return out
+
+    def _desktop_playbook(self, pb: Any, params: dict) -> Any:
+        """V2 C9: a desktop playbook, one step a turn on the open desktop: each step is a computer_act turn (the
+        driver and every gate), its element found by role and name in the table as it is; a step that cannot be
+        replayed hands back. Its params are typed text: recorded by their length only (as computer_act's)."""
+        if self._computer is None:
+            return {"error": "a desktop playbook runs on an open desktop with computer use: desktop_open first"}
+        try:
+            out = computer_routines.run_routine(pb, params, self._computer, remember=self._remember_turn)
+        except computer_loop.DesktopLost as e:
+            return self._desktop_lost(str(e))
+        self.rec.state.setdefault("playbooks", []).append(
+            {"name": pb.name, "kind": pb.kind, "params": _shown_params(params), "log": out.get("log", []),
+             "done": bool(out.get("done")), "failed_step": out.get("failed_step")})
         return out
 
     def _register(self, d: Any) -> Any:
@@ -2158,6 +2176,11 @@ class Scout:
         finally:
             if self.stop is None or not self.stop.is_set():     # a part given up: its parent wrote its end
                 trace.event(rec.dir, "end", status=rec.status, pause_reason=rec.pause_reason, steps=len(rec.steps), files=len(rec.files))
+            if rec.status == "done" and rec.state.get("desktop_turns"):
+                try:                                   # V2 C9: the desktop flows that worked, for routines
+                    computer_routines.write_trace(rec.dir / computer_routines.TRACE_FILE, rec.state["desktop_turns"])
+                except Exception:  # noqa: BLE001
+                    pass
             if self._browser is not None and rec.status == "done" and self._browser.actions:
                 try:                                   # B5: a trace of what worked, for promotion into playbooks
                     playbooks.write_trace(rec.dir / "trace.yaml", self._browser.actions, rec.objective)
@@ -2316,6 +2339,11 @@ class Scout:
                 logged_args = {"commands": computer_loop.shown_commands(str(args.get("commands") or ""))}
                 self._hide_typed(c.id, logged_args)
                 sig = None
+            elif name == "run_playbook" and _is_desktop_playbook(args):
+                # C9: a desktop playbook's params are typed text: by their length only, as computer_act's
+                logged_args = {**args, "params": _shown_params(args.get("params"))}
+                self._hide_typed(c.id, logged_args)
+                sig = None
             else:
                 sig = _signature(name, args)
                 st["calls"][sig] = st["calls"].get(sig, 0) + 1
@@ -2442,6 +2470,23 @@ class Scout:
         self._flush_frames()
         rec.save()
         self.notify(f"Needs a person: {reason}")
+
+
+def _is_desktop_playbook(args: dict) -> bool:
+    try:
+        pb = playbooks.find_playbook(str(args.get("playbook") or args.get("name") or ""))
+    except Exception:  # noqa: BLE001 - a broken playbooks folder: the tool says so itself
+        return False
+    return pb is not None and pb.kind == computer_routines.KIND
+
+
+def _shown_params(params: Any) -> Any:
+    """V2 C9: a desktop playbook's params as recorded: each value by its length (typed text is never recorded)."""
+    if isinstance(params, str):
+        return f"({len(params)} chars)"
+    if not isinstance(params, dict):
+        return params
+    return {str(k): (f"({len(v)} chars)" if isinstance(v, str) else "(a value)") for k, v in params.items()}
 
 
 def sitematch_owners(url: str, cfg: Any) -> list:
