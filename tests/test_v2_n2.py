@@ -286,6 +286,33 @@ def test_ensure_cached_asks_the_vm_once_in_a_while(vm):
     assert len(vm.calls()) > n
 
 
+def test_clients_opened_at_once_start_the_container_once(vm):
+    (vm.state / "pulled.txt").write_text(vpn.IMAGE + "\n")
+    errors: list = []
+
+    def opener():
+        try:
+            vpn.ensure_cached(vm.host, lambda t: None)
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+    threads = [threading.Thread(target=opener) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert errors == [] and len(vm.ran("run")) == 1
+
+
+def test_a_log_whose_last_word_is_a_reconnect_is_not_up():
+    st = vpn.State(status="running", health="none", label=vpn.config_label(),
+                   log=["x Initialization Sequence Completed", "x [healthcheck] program has been unhealthy for 6s: "
+                        "restarting VPN"])
+    assert not st.up and st.current
+    st.log.append("x Initialization Sequence Completed")
+    assert st.up
+    assert not vpn.State(status="exited", health="healthy").up
+
+
 def test_missing_secrets_name_the_stdin_command_and_nothing_is_started(vm):
     (vm.state / "secrets" / "openvpn_password").unlink()
     with pytest.raises(vpn.VpnError) as e:

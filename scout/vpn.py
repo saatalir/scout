@@ -346,6 +346,8 @@ def start(host: Any) -> None:
     """The container, removed first (any state), then started with the current configuration."""
     _ssh(host, ["podman", "rm", "-f", "--ignore", NAME], timeout=RUN_SECONDS)
     r = _ssh(host, ["podman", "run", "--label", f"{LABEL}={config_label()}", *run_args()], timeout=RUN_SECONDS)
+    if r.returncode != 0 and re.search(rb"already in use", r.stderr):
+        return                            # another Scout run started it a moment ago: wait_up decides
     if r.returncode != 0:
         raise _failed(host, f"starting the VPN container {NAME} failed", r.stderr.decode(errors="replace"))
 
@@ -382,8 +384,12 @@ def wait_up(host: Any, seconds: float | None = None) -> State:
 def ensure(host: Any, notify: Callable[[str], Any] | None = None) -> str:
     """The container running with the current configuration and its tunnel up. What was done: "current" (nothing),
     "started", "restarted" (another configuration, or stopped), "pulled" (the image first). A VpnError names the
-    cause and the fix."""
-    notify = notify or _say
+    cause and the fix. One at a time in this process (sub-agents open their clients at once)."""
+    with _ENSURE_LOCK:
+        return _ensure(host, notify or _say)
+
+
+def _ensure(host: Any, notify: Callable[[str], Any]) -> str:
     st = state(host)
     if st.missing_secrets:
         raise VpnError(f"the VPN's credentials are not on the VM: no podman secret {' or '.join(st.missing_secrets)} "
@@ -413,6 +419,7 @@ def ensure(host: Any, notify: Callable[[str], Any] | None = None) -> str:
 
 _ENSURED: dict[str, tuple[float, str]] = {}
 _LOCK = threading.Lock()
+_ENSURE_LOCK = threading.RLock()
 
 
 def _remember(host: Any) -> None:
@@ -429,12 +436,12 @@ def ensure_cached(host: Any, notify: Callable[[str], Any] | None = None) -> str:
     """`ensure`, unless one passed for this host and configuration less than FRESH_SECONDS ago (each HTTP client of a
     task opens the route: one ssh call each would add up). When the tunnel went down since, requests through it fail
     and the verdicts say so."""
-    notify = notify or _say
-    with _LOCK:
-        seen = _ENSURED.get(host.target)
-    if seen and seen[1] == config_label() and time.monotonic() - seen[0] < FRESH_SECONDS:
-        return "current"
-    return ensure(host, notify)
+    with _ENSURE_LOCK:
+        with _LOCK:
+            seen = _ENSURED.get(host.target)
+        if seen and seen[1] == config_label() and time.monotonic() - seen[0] < FRESH_SECONDS:
+            return "current"
+        return ensure(host, notify)
 
 
 # -- where the container runs, the tunnel and the check --------------------------------------------------------------
