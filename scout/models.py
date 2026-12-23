@@ -169,8 +169,7 @@ def _active(c: PickContext) -> str | None:
 PICK_RULES: tuple[PickRule, ...] = (
     PickRule("configured", "STRATA_MODEL, served",
              lambda c: c.named if c.named in c.ids else None),
-    PickRule("active", "the model the gateway has loaded (several: one a gate was measured on, else the first)",
-             _active),
+    PickRule("active", "the model the gateway has loaded", _active),     # several: a measured one, else the first
     PickRule("only", "the only model the server lists",
              lambda c: c.ids[0] if len(c.ids) == 1 else None),
     PickRule("measured", "a model the last passed gates were measured on (evals/strata_pin.json)",
@@ -280,20 +279,36 @@ def _red_png() -> bytes:
     return encode(Image(16, 16, 3, tuple(b"\xd0\x10\x10" * 16 for _ in range(16))))
 
 
-def reads_images(llm: Any, role: str = "planner") -> bool:
-    """Whether the model behind `role` reads images: one tiny image (16×16, red) and a one-word question. Never a
-    model's name. A refusal or an answer that does not see the colour is no. (Moved here from C6's loop.)"""
+def _sees_red(llm: Any, role: str) -> bool:
+    """One tiny image (16×16, red) and a one-word question: an answer that sees the colour is yes. Raises what the
+    call raises."""
     import base64
     from . import budgets
     msgs = [{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(_red_png()).decode()}},
         {"type": "text", "text": "What colour is this image? Answer with one word."}]}]
-    try:
-        r = llm.chat(role, msgs, max_tokens=budgets.tokens("image-probe", llm))
-    except Exception:  # noqa: BLE001 - a server that refuses images: no
-        return False
+    r = llm.chat(role, msgs, max_tokens=budgets.tokens("image-probe", llm))
     text = getattr(r, "text", None) or getattr(getattr(r, "message", None), "content", "") or ""
     return "red" in str(text).lower()
+
+
+def reads_images(llm: Any, role: str = "planner") -> bool:
+    """Whether the model behind `role` reads images. Never a model's name. A refusal, any failure, or an answer that
+    does not see the colour is no. (C6's per-run question, moved here.)"""
+    try:
+        return _sees_red(llm, role)
+    except Exception:  # noqa: BLE001 - a server that refuses images: no
+        return False
+
+
+def _probe_images(p: Probing) -> bool:
+    """As reads_images, but only a refusal (a 400 or 422: the server will not take an image) is no; a failure that
+    says nothing about images (a timeout, an outage) is the fallback, never cached."""
+    import openai
+    try:
+        return _sees_red(p.llm, p.role)
+    except (openai.BadRequestError, openai.UnprocessableEntityError):
+        return False
 
 
 # The coordinate probe's picture: a black square on white, placed so that every convention's answer differs.
@@ -386,7 +401,7 @@ ABILITIES: tuple[Ability, ...] = (
                 "the model does not call tools (asked twice, the second time with tool_choice=required): Scout's "
                 "planner works only through tool calls. Load a model that supports tool calling (with a chat "
                 "template that has tools), or set STRATA_MODEL to one")),
-    Ability("images", "reads images (one tiny red image)", lambda p: reads_images(p.llm, p.role), False,
+    Ability("images", "reads images (one tiny red image)", _probe_images, False,
             "the vision role describes desktop frames in words (as C6 does for a model without images)"),
     Ability("coords", "the vision position convention it answers right (a square on a small picture)",
             _probe_coords, None, "SCOUT_VISION_COORDS, else the default convention", after=("images",)),
@@ -684,7 +699,9 @@ def render(data: dict) -> list[str]:
     for r in data["models"]:
         mark = "*" if r["picked"] else " "
         state = {True: "active", False: "not loaded", None: ""}[r["active"]]
-        known = "; ".join(f"{n} {_shown(n, v)}" for n, v in r["abilities"].items()) or "not probed yet"
+        order = [a.name for a in ABILITIES]
+        held = sorted(r["abilities"].items(), key=lambda kv: order.index(kv[0]) if kv[0] in order else len(order))
+        known = "; ".join(f"{n} {_shown(n, v)}" for n, v in held) or "not probed yet"
         gate = f"; gate: {r['gate']}" if r["gate"] else ""
         lines.append(f" {mark} {r['id']}" + (f" [{state}]" if state else "") + f": {known}{gate}")
     if data.get("pick"):

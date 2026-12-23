@@ -580,7 +580,7 @@ def _p_model(ctx: Context) -> Result:
         served = ", ".join(a.models[:8]) + (" …" if len(a.models) > 8 else "")
         return Result(WARN, f"{p.note(s.base_url)} It serves {served}. {said[:1].upper()}{said[1:]}.",
                       f"set STRATA_MODEL={p.model} in .env to keep it", use={"STRATA_MODEL": p.model})
-    if not measured and said:
+    if not measured and said and strata_info.latest_model():     # gates measured on another model: a note
         return Result(WARN, f"STRATA_MODEL={running} is served. {said[:1].upper()}{said[1:]}.",
                       "rerun the gates on it before trusting results (a passed gate pins it)")
     return Result(OK, f"STRATA_MODEL={running} is served" + (f"; {said}" if said else ""))

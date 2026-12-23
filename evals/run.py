@@ -133,6 +133,9 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = load_settings()
     llm = LLM(settings)
+    note = llm.pick_model()                  # V2 N10: the model the engine serves (STRATA_MODEL when it is served)
+    if note:
+        print(f"note: {note}")
     model = llm.model_for("planner")
     th = yaml.safe_load(THRESHOLDS.read_text())
 

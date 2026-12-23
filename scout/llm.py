@@ -62,6 +62,7 @@ class LLM:
         self.abilities: Any = None                  # V2 N10: models.Abilities of the model in use (models.prepare)
         self.on_model_change: Any = None            # (old, new, note) -> None: told when the model is picked again
         self.model_notes: list[str] = []            # what was said about the model this client uses (one per pick)
+        self._told = 0                              # how many of them were taken (take_notes)
         self._switch = threading.RLock()            # a probe of the new model may meet another switch
 
     # -- token budgets (scout/budgets.py) -----------------------------------------------------------------
@@ -136,6 +137,26 @@ class LLM:
     # -- model resolution -------------------------------------------------
     def list_models(self) -> list[str]:
         return [m.id for m in self.client.models.list().data]
+
+    def take_notes(self) -> list[str]:
+        """The notes about the model not taken yet (each is told once: Scout._prepare_model, _model_changed)."""
+        with self._switch:
+            new, self._told = self.model_notes[self._told:], len(self.model_notes)
+        return new
+
+    def pick_model(self) -> str | None:
+        """V2 N10: the model asked of the server now (one model list): STRATA_MODEL when it is served, else the pick
+        of models.PICK_RULES, used by every role from now on. Returns the pick's note (None when STRATA_MODEL is
+        served, and through LiteLLM, where the template decides). For callers that make no startup check (the eval
+        runners); NoModelServed when nothing is listed."""
+        if self.settings.router == "litellm":
+            return None
+        chosen = models.pick(self.settings.strata_model, models.listing(self.client, self._info_timeout()))
+        if chosen is None:
+            raise models.NoModelServed(f"No models listed at {self.settings.base_url}/models")
+        self._resolved_model = None
+        self._use_pick(chosen)
+        return chosen.note(self.settings.base_url) if chosen.switched else None
 
     def current_model(self) -> str | None:
         """The model every role uses now (directly); None before it is known, and through LiteLLM."""

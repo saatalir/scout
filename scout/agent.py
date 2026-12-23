@@ -2592,7 +2592,7 @@ class Scout:
         if self.rec.state.get("parent"):
             return                                     # the parent prepared the client its parts share
         ab = model_picking.prepare(self.llm)
-        for note in inner.model_notes:
+        for note in inner.take_notes():
             self.notify(note)
         trace.event(self.rec.dir, "note", text=f"model: {ab.model if ab else inner.model_for('planner')}"
                     + (f" ({ab.summary()})" if ab else ""))
@@ -2601,7 +2601,9 @@ class Scout:
         """The model went away mid-run and the client picked another (scout/llm.py): every role now uses it, its
         abilities were probed, and what the run read of the old one is forgotten."""
         self._sees.clear()
-        self.notify(note)
+        inner = model_picking.real_llm(self.llm)
+        for said in (inner.take_notes() if inner is not None else [note]):
+            self.notify(said)
         ab = model_picking.known_for(self.llm)
         trace.event(self.rec.dir, "note", text=f"model: {new} (was {old})" + (f" ({ab.summary()})" if ab else ""))
 
