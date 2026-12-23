@@ -310,7 +310,8 @@ def test_job_start_checks_the_command_before_anything_starts(capsys, monkeypatch
     assert "a job runs run or resume" in capsys.readouterr().err
     assert cli.main(["job", "start", "--deadline", "soon", "run", "x", "--no-tor"]) == 2
     assert "--deadline" in capsys.readouterr().err
-    assert cli.main(["job", "start", "resume", "t1", "--unattended"]) == 2
+    assert cli.main(["job", "start", "run", "x", "--no-tor", "--desktop", "local", "--app", "gedit"]) == 2
+    assert "your own desktop" in capsys.readouterr().err
     monkeypatch.setenv("SCOUT_ROUTES", "")
     monkeypatch.setenv("SCOUT_TOR", "ask")
     assert cli.main(["job", "start", "run", "x"]) == 2      # rule 3: no terminal to ask on
@@ -325,6 +326,15 @@ def test_a_job_never_starts_a_job(monkeypatch, capsys):
     assert cli.main(["job", "start", "run", "x", "--no-tor"]) == 2
     assert "rule 18" in capsys.readouterr().err
     assert jobs.list_ids() == []
+
+
+def test_a_resume_job_runs_unattended_from_its_first_attempt(monkeypatch):
+    started = []
+    monkeypatch.setattr(jobs, "start", lambda cmd, lim: started.append(cmd) or
+                        {"id": "job-x", "limits": lim, "deadline_at": time.time(), "supervisor": {}})
+    monkeypatch.setattr(jobs, "log_path", lambda job_id: Path("/nonexistent/x.log"))
+    assert cli.main(["job", "start", "resume", "t1"]) == 0
+    assert started == [["resume", "t1", "--unattended"]]       # a task waiting for a person is skipped, not resumed
 
 
 def test_job_start_and_list_through_the_command_line(plan, capsys, monkeypatch):

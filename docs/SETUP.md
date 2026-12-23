@@ -1251,7 +1251,9 @@ stops it and is removed when a run starts. `python -m scout resume <id>` continu
 the terminal, the agent session or the shell that launched it does not end it. The command is checked as `run` or
 `resume` would read it before anything starts (a bad flag is an error now, not at a restart), and its routes must
 be given or set (`SCOUT_ROUTES`, `SCOUT_TOR`): a job has no terminal to ask on, and approvals that would ask the
-person are denied. The job's record and log are in `$SCOUT_HOME/jobs/` (`<job>.json`, `<job>.log`; never in the
+person are denied. A `resume` job runs `--unattended` from its first attempt (a task waiting for a person is
+skipped, never resumed), and a task on your own desktop (`--desktop local`) is refused: Scout acts there only while
+you can see it. The job's record and log are in `$SCOUT_HOME/jobs/` (`<job>.json`, `<job>.log`; never in the
 repository). Its limits:
 
 | Option | Default | What it does |

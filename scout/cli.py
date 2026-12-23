@@ -826,9 +826,15 @@ def _job_command(command: list[str]) -> list[str]:
         if chosen is None:            # rule 3: never defaulted; a job has no terminal to ask on
             raise jobs.JobError("SCOUT_TOR=ask, and a job has no terminal to ask which routes: give --routes (or "
                                 "--tor / --no-tor) in the job's command")
-    if cmd[0] == "resume" and getattr(parsed, "unattended", False):
-        raise jobs.JobError("leave --unattended out: a job's first run is the command as given, and its restarts "
-                            "are unattended resumes")
+    try:
+        desktop = parsed.desktop or (desktop_setting() if cmd[0] == "run" else None)
+    except ValueError as e:
+        raise jobs.JobError(str(e)) from None
+    if desktop == "local":            # C11, rule 18: Scout acts on your own desktop only while you can see it
+        raise jobs.JobError("a job runs with no one watching, and Scout acts on your own desktop (--desktop local) "
+                            "only while you can see it and take over: run that task by hand")
+    if cmd[0] == "resume" and not parsed.unattended:
+        cmd.append("--unattended")    # no terminal: a task waiting for a person is skipped, never resumed
     return cmd
 
 
