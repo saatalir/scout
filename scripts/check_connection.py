@@ -63,7 +63,9 @@ def main() -> int:
 
     def models():
         ids = llm.list_models()
-        return f"{len(ids)} model(s): {', '.join(ids[:3])}"
+        note = llm.pick_model()             # V2 N10: STRATA_MODEL when served, else the model Scout picks
+        return f"{len(ids)} model(s): {', '.join(ids[:3])}; using {llm.model_for('planner')}" + (
+            f" ({note})" if note else "")
 
     def answered(r) -> str:
         """Fail on an empty answer: a thinking model can spend the whole budget reasoning."""
@@ -96,11 +98,15 @@ def main() -> int:
     def pinned():
         from scout import strata_info
         fp = strata_info.current(s)
-        diff = strata_info.differences(fp, strata_info.load_pin())
+        running = llm.model_for("planner")
+        measured, said = strata_info.measured_note(running)
+        if not measured:                    # a note, never a gate (V2 N10)
+            raise RuntimeError(said)
+        diff = strata_info.differences(fp, strata_info.pin_for(running))
         if diff:
-            raise RuntimeError(f"not the Strata the last gate passed on ({'; '.join(diff)[:200]}): rerun "
-                               "python -m evals.run --repeats 3 and the task gates before trusting results")
-        return f"matches the last gate ({strata_info.fingerprint_id(fp)})"
+            raise RuntimeError(f"not the Strata the last gate on {running} passed on ({'; '.join(diff)[:200]}): "
+                               "rerun python -m evals.run --repeats 3 and the task gates before trusting results")
+        return f"matches the last gate on {running} ({strata_info.fingerprint_id(fp)})"
 
     results = [step("reachable", reach), step("models", models)]
     if results[-1]:
