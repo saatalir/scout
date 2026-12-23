@@ -121,7 +121,8 @@ DESKTOPS = ("vm", "local")
 
 
 def desktop_setting() -> str:
-    """V2 C11: SCOUT_DESKTOP, the desktop of a new task (vm: the VM's disposable one; local: your own X11 session);
+    """V2 C11/C12: SCOUT_DESKTOP, the desktop of a new task (vm: the VM's disposable one; local: your own, by platform:
+    an X11 session on Linux, your Mac on macOS);
     `run --desktop` overrides it. ValueError with the fix for anything else."""
     raw = (os.environ.get("SCOUT_DESKTOP") or "vm").strip().lower()
     if raw not in DESKTOPS:
@@ -657,9 +658,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--log", metavar="FILE", help=log_help)
     slot_help = "use this site profile (python -m scout profile list) for the whole task; fixed per task"
     run.add_argument("--slot", metavar="PROFILE", help=slot_help)
-    desktop_help = ("the task's desktop: vm (the VM's disposable one) or local (your own X11 session, bound to one "
-                    "app); default: SCOUT_DESKTOP, else vm; fixed per task")
-    app_help = "with --desktop local: the app Scout is bound to (its name, e.g. gedit); fixed per task"
+    desktop_help = ("the task's desktop: vm (the VM's disposable one) or local (your own: an X11 session on Linux, "
+                    "your Mac on macOS; bound to one app); default: SCOUT_DESKTOP, else vm; fixed per task")
+    app_help = "with --desktop local: the app Scout is bound to (its name, e.g. gedit, TextEdit); fixed per task"
     run.add_argument("--desktop", choices=list(DESKTOPS), default=None, help=desktop_help)
     run.add_argument("--app", metavar="NAME", help=app_help)
     _campaign_args(run)
@@ -766,7 +767,8 @@ def main(argv: list[str] | None = None) -> int:
     doc.add_argument("--task", metavar="ID", help="check for this task: its Tor choice")
     doc.add_argument("--where", choices=["vm", "local"], default=None, help=where_help)
     doc.add_argument("--desktop", choices=list(DESKTOPS), default=None,
-                     help="also check your own X11 desktop (local): the session, accessibility, the input monitor")
+                     help="also check your own desktop (local): on Linux the X11 session, accessibility, the input "
+                          "monitor; on macOS the PyObjC extra and the three permissions")
     pro = sub.add_parser("promote", help="propose playbooks from flows that succeeded at least --min times (D4)")
     pro.add_argument("--min", type=int, default=2, dest="min_runs")
     a = ap.parse_args(argv)

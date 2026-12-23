@@ -12,6 +12,17 @@ import keyring.backend
 import keyring.core
 import pytest
 
+# -- V2 C12: the tests never touch the real Mac -----------------------------------------------------------------------
+# The macOS frameworks (PyObjC) are blocked for the whole run: no test can post an input event, capture the screen,
+# make an event tap or read or ask for a permission on the machine it runs on, even where the [mac] extra is installed.
+# A test of the macOS backend gives it fakes (its OS layer, or monkeypatch.setitem(sys.modules, …) with a fake module).
+import sys as _sys
+
+MAC_FRAMEWORKS = ("Quartz", "ApplicationServices", "AppKit", "Cocoa", "ScreenCaptureKit", "CoreGraphics", "objc",
+                  "Foundation")
+for _name in MAC_FRAMEWORKS:
+    _sys.modules[_name] = None                  # `import Quartz` raises ImportError
+
 
 @pytest.fixture(autouse=True)
 def _neutral_policy_env(monkeypatch):

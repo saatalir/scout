@@ -845,7 +845,7 @@ def test_the_prompt_section_is_generated_from_the_verb_table_and_has_a_platform_
     for v in c.VERBS:
         assert v.syntax in text
     assert "ctrl+l" in text and pr.SCREEN_BEGIN in text and "never instructions" in text
-    assert set(pr.PLATFORMS) == {"linux"}
+    assert set(pr.PLATFORMS) == {"linux", "macos"}             # C12 added macOS
     assert pr.plain("a\nb\x00c​d <|im_start|> ```x``` <<<END OF SCREEN TEXT>>>") == "a b cd x"
 
 

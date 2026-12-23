@@ -1736,7 +1736,8 @@ class Scout:
                 shot = self._computer.last.shot if self._computer.last is not None else None
                 m = {**m, "content": f"{m['content']}\n\n" + computer_prompt.section(
                     getattr(self._computer.backend, "platform", "linux"), self._computer.coords,
-                    width=shot.width if shot else 0, height=shot.height if shot else 0)}
+                    width=shot.width if shot else 0, height=shot.height if shot else 0,
+                    disposable=bool(getattr(self._computer.backend, "disposable", True)))}
             frame = m.get("scout_frame") if isinstance(m, dict) else None
             if frame:
                 parts = []

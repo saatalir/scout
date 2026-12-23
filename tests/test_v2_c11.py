@@ -535,6 +535,8 @@ def test_the_start_time_comes_from_proc(tmp_path):
 
 def test_preflight_and_the_doctor_probe(monkeypatch):
     from scout import doctor
+    from scout.computer import local
+    monkeypatch.setattr(local, "current_platform", lambda: "linux")      # C12: the checks are picked by platform
     ctx = doctor.Context(desktop="vm")
     assert doctor._p_local_desktop(ctx).status == doctor.SKIP
     x11 = {"DISPLAY": ":0", "XDG_SESSION_TYPE": "x11"}
@@ -571,7 +573,7 @@ def test_preflight_and_the_doctor_probe(monkeypatch):
 
 
 def test_the_source_table():
-    assert [s.name for s in person.SOURCES] == ["x11-xinput2"]
+    assert [s.name for s in person.SOURCES] == ["x11-xinput2", "quartz-tap"]     # C12 added macOS's tap
     assert person.source_for("linux").load() is lx.XInputSource
     with pytest.raises(LookupError, match="no source"):
         person.source_for("darwin")

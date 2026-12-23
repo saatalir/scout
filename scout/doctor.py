@@ -1105,18 +1105,21 @@ def _p_desktop(ctx: Context) -> Result:
 
 
 def _p_local_desktop(ctx: Context) -> Result:
-    """V2 C11: your own X11 desktop, only when it is asked for (--desktop local, a task's, SCOUT_DESKTOP=local): the
-    session (X11, not Wayland), the X display, the accessibility bus, the input monitor, SCOUT_COMPUTER_DRIVE. Nothing
-    is bound and no input is posted."""
-    from .computer import local_x11
+    """V2 C11/C12: your own desktop, only when it is asked for (--desktop local, a task's, SCOUT_DESKTOP=local), by
+    this machine's platform (scout/computer/local.py's LOCAL_PLATFORMS): on Linux the session (X11, not Wayland), the X
+    display, the accessibility bus, the input monitor; on macOS the PyObjC extra and the three permissions
+    (Accessibility, Screen Recording, Input Monitoring: each one missing is named with where to grant it), the input
+    tap; then SCOUT_COMPUTER_DRIVE. Nothing is bound, captured or posted, and no permission is asked for."""
+    from .computer import local as computer_local
     want = (ctx.desktop or os.environ.get("SCOUT_DESKTOP") or "vm").strip().lower()
     if want != "local":
         return Result(SKIP, f"skipped: the desktop is {want} (the VM's disposable one); `python -m scout doctor "
                             "--desktop local` checks your own")
-    checks = ctx.memo("local-desktop", local_x11.preflight)
-    bad = next((c for c in checks if not c.ok), None)
-    if bad is not None:
-        return Result(FAIL, f"{bad.name}: {bad.detail}", bad.fix)
+    checks = ctx.memo("local-desktop", computer_local.preflight)
+    bad = [c for c in checks if not c.ok]
+    if bad:
+        return Result(FAIL, "; ".join(f"{c.name}: {c.detail}" for c in bad),
+                      " ".join(f"{c.name}: {c.fix}." if len(bad) > 1 else c.fix for c in bad if c.fix))
     return Result(OK, "; ".join(c.detail for c in checks))
 
 
@@ -1338,7 +1341,8 @@ PROBES: tuple[Probe, ...] = (
     Probe("desktop", "the helper's version answer", _p_desktop, after=("vm-helper",)),
     Probe("tor", "the Tor choice on (--tor, --task, SCOUT_TOR=on)", _p_tor, after=("browser-config",)),
     Probe("local-browser", "SCOUT_WHERE=local", _p_local_browser, startup="note", after=("browser-config",)),
-    Probe("local-desktop", "--desktop local (or SCOUT_DESKTOP=local, a task's); this machine's X11 session",
+    Probe("local-desktop", "--desktop local (or SCOUT_DESKTOP=local, a task's); this machine's own desktop (X11 "
+                           "on Linux; the three permissions on macOS)",
           _p_local_desktop, startup="note"),
     Probe("tailscale", "the tailscale command", _p_tailscale),
     Probe("scout-home", "SCOUT_HOME", _p_scout_home),

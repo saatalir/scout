@@ -66,6 +66,17 @@ PLATFORMS: dict[str, Platform] = {p.name: p for p in (
         "ctrl+a selects all.",
         "In a file dialog, ctrl+l lets you type a path; Return accepts.",
         "Shift+Delete deletes files permanently; never use destructive shell commands.",
+    )),    Platform("macos", "macOS", "cmd", (
+        "cmd (⌘) is the shortcut key; ctrl is Control and alt is Option (⌥): cmd+s saves, cmd+o opens, cmd+shift+s "
+        "saves as (or duplicates), cmd+z undoes, cmd+a selects all, cmd+c and cmd+v copy and paste.",
+        "Each app's menus are in the menu bar at the top of the screen (listed while the app is in front: press the "
+        "menu's title, then the item); the Apple menu is not the app's and is never listed.",
+        "Never use Spotlight (cmd+space), the Dock or cmd+tab: they start or bring up other apps, and Scout works "
+        "only in the app it is bound to (it refuses to act anywhere else).",
+        "press backspace removes the previous character, press delete the next one; Return ends a line or presses "
+        "the default button of a dialog.",
+        "In a save or open dialog, cmd+shift+g lets you type a folder path; Return accepts, escape cancels.",
+        "cmd+q quits the app and cmd+w closes a window (they ask); cmd+backspace in Finder moves to the Trash.",
     )),
 )}
 
@@ -79,14 +90,16 @@ def grammar() -> list[str]:
     return seen
 
 
-def section(platform: str = "linux", coords: str = vision_coords.DEFAULT, *, width: int = 0, height: int = 0) -> str:
+def section(platform: str = "linux", coords: str = vision_coords.DEFAULT, *, width: int = 0, height: int = 0,
+            disposable: bool = True) -> str:
     """The desktop section of the planner's prompt."""
     p = PLATFORMS.get(platform) or PLATFORMS["linux"]
     conv = vision_coords.convention(coords)
     where = (f"0-{vision_coords.GRID} on both axes of the screenshot ((0, 0) top left)" if conv.name == "grid"
              else f"pixels of the {width}x{height} screenshot" if width else "screenshot pixels")
     lines = [
-        f"Desktop (open now; a disposable {p.title} desktop): act on it only with computer_act(commands), never with "
+        f"Desktop (open now; {'a disposable' if disposable else 'the person' + chr(39) + 's own'} {p.title} desktop): "
+        "act on it only with computer_act(commands), never with "
         "the vision_* tools. commands is command lines, one per line, at most "
         f"{c.MAX_LINES} a turn; each runs just after the one before, and each is checked by Scout's gates before it "
         "runs.",
