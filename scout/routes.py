@@ -164,10 +164,10 @@ def normalise(value: Any) -> list[str] | None:
 def setting(tor_mode: str | None = None) -> list[str] | None:
     """The routes of a new task from the settings: SCOUT_ROUTES when set, else SCOUT_TOR's short form (`tor_mode`,
     as config/browsers.yaml read it). None: ask per task. Both set and meaning different routes is a RouteError."""
-    raw = os.environ.get("SCOUT_ROUTES", "").strip()
     if tor_mode is None:
         from .browser.config import load_browser_config
-        tor_mode = load_browser_config().search.tor
+        tor_mode = load_browser_config().search.tor        # it reads .env too (never over the environment)
+    raw = os.environ.get("SCOUT_ROUTES", "").strip()
     if not raw:
         return parse(tor_mode or ASK, source="SCOUT_TOR")
     routes = parse(raw, source="SCOUT_ROUTES")
@@ -254,9 +254,8 @@ class Verdicts:
                     break
             else:
                 self.rows.append(row)
-            if len(self.rows) > MAX_VERDICTS:
-                self.rows.sort(key=lambda r: r.get("at") or 0)
-                del self.rows[:len(self.rows) - MAX_VERDICTS]
+            if len(self.rows) > MAX_VERDICTS:              # the newest kept; one slice assignment, never a sort in place
+                self.rows[:] = sorted(self.rows, key=lambda r: r.get("at") or 0)[-MAX_VERDICTS:]
         return row
 
     def current(self, host: str | None = None) -> list[dict]:

@@ -77,7 +77,7 @@ The browser VM does not have to live on the model host. Any Linux machine on the
 | **Search uses no API keys.** It goes through a real browser: DuckDuckGo, then Brave Search, then Google. | No accounts or quotas. The next engine is used only when the current one is blocked or returns too few results. |
 | **Scout never bypasses a CAPTCHA.** | A blocked engine is recorded and skipped. If every engine is blocked, the search returns `needs_human` with the live-view link. |
 | **Browsers keep their state** (one data directory per profile). | A site you sign into once stays signed in for later tasks. |
-| **Tor is a per-task choice, asked first by default** (`SCOUT_TOR=ask`). | The user decides for each task whether a search should hide the origin address. |
+| **Routes are a per-task choice, asked first by default** (`SCOUT_TOR=ask`; V2 N1: `SCOUT_ROUTES`). | The user decides for each task which routes its requests may take (Tor, a VPN from N2, direct) and in which order; Scout never takes a route that is not listed. |
 | **Debugging ports bind to the VM's loopback only.** | Whoever reaches a DevTools port fully controls that browser. Scout reaches it only through an SSH tunnel. |
 | **Tailscale carries all traffic.** | No port on any machine is open to the internet. |
 
@@ -162,7 +162,8 @@ cp .env.example .env
 | `SCOUT_VM_USER` | `scout` | The VM user that runs browsers (created by `setup.sh`). |
 | `SCOUT_SSH_KEY` | `~/.ssh/scout_ed25519` | Scout's own SSH key (§4.3). |
 | `SCOUT_TIMEZONE` | `UTC` | The time zone non-Tor browsers report. Tor profiles always use UTC. |
-| `SCOUT_TOR` | `ask` | `ask` / `on` / `off`; see §7. |
+| `SCOUT_TOR` | `ask` | `ask` / `on` / `off` / `prefer` (tor, then direct); the short form of `SCOUT_ROUTES`; see §7. |
+| `SCOUT_ROUTES` | (empty) | V2 N1: the routes of a new task, in order, from `tor`, `vpn` (N2), `direct` (e.g. `tor,direct`); empty = `SCOUT_TOR`; see §7.3. |
 | `SCOUT_SCRUB_PLACES` | `Springfield,Ohio` | Place names to remove from captured search pages (§8 step 6). |
 | `SCOUT_SCRUB_REGIONS` | `US` | ISO country codes to remove from captured pages. |
 | `SCOUT_VISION_COORDS` | `grid` | How the vision role gives a position on a screenshot: `grid` or `pixels` (below). |
@@ -841,6 +842,28 @@ python scripts/browser_check.py --no-tor --search "q"  # Tor off
 ```
 
 Without a terminal and without `--tor`/`--no-tor`, the check exits with code 2 rather than guessing.
+
+### 7.3 Routes (V2 N1) and route notes (N3)
+
+A task may list more than one route, in the order to try them: `SCOUT_ROUTES=tor,direct` (or `run --routes tor,direct`). `SCOUT_TOR` is its short form: `on` = `tor` only, `off` = `direct` only, `prefer` = `tor,direct`, `ask` = Scout asks once per task "Routes for this task, in the order to try them" (an empty answer or `n` = direct, `y` = tor). The routes are kept in the task's record from its first run to its last: `resume --routes …` (or `--tor`/`--no-tor`) must match it. A record written before N1 (`"tor": true/false`) loads as `tor` / `direct`.
+
+| Route | How a request leaves | Its check when a run starts |
+| --- | --- | --- |
+| `tor` | SOCKS5 with remote DNS over an SSH tunnel to the tor service of the Tor profile's host | The SOCKS5 greeting through the tunnel (as `scout doctor`); nothing is sent through it |
+| `vpn` | Not built yet: N2 adds PIA on the VM as a proxy on its loopback; the browser profile name `research-vpn` is reserved (`search.vpn_profile`) | Always unavailable until N2, and it says so |
+| `direct` | From this machine, with its own address | Nothing to open: always available |
+
+**How a route is chosen.** Every listed route that passed its check is opened. Each request takes the first listed route not known to be bad for its host. A refusal (403, 429, 451) or a connection failure is a "failed" verdict for that host and route, held for 30 minutes; any other answer below 500 is "worked", held for 6 hours. A failed GET goes on to the next listed route at once; a POST does not (it is never sent twice). The verdicts are kept in the task's record (`route_verdicts`). With `tor` alone nothing ever goes direct: Tor down at the start, or its tunnel failing to open, ends the run as `waiting` with pause reason `route-down`; resume it when Tor is back (`python -m scout doctor --task <id>` checks it).
+
+**The browser** goes the first listed route that has a browser profile and passed its check (`research-tor` for tor, `research` for direct), for the whole run. **The desktop container and your own mailbox (IMAP)** can only go directly: they are used only when the task lists `direct`.
+
+**Route notes (N3).** When a run ends, what it learned about each host (the route that worked or failed there, a 429's requested spacing, paths that were not there, hosts that refused files) is kept in `$SCOUT_HOME/route-notes.json`, with a confidence that halves with time (a failed route after 3 days, a working one after 14) and is dropped below 0.2. A later task that meets the host (a search result, a page, a download) gets those notes as a hint for the model; a note about a route the task does not list is shown as not usable. A note never changes the routes or any gate.
+
+```bash
+python -m scout routes show                 # every host's notes, with confidence and age
+python -m scout routes show example.org     # one host
+python -m scout routes forget example.org   # remove a host's notes
+```
 
 ### 7.2 What the Tor profile does
 

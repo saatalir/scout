@@ -238,8 +238,8 @@ def _approve(summary: str) -> bool:
 
 def _print_result(rec: TaskRecord) -> None:
     why = f" (pause reason: {rec.pause_reason})" if rec.pause_reason else ""
-    print(f"\nTask {rec.id}: {rec.status}{why} after {len(rec.steps)} steps. Tor: {'on' if rec.tor else 'off'} "
-          f"({_routes_mod().shown(rec.routes)}).")
+    print(f"\nTask {rec.id}: {rec.status}{why} after {len(rec.steps)} steps. Routes: "
+          f"{', '.join(rec.routes or ()) or 'none chosen'}.")
     if rec.files:
         print(f"Saved to {library_dir()}:")
         for f in rec.files:
