@@ -101,6 +101,10 @@ class TaskRecord:
     pause_reason: str | None = None                      # Q2: one of PAUSE_REASONS when the task stopped short
     denial_hints: list[dict] = field(default_factory=list)   # Q8: what safety gates refused (scout/hints.py)
     handoffs: list[dict] = field(default_factory=list)       # S6: hand-offs to a person (scout/handoffs.py)
+    leads: list[dict] = field(default_factory=list)          # V2 N4: what the task wanted and did not get yet, why,
+                                                             # and when to retry (scout/leads.py)
+    targets: list[dict] = field(default_factory=list)        # V2 N6: the target list (`run --targets`), each target
+                                                             # one outcome in the report (scout/targets.py)
     report: str = ""
     messages: list[dict] = field(default_factory=list)   # model conversation, for resuming
     state: dict = field(default_factory=dict)            # loop bookkeeping (call counts, challenges), survives resume
