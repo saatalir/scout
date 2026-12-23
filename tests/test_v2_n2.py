@@ -194,7 +194,8 @@ def test_the_proxy_port_collides_with_nothing_scout_uses_on_the_vm():
     assert vpn.CONTAINER_PORT not in (8000, 9999, 53)                  # gluetun's own servers stay unpublished
 
 
-def test_the_research_vpn_profile_and_its_flags():
+def test_the_research_vpn_profile_and_its_flags(monkeypatch):
+    monkeypatch.setenv("SCOUT_WHERE", "vm")
     cfg = load_browser_config(ROOT / "config" / "browsers.yaml")
     p, tor = cfg.profile("research-vpn"), cfg.profile("research-tor")
     assert cfg.search.vpn_profile == "research-vpn" and cfg.search.vpn_profiles == ("research-vpn",)
