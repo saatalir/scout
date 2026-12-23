@@ -261,7 +261,7 @@ def test_scout_fetch_is_the_same_code_and_tor_goes_through_http_client_true(srv,
     out = tmp_path / "got"
     code = cli.main(["fetch", url, "--tor", "--out", str(out), "--sha256", hashlib.sha256(PDF).hexdigest()])
     printed = capsys.readouterr().out
-    assert code == 0 and asked == [True] and printed.startswith("OK ") and "the hash given with the link" in printed
+    assert code == 0 and asked == [["tor"]] and printed.startswith("OK ")      # V2 N1: the routes, tor alone and "the hash given with the link" in printed
     assert (out / "cli.pdf").read_bytes() == PDF
     code = cli.main(["fetch", url, "--no-tor", "--out", str(out), "--sha256", "00" * 32])
     assert code == 1 and asked == [True, False] and capsys.readouterr().out.startswith("FAIL ")

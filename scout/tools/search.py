@@ -315,7 +315,7 @@ def resolve_tor(cfg: BrowserConfig, tor: bool | None) -> tuple[str, bool]:
             raise TorChoiceRequired(
                 "Tor mode is 'ask': ask the user whether to search through Tor (on/off) "
                 "before searching, then pass tor=True or tor=False.")
-        tor = mode == "on"
+        tor = mode in ("on", "prefer")        # V2 N1: prefer = tor first
     if tor and not cfg.search.tor_profile:
         raise TorChoiceRequired("Tor was requested but config/browsers.yaml sets no search.tor_profile.")
     return (cfg.search.tor_profile if tor else cfg.search.profile), bool(tor)

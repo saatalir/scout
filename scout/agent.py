@@ -30,6 +30,7 @@ from .net import http_client
 from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_watched, run_with_time_limit
 from . import budgets, campaign, evidence, handoffs, hints, liveness, redact, signin, signup, subtasks, sufficiency, trace
 from . import notes
+from . import routes as routing
 from . import stop as stopping
 from .subtasks import Part, PartStopped
 from .task import TaskRecord
@@ -374,8 +375,9 @@ class Scout:
                  site_moves: bool = True, desktop_factory: Callable[[str], Any] | None = None,
                  computer_backend: Callable[[Any], Any] | None = None,
                  computer_options: dict | None = None):
-        if record.tor is None:
-            raise ValueError("record.tor must be decided (ask the user) before the task runs")
+        if record.routes is None:
+            raise ValueError("record.routes must be decided (ask the user: the task's routes, or its Tor choice) "
+                             "before the task runs")
         self.rec = record
         # S3: the task's secrets (scout/redact.py), registered by its folder now and kept on the record; every
         # message to the model, for every role and in sub-agents too, passes through them (ScrubbingLLM)
@@ -515,8 +517,12 @@ class Scout:
         from .tools.search import web_search
         fn = self.web_search_fn or web_search
         scratch = {"scratch_dir": self.rec.scratch} if fn is web_search else {}    # Q4: a temp profile's files
-        out = asyncio.run(fn(a["query"], want=max(1, min(int(a.get("max_results") or 8), 10)), tor=self.rec.tor,
-                             **scratch))
+        route = routing.browser_route(self.rec)          # N1: the browser's route, never one off the task's list
+        if route is None:
+            return {"error": f"no route of this task ({', '.join(self.rec.routes or ())}) has a browser yet, so "
+                             "web_search cannot run; use search_papers and fetch_page (they use the task's routes)"}
+        out = asyncio.run(fn(a["query"], want=max(1, min(int(a.get("max_results") or 8), 10)),
+                             tor=route == routing.TOR, **scratch))
         res = {"results": [{"title": r.title, "url": r.url, "snippet": r.snippet[:300]} for r in out.results],
                "tor": out.tor}
         if out.needs_human:
@@ -755,7 +761,7 @@ class Scout:
             elif profile is None:
                 from .browser.config import load_browser_config
                 cfg = load_browser_config()
-                profile = (cfg.search.tor_profile if self.rec.tor else cfg.search.profile) or cfg.search.profile
+                profile = self._route_profile(cfg)
                 profile = self._resumed_profile(cfg, profile)
             self._browser = BrowserRunner(profile, setup=self.browser_setup)
             self._browser.downloads_dir = self.rec.downloads
@@ -766,6 +772,15 @@ class Scout:
             for g in self._guards.values():                     # S3: the request guards stay for the task
                 self._browser.add_guard(g)
         return self._browser
+
+    def _route_profile(self, cfg) -> str:
+        """V2 N1: the browser profile of the task's browser route (scout/routes.py): the first listed route with a
+        browser that passed its start check. No listed route has one: the browser is refused (ValueError), never
+        opened on another route."""
+        try:
+            return routing.browser_profile(cfg, self.rec)[0]
+        except routing.RouteUnavailable as e:
+            raise ValueError(str(e)) from None
 
     def _resumed_profile(self, cfg, default: str) -> str:
         """S1: a resumed task opens its browser where it last moved to (state.browser_profile), so a sign-in made
@@ -1057,7 +1072,8 @@ class Scout:
                 self._secrets.add(value, kind)
                 if kind != "username" and "guard" in holder:   # a throwaway mailbox's (mail.tm): the site's guard
                     holder["guard"].add(value, "password")
-        domain, refusal, provider = signup.check(site, url, tor=bool(self.rec.tor), state=self.rec.state,
+        no_direct = not routing.allows_direct(self.rec.routes)     # N1: the own mailbox (IMAP) goes only directly
+        domain, refusal, provider = signup.check(site, url, tor=no_direct, state=self.rec.state,
                                                  store=store, register=register, remember=remember)
         if refusal is not None:
             return self._signed_up(domain or site, refusal, url=url)
@@ -1085,7 +1101,8 @@ class Scout:
         if claimed is not None:
             return self._signed_up(domain, signup.refused(claimed, signup.NEXT_NO_RETRY, gate="signup-once"), url=url)
         self._hide_on(account.domains)                     # wide hiding before anything is typed
-        result = signup.SignUp(self.browser, account, approve=self._gate, provider=provider, tor=bool(self.rec.tor),
+        result = signup.SignUp(self.browser, account, approve=self._gate, provider=provider, tor=no_direct,
+                               client_factory=self._signup_client,
                                secrets=self._secrets, guard=guard, register=register, store=store,
                                task_id=self.rec.id, terms_ok=signup.terms_allowed(), excluded=excluded).run()
         try:                                               # the browser tools act on the page as it is now
@@ -1195,12 +1212,12 @@ class Scout:
             return {"closed": True, "files": files, **({"warning": warning} if warning else {}), **closing,
                     "note": "Back on the browser. Pass a verified file's path to save_to_library." if files else
                             "Back on the browser. The desktop downloaded no files."}
-        if self.rec.tor:
+        if not routing.allows_direct(self.rec.routes):     # N1: the desktop goes only directly
             self._deny("desktop-tor", f"open {a.get('url') or 'a page'} in the desktop", url=a.get("url"),
                        tool="desktop_open")
-            return {"error": "The desktop has no Tor route, and this task's Tor choice is on: Scout does not open it "
-                             "(it would leave without Tor). Use the browser (the vision tools work there too) or "
-                             "hand_to_human."}
+            return {"error": "The desktop has no Tor route, and this task's Tor choice is on (its routes do not list "
+                             "direct): Scout does not open it (it would leave without Tor). Use the browser (the "
+                             "vision tools work there too) or hand_to_human."}
         url = str(a.get("url") or "")
         local = self._local_desktop()
         if not local and not url.startswith(("http://", "https://")):
@@ -1565,7 +1582,8 @@ class Scout:
             with part.lock:
                 if part.stop.is_set():
                     break
-                child = TaskRecord.create(objective + attempt_note, tor=self.rec.tor)
+                child = TaskRecord.create(objective + attempt_note, routes=self.rec.routes)
+                self._share_routes(child)
                 child.state["parent"] = self.rec.id
                 redact.share(child, self._secrets)     # S3: the part browses in this task's session
                 child.state["rigor"] = self.rigor
@@ -2320,7 +2338,8 @@ class Scout:
         rec.save()
         idle = 0
         try:
-            with self.client_factory(bool(rec.tor)) as client:
+            self._check_routes()                       # N1: one cheap check per listed route
+            with self.client_factory(self._task_routes()) as client:
                 while True:
                     if self._used() >= self.max_steps:
                         if self.session_minutes:
@@ -2357,6 +2376,8 @@ class Scout:
                     rec.save()
         except stopping.Stopped as e:                 # C10: `scout stop <id>` (or SIGTERM after its grace period)
             self._stopped(e)
+        except routing.RouteUnavailable as e:         # N1: no listed route can be used (Tor alone: Tor is down)
+            self._route_down(e)
         except ModelUnavailable as e:
             self._close_session("model unavailable")
             rec.status, rec.pause_reason = "waiting", "model-timeout"
@@ -2399,6 +2420,45 @@ class Scout:
                 self._stop_end()
         rec.save()
         return rec
+
+    # -- V2 N1: routes ------------------------------------------------------------------------------------------------
+    def _task_routes(self) -> Any:
+        """What the client factory gets: the task's routes and its verdict table (scout.net.TaskRoutes; an old
+        factory reads it as the Tor bool)."""
+        from .net import TaskRoutes
+        return TaskRoutes(list(self.rec.routes or ()), routing.verdicts_of(self.rec))
+
+    def _signup_client(self, _tor: Any = None) -> Any:
+        """N1: sign_up's mailbox HTTP goes the task's routes (scout.net.http_client, looked up when called)."""
+        from . import net
+        return net.http_client(self._task_routes())
+
+    def _check_routes(self) -> None:
+        """N1: at the run's start, one cheap check per listed route (routes.start_check, which tests replace). A route
+        that fails is not used in this run, with a note; none left raises RouteUnavailable (run ends the task as
+        waiting, route-down). A sub-agent uses its parent's checks (shared verdicts)."""
+        if self.rec.state.get("parent"):
+            return
+        problems = routing.start_check(self.rec)
+        for name, problem in problems.items():
+            if problem:
+                self.notify(f"the {name} route is not used in this run: {problem[:200]}")
+        self.rec.save()
+
+    def _share_routes(self, child: TaskRecord) -> None:
+        """N1: a sub-agent's record starts with its parent's verdicts and browser route."""
+        child.route_verdicts.extend(routing.verdicts_of(self.rec).current())
+        if self.rec.state.get("browser_route"):
+            child.state["browser_route"] = self.rec.state["browser_route"]
+
+    def _route_down(self, e: Exception) -> None:
+        """N1: no listed route can be used. The task waits (resume when the route is back); never another route."""
+        rec = self.rec
+        self._close_session("route down")
+        rec.status, rec.pause_reason = "waiting", "route-down"
+        rec.report = (f"Paused: {e}. Scout never takes a route the task does not list. Check the route "
+                      f"(`python -m scout doctor --task {rec.id}`), then run `python -m scout resume {rec.id}`.")
+        self.notify(rec.report)
 
     def _stopped(self, e: "stopping.Stopped") -> None:
         """C10: the run was asked to stop. The record says who stopped it, when, why and where the run saw it; the

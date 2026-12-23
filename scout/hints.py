@@ -69,7 +69,8 @@ GATES: dict[str, Gate] = {
         "A person decides on the banner themselves (hand_to_human)."),
     "desktop-tor": Gate(
         "the desktop has no Tor route and this task's Tor choice is on",
-        "The user chooses Tor off for a new task (the Tor choice is fixed per task)."),
+        "The user starts a new task with Tor off, or one that lists direct among its routes (--routes tor,direct; "
+        "the routes are fixed per task)."),
     "site-profile-tor": Gate(
         "a site profile whose route (through Tor or not) differs from the task's Tor choice is never used",
         "The user adds a site profile for the site based on the profile of this task's route (`python -m scout "

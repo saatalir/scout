@@ -15,7 +15,7 @@ from ..config import ROOT
 DEFAULT_FILE = ROOT / "config" / "browsers.yaml"
 BROWSERS = ("brave", "chrome", "chromium")
 ENGINES = ("duckduckgo", "brave", "google")
-TOR_MODES = ("ask", "on", "off")
+TOR_MODES = ("ask", "on", "off", "prefer")   # V2 N1: short forms of the routes (scout/routes.py)
 WHERE_MODES = ("vm", "local")
 
 
@@ -65,13 +65,14 @@ class Profile:
 class SearchConfig:
     profile: str                        # profile for direct (non-Tor) searches
     tor_profile: str | None = None      # profile whose traffic goes through Tor
-    tor: str = "ask"                    # default Tor mode: ask | on | off
+    tor: str = "ask"                    # default Tor mode: ask | on | off | prefer (= tor, then direct; V2 N1)
     engines: tuple[str, ...] = ENGINES
     results_wanted: int = 10
     max_pages_per_engine: int = 3
     pause_seconds: tuple[float, float] = (2.0, 5.0)
     where: str = "vm"                   # where the browsers run: vm | local
     tor_profiles: tuple[str, ...] = ()  # every profile configured as a Tor profile (vm and local pair)
+    vpn_profile: str | None = None      # V2 N1: the vpn route's browser profile, reserved (research-vpn) until N2
 
 
 @dataclass(frozen=True)
@@ -175,6 +176,9 @@ def parse_browser_config(raw: dict, source: Path = DEFAULT_FILE) -> BrowserConfi
     tor_profile = s.get("tor_profile") or None
     if tor_profile and tor_profile not in profiles:
         raise err(f"search: unknown tor_profile {tor_profile!r}")
+    vpn_profile = s.get("vpn_profile") or None          # V2 N1: reserved for N2's research-vpn
+    if vpn_profile and vpn_profile not in profiles:
+        raise err(f"search: unknown vpn_profile {vpn_profile!r}")
 
     # Where the browsers run: the VM over SSH (the default, isolated) or this
     # machine. Local mode is only a different pair of search profiles; every
@@ -213,5 +217,6 @@ def parse_browser_config(raw: dict, source: Path = DEFAULT_FILE) -> BrowserConfi
     search = SearchConfig(profile=search_profile, tor_profile=tor_profile, tor=tor_mode, engines=engines,
                           results_wanted=int(s.get("results_wanted", 10)),
                           max_pages_per_engine=int(s.get("max_pages_per_engine", 3)),
-                          pause_seconds=(pause[0], pause[-1]), where=where_mode, tor_profiles=tor_profiles)
+                          pause_seconds=(pause[0], pause[-1]), where=where_mode, tor_profiles=tor_profiles,
+                          vpn_profile=vpn_profile)
     return BrowserConfig(hosts=hosts, profiles=profiles, search=search, source=source)

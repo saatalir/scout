@@ -72,7 +72,7 @@ MESSAGE_RULE = {"role": KEEP, "tool_call_id": KEEP, "type": KEEP,
                 "content": [{"type": KEEP}],                        # the parts of a list content: their type
                 "tool_calls": [{"id": KEEP, "type": KEEP, "function": {"name": KEEP}}]}
 MESSAGES_RULE = [MESSAGE_RULE]
-RECORD_RULE = {"id": KEEP, "status": KEEP, "pause_reason": KEEP, "approvals": KEEP, "slot": KEEP, "tor": KEEP,
+RECORD_RULE = {"id": KEEP, "status": KEEP, "pause_reason": KEEP, "approvals": KEEP, "slot": KEEP, "tor": KEEP, "routes": KEEP,
                "desktop": KEEP,
                "files": KEEP, "created": KEEP, "updated": KEEP,
                "steps": [STEP_RULE], "messages": MESSAGES_RULE}
