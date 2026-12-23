@@ -330,7 +330,8 @@ def _no_address(text: str) -> str:
     return _ADDRESS.sub("<address>", text)
 
 
-def pull(host: Any, notify: Callable[[str], Any] = _say) -> float:
+def pull(host: Any, notify: Callable[[str], Any] | None = None) -> float:
+    notify = notify or _say
     notify(f"pulling the VPN image ({IMAGE.split('@')[0]}, pinned by digest) on the VM; about a minute")
     began = time.monotonic()
     r = _ssh(host, ["podman", "pull", IMAGE], timeout=PULL_SECONDS)
@@ -378,10 +379,11 @@ def wait_up(host: Any, seconds: float | None = None) -> State:
         time.sleep(POLL_SECONDS)
 
 
-def ensure(host: Any, notify: Callable[[str], Any] = _say) -> str:
+def ensure(host: Any, notify: Callable[[str], Any] | None = None) -> str:
     """The container running with the current configuration and its tunnel up. What was done: "current" (nothing),
     "started", "restarted" (another configuration, or stopped), "pulled" (the image first). A VpnError names the
     cause and the fix."""
+    notify = notify or _say
     st = state(host)
     if st.missing_secrets:
         raise VpnError(f"the VPN's credentials are not on the VM: no podman secret {' or '.join(st.missing_secrets)} "
@@ -423,10 +425,11 @@ def forget() -> None:
         _ENSURED.clear()
 
 
-def ensure_cached(host: Any, notify: Callable[[str], Any] = _say) -> str:
+def ensure_cached(host: Any, notify: Callable[[str], Any] | None = None) -> str:
     """`ensure`, unless one passed for this host and configuration less than FRESH_SECONDS ago (each HTTP client of a
     task opens the route: one ssh call each would add up). When the tunnel went down since, requests through it fail
     and the verdicts say so."""
+    notify = notify or _say
     with _LOCK:
         seen = _ENSURED.get(host.target)
     if seen and seen[1] == config_label() and time.monotonic() - seen[0] < FRESH_SECONDS:
@@ -503,16 +506,18 @@ def connect_check(url: str, timeout: float = CHECK_SECONDS) -> str | None:
     return "the proxy answered nothing" if not reply else "it did not answer as an HTTP proxy"
 
 
-def open_route(stack: ExitStack, notify: Callable[[str], Any] = _say) -> str:
+def open_route(stack: ExitStack, notify: Callable[[str], Any] | None = None) -> str:
     """The route's `open`: the container ensured (cached for FRESH_SECONDS), then the tunnel; the proxy URL."""
+    notify = notify or _say
     host = vpn_host()
     ensure_cached(host, notify)
     return stack.enter_context(proxy_url(host))
 
 
-def check_route(notify: Callable[[str], Any] = _say) -> str | None:
+def check_route(notify: Callable[[str], Any] | None = None) -> str | None:
     """The route's start check: the container ensured (started or pulled when needed, its tunnel up), then the proxy
     answering one CONNECT through the SSH tunnel. None when it passed; else the problem with the fix."""
+    notify = notify or _say
     try:
         host = vpn_host()
         ensure(host, notify)

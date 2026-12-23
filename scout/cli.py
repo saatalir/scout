@@ -450,6 +450,7 @@ def _doctor(a) -> int:
     import json
     from . import doctor
     tor = a.tor
+    task_routes = None
     if a.task:
         try:
             rec = TaskRecord.load(a.task)
@@ -462,9 +463,10 @@ def _doctor(a) -> int:
                   f"{'on' if rec.tor else 'off'}", file=sys.stderr)
             return 2
         tor = listed if tor is None else tor
+        task_routes = list(rec.routes) if rec.routes is not None else None      # N2: the vpn probe reads them
         if a.desktop is None and rec.desktop:
             a.desktop = rec.desktop
-    results = doctor.run(doctor.Context(tor=tor, desktop=a.desktop))
+    results = doctor.run(doctor.Context(tor=tor, desktop=a.desktop, routes=task_routes))
     if a.json:
         print(json.dumps(doctor.as_json(results), indent=1))
     else:
