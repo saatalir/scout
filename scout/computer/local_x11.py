@@ -192,6 +192,7 @@ class X11Local:
 
     def __init__(self, screen: Any):
         self.x = screen
+        self._res: bool | None = None          # the X-Resource extension (a window's owner), once known
 
     @classmethod
     def open(cls, display: str | None = None) -> "X11Local":
@@ -219,6 +220,25 @@ class X11Local:
             return p.value if p is not None else None
         except Exception:  # noqa: BLE001: a window that went away meanwhile
             return None
+
+    def _res_pid(self, w: Any) -> int | None:
+        """The pid of the X client that made a window, from the X-Resource extension (a pop-up menu often has no
+        _NET_WM_PID); None when the server cannot say."""
+        if self._res is False:
+            return None
+        try:
+            from Xlib.ext import res
+            if self._res is None:
+                self._res = bool(self.x.d.has_extension(res.extname))
+                if not self._res:
+                    return None
+            got = self.x.d.res_query_client_ids([{"client": int(w.id), "mask": res.LocalClientPIDMask}])
+            for i in got.ids:
+                if i.spec.mask & res.LocalClientPIDMask and len(i.value):
+                    return int(i.value[0]) or None
+        except Exception:  # noqa: BLE001 - unknown: the window counts as another app's (blacked out)
+            return None
+        return None
 
     def _client(self, w: Any, depth: int = 0) -> Any:
         """The client window under a top-level one (the one with WM_STATE or _NET_WM_PID), or None."""
@@ -256,6 +276,9 @@ class X11Local:
             if client is not None:
                 raw = self._prop(client, "_NET_WM_PID")
                 pid = int(raw[0]) if raw is not None and len(raw) and int(raw[0]) > 0 else None
+            if viewable and pid is None:                  # a pop-up or a client without _NET_WM_PID: its maker
+                pid = self._res_pid(client if client is not None else top)
+            if client is not None:
                 try:
                     name = self._prop(client, "_NET_WM_NAME") or client.get_wm_name() or ""
                     title = name.decode("utf-8", "replace") if isinstance(name, bytes) else str(name)
@@ -412,33 +435,35 @@ class XInputSource:
                              "the XTest extension is part of every Xorg server: update it")
         self.d = d
         opcode = d.query_extension("XInputExtension").major_opcode
-
-        def loop() -> None:
-            why = "the X connection ended"
-            try:
-                fd = d.fileno()
-                while not self._stop.is_set():
-                    ready, _, _ = select.select([fd], [], [], 0.2)
-                    if not ready and not d.pending_events():
-                        continue
-                    while d.pending_events():
-                        e = d.next_event()
-                        if getattr(e, "extension", None) != opcode:
-                            continue
-                        data = e.data if isinstance(e.data, (bytes, bytearray)) else b""
-                        if len(data) < 12:
-                            continue
-                        _dev, _t, detail, source = struct.unpack("=HIIH", bytes(data[:12]))
-                        got = from_raw(int(e.evtype), detail, source, escape, xtest, self.clock())
-                        if got is not None:
-                            push(got)
-            except Exception as e:  # noqa: BLE001
-                why = f"{type(e).__name__}: {e}"
-            if not self._stop.is_set():
-                died(why)
-
-        self._thread = threading.Thread(target=loop, name="scout-person-input", daemon=True)
+        self._thread = threading.Thread(target=self.listen, args=(d, opcode, escape, xtest, push, died),
+                                        name="scout-person-input", daemon=True)
         self._thread.start()
+
+    def listen(self, d: Any, opcode: int, escape: frozenset[int], xtest: frozenset[int],
+               push: Callable[[person.InputEvent], Any], died: Callable[[str], Any]) -> None:
+        """Read raw events until stopped; an end of the connection (or any error) is `died` unless stopped."""
+        why = "the X connection ended"
+        try:
+            fd = d.fileno()
+            while not self._stop.is_set():
+                ready, _, _ = select.select([fd], [], [], 0.2)
+                if not ready and not d.pending_events():
+                    continue
+                while d.pending_events():
+                    e = d.next_event()
+                    if getattr(e, "extension", None) != opcode:
+                        continue
+                    data = e.data if isinstance(e.data, (bytes, bytearray)) else b""
+                    if len(data) < 12:
+                        continue
+                    _dev, _t, detail, source = struct.unpack("=HIIH", bytes(data[:12]))
+                    got = from_raw(int(e.evtype), detail, source, escape, xtest, self.clock())
+                    if got is not None:
+                        push(got)
+        except Exception as e:  # noqa: BLE001
+            why = f"{type(e).__name__}: {e}"
+        if not self._stop.is_set():
+            died(why)
 
     def stop(self) -> None:
         self._stop.set()

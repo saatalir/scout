@@ -681,3 +681,136 @@ def test_rule_16_and_the_extension_rows_are_documented():
     assert "SCOUT_COMPUTER_DRIVE" in agents and "scout/computer/local_x11.py" in agents
     assert "SCOUT_COMPUTER_DRIVE" in (ROOT / ".env.example").read_text()
     assert "scripts/local_desktop_check.py" in (ROOT / "docs" / "SETUP.md").read_text()
+
+
+# ============================================================================================ the X11 OS layer (fake Xlib)
+class _Prop:
+    def __init__(self, value):
+        self.value = value
+
+
+class _XWin:
+    """A python-xlib window, as far as X11Local reads one."""
+
+    def __init__(self, wid, rect=(0, 0, 10, 10), *, viewable=True, props=None, cls=None, name="", children=()):
+        self.id, self.rect, self.viewable = wid, rect, viewable
+        self.props, self.cls, self.name, self.children = dict(props or {}), cls, name, list(children)
+        self.parent = None
+        for c_ in self.children:
+            c_.parent = self
+
+    def get_attributes(self):
+        return type("A", (), {"map_state": 2 if self.viewable else 0})()
+
+    def get_geometry(self):
+        x, y, w, h = self.rect
+        return type("G", (), {"x": x, "y": y, "width": w, "height": h, "border_width": 0})()
+
+    def get_full_property(self, atom, kind):
+        return _Prop(self.props[atom]) if atom in self.props else None
+
+    def query_tree(self):
+        return type("T", (), {"children": self.children, "parent": self.parent})()
+
+    def get_wm_class(self):
+        return self.cls
+
+    def get_wm_name(self):
+        return self.name
+
+
+class _XDisplay:
+    def __init__(self, res_pids=None, focus=None):
+        self.res_pids = res_pids                # None: no X-Resource extension
+        self.focus = focus
+
+    def intern_atom(self, name):
+        return name
+
+    def has_extension(self, name):
+        return self.res_pids is not None
+
+    def res_query_client_ids(self, specs):
+        wid = specs[0]["client"]
+        pid = self.res_pids.get(wid)
+        ids = [type("I", (), {"spec": type("S", (), {"mask": 2})(), "value": [pid]})()] if pid else []
+        return type("R", (), {"ids": ids})()
+
+    def get_input_focus(self):
+        return type("F", (), {"focus": self.focus})()
+
+
+def _x11(root, display):
+    screen = type("S", (), {})()
+    screen.X = type("X", (), {"IsViewable": 2, "AnyPropertyType": 0})
+    screen.root, screen.d = root, display
+    return lx.X11Local(screen)
+
+
+def test_x11_windows_by_owner_bottom_to_top_with_the_one_in_front(monkeypatch):
+    import types
+    res = types.ModuleType("Xlib.ext.res")
+    res.extname, res.LocalClientPIDMask = "X-Resource", 2
+    monkeypatch.setitem(sys.modules, "Xlib", types.ModuleType("Xlib"))
+    monkeypatch.setitem(sys.modules, "Xlib.ext", types.ModuleType("Xlib.ext"))
+    monkeypatch.setitem(sys.modules, "Xlib.ext.res", res)
+    sys.modules["Xlib.ext"].res = res
+    editor_client = _XWin(501, (0, 0, 800, 600), props={"_NET_WM_PID": [EDITOR], "WM_STATE": [1],
+                                                       "_NET_WM_NAME": "notes.txt - gedit"},
+                          cls=("gedit", "Gedit"))
+    frame = _XWin(500, (0, 0, 800, 620), children=[editor_client])        # the window manager's frame
+    popup = _XWin(600, (40, 40, 100, 200))                                # the editor's menu: no _NET_WM_PID
+    hidden = _XWin(700, (0, 0, 50, 50), viewable=False, props={"_NET_WM_PID": [CHAT]})
+    stranger = _XWin(800, (300, 300, 50, 50))                             # nobody says whose
+    root = _XWin(1, (0, 0, W, H), props={"_NET_ACTIVE_WINDOW": [501]}, children=[frame, popup, hidden, stranger])
+    x = _x11(root, _XDisplay(res_pids={600: EDITOR}))
+    windows, front = x.snapshot()
+    assert [w.id for w in windows] == [501, 600, 700, 800]               # bottom to top; a frame by its client
+    assert [w.pid for w in windows] == [EDITOR, EDITOR, None, None]      # the menu by X-Resource; unknown: None
+    assert windows[0].app == "Gedit" and windows[0].aliases == ("gedit",) and windows[0].title == "notes.txt - gedit"
+    assert windows[0].rect == (0, 0, 800, 620) and not windows[2].viewable and front == 501
+    b = bnd.Binding("Gedit", bnd.ProcessId(EDITOR, "5000"), "app")
+    v = bnd.view(b, windows, front, FakeProbe(), (0, 0, W, H))
+    assert v.allows(60, 60) and not v.allows(310, 310)                   # its menu is shown, the stranger is not
+    # no _NET_ACTIVE_WINDOW (no window manager): the input focus, walked up to its top-level window
+    root.props.pop("_NET_ACTIVE_WINDOW")
+    x = _x11(root, _XDisplay(res_pids=None, focus=editor_client))
+    windows, front = x.snapshot()
+    assert front == 501 and windows[1].pid is None                       # without X-Resource the menu is unknown
+
+
+def test_the_input_source_reads_raw_events_and_a_lost_connection_is_a_stop():
+    import socket
+    import struct as st
+    a_, b_ = socket.socketpair()
+    b_.send(b"x")                                                        # the descriptor is readable
+
+    class Ev:
+        def __init__(self, evtype, detail, source, ext=131):
+            self.extension, self.evtype = ext, evtype
+            self.data = st.pack("=HIIH", 2, 0, detail, source) + b"\0" * 6
+
+    queue = [Ev(lx.XI_RAW_KEY_PRESS, 9, 3), Ev(lx.XI_RAW_KEY_PRESS, 9, 5), Ev(lx.XI_RAW_MOTION, 0, 3, ext=99)]
+
+    class D:
+        def fileno(self):
+            return a_.fileno()
+
+        def pending_events(self):
+            if not queue:
+                raise ConnectionResetError("the X server went away")
+            return len(queue)
+
+        def next_event(self):
+            return queue.pop(0)
+    got, died = [], []
+    src = lx.XInputSource(clock=lambda: 5.0)
+    src.listen(D(), 131, frozenset({9}), frozenset({5}), got.append, died.append)
+    assert [(e.kind, e.escape, e.own) for e in got] == [("key_down", True, False), ("key_down", True, True)]
+    assert died and "went away" in died[0]
+    src._stop.set()                                                       # stopped on purpose: not a death
+    died.clear()
+    src.listen(D(), 131, frozenset(), frozenset(), got.append, died.append)
+    assert died == []
+    a_.close()
+    b_.close()
