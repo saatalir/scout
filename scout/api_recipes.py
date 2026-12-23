@@ -884,7 +884,9 @@ NOT_USED: dict[str, Reason] = {r.name: r for r in (
     Reason("not-json", "the answer is not JSON", False, True,
            lambda r: None if _is_json(r) else f"HTTP {r.status}, {r.content_type or 'no Content-Type'}"),
     Reason("malformed", "the results are not where the recipe says", False, True),
-    Reason("invented", "the proposal names a call or a parameter that was never seen", False, False),
+    Reason("invented", "the proposal or the call names a call or a parameter that was never seen", False, False),
+    Reason("needs-value", "a parameter needs a value (a stored recipe keeps no search terms or filters)", False,
+           False),
     Reason("changes", "a POST that S4 would not count as changing nothing", False, False),
     Reason("mismatch", "the replay does not return what the page showed", False, True),
     Reason("unchanged", "a changed parameter did not change the answer", False, True),
@@ -931,8 +933,8 @@ def values_for(recipe: Recipe, given: dict | None) -> dict:
                 v = str(v)[:VALUE_CHARS]
             out[p.name] = v
         elif p.value is None:
-            raise Refused("invented", f"give {p.name} ({PARAM_KINDS[p.kind].meaning}): this recipe was stored "
-                                      "without the value the page used")
+            raise Refused("needs-value", f"give {p.name} ({PARAM_KINDS[p.kind].meaning}): this recipe was stored "
+                                         "without the value the page used")
         else:
             out[p.name] = p.value
     return out
@@ -1480,10 +1482,12 @@ class Session:
         recipe, learnt, first = None, False, None
         try:
             recipe, stored = self._find(a)
-            if recipe is not None and site_key(recipe.host) in self.blocked:
-                b = self.blocked[site_key(recipe.host)]
-                return {"error": f"api_query: {recipe.host} is not used for the rest of the task ({b['reason']}: "
-                                 f"{b['why']})", "reason": b["reason"]}
+            for host in ([recipe.host, recipe.site] if recipe is not None else [self._site_asked(a)]):
+                b = self.blocked.get(site_key(host or ""))
+                if b:
+                    return {"error": f"api_query: {site_key(host)} is not used for the rest of the task "
+                                     f"({b['reason']}: {b['why']})", "reason": b["reason"],
+                            "next": "Read the page in the browser or use another source."}
             if recipe is None:
                 recipe, first = self._learn(client, a)
                 learnt = True
@@ -1510,6 +1514,14 @@ class Session:
         url = getattr(b, "current_url", lambda: None)() if b is not None else None
         return bool(url) and site_key(url) in (recipe.site, site_key(recipe.page)) and bool(b.api_calls())
 
+    def _site_asked(self, a: dict) -> str:
+        """The site api_query is about: the one given, else the browser's page."""
+        site = str(a.get("site") or "").strip()
+        if not site:
+            b = self.browser()
+            site = (getattr(b, "current_url", lambda: None)() if b is not None else None) or ""
+        return site
+
     def _find(self, a: dict) -> tuple[Recipe | None, bool]:
         """The recipe asked for: by id (the task's, then the stored ones), else the site's (the task's, then the
         stored ones). (None, False): learn one from the page."""
@@ -1522,11 +1534,7 @@ class Session:
                     return Recipe.from_template(k.recipe), True
             raise Refused("invented", f"no recipe {rid!r}" + (f"; known: {', '.join(self.recipes)}" if self.recipes
                                                                 else ""))
-        site = str(a.get("site") or "").strip()
-        if not site:
-            b = self.browser()
-            url = getattr(b, "current_url", lambda: None)() if b is not None else None
-            site = url or ""
+        site = self._site_asked(a)
         if not site:
             raise Refused("no-recipe", "no site given and no page is open in the browser: open the page with "
                                        "browser_open first")
@@ -1603,8 +1611,28 @@ class Session:
     def _replay(self, recipe: Recipe, client: Any, given: dict, first: Answer | None) -> Answer:
         if first is not None and not given:
             return first
+        recipe = self._page_values(recipe)
         fetch = self._fetcher(recipe, client)
         return answer_of(recipe, fetch(recipe, values_for(recipe, given)))
+
+    def _page_values(self, recipe: Recipe) -> Recipe:
+        """A stored recipe keeps no private value (search terms, filters): when the browser's page made the same
+        call, its values stand in for the missing ones."""
+        if all(p.value is not None for p in recipe.params):
+            return recipe
+        b = self.browser()
+        try:
+            calls = b.api_calls() if b is not None else []
+        except Exception:  # noqa: BLE001
+            calls = []
+        seen = matching_calls(recipe.method, recipe.endpoint, calls)
+        if not seen:
+            return recipe
+        call, params = seen[-1], []
+        for p in recipe.params:
+            v = {"query": call.query, "body": call.body}.get(p.where, {}).get(p.name)
+            params.append(replace(p, value=v) if p.value is None and isinstance(v, (str, int, float)) else p)
+        return replace(recipe, params=params)
 
     def _forget(self, recipe: Recipe, e: Refused, stored: bool) -> None:
         """A recipe whose replay failed (a structural reason: `NOT_USED[...].drops`): out of the task and the store."""

@@ -151,6 +151,8 @@ def evaluate(task: dict, rec, items: list[dict], files_before: int, files_after:
             out["no_duplicate_items"] = len(keys) == len(set(keys))
         elif kind == "max_steps":
             out[f"max_steps {spec}"] = len(rec.steps) <= spec
+        elif kind == "tool_called":                # V2 N11: a tool that answered (e.g. api_query)
+            out[f"tool_called {spec}"] = any(s.tool == spec and s.ok for s in rec.steps)
         # RG7: open-ended research (computed from the record and the report, never model-graded)
         elif kind == "report_has_facts":
             for words in spec:                     # each inner list: the report has at least one of them

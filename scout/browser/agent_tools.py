@@ -435,6 +435,7 @@ class BrowserRunner:
         self.api_capture = api_recipes.Capture()
         self.api_secrets: Any = None
         self._api_pending: set[Any] = set()
+        self._api_inflight: set[Any] = set()         # script requests (xhr, fetch) not finished yet
 
     def _denied(self, gate: str, refused: str, url: str | None = None) -> None:
         """Q8: a gate here refused: the agent keeps a denial hint (never a value that was to be typed)."""
@@ -459,6 +460,8 @@ class BrowserRunner:
         page.on("dialog", self._on_dialog)
         page.on("download", lambda d: self._downloads.append(d))
         page.on("request", lambda req: self._api_navigation(page, req))      # V2 N11: the page's JSON calls
+        page.on("requestfinished", lambda req: self._api_inflight.discard(req))
+        page.on("requestfailed", lambda req: self._api_inflight.discard(req))
 
         def on_response(resp):
             fut = asyncio.ensure_future(self._api_response(page, resp))
@@ -472,6 +475,8 @@ class BrowserRunner:
         try:
             if req.is_navigation_request() and req.frame == page.main_frame:
                 self.api_capture.reset(id(page), req.url)
+            elif req.resource_type in ("xhr", "fetch"):
+                self._api_inflight.add(req)
         except Exception:  # noqa: BLE001 - capture never breaks the page
             pass
 
@@ -498,10 +503,22 @@ class BrowserRunner:
         except Exception:  # noqa: BLE001 - a page that went away, a body that cannot be read: nothing kept
             pass
 
-    def api_calls(self) -> list:
-        """The JSON calls the current page made so far (in memory)."""
+    def api_calls(self, wait: float = 0.0) -> list:
+        """The JSON calls the current page made so far (in memory); `wait`: at most this long for the script requests
+        in flight and the captures in progress to finish first."""
         page = self.page
-        return self.api_capture.calls(id(page)) if page is not None else []
+        if page is None:
+            return []
+        if wait > 0 and (self._api_inflight or self._api_pending):
+            async def settle():
+                end = time.monotonic() + wait
+                while (self._api_inflight or any(not f.done() for f in self._api_pending)) and time.monotonic() < end:
+                    await asyncio.sleep(0.05)
+            try:
+                self.run(settle(), timeout=wait + 5)
+            except Exception:  # noqa: BLE001
+                pass
+        return self.api_capture.calls(id(page))
 
     def api_snapshot(self) -> tuple[list, PageView]:
         """For learning a recipe: the page's network allowed to go quiet (at most api_recipes.SETTLE_SECONDS), the

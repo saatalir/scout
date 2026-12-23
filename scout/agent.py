@@ -44,6 +44,7 @@ from . import models as model_picking
 
 MAX_STEPS = 40
 TOOL_RESULT_CHARS = 7000
+API_HINT_WAIT = 1.5                # N11: a browser tool waits at most this long for its page's JSON calls in flight
 
 AskApproval = Callable[[str], bool]          # action summary -> approved?
 Notify = Callable[[str], None]
@@ -910,7 +911,7 @@ class Scout:
         if b is None or not isinstance(out, dict) or out.get("error") or "browser_open" not in self._tool_names():
             return out
         try:
-            calls = b.api_calls()
+            calls = b.api_calls(wait=API_HINT_WAIT)
             url = b.current_url() or ""
         except Exception:  # noqa: BLE001 - a hint never breaks a tool
             return out
