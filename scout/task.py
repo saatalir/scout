@@ -26,14 +26,16 @@ from dotenv import load_dotenv
 
 from .config import ROOT
 
-STATUSES = ("running", "paused", "done", "partial", "failed", "needs_human", "waiting")
+STATUSES = ("running", "paused", "done", "partial", "failed", "needs_human", "waiting", "stopped")
 # partial: budget ran out or parts could not be done; the report says which. waiting: the model was
-# unreachable; `scout resume <id>` continues where it stopped.
-PAUSE_REASONS = ("model-timeout", "handoff", "step-cap", "wall", "approval", "session-end")
+# unreachable; `scout resume <id>` continues where it stopped. stopped (C10): ended from outside by `scout stop <id>`;
+# not finished: `scout resume <id>` continues it.
+PAUSE_REASONS = ("model-timeout", "handoff", "step-cap", "wall", "approval", "session-end", "stopped")
 # Q2: why a task stopped short of finishing. model-timeout: the model did not answer (status waiting); handoff: a
 # person must act (needs_human); step-cap / wall: the step or time budget ran out (partial or failed, with an honest
 # report); approval: stopped while an action waited at the approval gate (paused); session-end: a campaign session's
-# time box ended (paused). None while running and after a normal finish.
+# time box ended (paused); stopped: `scout stop <id>` ended the run (status stopped; `state["stopped"]` says who, when
+# and why). None while running and after a normal finish.
 
 
 _TMP_COUNTER = itertools.count(1)

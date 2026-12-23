@@ -27,8 +27,9 @@ from .approvals import Action, ApprovalPolicy
 from .library import Item, find_existing, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
-from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_with_time_limit
+from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_watched, run_with_time_limit
 from . import budgets, campaign, evidence, handoffs, hints, liveness, redact, signin, signup, subtasks, sufficiency, trace
+from . import stop as stopping
 from .subtasks import Part, PartStopped
 from .task import TaskRecord
 from .tools import academic, web
@@ -403,6 +404,8 @@ class Scout:
         # turn and tool call. `on_progress` is called when a model turn finishes or a step is logged.
         self.sub_stall_seconds = sub_stall_seconds
         self.stop, self.on_progress = stop, on_progress
+        # C10: a top-level run watches its stop file (`scout stop <id>`, scout/stop.py); a part has its stop flag
+        self._stop_watch: stopping.Watcher | None = None
         self._tool_now: str | None = None        # Q8: the tool being run, for the denial hints its gates record
         self._hints_shown = False                # Q8: the record's hints are shown once per run
         st = self.rec.state
@@ -1450,6 +1453,37 @@ class Scout:
         return {**out, "saved": len(rec.files), "steps": len(rec.steps), "last_step": last_text,
                 "summary": rec.report, "task_id": rec.id}
 
+    def _stop_part(self, part: Part, req: "stopping.Request") -> None:
+        """C10: a part of a task asked to stop. As for a stalled part (Q7, _give_up): its stop flag is set (it stops at
+        its next model turn or tool call) and its record frozen; the parent writes it stopped, with who and why, and
+        keeps its items. A part that had just finished is merged as usual."""
+        with part.lock:
+            if part.done:
+                child = None
+            else:
+                part.stop.set()
+                child = part.child
+                if child is not None:
+                    child.freeze()
+                    liveness.remove(child.dir)
+        if part.done:
+            self._merge_part(part)
+            return
+        if child is None:
+            return
+        rec = TaskRecord.load(child.id)
+        if rec.status == "running":
+            rec.status, rec.pause_reason = "stopped", "stopped"
+            rec.report = (f"Stopped with its parent task {self.rec.id} by {req.who} ({req.reason}), after "
+                          f"{len(rec.steps)} step(s); the {len(rec.files)} item(s) it saved are kept.")
+            rec.state["stopped"] = {**req.for_record(), "seen": round(time.time(), 3), "where": "sub-agents",
+                                    "parent": self.rec.id}
+            rec.save()
+            trace.event(rec.dir, "end", status=rec.status, pause_reason=rec.pause_reason, steps=len(rec.steps),
+                        files=len(rec.files))
+        self._merge(rec)
+        self.notify(f"  [sub {part.n}] stopped ({len(rec.files)} item(s) kept)")
+
     def _fan_out(self, parts: list[Part]) -> list[dict]:
         """Run the parts, SUB_PARALLEL at a time, each in a daemon thread (a stalled one must not hold up the
         process's exit). A part given up frees its place for the next one."""
@@ -1475,8 +1509,15 @@ class Scout:
                 p.thread = threading.Thread(target=work, args=(p,), name=f"scout-sub-{p.n}", daemon=True)
                 p.thread.start()
                 active.append(p)
-            changed.wait(poll)
+            changed.wait(min(poll, stopping.POLL_SECONDS) if self._stop_watch is not None else poll)
             changed.clear()
+            req = self._stop_watch.check("sub-agents") if self._stop_watch is not None else None
+            if req is not None:                       # C10: every part stops through its stop flag
+                for p in active:
+                    self._stop_part(p, req)
+                for p in queue:
+                    self.notify(f"  [sub {p.n}] not started: the task was stopped")
+                raise stopping.Stopped(req, self._stop_watch.where or "sub-agents")
             for p in list(active):
                 if p.done:
                     results[p.n] = self._merge_part(p)
@@ -1553,7 +1594,7 @@ class Scout:
         timed_out_at: int | None = None         # the budget of this turn's last try that timed out
         cuts = timeouts = 0
         while True:
-            self._check_stop()
+            self._check_stop("model-call")
             t0 = time.perf_counter()
             try:
                 r = self.model_policy.call(
@@ -1563,7 +1604,8 @@ class Scout:
                     classify=_outage,
                     on_retry=self._on_outage_retry)
             except Exception as e:  # noqa: BLE001
-                self._check_stop()          # a part given up while its turn hung writes nothing more, its trace included
+                self._check_stop("model-call")   # a part given up while its turn hung writes nothing more, its trace
+                                                 # included; a run asked to stop never retries it
                 allowed = MODEL_TIMEOUT_RETRIES if not self.deadline.expired else (1 if final else 0)
                 retry = _timed_out(e) and timeouts < allowed
                 smaller = budgets.after_timeout(budget, _request_timeout(self.llm), self._tokens_per_s) if retry \
@@ -1580,13 +1622,13 @@ class Scout:
                     self.notify(f"model turn timed out ({type(e).__name__}); retry {timeouts} of "
                                 f"{allowed} in {wait:.0f}s{fewer}")
                     self._progress()        # Q7: a model call that ended (timed out) is a sign of life
-                    self.model_policy.sleep(wait)
-                    self._check_stop()
+                    self._model_sleep(wait)
+                    self._check_stop("model-call")
                     continue
                 if is_transient(e):
                     raise ModelUnavailable(f"{type(e).__name__}: {e}") from e
                 raise
-            self._check_stop()              # the same when the hung turn answers after all
+            self._check_stop("model-call")   # the same when the hung turn answers after all
             seconds = time.perf_counter() - t0
             if timed_out_at is not None and budget < timed_out_at:
                 self._timeout_learnt = True     # later turns start at what fits (budgets.run_fit)
@@ -1659,13 +1701,55 @@ class Scout:
     # -- Q7: a sub-agent's stop flag and progress -----------------------------------------------------
     def _on_outage_retry(self, n: int, e: BaseException, wait: float) -> None:
         """Before each outage retry of a model turn: a given-up part stops here; otherwise a sign of life (Q7)."""
-        self._check_stop()
+        self._check_stop("model-call")
         self._progress()
         self.notify(f"model unreachable ({type(e).__name__}); retry {n} in {wait:.0f}s")
 
-    def _check_stop(self) -> None:
+    def _check_stop(self, where: str = "between-steps") -> None:
+        """Q7: a part given up by its parent raises PartStopped. C10: a run asked to stop (its stop file, read here:
+        `where` is one of stop.CHECKS) raises stop.Stopped."""
         if self.stop is not None and self.stop.is_set():
             raise PartStopped(f"part {self.rec.id} was given up by its parent")
+        w = self._stop_watch
+        if w is not None:
+            req = w.check(where)
+            if req is not None:
+                raise stopping.Stopped(req, w.where or where)
+
+    def _stop_requested(self, where: str) -> bool:
+        """Whether this run (or this part) was asked to stop, without raising: for the waits that must end first."""
+        if self.stop is not None and self.stop.is_set():
+            return True
+        return self._stop_watch is not None and self._stop_watch.check(where) is not None
+
+    def _model_sleep(self, seconds: float) -> None:
+        """C10: a wait between model retries that a stop ends at once (the policy's own sleep when a test set one)."""
+        sleep = getattr(self, "_policy_sleep", None) or self.model_policy.sleep
+        if sleep is not time.sleep:
+            sleep(seconds)
+        elif self._stop_watch is not None:
+            self._stop_watch.wait(seconds, "model-call")
+        elif self.stop is not None:
+            self.stop.wait(seconds)
+        else:
+            time.sleep(seconds)
+
+    def _halt_desktop_turn(self, req: Any = None) -> None:
+        """C10: a desktop turn in flight ends now: the executor's stop is set, so it lets go of every key and button
+        it holds (C2) and runs no more lines."""
+        s = self._computer
+        driver = getattr(s, "driver", None) if s is not None else None
+        executor = getattr(driver, "executor", None)
+        if executor is not None:
+            executor.stop.set()
+
+    def _run_tool(self, limit: float | None, client: Any, name: str, args: dict) -> Any:
+        """One tool call in its own thread, within `limit`; a stop is looked for while it runs (stop.CHECKS "tool").
+        research_subtasks runs here, in this thread: it has its own budgets and checks (stop.CHECKS "sub-agents")."""
+        if name == "research_subtasks":
+            return self.call(client, name, args)
+        return run_watched(self.call, (client, name, args), limit, poll=stopping.POLL_SECONDS,
+                           stopped=lambda: self._stop_requested("tool"), linger=stopping.STOP_WAIT_SECONDS)
 
     def _progress(self) -> None:
         if self.on_progress is not None:
@@ -1942,6 +2026,13 @@ class Scout:
 
     def run(self) -> TaskRecord:
         rec = self.rec
+        if self.stop is None:                         # C10: a top-level run (a part has its parent's stop flag)
+            self._stop_watch = stopping.Watcher.for_run(rec.dir)
+            self._stop_watch.clear_stale()            # an earlier run's stop file never stops this one
+            self._stop_watch.on_stop(self._halt_desktop_turn)
+            if self.model_policy.sleep is time.sleep:     # the waits between model retries end at a stop
+                self._policy_sleep = time.sleep
+                self.model_policy = replace(self.model_policy, sleep=self._model_sleep)
         if not rec.messages:
             rec.messages = [{"role": "system", "content": SYSTEM},
                             {"role": "user", "content": rec.objective + RIGOR_NOTES.get(
@@ -2022,6 +2113,8 @@ class Scout:
                     if self._handle_calls(client, r.tool_calls):
                         return rec
                     rec.save()
+        except stopping.Stopped as e:                 # C10: `scout stop <id>` (or SIGTERM after its grace period)
+            self._stopped(e)
         except ModelUnavailable as e:
             self._close_session("model unavailable")
             rec.status, rec.pause_reason = "waiting", "model-timeout"
@@ -2043,8 +2136,10 @@ class Scout:
                     playbooks.write_trace(rec.dir / "trace.yaml", self._browser.actions, rec.objective)
                 except Exception:  # noqa: BLE001
                     pass
-            if self._desktop is not None and not (self._desktop_kept and rec.status == "needs_human"):
-                self._close_desktop()                  # D1: disposable, whatever happened (C6: but a hand-off)
+            stop_asked = self._stop_watch is not None and self._stop_watch.request is not None
+            if self._desktop is not None and (stop_asked or not (self._desktop_kept and rec.status == "needs_human")):
+                self._close_desktop()                  # D1: disposable, whatever happened (C6: but a hand-off;
+                                                       # C10: a stop closes a desktop kept for one too)
             elif self._desktop is not None and self._computer is not None:
                 self._computer.close()                 # the desktop stays for the person; the connection goes
             if self._browser is not None:
@@ -2053,8 +2148,38 @@ class Scout:
                 except Exception:  # noqa: BLE001
                     pass
                 self._browser = None
+            if stop_asked:
+                self._stop_end()
         rec.save()
         return rec
+
+    def _stopped(self, e: "stopping.Stopped") -> None:
+        """C10: the run was asked to stop. The record says who stopped it, when, why and where the run saw it; the
+        desktop and the browser are closed by run's finally, sub-agents were stopped by _fan_out."""
+        rec, req = self.rec, e.request
+        if self._stop_watch is not None and self._stop_watch.request is None:
+            self._stop_watch.trigger(req, e.where)            # SIGTERM: the desktop turn and the waits end too
+        self._close_session("stopped")
+        rec.pending_approval = None
+        rec.status, rec.pause_reason = "stopped", "stopped"
+        rec.state["stopped"] = {**req.for_record(), "seen": round(time.time(), 3), "where": e.where,
+                                "steps": len(rec.steps)}
+        rec.report = (f"Stopped by {req.who} at {req.when()} ({req.reason}), after {len(rec.steps)} step(s). "
+                      f"Run `python -m scout resume {rec.id}` to continue.")
+        trace.event(rec.dir, "stop", who=req.who, reason=req.reason, where=e.where)
+        self.notify(rec.report)
+
+    def _stop_end(self) -> None:
+        """C10, at the end of a run that was asked to stop: the stop file is consumed (the record keeps what it said);
+        a request that came after the run had already ended another way (done, a hand-off) is noted there."""
+        w = self._stop_watch
+        if w is None or w.request is None:
+            return
+        if self.rec.status != "stopped":
+            self.rec.state["stopped"] = {**w.request.for_record(), "seen": round(time.time(), 3),
+                                         "where": w.where, "ended_as": self.rec.status,
+                                         "note": "the run had already ended when the stop was seen"}
+        w.consume()
 
     def _handle_calls(self, client: httpx.Client, calls: list) -> bool:
         """Run one turn's tool calls. Returns True when the task ended (finish or hand-off)."""
@@ -2178,7 +2303,7 @@ class Scout:
                     limit = None if name == "research_subtasks" else self.tool_seconds   # it has its own budgets
                     if name == "sign_up" and limit is not None:     # S5: it waits for the confirmation mail
                         limit = max(limit, signup.TOOL_SECONDS)
-                    result = run_with_time_limit(self.call, limit, client, name, args)
+                    result = self._run_tool(limit, client, name, args)
                     ok = not (isinstance(result, dict) and (result.get("error") or result.get("verified") is False))
                 except DeadlineExceeded as e:
                     result, ok = {"error": f"{e}; try a lighter step or another source"}, False

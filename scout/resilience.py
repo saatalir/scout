@@ -278,3 +278,31 @@ def run_with_time_limit(fn: Callable[..., T], seconds: float | None, *args: Any,
         return future.result(timeout=seconds)
     except FutureTimeout:
         raise DeadlineExceeded(f"step did not finish within {seconds:.0f}s") from None
+
+
+class StopWaiting(DeadlineExceeded):
+    """C10: the run was asked to stop and stopped waiting for a step still running (its result is discarded)."""
+
+
+def run_watched(fn: Callable[..., T], args: tuple, seconds: float | None, *, poll: float,
+                stopped: Callable[[], bool], linger: float) -> T:
+    """run_with_time_limit that also looks every `poll` seconds whether the run was asked to stop (`stopped()`,
+    which may also tell the step to end: a desktop turn's Executor.stop). Once it was, the step gets `linger` seconds
+    more to return (a desktop turn letting go of what it holds); then StopWaiting. `seconds` None: no time limit."""
+    import time as _time
+    future = _POOL.submit(fn, *args)
+    end = None if seconds is None else _time.monotonic() + seconds
+    asked_at = None
+    while True:
+        if asked_at is None and stopped():
+            asked_at = _time.monotonic()
+        limits = [x for x in (end, None if asked_at is None else asked_at + linger) if x is not None]
+        left = min(limits) - _time.monotonic() if limits else None
+        if left is not None and left <= 0:
+            if asked_at is not None:
+                raise StopWaiting(f"the run was asked to stop; stopped waiting for this step after {linger:g}s")
+            raise DeadlineExceeded(f"step did not finish within {seconds:.0f}s")
+        try:
+            return future.result(timeout=poll if left is None else min(poll, left))
+        except FutureTimeout:
+            continue
