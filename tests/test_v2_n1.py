@@ -482,3 +482,17 @@ def test_ask_asks_which_routes_on_the_terminal(stub, monkeypatch):
     monkeypatch.setattr("sys.stdin", SimpleNamespace(isatty=lambda: False))
     with pytest.raises(SystemExit, match="pass --routes"):
         scout.cli.main(["run", "q2"])
+
+
+def test_fetch_takes_routes(monkeypatch, tmp_path, capsys):
+    asked = []
+
+    @contextmanager
+    def fake(routes_, **kw):
+        asked.append(routes_)
+        raise net.TorUnavailable("tor is down")
+        yield
+    monkeypatch.setattr(net, "http_client", fake)
+    assert scout.cli.main(["fetch", "https://f.example/x.pdf", "--routes", "prefer", "--out", str(tmp_path)]) == 1
+    assert asked == [["tor", "direct"]] and capsys.readouterr().out.startswith("FAIL TorUnavailable")
+    assert scout.cli.main(["fetch", "https://f.example/x.pdf", "--routes", "nope", "--out", str(tmp_path)]) == 2
