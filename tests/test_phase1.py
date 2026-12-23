@@ -99,7 +99,9 @@ def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, text="<!doctype html><html><head><title>Sign in</title></head><body>" + "x" * 500,
                               headers={"content-type": "text/html"})
     if u.path == "/iris.zip":
-        return httpx.Response(200, content=b"PK\x03\x04" + b"5.1,3.5,1.4,0.2,Iris-setosa\n" * 50,
+        # F4: a ZIP ends with its end-of-central-directory record (22 bytes), or it was cut off
+        return httpx.Response(200, content=b"PK\x03\x04" + b"5.1,3.5,1.4,0.2,Iris-setosa\n" * 50
+                              + b"PK\x05\x06" + b"\x00" * 18,
                               headers={"content-disposition": 'attachment; filename="iris.zip"'})
     if u.path == "/article":
         return httpx.Response(200, text=ARTICLE, headers={"content-type": "text/html; charset=utf-8"})

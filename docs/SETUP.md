@@ -1180,7 +1180,9 @@ filed in the library (deduplicated), leaves the drop folder, joins the task's it
 `file`; when no other hand-off of the task is open, a task that waited for a person becomes `paused`, its next run
 is told once which file arrived, and an unattended campaign no longer skips it. One that fails is moved to
 `human-drop/<hand-off id>/refused/` with a `.reason.txt` beside it, never deleted, and the hand-off stays open.
-Hidden files and downloads still being written (`.crdownload`, `.part`) are left alone. An e-book or office file
+Hidden files and downloads still being written (`.crdownload`, `.part`) are left alone. A copy the person repaired
+elsewhere goes in `human-drop/<hand-off id>/reconstructed/` (V2 F4): the same checks, and the item is marked
+`integrity: reconstructed, not verified`. An e-book or office file
 is checked as the ZIP archive it is (`.epub`, `.docx`… keep their names), and a long file name keeps its extension.
 When the hand-off's page is already another item's source in the library (one shop page, two books), the new item
 keeps that page as `handoff_url` instead of `source_url`, so it is not taken for the other item (also with one
@@ -1228,7 +1230,43 @@ run. `task.json` and `events.jsonl` stay the record; the log is only a view.
 **Scratch.** Each task's temporary files live in `tasks/<id>/scratch/`, never in the system temp folder: a
 temporary local browser profile (with its log) and the file a browser download
 is copied through. The download of a remote browser is saved on the VM (`/tmp/scout-downloads`) before Scout
-copies it back.
+copies it back. A download in progress waits there too (`scratch/downloads/`, below).
+
+**Downloads resume (V2 F1).** `download_file` (and `save_to_library` with a `url`) fetch a file in ranged parts of
+at most 8 MB, each answer checked exactly (the status, the `Content-Range`, the length). The bytes so far and what
+is known of them (the URL, its `ETag` or `Last-Modified`, the length, the bytes so far) are kept in
+`tasks/<id>/scratch/downloads/`, so a large file that does not fit in one step's time limit ends its step cleanly
+with `partial` and how far it got; the model calls the same tool again (the repeat rule lets it), and the next step,
+or a resumed task, continues from there. A resumed part asks for the 4 KB before it again, which must be the same.
+A changed file (another validator, another length, other bytes) starts again from zero. A host that ignores ranges,
+or serves a wrong one, gets one whole-file request instead, which must fit in the step (it cannot be resumed). When
+the source publishes a hash (the `sha256` the model passes from the page the link came from, a `Digest` or
+`Repr-Digest` header, a `<file>.sha256` beside the file), the finished file must match it; a published hash that
+matches is recorded with the item (`hash_published_by`). Then the file passes the same checks as every download.
+The same code runs from the command line, with no time limit; an interrupted run continues when run again (the
+partial bytes wait in `DIR/.scout-fetch/`):
+
+```bash
+python -m scout fetch <url> [--sha256 HEX] [--out DIR] [--kind pdf|zip|csv|json|any] [--title "…"] [--tor | --no-tor]
+```
+
+It prints `OK <path> (…)` or `FAIL <why>` (exit 0 or 1); with `SCOUT_TOR=ask` and no flag it asks on the terminal.
+
+**One step from URL to library (V2 F2).** `save_to_library` with a `url` downloads, verifies and files in one
+step. The file waits only in `scratch/filing/` while it is filed, and goes into the library only verified. Filing is
+atomic: an item is written into `<library>/.scout-staging/` first and renamed into place when complete, then indexed;
+a failure anywhere removes what was written, so nothing is left half done in the library, in `downloads/` or in
+`scratch/`. For a paper with a DOI or arXiv id, free copies are tried before the publisher: arXiv, Europe PMC's
+rendered PDF (`?pdf=render`), the open-access locations OpenAlex lists, then the URL asked (first when it is a free
+archive's), OpenAlex's other locations and the PDF links of the landing page. A host that refuses twice in a task
+(401, 402, 403, 407, 451, or an HTML page instead of the file) is not asked again in that task, also after a resume,
+and the tool says so (`skipped`); a missing file (404) is not a refusal.
+
+**Re-download before repair (V2 F4).** A finished file without its trailer (a PDF without `%%EOF`, a ZIP without
+its end record) is asked once for the bytes after it; a location with none is `truncated`, and the next location is
+tried. Scout never repairs a file. When every location serves it cut off, the tool says so and suggests a hand-off:
+a copy a person repaired elsewhere goes into the hand-off's drop folder under `reconstructed/`, passes the same
+checks, and is filed with `integrity: reconstructed, not verified` in its front matter.
 
 **The report is checked against the files.** When a task finishes, what its report says was saved, downloaded,
 filed or already in the library is checked in code, at every rigor level: the model only lists those claims (one

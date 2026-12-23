@@ -495,3 +495,16 @@ def test_the_proof_is_scrubbed_of_the_task_s_secrets(tmp_path):
     text = md.read_text()
     assert "Hunter2-Secret!" not in text and read_front_matter(md)["proof"]["sha256"] == p["sha256"]
     assert read_front_matter(md)["proof"]["confidence"] == "high"
+
+
+def test_f1s_published_hash_counts_as_a_published_match():
+    # The orchestrator's link between F1 and F3 (2026-12-23): F1 keeps the hash that matched as
+    # Download.published_hash; F3 reads it (a SHA-256 compared with the file's own again).
+    from types import SimpleNamespace
+    from scout import proof
+    good = SimpleNamespace(sha256="ab" * 32, published_hash={"algorithm": "sha256", "value": "AB" * 32, "source": "x"})
+    wrong = SimpleNamespace(sha256="ab" * 32, published_hash={"algorithm": "sha256", "value": "cd" * 32, "source": "x"})
+    long = SimpleNamespace(sha256="ab" * 32, published_hash={"algorithm": "sha512", "value": "ef" * 64, "source": "x"})
+    none = SimpleNamespace(sha256="ab" * 32, published_hash=None)
+    assert proof.published_match(good) and proof.published_match(long)
+    assert not proof.published_match(wrong) and not proof.published_match(none)

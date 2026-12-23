@@ -145,26 +145,98 @@ def save_item(item: Item, *, task_id: str, body: str = "", file: Path | None = N
         item = secrets.scrubbed(item, skip=ID_FIELDS)          # the extras at any depth, whatever their keys
         body = secrets.scrub(body)
     with _SAVE_LOCK:
-        return _save_item(item, task_id=task_id, body=body, file=file)
+        try:
+            return _save_item(item, task_id=task_id, body=body, file=file)
+        except BaseException:
+            _discard_staging(library_dir())    # F2: a filing that failed leaves nothing half done in the library
+            raise
+
+
+# -- F2: filing is atomic ----------------------------------------------------------------------------------------
+# A new item is written into a staging folder inside the library first (its file and its .md), then renamed into
+# place in one step, then indexed; a failure anywhere removes what was written. A file attached to an item saved
+# earlier is copied under a temporary name, then renamed. Readers of the inbox never see an item half written.
+
+STAGING = ".scout-staging"
+
+
+def _stage(lib: Path) -> Path:
+    """A fresh staging folder for one item (under the save lock: only this save uses it)."""
+    root = lib / STAGING
+    root.mkdir(exist_ok=True)
+    stage = root / f"{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
+    stage.mkdir()
+    return stage
+
+
+def _discard_staging(lib: Path) -> None:
+    """Remove every staging folder: called under the save lock, so none belongs to a save still running here."""
+    shutil.rmtree(lib / STAGING, ignore_errors=True)
+
+
+def _append_index(lib: Path, entry: dict) -> None:
+    """One line in the index; on a failure the index is cut back to its length before, so no line is half there."""
+    path = lib / INDEX
+    size = path.stat().st_size if path.exists() else 0
+    try:
+        with open(path, "a") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+    except BaseException:
+        if path.exists():
+            os.truncate(path, size)
+        raise
+
+
+def _commit(lib: Path, stage: Path, folder: Path, entry: dict) -> None:
+    """The staged item becomes the item folder in one rename, then it is indexed; a failed index removes it."""
+    os.rename(stage, folder)
+    try:
+        _append_index(lib, entry)
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    _discard_staging(lib)                       # under the save lock: no other save is staging
+
+
+def _place_file(file: Path, stored: Path) -> None:
+    """Copy a file under a temporary name beside its place, then rename it there: never half a file in the item."""
+    tmp = stored.with_name(f".{stored.name}.scout-tmp")
+    try:
+        shutil.copy2(file, tmp)
+        os.replace(tmp, stored)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def _attach_file(lib: Path, entry: dict, file: Path, digest: str) -> Path:
     """Give a metadata-only item its verified file (the paper was saved first, its PDF found later)."""
     md = lib / entry["path"]
     stored = md.parent / file.name
-    shutil.copy2(file, stored)
-    meta = read_front_matter(md)
-    body = md.read_text().split("\n---\n", 1)[-1]
-    meta.update({"file": stored.name, "sha256": digest,
-                 "route": meta.get("route") or route_for(meta.get("source_url"), stored.name)})
-    md.write_text("---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n" + body)
-    entries = _read_index(lib)
-    for e in entries:
-        if e.get("path") == entry["path"]:
-            e.update({"sha256": digest, "file": stored.name})
-    tmp = lib / (INDEX + ".tmp")
-    tmp.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
-    os.replace(tmp, lib / INDEX)
+    old_md = md.read_text()
+    _place_file(file, stored)                   # F2: the file whole, or not at all
+    try:
+        meta = read_front_matter(md)
+        body = old_md.split("\n---\n", 1)[-1]
+        meta.update({"file": stored.name, "sha256": digest,
+                     "route": meta.get("route") or route_for(meta.get("source_url"), stored.name)})
+        md_tmp = md.with_name(f".{md.name}.scout-tmp")
+        md_tmp.write_text("---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n" + body)
+        os.replace(md_tmp, md)
+        entries = _read_index(lib)
+        for e in entries:
+            if e.get("path") == entry["path"]:
+                e.update({"sha256": digest, "file": stored.name})
+        tmp = lib / (INDEX + ".tmp")
+        tmp.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
+        os.replace(tmp, lib / INDEX)
+    except BaseException:                       # the item as it was: its .md back, the attached file gone
+        md.with_name(f".{md.name}.scout-tmp").unlink(missing_ok=True)
+        md.write_text(old_md)
+        stored.unlink(missing_ok=True)
+        raise
     return md
 
 
@@ -192,11 +264,11 @@ def _save_item(item: Item, *, task_id: str, body: str = "", file: Path | None = 
     while folder.exists():
         folder = lib / f"{item_id}-{n}"
         n += 1
-    folder.mkdir(parents=True)
+    stage = _stage(lib)                         # F2: written here first, renamed into place when complete
 
     stored = None
     if file:
-        stored = folder / file.name
+        stored = stage / file.name
         shutil.copy2(file, stored)
 
     meta = {
@@ -218,14 +290,13 @@ def _save_item(item: Item, *, task_id: str, body: str = "", file: Path | None = 
     }
     meta = {k: v for k, v in meta.items() if v not in (None, [], "")}
     md = folder / f"{folder.name}.md"
-    md.write_text("---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n\n"
+    (stage / md.name).write_text("---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n\n"
                   + f"# {item.title}\n\n" + (body.strip() + "\n" if body.strip() else ""))
 
     entry = {"path": str(md.relative_to(lib)), "doi": meta.get("doi"), "arxiv": meta.get("arxiv"),
              "url": norm_url(item.source_url), "sha256": digest, "task_id": task_id, "title": item.title,
              "year": item.year, "source": item.source, "file": meta.get("file")}
-    with open(lib / INDEX, "a") as f:
-        f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    _commit(lib, stage, folder, entry)
     return md, True
 
 

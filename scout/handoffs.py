@@ -16,6 +16,10 @@ the hand-off closes as `file`. When no other hand-off of the task is open, a tas
 that fails is moved to `human-drop/<hand-off id>/refused/` with a short `.reason.txt` beside it, never deleted; the
 hand-off stays open. A hand-off that expects no file (a sign-in, a CAPTCHA) is closed by a person's resume.
 
+V2 F4: Scout has no repair step. A file a person repaired elsewhere (a PDF rebuilt by a tool, a ZIP fixed) goes into
+the drop folder's `reconstructed/` subfolder: it passes the same checks, and its front matter says
+`integrity: reconstructed, not verified` (`INTEGRITY_RECONSTRUCTED`), since no source vouches for its bytes.
+
 The parts that vary are tables: FIELDS (the structured fields beside the reason) and CLOSINGS (the ways a hand-off
 closes). A new field or a new way of closing is one entry.
 """
@@ -36,6 +40,8 @@ from .tools import web
 DROP = "human-drop"
 REFUSED = "refused"
 KEPT = "kept"                          # a passing file whose item the library already held with another file
+RECONSTRUCTED = "reconstructed"        # F4: a file the person repaired elsewhere: filed, marked not verified
+INTEGRITY_RECONSTRUCTED = "reconstructed, not verified"
 SKIP_SUFFIXES = (".crdownload", ".part", ".partial", ".download", ".tmp")   # a download still being written
 MAX_STEPS = 20
 
@@ -214,6 +220,8 @@ def describe(h: dict) -> list[str]:
     if h.get("drop"):
         lines.append(f"  Drop the file in: {h['drop']}/ (or in {Path(h['drop']).parent}/ with a name that begins "
                      f"with {h['id']})")
+        lines.append(f"  A copy you repaired yourself goes in {h['drop']}/{RECONSTRUCTED}/: it is filed as "
+                     f"\"{INTEGRITY_RECONSTRUCTED}\"")
     for r in h.get("refused") or []:
         lines.append(f"  Refused: {r.get('file')}: {r.get('reason')}")
     if h.get("status") == "closed":
@@ -243,7 +251,7 @@ def candidates(h: dict) -> list[Path]:
     are left alone."""
     found: list[Path] = []
     d = _drop_dir(h)
-    places = [(d, lambda n: True), (d.parent, lambda n: _belongs(n, h["id"]))]
+    places = [(d, lambda n: True), (d / RECONSTRUCTED, lambda n: True), (d.parent, lambda n: _belongs(n, h["id"]))]
     for folder, wanted in places:
         if not folder.is_dir():
             continue
@@ -344,6 +352,11 @@ def _record_proof(rec: Any, md: Path, path: Path, digest: str | None, e: dict, i
         pass
 
 
+def is_reconstructed(h: dict, src: Path) -> bool:
+    """F4: a file dropped in the hand-off's reconstructed/ subfolder (a copy the person repaired elsewhere)."""
+    return src.parent.name == RECONSTRUCTED and src.parent.parent == _drop_dir(h)
+
+
 def check_file(rec: Any, h: dict, src: Path) -> dict:
     """One dropped file against its hand-off: verified and filed (the hand-off closes), or refused (moved to
     refused/ with its reason). Returns what happened."""
@@ -372,6 +385,9 @@ def check_file(rec: Any, h: dict, src: Path) -> dict:
 
     ids = _ids(e.get("identifier"))
     extra = {"handoff": h["id"], **{k: ids[k] for k in ("isbn", "identifier") if k in ids}}
+    reconstructed = is_reconstructed(h, src)
+    if reconstructed:
+        extra["integrity"] = INTEGRITY_RECONSTRUCTED
     if e.get("edition"):
         extra["edition"] = e["edition"]
     title = e.get("title") or dl.pdf_title or Path(src.name).stem
@@ -385,7 +401,9 @@ def check_file(rec: Any, h: dict, src: Path) -> dict:
     path = Path(dl.path)
     was_there = find_existing(sha256=dl.sha256) is not None
     md, created = save_item(item, task_id=rec.id, file=path,
-                            body=f"Received from a person for hand-off {h['id']}: {h.get('reason', '')}")
+                            body=f"Received from a person for hand-off {h['id']}: {h.get('reason', '')}"
+                            + ("\n\nThe person repaired this file elsewhere: reconstructed, not verified against "
+                               "any source." if reconstructed else ""))
     if created or not was_there:
         _record_proof(rec, md, path, dl.sha256, e, ids)
     path.unlink(missing_ok=True)

@@ -572,8 +572,15 @@ PUBLISHED_HASH_FIELDS = ("published_sha256", "expected_sha256")
 
 
 def published_match(download: Any) -> bool:
-    """Whether the file matched a hash its source published (F1): the Download's own claim, compared here again."""
+    """Whether the file matched a hash its source published (F1): the Download's own claim, compared here again.
+    F1 keeps the hash that matched as `Download.published_hash` ({algorithm, value, source}); a SHA-256 is compared
+    with the file's own again, a SHA-512 was compared by F1 with the bytes themselves."""
     have = getattr(download, "sha256", None)
+    ph = getattr(download, "published_hash", None)
+    if isinstance(ph, dict) and ph.get("value"):
+        if str(ph.get("algorithm") or "").lower() != "sha256":
+            return True
+        return bool(have) and str(ph["value"]).strip().lower() == str(have).lower()
     for name in PUBLISHED_HASH_FIELDS:
         want = getattr(download, name, None)
         if want and have and str(want).strip().lower() == str(have).lower():

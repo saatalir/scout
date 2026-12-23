@@ -637,6 +637,36 @@ def _profile(a) -> int:
         return 1
 
 
+def _fetch(a: argparse.Namespace) -> int:
+    """`scout fetch`: the resumable download of download_file (scout/tools/fetch.py), with no time limit; through
+    scout.net.http_client and the Tor choice (rule 10). Interrupted, the bytes so far wait for the next run."""
+    from pathlib import Path
+    import httpx
+    from . import net
+    from .tools import fetch, web
+    try:
+        fetch.normalise_sha256(a.sha256)
+    except ValueError as e:
+        print(f"error: --sha256: {e}", file=sys.stderr)
+        return 2
+    tor = decide_tor(a.tor)
+    out = Path(a.out).expanduser()
+    try:
+        with net.http_client(tor) as c:
+            d = fetch.fetch(c, a.url, out, state_dir=out / ".scout-fetch", sha256=a.sha256,
+                            expected_kind=a.kind, expected_title=a.title)
+    except KeyboardInterrupt:
+        print("\nInterrupted: the bytes so far are kept; run the same command again to continue.", file=sys.stderr)
+        return 130
+    except (httpx.HTTPError, net.TorUnavailable) as e:
+        print(f"FAIL {type(e).__name__}: {e}")
+        return 1
+    print(fetch.summary(d))
+    if isinstance(d, web.Download) and not d.verified and d.path:
+        Path(d.path).unlink(missing_ok=True)         # an unverified file is not kept
+    return 0 if isinstance(d, web.Download) and d.verified else 1
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="scout", description="Online Scout: a local-first web research agent.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -716,6 +746,16 @@ def main(argv: list[str] | None = None) -> int:
         ng.add_argument("--app", action="store_true", help="it is an app (default: a domain is a site, else an app)")
         ng.add_argument("--site", action="store_true", help="it is a site's domain")
     nsub.add_parser("list", help="every note, by app and site")
+    fch = sub.add_parser("fetch", help="download one file, resumable and verified: the code of download_file (V2 F1)")
+    fch.add_argument("url")
+    fch.add_argument("--sha256", help="the hash the source publishes for the file: it must match")
+    fch.add_argument("--out", metavar="DIR", default=".", help="where the file goes (default: this folder); the "
+                                                               "bytes of an unfinished download wait in DIR/.scout-fetch/")
+    fch.add_argument("--kind", choices=["pdf", "zip", "csv", "json", "any"], help="the kind of file expected")
+    fch.add_argument("--title", help="for a PDF: the title expected in its first pages")
+    fg = fch.add_mutually_exclusive_group()
+    fg.add_argument("--tor", dest="tor", action="store_true", default=None)
+    fg.add_argument("--no-tor", dest="tor", action="store_false")
     hof = sub.add_parser("handoffs", help="check the drop folders of open hand-offs, then list them (S6)")
     hof.add_argument("task_id", nargs="?", help="a task id, or a hand-off id (<task id>-h<n>)")
     show = sub.add_parser("show", help="print a task record")
@@ -812,6 +852,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "handoffs":
         return _handoffs(a)
+
+    if a.cmd == "fetch":
+        return _fetch(a)
 
     if a.cmd == "list":
         from . import liveness
