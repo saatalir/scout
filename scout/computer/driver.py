@@ -33,6 +33,8 @@ from .gate import Facts, Gate, Ruling, Situation
 # hover opens menus and tooltips, so the press after it is judged on the screen the move left. A new command that
 # posts nothing is one entry.
 REUSES_TABLE: tuple[type[c.Command], ...] = (c.Inspect, c.PointAt, c.Copy, c.Note, c.Done)
+# (`point "…"` finds a target and posts nothing; a line whose described target was found is the found line: a click
+# posts input, so the next line reads the table again.)
 
 CHANGED_WHILE_WAITING = "the screen changed while waiting for the approval; look again"
 
@@ -76,6 +78,12 @@ class Driver:
     `policy` is the task's approval policy (S4); `facts()` gives what the table does not (C6, C8); `ask_human` asks
     the person; `on_denial(gate, refused, url=)` records a Q8 hint (the gate's and the executor's refusals).
 
+    `resolve(cmd, situation)` (C8) is asked first for a line with a described target (`cmd.described`) and for
+    `point "…"`: it returns the line to run instead (the same command with a point), the line itself (point:
+    found, nothing to post), or a LineResult that refuses it. A line it replaced is judged on a fresh read, like any
+    other, before it runs. `review(line, verdict)` (C7's risk question) may only add a question to the person:
+    the gate applies what it returns (`Gate.decide`), never a removal.
+
     A line the person approved is judged again on a fresh read once they answered: it runs only when the answer
     is the same (the same rule and class, the same action, the same elements under every press site and the same
     focus); otherwise it is refused ("look again") and the person is not asked a second time. The time spent
@@ -88,7 +96,9 @@ class Driver:
                  executor: Executor | None = None, facts: Callable[[], Facts] | None = None,
                  ask_human: Callable[[str], bool] = lambda summary: False,
                  on_denial: Callable[..., Any] | None = None, timeout: float = OP_TIMEOUT,
-                 sleep: Callable[[float], Any] | None = None):
+                 sleep: Callable[[float], Any] | None = None,
+                 resolve: Callable[[c.Command, Situation], "c.Command | LineResult"] | None = None,
+                 review: Callable[..., str | None] | None = None):
         self.backend, self.policy = backend, policy
         self.gate = gate or Gate()
         self.on_denial = on_denial
@@ -96,6 +106,7 @@ class Driver:
         self.facts = facts or Facts
         self.ask_human = ask_human
         self.timeout = timeout
+        self.resolve, self.review = resolve, review
 
     def _executor_denied(self, gate: str, refused: str) -> None:
         if self.on_denial is not None:
@@ -112,11 +123,25 @@ class Driver:
         state: dict[str, Any] = {"situation": None, "previous": None, "held": None}
         clock = self.executor.clock
 
-        def before(cmd: c.Command) -> LineResult | None:
+        def before(cmd: c.Command) -> "LineResult | c.Command | None":
             previous = state["previous"]
             state["previous"] = cmd
             if state["situation"] is None or not isinstance(previous, REUSES_TABLE):
                 state["situation"] = self.read(mapping, source)
+            replaced = None
+            if self.resolve is not None and (cmd.described is not None or isinstance(cmd, c.PointAt)):
+                found = self.resolve(cmd, state["situation"])
+                if isinstance(found, LineResult):
+                    return found
+                if found is not cmd:
+                    if not isinstance(found, c.Command) or found.described is not None:
+                        return LineResult(cmd.line, cmd.shown(), "refused", "the described target was not found")
+                    replaced = cmd = found
+                    state["previous"] = cmd
+                    state["situation"] = self.read(mapping, source)      # judged on the screen as it is now
+            elif cmd.described is not None:
+                return LineResult(cmd.line, cmd.shown(), "refused", "a described target needs the vision role, "
+                                  "which this desktop does not have here; give X Y or an element (#N)")
             held = self.executor.held
             state["held"] = dataclasses.replace(held, keys=list(held.keys), buttons=list(held.buttons))
             asked: list[bool] = []
@@ -131,14 +156,16 @@ class Driver:
                 return answer
 
             ruling = self.gate.decide(cmd, state["situation"], self.policy, held=state["held"],
-                                      ask_human=ask, on_denial=self.on_denial)
+                                      ask_human=ask, on_denial=self.on_denial, review=self.review)
             if ruling.runs and asked:
                 now = self.read(mapping, source)
                 if not self.gate.unchanged(cmd, state["situation"], now, state["held"]):
                     ruling = Ruling(ruling.verdict, False, f"refused: {CHANGED_WHILE_WAITING}")
                 state["situation"] = now
             rulings.append(ruling)
-            return None if ruling.runs else LineResult(cmd.line, cmd.shown(), "refused", ruling.how)
+            if not ruling.runs:
+                return LineResult(cmd.line, cmd.shown(), "refused", ruling.how)
+            return replaced
 
         def after(cmd: c.Command, result: LineResult) -> None:
             self.gate.ran(cmd, state["situation"], state["held"], ok=result.status in ("done", "no-input"))

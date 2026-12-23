@@ -284,6 +284,9 @@ def _press(keys: tuple[str, ...]) -> list[Event]:
 def _need(mapping: Mapping | None, cmd: c.Command) -> Mapping:
     if mapping is None:
         raise PlanError(f"{cmd.shown()}: a pointer line needs the screenshot's mapping")
+    if cmd.described is not None:
+        raise PlanError(f"{cmd.shown()}: a described target is found just before its line runs (the driver's "
+                        "resolve step, C8); it has no position to plan yet")
     return mapping
 
 

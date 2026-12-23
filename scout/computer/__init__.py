@@ -13,6 +13,12 @@ licence; see LICENSES/freefall-MIT.txt).
   judged again before it runs.
 - `capture.py` (C5): frames for the model only when the screen changed and settled, at full resolution; `inspect`
   crops; the ring keeps PNGs, not decoded pixels.
-
-Not wired to the agent yet (C6).
+- `desktop_backend.py` (C4): the VM desktop container's backend, through `deploy/desktop/desk-helper` over ssh.
+- `loop.py` (C6): `computer_act`'s loop on an open desktop: parse, drive, settle, the results, the element table
+  as untrusted data, the frame; the agent wires it (`scout/agent.py`).
+- `prompt.py` (C6): the planner's desktop section (the grammar from the verb table, a section per platform) and
+  `plain`, untrusted text as one flat line.
+- `recording.py` (C6): password fields masked in saved frames; the optional desktop recording (SCOUT_DESKTOP_RECORD).
+- `questions.py` (C7): the typed questions (step_done, needs_replan, risk), asked of the extractor role as JSON.
+- `target.py` (C8): described targets: the element table first, else the vision role twice (the frame, a crop).
 """

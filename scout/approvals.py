@@ -493,6 +493,12 @@ def _destructive_command(a: Action) -> bool:
     return a.kind == "destructive-command"
 
 
+def _risk_unclear(a: Action) -> bool:
+    """V2 C7: the risk question about a press on a control whose name says nothing could not be answered (a
+    malformed answer or a model that failed): the person decides, never Scout."""
+    return a.kind == "risk-unclear"
+
+
 def _sign_in(a: Action) -> bool:
     return a.kind == "sign-in"
 
@@ -543,6 +549,7 @@ ACTION_CLASSES: tuple[ActionClass, ...] = (
     ActionClass("identity", _identity, {"auto": PERSON, "ask": PERSON, "deny": DENY}, "approval-identity"),
     ActionClass("unchecked-command", _unchecked_command, {"auto": PERSON, "ask": PERSON, "deny": DENY}),
     ActionClass("destructive-command", _destructive_command, {"auto": PERSON, "ask": PERSON, "deny": DENY}),
+    ActionClass("risk-unclear", _risk_unclear, {"auto": PERSON, "ask": PERSON, "deny": DENY}),
     ActionClass("sign-in", _sign_in, {"auto": ALLOW, "ask": ALLOW, "deny": ALLOW}),
     ActionClass("sign-up", _sign_up, {"auto": AUTO, "ask": PERSON, "deny": DENY}),
     ActionClass("no-change", _changes_nothing, {"auto": ALLOW, "ask": ALLOW, "deny": ALLOW}),

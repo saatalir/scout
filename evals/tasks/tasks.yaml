@@ -32,6 +32,7 @@
 #     counter_search_done: true                                         a search with purpose "counter" ran (RG4)
 #     report_mentions_conflict: true                                    the report names a disagreement between sources
 #     campaign:           true                                          paused, compacted, resumed, added each time, ended
+#     desktop_file:       {name, contains}                              a verified file copied out of the desktop (V2 C6)
 #   rigor            quick | standard | thorough for that task (phase 4: the rigor gate G4)
 #   allow_partial    the task passes "finished" when it ends on its budget with a labelled report (R7)
 #   sessions         {n, minutes}: run as a campaign of up to n sessions of that length (RG8/RG9)
@@ -283,6 +284,20 @@ tasks:
     needs: [browser]
     checks:
       verified_files: {n: 1, kind: any}
+
+  # ---------------------------------------------------------------- phase 5: computer use on the desktop (V2 C6;
+  # gate G5 when it is defined). Run alone: python -m evals.phase_tasks --phase 5 --phase-only
+  - id: k01-desktop-save-dialog
+    phase: 5
+    objective: >-
+      In the disposable desktop (desktop_open), open https://www.rfc-editor.org/rfc/rfc2549.txt in its browser
+      and save the document with the browser's own Save dialog (ctrl+s) as rfc2549.txt in the Downloads folder.
+      Then close the desktop, save the file to the library, and report what the document is about.
+    tor: false
+    needs: [desktop]
+    checks:
+      desktop_file: {name: "rfc2549", contains: "Avian Carriers"}
+      report_contains: {any: ["avian", "carrier", "pigeon"]}
 
   # ---------------------------------------------------------------- phase 4: open-ended research (gate G4)
   # Answer keys written in advance (2026-11-24); no model grading (the grader would be the agent's own model).

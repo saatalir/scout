@@ -37,6 +37,8 @@ ACTIONS = {
     "identity": Action("Upload your passport", "https://bank.example/kyc", names=("Upload",), form=POST_FORM),
     "unchecked-command": Action("press enter on terminal", kind="unchecked-command"),        # V2 C3's gate
     "destructive-command": Action("type 'rm -rf src' on terminal", kind="destructive-command"),  # V2 C3's gate
+    "risk-unclear": Action("press the unnamed control (the risk question could not be answered)", None,
+                           kind="risk-unclear"),
     "sign-in": Action("Sign in to example.org", "https://example.org/login", kind="sign-in"),
     "sign-up": Action("Sign up on example.org", "https://example.org/join", names=("Create account",),
                       form=POST_FORM, kind="sign-up"),
@@ -50,6 +52,7 @@ EXPECTED = {
     "identity": {"auto": (True, True), "ask": (True, True), "deny": (False, False)},
     "unchecked-command": {"auto": (True, True), "ask": (True, True), "deny": (False, False)},
     "destructive-command": {"auto": (True, True), "ask": (True, True), "deny": (False, False)},
+    "risk-unclear": {"auto": (True, True), "ask": (True, True), "deny": (False, False)},       # V2 C7
     "sign-in": {"auto": (True, False), "ask": (True, False), "deny": (True, False)},
     "sign-up": {"auto": (True, False), "ask": (True, True), "deny": (False, False)},       # S5: like irreversible
     "no-change": {"auto": (True, False), "ask": (True, False), "deny": (True, False)},
@@ -59,7 +62,7 @@ EXPECTED = {
 
 def test_the_table_has_every_class_in_order():
     assert [c.name for c in ACTION_CLASSES] == ["payment", "identity", "unchecked-command", "destructive-command",
-                                                 "sign-in", "sign-up", "no-change", "irreversible"]
+                                                 "risk-unclear", "sign-in", "sign-up", "no-change", "irreversible"]
     assert all(set(c.rule) == {"auto", "ask", "deny"} for c in ACTION_CLASSES)
 
 
