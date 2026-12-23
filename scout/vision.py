@@ -96,20 +96,44 @@ def _strip(text: str) -> str:
     return re.sub(r"<think>.*?</think>", "", text or "", flags=re.S).strip()
 
 
+# Where a model puts a point when it does not answer {"x": …, "y": …} at the top level (V2 C8): {"point": {"x": …,
+# "y": …}}, {"position": [x, y]} …; read as the plain shape by `parse_json`, the one place answers are read.
+POINT_KEYS = ("point", "position", "coordinates", "coords", "center", "centre", "location", "click")
+
+
+def _flat_point(obj: Any) -> Any:
+    """A dict whose point is under one of POINT_KEYS (as {"x", "y"} or [x, y]) with its x and y at the top level."""
+    if not isinstance(obj, dict) or ("x" in obj and "y" in obj):
+        return obj
+    for key in POINT_KEYS:
+        v = obj.get(key)
+        if isinstance(v, dict) and "x" in v and "y" in v:
+            return {**obj, "x": v["x"], "y": v["y"]}
+        if isinstance(v, (list, tuple)) and len(v) == 2:
+            return {**obj, "x": v[0], "y": v[1]}
+    return obj
+
+
 def parse_json(text: str) -> Any:
+    """The JSON a model answered: the whole text, a fenced block, or the first object in it (a model may write
+    words or a second object around it). A point is read as {"x": …, "y": …} wherever the model put it
+    (`POINT_KEYS`)."""
     text = _strip(text)
     fence = re.search(r"```(?:json)?\s*(.*?)```", text, re.S)
     if fence:
         text = fence.group(1).strip()
     try:
-        return json.loads(text)
+        return _flat_point(json.loads(text))
     except json.JSONDecodeError:
-        start, end = text.find("{"), text.rfind("}")
-        if start != -1 and end > start:
-            try:
-                return json.loads(text[start:end + 1])
-            except json.JSONDecodeError:
-                return None
+        pass
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r"\{", text):
+        try:
+            obj, _ = decoder.raw_decode(text, m.start())
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict):
+            return _flat_point(obj)
     return None
 
 

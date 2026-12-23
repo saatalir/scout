@@ -165,6 +165,15 @@ def evaluate(task: dict, rec, items: list[dict], files_before: int, files_after:
             out["counter_search_done"] = any(s.get("purpose") == "counter" for s in rec.state.get("searches", []))
         elif kind == "report_mentions_conflict":
             out["report_mentions_conflict"] = any(w in report for w in CONFLICT_WORDS)
+        elif kind == "desktop_file":
+            # V2 C6: what the desktop left: desktop_close copied it out and it passed verification (an unverified
+            # file is deleted), so it is in the task's downloads, or filed in the library from there
+            folder = getattr(rec, "downloads", None)
+            files = [f for f in folder.iterdir() if f.is_file()] if folder is not None and folder.is_dir() else []
+            files += [(lib / m["_entry"]["path"]).parent / str(m["file"]) for m in metas if m.get("file")]
+            files = [f for f in files if spec["name"].lower() in f.name.lower() and f.is_file()]
+            out[f"desktop_file {spec}"] = any(spec.get("contains", "").lower() in
+                                              f.read_text(errors="replace").lower() for f in files)
         elif kind == "campaign":
             out["campaign"] = _campaign_ok(rec)
         else:

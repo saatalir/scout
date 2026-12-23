@@ -759,6 +759,12 @@ class Capturer:
         self.sent = self.ring.push(self._shot(g, settled, score))
         return self.sent
 
+    def look(self) -> Shot:
+        """The settled screen as a frame, for Scout's own use (C8 finds a described target on it): not pushed to
+        the ring and not counted as sent, so the next `frame()` still compares with what the model saw."""
+        g, settled = self.settle()
+        return self._shot(g, settled, 255.0)
+
     def _shot(self, g: Grab, settled: bool, score: float) -> Shot:
         frame, img = g.frame, g.decoded.image
         region = frame.region or (0.0, 0.0, float(frame.width), float(frame.height))

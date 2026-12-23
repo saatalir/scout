@@ -29,6 +29,10 @@ applies (the element forms apply when the arguments start with `#`), its syntax 
 the command it produces. The first entry that matches decides, so specific forms come before general ones. A new
 verb is one entry and, if it produces something new, one command class.
 
+**Described targets** (V2 C8): where move, click, double and scroll take X Y, a description in quotes may stand
+instead (`click "the blue Save button" right`); it is kept as a `Described` and replaced by a point just before its
+line runs (`scout/computer/target.py`). `point "…"` only finds a target and says where it is.
+
 **Coordinates** are kept as the model wrote them, in its convention (`grid`: 0–1000 on both axes; `pixels`: the
 screenshot's pixels), and checked against that convention's range with the screenshot's size. They are converted to
 screen positions only when planned (`scout/computer/events.py`), never here. A value out of range is refused, and a
@@ -143,6 +147,17 @@ class Rect:
         return " ".join(_fmt(v) for v in (self.x, self.y, self.w, self.h))
 
 
+@dataclass(frozen=True)
+class Described:
+    """A target described in words where a position goes (`click "the blue Save button"`, V2 C8): found just before
+    its line runs, first in the element table, else by the vision role (`scout/computer/target.py`), and replaced by
+    a point; the line is then judged on the screen as it is at that moment, like any other."""
+    description: str
+
+    def text(self) -> str:
+        return quote(self.description)
+
+
 def _fmt(v: float) -> str:
     return str(int(v)) if float(v).is_integer() else f"{v:g}"
 
@@ -181,11 +196,17 @@ class Command:
         """The line as it may be recorded or shown (a result, a dry run, a log): typed text only by its length."""
         return self.text()
 
+    @property
+    def described(self) -> "Described | None":
+        """The described target this line must have found before it runs (C8), if it has one."""
+        at = getattr(self, "at", None)
+        return at if isinstance(at, Described) else None
+
 
 @dataclass(frozen=True, kw_only=True)
 class Move(Command):
     verb: ClassVar[str] = "move"
-    at: Point
+    at: "Point | Described"
 
     def text(self) -> str:
         return f"move {self.at.text()}"
@@ -194,7 +215,7 @@ class Move(Command):
 @dataclass(frozen=True, kw_only=True)
 class Click(Command):
     verb: ClassVar[str] = "click"
-    at: Point
+    at: "Point | Described"
     button: str = "left"
     count: int = 1
 
@@ -205,7 +226,7 @@ class Click(Command):
 @dataclass(frozen=True, kw_only=True)
 class Double(Command):
     verb: ClassVar[str] = "double"
-    at: Point
+    at: "Point | Described"
 
     def text(self) -> str:
         return f"double {self.at.text()}"
@@ -224,7 +245,7 @@ class Drag(Command):
 @dataclass(frozen=True, kw_only=True)
 class Scroll(Command):
     verb: ClassVar[str] = "scroll"
-    at: Point
+    at: "Point | Described"
     dx: int
     dy: int
 
@@ -549,21 +570,56 @@ def _no_more(tail: str, form: str) -> None:
 
 
 # ------------------------------------------------------------------------------------------------ verb parsers
+def _starts_quoted(rest: str) -> bool:
+    s = rest.strip()
+    return bool(s) and s[0] in QUOTES
+
+
+def _described(rest: str) -> tuple[Described, str]:
+    """A quoted description at the start of `rest` (a position's place) and what follows it."""
+    s = rest.strip()
+    q, i = QUOTES[s[0]], 1
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s):
+            i += 2
+            continue
+        if s[i] == q:
+            break
+        i += 1
+    else:
+        raise Bad("the description has no closing quote")
+    text = _short(_quoted(s[:i + 1], "description"), "description", MAX_POINT_CHARS).strip()
+    return Described(text), s[i + 1:]
+
+
+def _position(rest: str, ctx: Context, syntax: str, more: int = 0) -> tuple["Point | Described", list[str]]:
+    """X Y, or a quoted description (C8), then `more` numbers or any options (more < 0) after it."""
+    if _starts_quoted(rest):
+        at, tail = _described(rest)
+        toks = _tokens(tail)
+        if more >= 0 and len(toks) != more:
+            raise Bad(f"expected {more} numbers after the description: {syntax}")
+        return at, toks
+    if more >= 0:
+        v = _numbers(rest, 2 + more, syntax)
+        return _point(v[0], v[1], ctx), [str(x) for x in v[2:]]
+    toks = _tokens(rest)
+    if len(toks) < 2:
+        raise Bad(f"expected X Y or a description in quotes: {syntax}")
+    return _point(_num(toks[0], "X"), _num(toks[1], "Y"), ctx), toks[2:]
+
+
 def _p_move(rest: str, ctx: Context) -> dict:
-    x, y = _numbers(rest, 2, "move X Y")
-    return {"at": _point(x, y, ctx)}
+    return {"at": _position(rest, ctx, "move X Y")[0]}
 
 
 def _p_double(rest: str, ctx: Context) -> dict:
-    x, y = _numbers(rest, 2, "double X Y")
-    return {"at": _point(x, y, ctx)}
+    return {"at": _position(rest, ctx, "double X Y")[0]}
 
 
 def _p_click(rest: str, ctx: Context) -> dict:
-    toks = _tokens(rest)
-    if len(toks) < 2:
-        raise Bad("expected X Y")
-    at = _point(_num(toks[0], "X"), _num(toks[1], "Y"), ctx)
+    at, toks = _position(rest, ctx, "X Y", -1)
+    toks = ["", "", *toks]
     implied = "right" if ctx.word in ("rightclick", "right_click") else None
     button, count = None, None
     for t in toks[2:]:
@@ -591,11 +647,12 @@ def _p_drag(rest: str, ctx: Context) -> dict:
 
 
 def _p_scroll(rest: str, ctx: Context) -> dict:
-    x, y, dx, dy = _numbers(rest, 4, "scroll X Y DX DY")
+    at, toks = _position(rest, ctx, "scroll X Y DX DY", 2)
+    dx, dy = (_num(t, "every value") for t in toks)
     for d in (dx, dy):
         if abs(d) > MAX_SCROLL:
             raise Bad(f"DX and DY are screenshot pixels up to {MAX_SCROLL}")
-    return {"at": _point(x, y, ctx), "dx": round(dx), "dy": round(dy)}
+    return {"at": at, "dx": round(dx), "dy": round(dy)}
 
 
 def _p_type(rest: str, ctx: Context) -> dict:
@@ -815,11 +872,13 @@ VERBS: tuple[Verb, ...] = (
     # two-word verbs before their one-word heads
     Verb("hold mouse", "hold mouse [left|right|middle]", _p_hold_mouse, HoldMouse),
     Verb("release mouse", "release mouse [left|right|middle]", _p_release_mouse, ReleaseMouse),
-    Verb("move", "move X Y", _p_move, Move, ("hover", "mouse_move")),
-    Verb("click", "click X Y [left|right|middle] [x1|x2|x3]", _p_click, Click, ("rightclick", "right_click")),
-    Verb("double", "double X Y", _p_double, Double, ("doubleclick", "double_click", "dblclick")),
+    Verb("move", 'move X Y | move "a description"', _p_move, Move, ("hover", "mouse_move")),
+    Verb("click", 'click X Y [left|right|middle] [x1|x2|x3] | click "a description" [options]', _p_click, Click,
+         ("rightclick", "right_click")),
+    Verb("double", 'double X Y | double "a description"', _p_double, Double, ("doubleclick", "double_click",
+                                                                               "dblclick")),
     Verb("drag", "drag X1 Y1 X2 Y2", _p_drag, Drag),
-    Verb("scroll", "scroll X Y DX DY", _p_scroll, Scroll),
+    Verb("scroll", 'scroll X Y DX DY | scroll "a description" DX DY', _p_scroll, Scroll),
     Verb("type", 'type "text"', _p_type, Type, ("write",)),
     Verb("press", "press KEY or press ctrl+shift+t", _p_press, Press, ("key", "hotkey", "keypress")),
     Verb("hold", "hold KEY", _p_hold, Hold),

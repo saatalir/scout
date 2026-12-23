@@ -2,7 +2,9 @@
 Chromium, opened per task and removed when the task closes it (or ends).
 
 Scout drives it only through the `scout-browser desktop-*` helper commands over SSH (Scout's key, BatchMode),
-and only through the vision loop (`scout/vision.py`): it has no page model. The container (rootless podman) has
+and, since V2 C6, through `computer_act` (scout/computer/loop.py: command lines, the element table over AT-SPI,
+every line judged by the gate); the vision loop (`scout/vision.py`) acts there only when the desktop helper cannot be
+reached. The container (rootless podman) has
 no capabilities, a read-only root, no access to the VM's loopback services (the signed-in browsers' DevTools
 ports), and its live view (noVNC) is published on the VM's 127.0.0.1 only; Scout reaches it through an SSH tunnel.
 
@@ -41,9 +43,10 @@ from .browser.config import Profile
 DESKTOP_TOOLS = [
     {"type": "function", "function": {
         "name": "desktop_open",
-        "description": "Open a URL in a disposable desktop (a fresh browser on a virtual screen, removed afterwards). "
-                       "Only when the real browser cannot do the step: a native dialog, a plugin, a page that "
-                       "breaks under automation. Then act with the vision tools; desktop_close when done.",
+        "description": "Open a URL in a disposable desktop (a fresh browser and desktop apps on a virtual screen, "
+                       "removed afterwards). Only when the real browser cannot do the step: a native dialog, a "
+                       "plugin, a page that breaks under automation, a desktop app. Then act with computer_act "
+                       "(command lines; the answer to desktop_open is the first screen); desktop_close when done.",
         "parameters": {"type": "object", "properties": {"url": {"type": "string"}}, "required": ["url"]}}},
     {"type": "function", "function": {
         "name": "desktop_close",
@@ -217,6 +220,8 @@ class Desktop:
         self.info: dict = {}
         self.tunnel: subprocess.Popen | None = None
         self.live_view: str | None = None
+        self.local_port: int | None = None
+        self.adopted_tunnel: tuple[int, str] | None = None      # a tunnel an earlier run left for a person (C6)
 
     def helper(self, *args: str, timeout: float = 60.0) -> dict:
         return _run(hosts.run_helper(self.profile, *args, timeout=timeout))
@@ -238,15 +243,69 @@ class Desktop:
         except hosts.BrowserHostError:
             pass
         self.info = self.helper("desktop-start", self.name, "--url", url, "--geometry", geometry, timeout=150)
-        local = hosts.free_port()
+        self._open_tunnel()
+        return {"desktop": self.name, "size": f"{self.info['width']}x{self.info['height']}",
+                "live_view": self.live_view}
+
+    def _open_tunnel(self, local: int | None = None) -> None:
+        """The live view's tunnel: the VM's 127.0.0.1 view port to a free local port (rule 6: never 0.0.0.0)."""
+        local = local or hosts.free_port()
         host = self.profile.host
         self.tunnel = subprocess.Popen(
             ["ssh", *hosts.SSH_OPTS, *host.ssh_opts, "-N", "-o", "ExitOnForwardFailure=yes",
              "-L", f"127.0.0.1:{local}:127.0.0.1:{self.info['view_port']}", "--", host.target],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.local_port = local
         self.live_view = f"http://127.0.0.1:{local}/vnc.html?autoconnect=1&resize=scale"
-        return {"desktop": self.name, "size": f"{self.info['width']}x{self.info['height']}",
-                "live_view": self.live_view}
+
+    # -- V2 C6: kept for a person across a hand-off ---------------------------------------------------------------
+    def keep(self) -> dict:
+        """What the record keeps of a desktop left running for a person (a hand-off): enough to find it again and
+        to let go of its live view's tunnel later. The tunnel keeps running after this process ends."""
+        tunnel = self.tunnel
+        pid = tunnel.pid if tunnel is not None and tunnel.poll() is None else None
+        from .liveness import process_start
+        return {"info": {k: self.info.get(k) for k in ("view_port", "width", "height")},
+                "live_view": self.live_view, "local_port": getattr(self, "local_port", None), "tunnel_pid": pid,
+                "tunnel_started": process_start(pid) if pid else None}
+
+    @classmethod
+    def adopt(cls, profile: Profile, name: str, kept: dict, notify: Callable[[str], Any] = _say) -> "Desktop":
+        """The desktop a hand-off kept, found again: its container must still be running on the VM; its live view's
+        tunnel is the one left running when it is still there (the same process: pid and start time), else a new
+        one on the same local port when it is free."""
+        d = cls(profile, name, notify)
+        running = d.helper("desktop-list", timeout=60).get("desktops", [])
+        if name not in running:
+            raise hosts.BrowserHostError(f"the desktop {name} is no longer running on the VM")
+        d.info = dict(kept.get("info") or {})
+        if not d.info.get("view_port"):
+            raise hosts.BrowserHostError("the record does not say where the desktop's live view is")
+        pid, started = kept.get("tunnel_pid"), kept.get("tunnel_started")
+        from .liveness import process_start
+        if pid and started and process_start(int(pid)) == started:
+            d.adopted_tunnel = (int(pid), started)
+            d.local_port, d.live_view = kept.get("local_port"), kept.get("live_view")
+        else:
+            d._open_tunnel()
+        return d
+
+    def _end_adopted_tunnel(self) -> None:
+        """Let go of a tunnel an earlier run of this task left for a person: only that same process (pid and start
+        time checked again just before)."""
+        adopted = getattr(self, "adopted_tunnel", None)
+        self.adopted_tunnel = None
+        if not adopted:
+            return
+        import os
+        import signal
+        from .liveness import process_start
+        pid, started = adopted
+        if process_start(pid) == started:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:
+                pass
 
     def screen(self) -> "DesktopScreen":
         return DesktopScreen(self)
@@ -262,6 +321,7 @@ class Desktop:
         try:
             self.helper("desktop-stop", self.name, timeout=60)
         finally:
+            self._end_adopted_tunnel()
             if self.tunnel is not None and self.tunnel.poll() is None:
                 self.tunnel.terminate()
                 try:

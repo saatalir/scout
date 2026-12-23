@@ -77,6 +77,10 @@ BUDGETS: dict[str, Budget] = {
     "corroborate-judge": Budget("extractor", what="one batch of sources judged per claim (corroborate_report)"),
     "filecheck-claims": Budget("extractor", what="the report's claims about saved files listed (filecheck)"),
     "startup-probe": Budget("planner", what="the startup check's one call: the budget the server accepts"),
+    "image-probe": Budget("planner", what="whether the planner's model reads images: one tiny image, once a run "
+                                          "(V2 C6)"),
+    "computer-question": Budget("extractor", what="a typed question about the desktop: step_done, needs_replan, "
+                                                  "risk (V2 C7)"),
 }
 
 

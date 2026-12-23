@@ -131,6 +131,19 @@ from .browser.agent_tools import BROWSER_TOOL_NAMES, BROWSER_TOOLS, BrowserRunne
 # Phase 3: vision on the current screen (the browser page, or the desktop). Its gates are in scout/vision.py.
 from .vision import VISION_TOOL_NAMES, VISION_TOOLS, VisionTools  # noqa: E402
 from .desktop import DESKTOP_TOOL_NAMES, DESKTOP_TOOLS, Desktop, desktop_name  # noqa: E402
+# V2 C6: computer use on the open desktop (scout/computer/loop.py); offered only while a desktop is open.
+from .computer import loop as computer_loop  # noqa: E402
+from .computer import prompt as computer_prompt  # noqa: E402
+from .computer import recording as computer_recording  # noqa: E402
+from .computer.commands import MAX_LINES as COMPUTER_MAX_LINES  # noqa: E402
+
+COMPUTER_TOOL = _tool(
+    "computer_act",
+    "Act on the open desktop: command lines, one per line (at most %d a turn), in the grammar the desktop section "
+    "of the prompt lists. Scout runs them one by one through its gates and returns each line's result, the "
+    "screen's elements and the new screen." % COMPUTER_MAX_LINES,
+    {"commands": {"type": "string", "description": "Command lines, one per line, e.g. 'press #4' then "
+                                                   "'type \"report\"' then 'press enter'."}}, ["commands"])
 
 PLAYBOOK_TOOL = _tool(
     "run_playbook", "Run a known site flow (a playbook Scout named for this objective) in the browser, all steps in "
@@ -233,7 +246,8 @@ SUB_STEPS, SUB_MINUTES = 15, 15    # budget per research sub-agent
 SUB_RESERVE_SHARE, SUB_RESERVE_MIN = 0.15, 180   # parent time kept back from sub-agents for its own wrap-up (s)
 SUB_MIN_SECONDS = 120              # a part with less time than this left is not started
 SUB_EXCLUDED = ("research_subtasks", "request_approval", "hand_to_human",  # sub-agents report, never hand off,
-                *BROWSER_TOOL_NAMES, "sign_in", "sign_up", *VISION_TOOL_NAMES, *DESKTOP_TOOL_NAMES, "run_playbook")   # and research without the browser
+                *BROWSER_TOOL_NAMES, "sign_in", "sign_up", *VISION_TOOL_NAMES, *DESKTOP_TOOL_NAMES, "run_playbook",
+                "computer_act")   # and research without the browser
 
 
 RIGOR_NOTES = {
@@ -321,7 +335,9 @@ class Scout:
                  approvals: "ApprovalPolicy | None" = None, desktop_profile: str | None = None,
                  session_minutes: float | None = None, sub_stall_seconds: float = subtasks.SUB_STALL_SECONDS,
                  stop: threading.Event | None = None, on_progress: Callable[[], None] | None = None,
-                 site_moves: bool = True):
+                 site_moves: bool = True, desktop_factory: Callable[[str], Any] | None = None,
+                 computer_backend: Callable[[Any], Any] | None = None,
+                 computer_options: dict | None = None):
         if record.tor is None:
             raise ValueError("record.tor must be decided (ask the user) before the task runs")
         self.rec = record
@@ -359,6 +375,16 @@ class Scout:
         self._guards: dict[str, signin.RequestGuard] = {}   # S3: per site signed in: on the browser for the task
         self._vision: VisionTools | None = None
         self._desktop: Desktop | None = None
+        # V2 C6: computer use on the open desktop. The factories are for tests (a fake desktop and backend); the
+        # options are passed on to the session (capture settings, sleep, clock).
+        self.desktop_factory = desktop_factory
+        self.computer_backend = computer_backend or (lambda d: d.backend())
+        self.computer_options = dict(computer_options or {})
+        self._computer: computer_loop.ComputerSession | None = None
+        self._sees: dict[str, bool] = {}               # whether a role's model reads images (asked once a run)
+        self._pending_frames: list[dict] = []           # frame messages to add after this turn's tool results
+        self._desktop_losses = 0
+        self._desktop_kept = False                      # left running for a person (a hand-off)
         self.approvals = approvals or _policy_for(record)              # auto (default) | ask | deny
         self.rigor = evidence.normalize_rigor(self.rec.state.get("rigor"))   # quick (default) | standard | thorough
         if self.rigor == "quick":             # G4: quick keeps the exact tool schemas the gates G1-G3 measured
@@ -1010,8 +1036,8 @@ class Scout:
                                            self.rec.downloads, kind=kind, expected_kind="any", names=[f["name"]])
                     files.append({"file": f["name"], **self._register(got)})
             finally:
-                self._close_desktop()
-            return {"closed": True, "files": files, **({"warning": warning} if warning else {}),
+                closing = self._close_desktop()
+            return {"closed": True, "files": files, **({"warning": warning} if warning else {}), **closing,
                     "note": "Back on the browser. Pass a verified file's path to save_to_library." if files else
                             "Back on the browser. The desktop downloaded no files."}
         if self.rec.tor:
@@ -1026,23 +1052,138 @@ class Scout:
         if self._desktop is not None:
             self._close_desktop()
         try:
-            d = Desktop(self._desktop_profile(), desktop_name(self.rec.id))
+            d = self._new_desktop()
             out = d.start(url)
         except Exception as e:  # noqa: BLE001 - the VM may lack the desktop: say so, keep the task going
             return {"error": f"could not open the desktop: {e}"[:400],
                     "next": "Continue in the browser (vision tools work there), or hand_to_human."}
         self._desktop = d
+        self._desktop_losses = 0
         self.rec.state["desktop"] = {"name": d.name, "url": url}
-        return {**out, "note": "The vision tools now act on this desktop. Start with vision_look."}
+        return {**out, **self._start_computer(d)}
 
-    def _close_desktop(self) -> None:
+    def _new_desktop(self) -> Any:
+        name = desktop_name(self.rec.id)
+        if self.desktop_factory is not None:
+            return self.desktop_factory(name)
+        return Desktop(self._desktop_profile(), name)
+
+    # -- V2 C6: computer use on the open desktop ------------------------------------------------------------------
+    def _sees_images(self, role: str) -> bool:
+        """Whether the model behind `role` reads images: asked once per run (one tiny image call), never read
+        from a model's name."""
+        if role not in self._sees:
+            self._sees[role] = computer_loop.reads_images(self.llm, role)
+            trace.event(self.rec.dir, "note", text=f"the {role} role's model reads images: {self._sees[role]}")
+        return self._sees[role]
+
+    def _computer_ask(self, summary: str) -> bool:
+        """The person, asked about a desktop line (C3's gate, through S4's policy); recorded like every approval."""
+        summary = self._secrets.scrub(summary)
+        self.rec.pending_approval = summary
+        self.rec.save()
+        try:
+            return bool(self.ask_approval(summary))
+        finally:
+            self.rec.pending_approval = None
+
+    def _start_computer(self, d: Any) -> dict:
+        """The computer-use session on a desktop just opened: its first frame and element table are the answer to
+        desktop_open. When the desktop helper cannot be reached, the vision tools act there instead (D1)."""
+        self._computer = None
+        try:
+            backend = self.computer_backend(d)
+            r = backend.connect() if callable(getattr(backend, "connect", None)) else None
+            if r is not None and not r.ok:
+                raise RuntimeError(r.error)
+            recorder = (computer_recording.Recorder(self.rec.dir) if computer_recording.enabled() else None)
+            session = computer_loop.ComputerSession(
+                backend, llm=self.llm, policy=self.approvals, goal=self.rec.objective, ask_human=self._computer_ask,
+                on_denial=self._denied_by_tool, reads_images=self._sees_images,
+                shots_dir=self.rec.dir / "screenshots", recorder=recorder, **self.computer_options)
+            first = session.open()
+        except Exception as e:  # noqa: BLE001 - no computer use there: the vision tools, as before (D1)
+            close = getattr(locals().get("backend"), "close", None)
+            if callable(close):
+                try:
+                    close()
+                except Exception:  # noqa: BLE001
+                    pass
+            return {"note": f"Computer use could not start on this desktop ({str(e)[:300]}): the vision tools act "
+                            "on it instead. Start with vision_look."}
+        self._computer = session
+        self._remember_turn(first)
+        return {**first.result, "note": "Act on this desktop with computer_act (command lines). This is its first "
+                                        "screen; the desktop section of the prompt lists the commands."
+                + (" Recording is on (SCOUT_DESKTOP_RECORD): a video of the desktop is kept in the task folder, "
+                   "never sent to you." if session.recorder is not None else "")}
+
+    def _remember_turn(self, t: Any) -> None:
+        """A turn's frames for the planner (added after this turn's tool results) and its record."""
+        for path, what in t.images:
+            self._pending_frames.append({"role": "user", "content": f"[Scout] The desktop's screen: {what}.",
+                                         "scout_frame": {"paths": [path], "what": what}})
+        self.rec.state.setdefault("desktop_turns", []).append(self._secrets.scrub_obj(t.record))
+
+    def _computer_act(self, a: dict) -> Any:
+        if self._computer is None:
+            if self._desktop is not None:
+                return {"error": "computer use is not available on this desktop (the desktop helper could not be "
+                                 "reached): use the vision tools there"}
+            return {"error": "no desktop is open: desktop_open first (only for what the browser cannot do)"}
+        try:
+            t = self._computer.act(str(a.get("commands") or ""))
+        except computer_loop.DesktopLost as e:
+            return self._desktop_lost(str(e))
+        self._remember_turn(t)
+        for d in t.record.get("decisions") or []:
+            if d.get("outcome") == "approval":
+                self.rec.state.setdefault("approvals", []).append(
+                    {"action": d.get("command"), "url": None, "approved": d.get("decision") == "run",
+                     "by": d.get("how"), "class": d.get("class")})
+        return t.result if t.ok else {**t.result, "error": "a line did not run; read its reason"}
+
+    def _desktop_lost(self, cause: str) -> dict:
+        """The desktop is gone: open it again once (its state is lost); a second loss closes it."""
+        self._desktop_losses += 1
+        url = (self.rec.state.get("desktop") or {}).get("url") or "about:blank"
+        self._close_desktop()
+        if self._desktop_losses > 1:
+            return {"error": f"The desktop was lost again ({cause[:300]}); it is closed. Continue in the browser, or "
+                             "hand_to_human."}
+        try:
+            d = self._new_desktop()
+            out = d.start(url)
+        except Exception as e:  # noqa: BLE001
+            return {"error": f"The desktop was lost ({cause[:300]}) and could not be opened again ({str(e)[:200]}). "
+                             "Continue in the browser, or hand_to_human."}
+        self._desktop = d
+        self.rec.state["desktop"] = {"name": d.name, "url": url}
+        losses, started = self._desktop_losses, self._start_computer(d)
+        self._desktop_losses = losses
+        return {**out, **started, "error": f"The desktop was lost ({cause[:300]}). Scout opened a new one: "
+                                           "everything on the old one is gone (open apps, typed text, files not "
+                                           "copied out). Start again from this new screen."}
+
+    def _close_desktop(self) -> dict:
         d, self._desktop = self._desktop, None
+        session, self._computer = self._computer, None
+        self._desktop_kept = False
         self.rec.state.pop("desktop", None)
+        out: dict = {}
+        if session is not None:
+            try:
+                out = session.close()
+            except Exception:  # noqa: BLE001
+                out = {}
+            if out.get("recording"):
+                self.rec.state["desktop_recording"] = out["recording"]
         if d is not None:
             try:
                 d.stop()
             except Exception as e:  # noqa: BLE001
                 self.notify(f"could not remove the desktop {d.name}: {e}")
+        return out
 
     def _vision_call(self, name: str, a: dict) -> Any:
         self.vision.actions = self.browser.actions        # vision steps appear in the task's trace
@@ -1186,7 +1327,12 @@ class Scout:
         if name == "sign_up":
             return self._sign_up(a)
         if name in VISION_TOOL_NAMES:
+            if self._computer is not None:
+                return {"error": "On the desktop, act with computer_act (command lines); the vision_* tools are for "
+                                 "the browser."}
             return self._vision_call(name, a)
+        if name == "computer_act":
+            return self._computer_act(a)
         if name in DESKTOP_TOOL_NAMES:
             return self._desktop_call(name, a)
         if name == "run_playbook":
@@ -1411,7 +1557,8 @@ class Scout:
             t0 = time.perf_counter()
             try:
                 r = self.model_policy.call(
-                    self.llm.chat, "planner", self.rec.messages, tools=tools if tools is not None else self.tools,
+                    self.llm.chat, "planner", self._prompt_messages(),
+                    tools=tools if tools is not None else self._offered(),
                     max_tokens=budget, max_retries=0, **({"tool_choice": tool_choice} if tool_choice else {}),
                     classify=_outage,
                     on_retry=self._on_outage_retry)
@@ -1451,7 +1598,7 @@ class Scout:
                         finish_reason=_finish_reason(r), prompt_tokens=getattr(r, "prompt_tokens", None),
                         completion_tokens=done, messages=len(self.rec.messages),
                         tools=[c.function.name for c in r.tool_calls], text_chars=len(r.text or ""),
-                        offered=len(tools if tools is not None else self.tools))
+                        offered=len(tools if tools is not None else self._offered()))
             self._progress()
             if not r.tool_calls and not (r.text or "").strip() and _finish_reason(r) == "length":
                 if not final and self.deadline.expired:
@@ -1468,6 +1615,46 @@ class Scout:
                 self.notify(f"model answer cut off; retrying with max_tokens={budget}")
                 continue
             return r
+
+    def _offered(self) -> list[dict]:
+        """The tools of this turn: computer_act only while a desktop with computer use is open (V2 C6)."""
+        return self.tools + [COMPUTER_TOOL] if self._computer is not None else self.tools
+
+    def _prompt_messages(self) -> list[dict]:
+        """What the planner is sent: the record's messages, with the desktop's prompt section while one is open,
+        and the desktop's frames: the newest FRAMES_KEPT as images (when the planner reads them), older ones as one
+        line each saying what they showed (V2 C6). The record keeps only the frames' files and descriptions."""
+        msgs = self.rec.messages
+        frames = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("scout_frame")]
+        if not frames and self._computer is None:
+            return msgs
+        keep = set(frames[-computer_loop.FRAMES_KEPT:]) if frames and self._sees_images("planner") else set()
+        out: list[dict] = []
+        for i, m in enumerate(msgs):
+            if i == 0 and self._computer is not None and m.get("role") == "system":
+                shot = self._computer.last.shot if self._computer.last is not None else None
+                m = {**m, "content": f"{m['content']}\n\n" + computer_prompt.section(
+                    getattr(self._computer.backend, "platform", "linux"), self._computer.coords,
+                    width=shot.width if shot else 0, height=shot.height if shot else 0)}
+            frame = m.get("scout_frame") if isinstance(m, dict) else None
+            if frame:
+                parts = []
+                if i in keep:
+                    for path in frame.get("paths") or []:
+                        try:
+                            data = Path(path).read_bytes()
+                        except OSError:
+                            continue
+                        import base64
+                        parts.append({"type": "image_url",
+                                      "image_url": {"url": "data:image/png;base64," + base64.b64encode(data).decode()}})
+                if parts:
+                    m = {"role": "user", "content": [{"type": "text", "text": str(m.get("content") or "")}, *parts]}
+                else:
+                    m = {"role": "user", "content": f"[Scout] An earlier frame was here and was removed to save "
+                                                    f"room ({frame.get('what') or 'the desktop'})."}
+            out.append(m)
+        return out
 
     # -- Q7: a sub-agent's stop flag and progress -----------------------------------------------------
     def _on_outage_retry(self, n: int, e: BaseException, wait: float) -> None:
@@ -1791,6 +1978,7 @@ class Scout:
                             "done without it, or finish and say the file is still awaited; the hand-off stays open "
                             "and `python -m scout handoffs` checks the drop folder.")
             self.notify("resumed after the hand-off to a person")
+        self._reattach_desktop()                     # V2 C6: a desktop kept for a hand-off
         news = handoffs.news_for_model(rec)          # S6: files a person dropped, told once
         if news:
             self._nudge(news)
@@ -1855,8 +2043,10 @@ class Scout:
                     playbooks.write_trace(rec.dir / "trace.yaml", self._browser.actions, rec.objective)
                 except Exception:  # noqa: BLE001
                     pass
-            if self._desktop is not None:
-                self._close_desktop()                  # D1: disposable, whatever happened
+            if self._desktop is not None and not (self._desktop_kept and rec.status == "needs_human"):
+                self._close_desktop()                  # D1: disposable, whatever happened (C6: but a hand-off)
+            elif self._desktop is not None and self._computer is not None:
+                self._computer.close()                 # the desktop stays for the person; the connection goes
             if self._browser is not None:
                 try:
                     self._browser.close()
@@ -1965,14 +2155,22 @@ class Scout:
                 return True
             if name == "hand_to_human":
                 self._hand_over(args, call_id=c.id)
+                self._flush_frames()
                 return True
             handoff = None
-            sig = _signature(name, args)
-            st["calls"][sig] = st["calls"].get(sig, 0) + 1
-            if st["calls"][sig] > 2 and name != "request_approval":     # R4: refuse a third identical call
+            logged_args = args
+            if name == "computer_act":
+                # C6: typed text never reaches the record, the events or the messages: the lines as shown()
+                logged_args = {"commands": computer_loop.shown_commands(str(args.get("commands") or ""))}
+                self._hide_typed(c.id, logged_args)
+                sig = None
+            else:
+                sig = _signature(name, args)
+                st["calls"][sig] = st["calls"].get(sig, 0) + 1
+            if sig is not None and st["calls"][sig] > 2 and name != "request_approval":   # R4: a third identical call
                 result, ok = {"error": f"You already made this exact {name} call {st['calls'][sig] - 1} times; "
                                        "its result is above. Change the arguments or use another tool."}, False
-                step = rec.log(name, args, ok, _short(result, 500), call_id=c.id)
+                step = rec.log(name, logged_args, ok, _short(result, 500), call_id=c.id)
             else:
                 t0 = time.perf_counter()
                 self._tool_now = name
@@ -1995,16 +2193,64 @@ class Scout:
                 # S3: the choke point of every tool result: no secret sign_in used is logged or shown to the model
                 result = self._secrets.scrub_obj(result)
                 handoff = self._secrets.scrub_obj(handoff)
-                step = rec.log(name, args, ok, _short(result, 500), time.perf_counter() - t0, call_id=c.id)
+                step = rec.log(name, logged_args, ok, _short(result, 500), time.perf_counter() - t0, call_id=c.id)
             self._progress()
             trace.event(rec.dir, "tool", n=step.n, name=name, ok=ok, seconds=step.seconds, summary=step.summary[:300])
             self.notify(f"[{step.n}] {name} {'ok' if ok else 'FAILED'} ({step.seconds:.1f}s)")
             rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": _short(result)})
             if handoff is not None:                 # S3/S5: sign_in or sign_up met what a person must do
                 self._hand_over(handoff)
+                self._flush_frames()
                 return True
             self._after_step(name, ok, result)
+        self._flush_frames()
         return False
+
+    def _flush_frames(self) -> None:
+        """C6: the desktop's frames of this turn, after all of its tool results (which must follow the assistant
+        turn directly)."""
+        frames, self._pending_frames = self._pending_frames, []
+        self.rec.messages.extend(frames)
+
+    def _hide_typed(self, call_id: str, shown: dict) -> None:
+        """C6: the assistant turn's computer_act arguments as recorded: typed text by its length only."""
+        for m in reversed(self.rec.messages):
+            if m.get("role") != "assistant":
+                continue
+            for tc in m.get("tool_calls") or []:
+                if tc.get("id") == call_id:
+                    tc["function"] = {**tc.get("function", {}), "arguments": json.dumps(shown, ensure_ascii=False)}
+            return
+
+    def _reattach_desktop(self) -> None:
+        """V2 C6: a desktop an earlier run kept for a hand-off: found again (its container, its live view's tunnel)
+        with computer use on it; when it is gone, the model is told so."""
+        kept = self.rec.state.get("desktop") or {}
+        if not kept.get("kept_for") or self._desktop is not None:
+            return
+        name = kept.get("name") or desktop_name(self.rec.id)
+        try:
+            if self.desktop_factory is not None:
+                d = self.desktop_factory(name)
+                adopt = getattr(d, "adopt_kept", None)
+                if callable(adopt):
+                    adopt(kept)
+            else:
+                d = Desktop.adopt(self._desktop_profile(), name, kept)
+        except Exception as e:  # noqa: BLE001
+            self.rec.state.pop("desktop", None)
+            self._nudge(f"[Scout] The desktop kept for the hand-off is gone ({str(e)[:200]}). Open one again with "
+                        "desktop_open if the task still needs it.")
+            return
+        self._desktop = d
+        self.rec.state["desktop"] = {"name": name, "url": kept.get("url")}
+        started = self._start_computer(d)
+        self._nudge("[Scout] The desktop kept for the hand-off is open again, as the person left it. "
+                    + json.dumps({k: v for k, v in started.items() if k in ("screen", "window", "elements", "note",
+                                                                           "screen_description")},
+                                 ensure_ascii=False)[:5000])
+        self.rec.messages.extend(self._pending_frames)
+        self._pending_frames = []
 
     def _hand_over(self, args: dict, call_id: str | None = None) -> None:
         """S6: end the task in a structured hand-off to a person (hand_to_human, or sign_in's own)."""
@@ -2012,11 +2258,25 @@ class Scout:
         reason = str(args.get("reason", "")).strip()
         live = self._browser.live_view if self._browser is not None else None
         h = handoffs.make(rec, args, browser_url=st.get("browser_url"))     # S6: structured, with an id
+        desk = self._desktop
+        if desk is not None and getattr(desk, "live_view", None):
+            # V2 C6: the person works on the desktop through its live view; it stays until the hand-off is closed
+            # (the task resumed) or the task ends
+            live = desk.live_view
+            self._desktop_kept = True
+            try:
+                kept = desk.keep() if callable(getattr(desk, "keep", None)) else {"live_view": desk.live_view}
+            except Exception:  # noqa: BLE001
+                kept = {"live_view": desk.live_view}
+            st["desktop"] = {**(st.get("desktop") or {}), "kept_for": h["id"], **kept}
         st["handed_over"] = {"reason": reason, "url": st.get("browser_url"), "live_view": live,
                              "handoff": h["id"]}
         rec.status, rec.pause_reason = "needs_human", "handoff"
         self._close_session("needs_human")
-        rec.report = reason + (f"\n\nTake over in the live view: {live}" if live else
+        rec.report = reason + (f"\n\nTake over in the live view: {live}" + (
+            f" (the task's desktop, {desk.name}; it stays open until you resume the task, which closes it when the "
+            f"task ends; to remove it without resuming, run `scout-browser desktop-stop {desk.name}` on the VM)"
+            if self._desktop_kept else "") if live else
                                "\n\nTake over in the browser window on this machine." if self._browser is not None
                                else "") + (
             f"\nThe browser is at {st['browser_url']}." if st.get("browser_url") else "") + (
@@ -2027,6 +2287,7 @@ class Scout:
         rec.log("hand_to_human", args, True, reason)
         if call_id is not None:
             rec.messages.append({"role": "tool", "tool_call_id": call_id, "content": "handed over"})
+        self._flush_frames()
         rec.save()
         self.notify(f"Needs a person: {reason}")
 

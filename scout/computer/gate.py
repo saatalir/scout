@@ -850,6 +850,7 @@ ROLE_KINDS: dict[str, str] = {
     "axlink": CONTROL, "menu item": CONTROL, "axmenuitem": CONTROL, "page tab": CONTROL, "tab": CONTROL,
     "list item": CONTROL, "table cell": CONTROL, "tree item": CONTROL, "icon": CONTROL, "image": CONTROL,
     "menu": CONTROL, "slider": CONTROL, "split button": CONTROL, "push button menu": CONTROL,
+    "scroll bar": CONTROL, "scrollbar": CONTROL,
     # fields a press only ticks or picks
     "check box": CHECK, "checkbox": CHECK, "axcheckbox": CHECK, "radio button": CHECK, "radiobutton": CHECK,
     "axradiobutton": CHECK, "check menu item": CHECK, "radio menu item": CHECK, "switch": CHECK,
@@ -862,6 +863,11 @@ ROLE_KINDS: dict[str, str] = {
     "status bar": CONTAINER, "notification": CONTAINER, "axwindow": CONTAINER, "axgroup": CONTAINER,
     "axsheet": CONTAINER, "label": CONTAINER, "static": CONTAINER, "static text": CONTAINER, "heading": CONTAINER,
 }
+# Roles whose element is something else when it has no name (C4's live check, 2026-12-22: AT-SPI reports a web page's
+# link inside an unnamed `list item`, and decorative images with no name): then it only holds what is pressed.
+UNNAMED_KINDS: dict[str, str] = {"list item": CONTAINER, "image": CONTAINER}
+# Controls that change nothing when pressed, so a press on one with no name is not a press on an unknown control.
+NAMELESS_OK = frozenset({"scroll bar", "scrollbar"})
 # Browser address bars, by their exact accessible name (never a word in a label: "Email address" is a form field),
 # or named "Search with <engine> or enter address" (ADDRESS_BAR_FORMS: the start and the end of the name).
 ADDRESS_BAR_NAMES = frozenset({"address and search bar", "search or enter address", "search or enter web address"})
@@ -890,7 +896,10 @@ def role_kind(el: Element | None) -> str:
         return "unknown"
     if el.password:
         return PASSWORD
-    kind = ROLE_KINDS.get(_role(el), "unknown")
+    role = _role(el)
+    kind = ROLE_KINDS.get(role, "unknown")
+    if role in UNNAMED_KINDS and not str(el.name or "").strip():
+        kind = UNNAMED_KINDS[role]
     if kind == LINE and address_bar(el.name):
         return SEARCH
     return kind
@@ -929,6 +938,20 @@ def reveals_password(el: Element | None) -> bool:
 
 def says_captcha(el: Element | None) -> bool:
     return el is not None and any(CAPTCHA_WORDS.search(n) for n in names_of(el))
+
+
+# What a CAPTCHA or bot check is in an element table (C6): a control, a field or a frame or dialog whose own name says
+# so ("Verify you are human", "Widget containing a Cloudflare security challenge"). Text and links about CAPTCHAs (an
+# article's heading) are not one.
+CAPTCHA_ROLES = frozenset({"document frame", "document web", "frame", "dialog", "alert", "alert dialog", "panel",
+                           "embedded", "internal frame"})
+
+
+def table_shows_captcha(table: Sequence[Element] | None) -> bool:
+    """A CAPTCHA or bot check in the element table, by the names of its controls, fields, frames and dialogs."""
+    return any(says_captcha(e) and (role_kind(e) in TEXT_KINDS | {CONTROL, CHECK, "unknown"}
+                                    or _role(e) in CAPTCHA_ROLES) and _role(e) != "link"
+               for e in table or ())
 
 
 def describe(el: Element | None) -> str:
@@ -1001,8 +1024,9 @@ class Situation:
         if not r.ok:
             r = backend.elements(timeout)
         f = facts or Facts()
-        return cls(tuple(r.value) if r.ok else None, mapping, source, getattr(backend, "platform", "linux"),
-                   f.app, f.url, f.captcha, f.page, bool(getattr(backend, "disposable", False)))
+        table = tuple(r.value) if r.ok else None
+        return cls(table, mapping, source, getattr(backend, "platform", "linux"), f.app, f.url,
+                   f.captcha or table_shows_captcha(table), f.page, bool(getattr(backend, "disposable", False)))
 
     @property
     def readable(self) -> bool:
@@ -1037,8 +1061,8 @@ class Situation:
 
     def screen(self, point: c.Point) -> tuple[float, float] | None:
         """A command's point (in the model's frame) → the event position; None when it is off the frame."""
-        if self.mapping is None:
-            return None
+        if self.mapping is None or not isinstance(point, c.Point):
+            return None                     # a described target not found yet (C8) has no place: unknown
         try:
             return self.mapping.point(point)
         except ev.PlanError:
@@ -1574,7 +1598,7 @@ def _r_unknown_target(line: Line) -> str | None:
     for site in line.press_sites():
         if site is UNKNOWN:
             return "the element at the point is unknown (no element table, or the point is off the frame)"
-        controls = [e for e in site if role_kind(e) in (CONTROL, CHECK, "unknown")]
+        controls = [e for e in site if role_kind(e) in (CONTROL, CHECK, "unknown") and _role(e) not in NAMELESS_OK]
         if controls and not any(names_of(e) for e in controls):
             return f"the {describe(controls[0])} at the point has no name, so what it does is unknown"
     return None
@@ -1708,10 +1732,22 @@ class Gate:
 
     def decide(self, cmd: c.Command, situation: Situation, policy: ApprovalPolicy, *, held: ev.Held | None = None,
                ask_human: Callable[[str], bool] = lambda summary: False,
-               on_denial: Callable[..., Any] | None = None) -> Ruling:
+               on_denial: Callable[..., Any] | None = None,
+               review: Callable[[Line, Verdict], str | None] | None = None) -> Ruling:
         """Judge one line and, for an approval, ask the approval policy. Every denial becomes a Q8 hint through
-        `on_denial(gate, refused, url=)`; the refused text is the line as shown, never typed text."""
+        `on_denial(gate, refused, url=)`; the refused text is the line as shown, never typed text.
+
+        `review(line, verdict)` (C7's risk question) is asked of a line that is not denied; what it answers can only
+        add (`escalate`): "payment" or "identity" go to the person in every mode, "person" asks the person (a
+        malformed answer), "irreversible" makes an allowed line an approval; None or anything else changes
+        nothing."""
         v = self.judge(cmd, situation, held)
+        if review is not None and v.outcome != DENIED:
+            line = self.line(cmd, situation, held)
+            try:
+                v = escalate(line, v, review(line, v))
+            except Exception:  # noqa: BLE001 - a review that fails asks the person: never less than the gate
+                v = escalate(line, v, "person")
         if v.outcome == ALLOWED:
             return Ruling(v, True, "not needed")
         if v.outcome == DENIED:
@@ -1751,6 +1787,34 @@ class Gate:
             return
         key = _focus_key(target, situation)
         self.typed[key] = line.line_after() if ok else TypedLine(line.typed.text, False)
+
+
+# What a review (C7's risk question) may add to a verdict: each answer and how the line's action is marked for S4.
+ESCALATIONS: dict[str, Callable[[Action], Action]] = {
+    "payment": lambda a: dataclasses.replace(a, page_payment=True),
+    "identity": lambda a: dataclasses.replace(a, page_identity=True),
+    "person": lambda a: dataclasses.replace(a, kind="risk-unclear"),
+    "irreversible": lambda a: a,
+}
+_RANK = {"irreversible": 0, "person": 1, "identity": 2, "payment": 2}
+
+
+def escalate(line: Line, v: Verdict, answer: str | None) -> Verdict:
+    """The verdict with a review's answer added: only ever a question more, never one less. "irreversible" turns
+    an allowed line into an approval (S4's class for its mode decides); "person" asks the person (denied in deny
+    mode); "payment" and "identity" go to the person in every mode. A denied line stays denied."""
+    if v.outcome == DENIED or answer not in ESCALATIONS:
+        return v
+    if v.outcome == APPROVAL and v.action is not None:
+        if answer == "irreversible" or approvals.needs_person(v.action):
+            return v                    # already an approval at least as strict
+        base = v.action
+    else:
+        base = line.action()
+    why = f"the risk question answered {answer}"
+    action = ESCALATIONS[answer](dataclasses.replace(base, summary=f"{line.action().summary} ({why})"))
+    return Verdict(v.line, v.shown, APPROVAL, v.rule if v.outcome == APPROVAL else "risk-question",
+                   f"{v.reason}; {why}" if v.reason else why, None, action, approvals.classify(action).name, v.app)
 
 
 def _same_site(a: Any, b: Any) -> bool:

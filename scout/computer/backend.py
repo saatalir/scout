@@ -42,6 +42,8 @@ Nothing here weakens a gate: the approval gate (C3) decides each line just befor
 
 from __future__ import annotations
 
+import dataclasses
+
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -555,12 +557,13 @@ class Executor:
     # -- a turn
     def run(self, commands: Iterable[c.Command], mapping: ev.Mapping | None, *, dry: bool = False,
             write: Callable[[str], Any] | None = None,
-            before: Callable[[c.Command], LineResult | None] | None = None,
+            before: Callable[[c.Command], "LineResult | c.Command | None"] | None = None,
             after: Callable[[c.Command, LineResult], Any] | None = None) -> TurnResult:
         """Run commands (a turn's `Turn.runnable`) on the screenshot they were written for (`mapping`).
 
         `before(cmd)` is asked just before each line runs (the gate, through the driver): a LineResult it returns
-        is that line's result and the line does not run, nor any after it. `after(cmd, result)` is told each
+        is that line's result and the line does not run, nor any after it; a Command it returns runs in the line's
+        place (a described target found, C8: the same line with a point). `after(cmd, result)` is told each
         line's result. Keys and buttons held by one line stay held for the next lines of the turn.
 
         Something still held from an earlier turn, or a let-go that failed or was cut short then, is let go first;
@@ -586,6 +589,8 @@ class Executor:
                     if self.stop.is_set():
                         raise _Abort("stopped", "the run was stopped")
                     refused = before(cmd) if before is not None else None
+                    if isinstance(refused, c.Command):
+                        cmd, refused = dataclasses.replace(refused, line=cmd.line), None
                     if refused is not None:
                         results.append(refused)
                         raise _Refused()
