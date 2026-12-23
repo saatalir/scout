@@ -164,7 +164,7 @@ cp .env.example .env
 | `SCOUT_TIMEZONE` | `UTC` | The time zone non-Tor browsers report. Tor profiles always use UTC. |
 | `SCOUT_TOR` | `ask` | `ask` / `on` / `off` / `prefer` (tor, then direct); the short form of `SCOUT_ROUTES`; see §7. |
 | `SCOUT_ROUTES` | (empty) | V2 N1: the routes of a new task, in order, from `tor`, `vpn` (N2), `direct` (e.g. `tor,direct`); empty = `SCOUT_TOR`; see §7.3. |
-| `SCOUT_VPN_REGION` | (empty) | V2 N2: the vpn route's PIA region (one name, e.g. `DE Frankfurt`); empty = automatic, the exit country changes at every reconnect; see §7.4. |
+| `SCOUT_VPN_REGION` | (empty) | V2 N2: your override of the vpn route's PIA region (one name, e.g. `DE Frankfurt`); empty = Scout chooses one per task and keeps it; see §7.4. |
 | `SCOUT_SCRUB_PLACES` | `Springfield,Ohio` | Place names to remove from captured search pages (§8 step 6). |
 | `SCOUT_SCRUB_REGIONS` | `US` | ISO country codes to remove from captured pages. |
 | `SCOUT_VISION_COORDS` | (empty) | How the vision role gives a position on a screenshot: `grid` or `pixels` (below); empty = probed once per model (V2 N10), else `grid`. |
@@ -886,11 +886,12 @@ python -m scout recipes forget example.org    # remove them (learnt again from t
 
 ### 7.4 The vpn route: PIA on the browser VM (V2 N2)
 
-The `vpn` route sends a task's requests through PIA (Private Internet Access). PIA runs on the browser VM in a
-container of its own (gluetun, `scout-vpn`, rootless podman, the image pinned by digest), in its own network
-namespace, and is reachable only as an HTTP proxy on the VM's `127.0.0.1:9070`. Scout's tools reach it through an
-SSH tunnel (as Tor's SOCKS port); the `research-vpn` browser runs on the VM and uses it directly (the same flags as
-`research-tor`: no DNS outside the proxy, WebRTC only through it, no QUIC).
+The `vpn` route sends a task's requests through PIA (Private Internet Access). PIA runs on the browser VM in
+containers of its own (gluetun, rootless podman, the image pinned by digest), one per region in use
+(`scout-vpn-<region>`), each in its own network namespace and reachable only as an HTTP proxy on the VM's
+`127.0.0.1` (ports 9110-9199). Scout's tools reach it through an SSH tunnel (as Tor's SOCKS port); the browser runs on
+the VM and uses it directly, in a profile derived per region from `research-vpn` (`research-vpn-<region>`, ports
+9210-9299; the same flags as `research-tor`: no DNS outside the proxy, WebRTC only through it, no QUIC).
 
 **What you do once: the two credentials.** They are two podman secrets of the VM's Scout user, `openvpn_user` and
 `openvpn_password` (your PIA user name, `p` and digits, and its password). Create each from your own machine; the value
@@ -907,9 +908,12 @@ names exist (`podman secret ls`); it never reads, writes, passes or prints a val
 `/run/secrets/` inside its container.
 
 **What Scout does by itself.** At the start of a run that lists `vpn` (and before a browser on that route starts),
-Scout checks the container: the image is pulled when it is missing (about a minute, said with its time), the
-container is started when it is missing, stopped or runs another configuration (its label is a hash of the image and
-the settings), and Scout waits up to 90 s for the tunnel. The container stays running between tasks. A failure is
+Scout chooses the task's region (below) and checks its container: the image is pulled when it is missing (about a
+minute, said with its time), the container is started when it is missing, stopped or runs another configuration
+(its label is a hash of the image and the settings), and Scout waits up to 90 s for the tunnel. Containers stay
+running between tasks; at most 3 run at once: when another region is needed, one no live task uses is removed (a
+stopped one first, then the least recently used), never one a live task uses (the new task then goes by its other
+listed routes, or waits with `route-down`). A failure is
 named with its cause and fix: wrong credentials (`AUTH_FAILED`), no TUN device, podman missing, the image not
 downloadable, an unknown region. With the vpn alone, a vpn that cannot be used stops the task (`waiting`,
 `route-down`); with `vpn,direct` (or `vpn,tor`) the run goes on by the next listed route, and says so.
@@ -918,23 +922,33 @@ downloadable, an unknown region. With the vpn alone, a vpn that cannot be used s
 proxy fail, and the host moves only to the task's next *listed* route (never to one it does not list). Gluetun's
 health check reconnects by itself, usually within a minute or two.
 
-**The region.** `SCOUT_VPN_REGION` empty (the default) lets PIA pick a server at every connect: **the exit country
-changes at each reconnect**, and the run's start says so once. Set it to one PIA region name (gluetun's
-`SERVER_REGIONS`, e.g. `SCOUT_VPN_REGION="DE Frankfurt"`) to keep one; the next start check restarts the container
-with it. An unknown name is reported with PIA's choices in the container's log (`podman logs scout-vpn` on the VM).
+**The region: Scout chooses it.** Each task gets one region, kept in its record from its first run to its last, so a
+resumed task, its sign-ins and its site profiles keep one exit country; gluetun's reconnects stay inside the region
+(a reconnect changes the server, never the country). The run's start says which region and why. The rules, the first
+that applies deciding: your `SCOUT_VPN_REGION` (one PIA region name, e.g. `SCOUT_VPN_REGION="DE Frankfurt"`: your
+override, it always wins); the task's own region; a region the model asked for before the route first opened; PIA's
+region in the VM's own country, else the nearest one (Scout learns the VM's country once, by one request from the VM
+to an address-echo service; only the country and a rounded position are kept, in `$SCOUT_HOME/vpn.json`); else
+gluetun's own choice, then fixed for the task from the country it connected in. **The model may ask for another
+region** (the tool `vpn_region`, only in a task that lists vpn): when a page says it is not available in the current
+country, or the task is about one country's content; at most 2 changes a task, each recorded with its reason; never
+a way around a site that refuses the VPN (that is the next listed route). A name gluetun does not know is reported
+with PIA's choices in the container's log (`podman logs scout-vpn-<region>` on the VM).
 
 **How to check.**
 
 ```bash
-python scripts/vpn_check.py              # ssh, secrets, image, container, tunnel, the exit differs from the VM's own,
-                                         # with tun0 taken down a request fails, and the tunnel comes back
+python scripts/vpn_check.py              # ssh, secrets, image, the region Scout chooses, its container, its tunnel,
+                                         # the exit differs from the VM's own, with tun0 taken down a request fails,
+                                         # and the tunnel comes back in the same country
 python scripts/vpn_check.py --no-down    # the same without taking the tunnel down
-python -m scout doctor --task <id>       # the vpn probe of a task that lists vpn (or SCOUT_ROUTES=vpn,…)
+python scripts/vpn_check.py --region "UK London"   # another region
+python -m scout doctor --task <id>       # the vpn probe of a task that lists vpn, in its region (--region: another)
 python -m scout run --routes vpn "…"     # a task that goes only through the VPN
 ```
 
-`vpn_check.py` prints countries, never addresses. To remove the container (Scout starts it again when needed):
-`ssh … podman rm -f scout-vpn`.
+`vpn_check.py` prints countries, never addresses. To remove a container (Scout starts it again when needed):
+`ssh … podman rm -f scout-vpn-<region>`.
 
 ### 7.2 What the Tor profile does
 

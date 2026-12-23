@@ -77,8 +77,8 @@ IMAGE = ("docker.io/qmcgaw/gluetun@sha256:6de0e8b9654e44b83eb74b78777b5d8acd05d1
 CONTAINER_PORT = 8888       # gluetun's HTTP proxy inside its namespace (its 8000, 9999 and 53 are never published)
 # Ports on the VM's 127.0.0.1. Nothing else Scout runs there uses them: the profiles' 9301-9312, site profiles from
 # 9400, Tor's 9050, the desktops' live views 6100-6199 (`test_the_port_ranges_collide_with_nothing`).
-PROXY_PORTS = range(9110, 9200)     # 9110: the automatic container; 9111 + a region's place in REGIONS; last: an override
-BROWSER_PORTS = range(9210, 9300)   # the derived browser profiles, the same places (the automatic one is research-vpn's own)
+PROXY_PORTS = range(9110, 9200)     # 9110: the automatic one; 9111 + a region's place in REGIONS; the last: an override
+BROWSER_PORTS = range(9210, 9300)   # the derived browser profiles, by the same places (the automatic: research-vpn's)
 SECRETS = ("openvpn_user", "openvpn_password")      # podman secrets of the VM's Scout user; values never read
 LABEL = "scout.vpn.config"
 REGION_VAR = "SCOUT_VPN_REGION"
@@ -410,7 +410,8 @@ def _by_near(c: RuleContext):
 
 
 def _by_any(c: RuleContext):
-    return None, "nothing else is known: gluetun's automatic choice, then fixed for the task from the country it reports"
+    return None, ("nothing else is known: gluetun's automatic choice, then fixed for the task from the country it "
+                  "reports")
 
 
 REGION_RULES: tuple[RegionRule, ...] = (
@@ -571,7 +572,8 @@ class Failure:
 # What podman or gluetun's log says, read in order: the first match decides. A log line is matched, never shown
 # (gluetun logs the exit's public address).
 FAILURES: tuple[Failure, ...] = (
-    Failure("podman-missing", re.compile(r"podman: (command )?not found|podman: No such file|^podman=missing", re.I | re.M),
+    Failure("podman-missing",
+            re.compile(r"podman: (command )?not found|podman: No such file|^podman=missing", re.I | re.M),
             "podman is not installed on the VM", "rerun deploy/browser-vm/setup.sh on the VM (it installs podman)",
             "sh: 1: podman: not found"),
     Failure("auth", re.compile(r"AUTH_FAILED"),
