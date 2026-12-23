@@ -212,10 +212,10 @@ How to work
   If a tool says an item is already in the library, that part is done: do not fetch, save or open it again; say
   "already in the library" in the report. If you saved a paper first and download its PDF later, call
   save_to_library again with the download_path: the file is attached to the saved item.
-- When a source disagrees with what you expected or remember, report what the source says and name the
-  difference; do not search for your own answer.
   For a book, pass the edition and ISBN the objective names, and the link's text as source_label: Scout reads the
   file's own pages; when its proof says the file is another edition or ISBN, look for the one asked for.
+- When a source disagrees with what you expected or remember, report what the source says and name the
+  difference; do not search for your own answer.
 - For a dataset, download the archive its own page offers (the dataset page's Download link, often a .zip) rather
   than single files, unless the objective names a file.
 - Be efficient: decide what the objective needs, get it, save it, finish. Metadata from search_papers is enough to
