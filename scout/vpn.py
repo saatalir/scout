@@ -123,18 +123,19 @@ def _r(name: str, cc: str, country: str, lat: float, lon: float) -> Region:
     return Region(name, cc, country, lat, lon)
 
 
-# PIA's OpenVPN regions as gluetun names them (a small built-in table; a name gluetun does not know is reported by the
-# `region` failure, with gluetun's own list in its log). Each with its country and a rough position, for `near`.
+# PIA's OpenVPN regions as gluetun names them (a small built-in table, checked against the names of the pinned image:
+# tests/fixtures/gluetun-pia-regions.txt, from `podman run --rm --network none <IMAGE> format-servers
+# -private-internet-access -format markdown`; refresh it when IMAGE changes). Each with its country and a rough position, for `near`.
 REGIONS: tuple[Region, ...] = (
     _r("DE Frankfurt", "DE", "Germany", 50.1, 8.7), _r("DE Berlin", "DE", "Germany", 52.5, 13.4),
     _r("UK London", "GB", "United Kingdom", 51.5, -0.1), _r("UK Manchester", "GB", "United Kingdom", 53.5, -2.2),
     _r("France", "FR", "France", 48.9, 2.4), _r("Netherlands", "NL", "Netherlands", 52.4, 4.9),
     _r("Belgium", "BE", "Belgium", 50.8, 4.4), _r("Luxembourg", "LU", "Luxembourg", 49.6, 6.1),
     _r("Switzerland", "CH", "Switzerland", 47.4, 8.5), _r("Austria", "AT", "Austria", 48.2, 16.4),
-    _r("Italy", "IT", "Italy", 45.5, 9.2), _r("Spain", "ES", "Spain", 40.4, -3.7),
+    _r("IT Milano", "IT", "Italy", 45.5, 9.2), _r("ES Madrid", "ES", "Spain", 40.4, -3.7),
     _r("Portugal", "PT", "Portugal", 38.7, -9.1), _r("Ireland", "IE", "Ireland", 53.3, -6.3),
     _r("Denmark", "DK", "Denmark", 55.7, 12.6), _r("Norway", "NO", "Norway", 59.9, 10.8),
-    _r("Sweden", "SE", "Sweden", 59.3, 18.1), _r("Finland", "FI", "Finland", 60.2, 24.9),
+    _r("SE Stockholm", "SE", "Sweden", 59.3, 18.1), _r("FI Helsinki", "FI", "Finland", 60.2, 24.9),
     _r("Poland", "PL", "Poland", 52.2, 21.0), _r("Czech Republic", "CZ", "Czechia", 50.1, 14.4),
     _r("Hungary", "HU", "Hungary", 47.5, 19.0), _r("Romania", "RO", "Romania", 44.4, 26.1),
     _r("Bulgaria", "BG", "Bulgaria", 42.7, 23.3), _r("Greece", "GR", "Greece", 38.0, 23.7),
@@ -146,7 +147,7 @@ REGIONS: tuple[Region, ...] = (
     _r("US Seattle", "US", "United States", 47.6, -122.3), _r("CA Toronto", "CA", "Canada", 43.7, -79.4),
     _r("CA Montreal", "CA", "Canada", 45.5, -73.6), _r("CA Vancouver", "CA", "Canada", 49.3, -123.1),
     _r("Mexico", "MX", "Mexico", 19.4, -99.1), _r("Brazil", "BR", "Brazil", -23.5, -46.6),
-    _r("Japan", "JP", "Japan", 35.7, 139.7), _r("Singapore", "SG", "Singapore", 1.3, 103.8),
+    _r("JP Tokyo", "JP", "Japan", 35.7, 139.7), _r("Singapore", "SG", "Singapore", 1.3, 103.8),
     _r("Hong Kong", "HK", "Hong Kong", 22.3, 114.2), _r("India", "IN", "India", 19.1, 72.9),
     _r("AU Sydney", "AU", "Australia", -33.9, 151.2), _r("AU Melbourne", "AU", "Australia", -37.8, 145.0),
     _r("New Zealand", "NZ", "New Zealand", -36.8, 174.8), _r("South Africa", "ZA", "South Africa", -26.2, 28.0),
@@ -163,7 +164,11 @@ def slug(region: str | None) -> str:
 
 
 def known(name: str | None) -> Region | None:
-    return BY_NAME.get((name or "").strip().lower())
+    """A region by its name as gluetun names it, else by a country's name or code (its first region in REGIONS: the
+    model says "Japan", gluetun calls it "JP Tokyo")."""
+    text = (name or "").strip().lower()
+    return BY_NAME.get(text) or next((r for r in REGIONS if text and text in (r.country.lower(),
+                                                                            r.country_name.lower())), None)
 
 
 def closest(name: str, n: int = 3) -> list[str]:
@@ -397,6 +402,7 @@ def _by_record(c: RuleContext):
 def _by_asked(c: RuleContext):
     asked = (c.rec.state.get("vpn_region_asked") or {}) if c.rec is not None else {}
     r = asked.get("region")
+    r = known(r).name if r and known(r) else r              # gluetun's name for it (a country asked by name)
     return (r, f"the model asked for it: {str(asked.get('reason') or '')[:120]}") if r else None
 
 
@@ -567,6 +573,7 @@ class Failure:
     cause: str
     fix: str                  # may name {secrets}, {secrets_rm} and {target}
     example: str              # a text it must recognise (tests)
+    in_log: bool = False      # gluetun's own log can show it (else only podman's output: a pull, a run)
 
 
 # What podman or gluetun's log says, read in order: the first match decides. A log line is matched, never shown
@@ -580,16 +587,16 @@ FAILURES: tuple[Failure, ...] = (
             "PIA refused the credentials (AUTH_FAILED): the podman secrets hold a wrong user name or password",
             "create both secrets again with the right values ({secrets}; docs/SETUP.md §7.4): `ssh {target} podman "
             "secret rm {secrets_rm}`, then the two `read -rs` commands there",
-            "2026-12-23T10:00:00Z ERROR [openvpn] AUTH: Received control message: AUTH_FAILED"),
+            "2026-12-23T10:00:00Z ERROR [openvpn] AUTH: Received control message: AUTH_FAILED", in_log=True),
     Failure("no-tun", re.compile(r"/dev/net/tun|TUN device is not available", re.I),
             "the VM has no usable TUN device for the container",
             "on the VM, check that /dev/net/tun exists with mode 0666 (`ls -l /dev/net/tun`; `sudo modprobe tun` "
-            "loads it)", 'Error: crun: error gathering device information while adding custom device "/dev/net/tun"'),
+            "loads it)", 'Error: crun: error gathering device information while adding custom device "/dev/net/tun"', in_log=True),
     Failure("region", re.compile(r"region value .* is not valid|server_regions? .*not valid|no server found", re.I),
             "PIA (gluetun) has no region by that name",
             "unset SCOUT_VPN_REGION, or set it to one of gluetun's PIA region names (`ssh {target} podman logs` of the "
             "container lists them); a name in scout/vpn.py's REGIONS that gluetun does not know is fixed there",
-            'ERROR VPN settings: server selection: region value "Atlantis" is not valid'),
+            'ERROR VPN settings: server selection: region value "Atlantis" is not valid', in_log=True),
     Failure("pull", re.compile(r"manifest unknown|pinging container registry|initializing source|Error: .*pull|"
                                r"Temporary failure resolving|no such host|i/o timeout|TLS handshake", re.I),
             "the VM could not download the gluetun image",
@@ -606,8 +613,11 @@ FAILURES: tuple[Failure, ...] = (
 )
 
 
-def explain(text: str) -> Failure | None:
-    return next((f for f in FAILURES if f.pattern.search(text or "")), None)
+def explain(text: str, *, log: bool = False) -> Failure | None:
+    """The first failure the text shows. `log`: the text is gluetun's own log, read only for the failures it can
+    show (`in_log`): OpenVPN's own warnings (a TLS handshake that failed, a timeout) are gluetun retrying, never a
+    pull or a disk problem (the live check of 2026-12-23 read "TLS handshake failed" as a failed image pull)."""
+    return next((f for f in FAILURES if (f.in_log or not log) and f.pattern.search(text or "")), None)
 
 
 def _fix(f: Failure, host: Any) -> str:
@@ -703,12 +713,12 @@ class State:
             for line in reversed(self.log):
                 if UP_LINE in line:
                     return True
-                if DOWN_WORDS.search(line) or explain(line):
+                if DOWN_WORDS.search(line) or explain(line, log=True):
                     return False
         return False
 
     def failure(self) -> Failure | None:
-        return explain("\n".join(self.log))
+        return explain("\n".join(self.log), log=True)
 
     def shown(self) -> str:
         """For the doctor and the notes: never a log line."""

@@ -321,9 +321,9 @@ def test_each_region_rule(vm, monkeypatch):
     monkeypatch.delenv("SCOUT_VPN_REGION")
     fresh = record(["vpn"], vpn_region_asked={"region": "Japan", "reason": "a Japanese catalogue"})
     c = vpn.choose(fresh, vm.host)
-    assert (c.region, c.rule) == ("Japan", "asked") and "Japanese catalogue" in c.why
+    assert (c.region, c.rule) == ("JP Tokyo", "asked") and "Japanese catalogue" in c.why
     vpn.fix(fresh, c)
-    assert fresh.vpn_region == "Japan" and "vpn_region_asked" not in fresh.state
+    assert fresh.vpn_region == "JP Tokyo" and "vpn_region_asked" not in fresh.state
 
 
 def test_near_takes_the_nearest_region_when_the_vm_s_country_has_none():
@@ -396,7 +396,7 @@ def test_the_model_s_request_within_and_beyond_the_limit():
     assert vpn.request_region(rec, "UK London", "again")["changed"] is False              # no change, not counted
     assert vpn.request_region(rec, "Japan", "a Japanese archive")["changes_left"] == 0
     over = vpn.request_region(rec, "France", "a French catalogue")
-    assert "at most 2" in over["error"] and rec.vpn_region == "Japan"
+    assert "at most 2" in over["error"] and rec.vpn_region == "JP Tokyo"
     assert len(rec.state["vpn_region_changes"]) == vpn.MAX_REGION_CHANGES
     assert rec.routes == ["vpn"]                                                           # never the routes
 
@@ -406,14 +406,15 @@ def test_the_model_s_request_is_refused_with_the_closest_names_and_when_the_pers
     rec = record(["vpn"])
     out = vpn.request_region(rec, "Germny", "German content")
     assert "no PIA region" in out["error"] and "DE " in out["error"]
-    assert "DE Frankfurt, DE Berlin" in vpn.request_region(rec, "Germany", "German content")["error"]
+    by_country = vpn.request_region(record(["vpn"]), "Germany", "German content")   # a country: its first region
+    assert by_country["changed"] and by_country["region"] == "DE Frankfurt"
     assert "say why" in vpn.request_region(rec, "Japan", " ")["error"]
     assert "does not list the vpn" in vpn.request_region(record(["tor"]), "Japan", "x")["error"]
     monkeypatch.setenv("SCOUT_VPN_REGION", "DE Berlin")
     assert "wins over a request" in vpn.request_region(rec, "Japan", "x")["error"]
     monkeypatch.delenv("SCOUT_VPN_REGION")
     early = vpn.request_region(rec, "Japan", "a Japanese archive")             # before the route opened: asked
-    assert early["changed"] and rec.vpn_region is None and rec.state["vpn_region_asked"]["region"] == "Japan"
+    assert early["changed"] and rec.vpn_region is None and rec.state["vpn_region_asked"]["region"] == "JP Tokyo"
 
 
 def test_the_tool_is_offered_only_while_the_task_lists_the_vpn():
@@ -545,17 +546,18 @@ def test_two_tasks_in_two_regions_at_once(vm):
 
 def test_the_container_limit_removes_the_least_recently_used_free_one_never_a_live_task_s(vm):
     (vm.state / "pulled.txt").write_text(vpn.IMAGE + "\n")
-    for name in ("scout-vpn-japan", "scout-vpn-france", "scout-vpn-italy"):
+    for name in ("scout-vpn-japan", "scout-vpn-france", "scout-vpn-it-milano"):
         seed(vm, name)
     busy = record(["vpn"])
     busy.vpn_region = "Japan"
     live(busy)
-    vpn._used(vm.host, "scout-vpn-italy")
-    vpn._used(vm.host, "scout-vpn-france")                               # used after italy: italy goes first
+    vpn._update(lambda d: d.setdefault("used", {}).setdefault(vpn._host_key(vm.host), {}).update(
+        {"scout-vpn-it-milano": 1000.0, "scout-vpn-france": 2000.0}))  # france used later: it-milano goes first
+    # (explicit times: two _used calls in a row can fall in the same millisecond and tie)
     notes: list[str] = []
     vpn.ensure(vm.host, "DE Frankfurt", notes.append)
     assert vm.running() == ["scout-vpn-de-frankfurt", "scout-vpn-france", "scout-vpn-japan"]
-    assert any("removing the VPN container scout-vpn-italy" in n for n in notes)
+    assert any("removing the VPN container scout-vpn-it-milano" in n for n in notes)
     seed(vm, "scout-vpn-spain", status="exited")                         # a stopped one goes first
     vpn.ensure(vm.host, "UK London", notes.append)
     assert "scout-vpn-spain" not in vm.running() and "scout-vpn-japan" in vm.running()
@@ -564,7 +566,7 @@ def test_the_container_limit_removes_the_least_recently_used_free_one_never_a_li
 
 def test_at_the_limit_with_every_container_in_use_the_route_cannot_be_used_now(vm, monkeypatch):
     (vm.state / "pulled.txt").write_text(vpn.IMAGE + "\n")
-    for region in ("Japan", "France", "Italy"):
+    for region in ("Japan", "France", "IT Milano"):
         seed(vm, vpn.container_name(region))
         r = record(["vpn"])
         r.vpn_region = region
@@ -572,7 +574,7 @@ def test_at_the_limit_with_every_container_in_use_the_route_cannot_be_used_now(v
     with pytest.raises(vpn.VpnError, match="at most 3") as e:
         vpn.ensure(vm.host, "DE Frankfurt", lambda t: None)
     assert "wait until one of them ends" in str(e.value)
-    assert vm.running() == ["scout-vpn-france", "scout-vpn-italy", "scout-vpn-japan"]
+    assert vm.running() == ["scout-vpn-france", "scout-vpn-it-milano", "scout-vpn-japan"]
     monkeypatch.setattr(routes, "start_check", routes.real_start_check)  # a new vpn-only task waits: route-down
     rec = scout.agent.Scout(record(["vpn"]), llm=FakeLLM([[call("finish", report="x")]]),
                             client_factory=lambda r: mock_client()).run()
@@ -849,7 +851,7 @@ def test_a_region_change_moves_an_open_vpn_browser(vm):
     moved = []
     s._browser = SimpleNamespace(profile="research-vpn-de-frankfurt", switch=lambda to: moved.append(to))
     out = s._vpn_region({"region": "Japan", "reason": "a Japanese archive"})
-    assert out["changed"] and moved == ["research-vpn-japan"] and "moved to research-vpn-japan" in out["browser"]
+    assert out["changed"] and moved == ["research-vpn-jp-tokyo"] and "moved to research-vpn-jp-tokyo" in out["browser"]
 
 
 def test_web_search_on_the_vpn_route_uses_the_region_s_profile(vm):
@@ -952,3 +954,27 @@ def test_complete_carries_the_region():
     import inspect
     from scout import complete
     assert "new.vpn_region = old.vpn_region" in inspect.getsource(complete.make)
+
+
+# -- the orchestrator's live check of 2026-12-23 ---------------------------------------------------------------------
+
+FIXTURE = Path(__file__).parent / "fixtures" / "gluetun-pia-regions.txt"
+
+
+def test_every_built_in_region_is_one_the_pinned_gluetun_image_knows():
+    real = {line.strip() for line in FIXTURE.read_text().splitlines() if line.strip()}
+    assert len(real) > 150
+    assert [r.name for r in vpn.REGIONS if r.name not in real] == []
+    assert vpn.known("Japan").name == "JP Tokyo" and vpn.known("jp").name == "JP Tokyo"   # a country stands for one
+    assert vpn.known("greece").name == "Greece" and vpn.known("Atlantis") is None
+
+
+def test_openvpn_s_own_warnings_in_gluetun_s_log_are_gluetun_retrying_not_a_failure():
+    """Live: a UK London server did not finish its TLS handshake; "TLS handshake failed" was read as a failed pull."""
+    log = ["2026-12-23T20:40:10Z WARN [openvpn] TLS Error: TLS key negotiation failed to occur within 20 seconds "
+           "(check your network connectivity)", "2026-12-23T20:40:10Z INFO [openvpn] TLS Error: TLS handshake failed",
+           "2026-12-23T20:40:10Z INFO [openvpn] SIGTERM[soft,tls-error] received, process exiting"]
+    assert vpn.explain("\n".join(log), log=True) is None
+    assert vpn.explain("Error: initializing source docker://x: TLS handshake timeout").name == "pull"   # podman's
+    assert vpn.explain("ERROR [openvpn] AUTH: Received control message: AUTH_FAILED", log=True).name == "auth"
+    assert {f.name for f in vpn.FAILURES if f.in_log} == {"auth", "no-tun", "region"}
