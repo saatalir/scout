@@ -27,8 +27,10 @@ from .approvals import Action, ApprovalPolicy
 from .library import Item, find_existing, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
-from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_with_time_limit
+from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_watched, run_with_time_limit
 from . import budgets, campaign, evidence, handoffs, hints, liveness, redact, signin, signup, subtasks, sufficiency, trace
+from . import notes
+from . import stop as stopping
 from .subtasks import Part, PartStopped
 from .task import TaskRecord
 from .tools import academic, web
@@ -135,6 +137,7 @@ from .desktop import DESKTOP_TOOL_NAMES, DESKTOP_TOOLS, Desktop, desktop_name  #
 from .computer import loop as computer_loop  # noqa: E402
 from .computer import prompt as computer_prompt  # noqa: E402
 from .computer import recording as computer_recording  # noqa: E402
+from .computer import routines as computer_routines  # noqa: E402
 from .computer.commands import MAX_LINES as COMPUTER_MAX_LINES  # noqa: E402
 
 COMPUTER_TOOL = _tool(
@@ -403,6 +406,8 @@ class Scout:
         # turn and tool call. `on_progress` is called when a model turn finishes or a step is logged.
         self.sub_stall_seconds = sub_stall_seconds
         self.stop, self.on_progress = stop, on_progress
+        # C10: a top-level run watches its stop file (`scout stop <id>`, scout/stop.py); a part has its stop flag
+        self._stop_watch: stopping.Watcher | None = None
         self._tool_now: str | None = None        # Q8: the tool being run, for the denial hints its gates record
         self._hints_shown = False                # Q8: the record's hints are shown once per run
         st = self.rec.state
@@ -1124,6 +1129,11 @@ class Scout:
             self._pending_frames.append({"role": "user", "content": f"[Scout] The desktop's screen: {what}.",
                                          "scout_frame": {"paths": [path], "what": what}})
         self.rec.state.setdefault("desktop_turns", []).append(self._secrets.scrub_obj(t.record))
+        for d in t.record.get("decisions") or []:                 # every approval, with its class (rule 5)
+            if d.get("outcome") == "approval":
+                self.rec.state.setdefault("approvals", []).append(
+                    {"action": d.get("command"), "url": None, "approved": d.get("decision") == "run",
+                     "by": d.get("how"), "class": d.get("class")})
 
     def _computer_act(self, a: dict) -> Any:
         if self._computer is None:
@@ -1136,11 +1146,6 @@ class Scout:
         except computer_loop.DesktopLost as e:
             return self._desktop_lost(str(e))
         self._remember_turn(t)
-        for d in t.record.get("decisions") or []:
-            if d.get("outcome") == "approval":
-                self.rec.state.setdefault("approvals", []).append(
-                    {"action": d.get("command"), "url": None, "approved": d.get("decision") == "run",
-                     "by": d.get("how"), "class": d.get("class")})
         return t.result if t.ok else {**t.result, "error": "a line did not run; read its reason"}
 
     def _desktop_lost(self, cause: str) -> dict:
@@ -1205,10 +1210,27 @@ class Scout:
             except ValueError:
                 return {"error": "params must be an object of the values the playbook asks for",
                         "params": pb.for_model()["params"]}
+        if pb.kind == computer_routines.KIND:          # V2 C9: a routine, through computer_act's path
+            return self._desktop_playbook(pb, params if isinstance(params, dict) else {})
         out = playbooks.run_playbook(pb, params, call=self._browser_call, view=lambda: self.browser.view)
         self.rec.state.setdefault("playbooks", []).append(
             {"name": pb.name, "params": params, "log": out.get("log", []), "done": bool(out.get("done")),
              "failed_step": out.get("failed_step")})
+        return out
+
+    def _desktop_playbook(self, pb: Any, params: dict) -> Any:
+        """V2 C9: a desktop playbook, one step a turn on the open desktop: each step is a computer_act turn (the
+        driver and every gate), its element found by role and name in the table as it is; a step that cannot be
+        replayed hands back. Its params are typed text: recorded by their length only (as computer_act's)."""
+        if self._computer is None:
+            return {"error": "a desktop playbook runs on an open desktop with computer use: desktop_open first"}
+        try:
+            out = computer_routines.run_routine(pb, params, self._computer, remember=self._remember_turn)
+        except computer_loop.DesktopLost as e:
+            return self._desktop_lost(str(e))
+        self.rec.state.setdefault("playbooks", []).append(
+            {"name": pb.name, "kind": pb.kind, "params": _shown_params(params), "log": out.get("log", []),
+             "done": bool(out.get("done")), "failed_step": out.get("failed_step")})
         return out
 
     def _register(self, d: Any) -> Any:
@@ -1450,6 +1472,37 @@ class Scout:
         return {**out, "saved": len(rec.files), "steps": len(rec.steps), "last_step": last_text,
                 "summary": rec.report, "task_id": rec.id}
 
+    def _stop_part(self, part: Part, req: "stopping.Request") -> None:
+        """C10: a part of a task asked to stop. As for a stalled part (Q7, _give_up): its stop flag is set (it stops at
+        its next model turn or tool call) and its record frozen; the parent writes it stopped, with who and why, and
+        keeps its items. A part that had just finished is merged as usual."""
+        with part.lock:
+            if part.done:
+                child = None
+            else:
+                part.stop.set()
+                child = part.child
+                if child is not None:
+                    child.freeze()
+                    liveness.remove(child.dir)
+        if part.done:
+            self._merge_part(part)
+            return
+        if child is None:
+            return
+        rec = TaskRecord.load(child.id)
+        if rec.status == "running":
+            rec.status, rec.pause_reason = "stopped", "stopped"
+            rec.report = (f"Stopped with its parent task {self.rec.id} by {req.who} ({req.reason}), after "
+                          f"{len(rec.steps)} step(s); the {len(rec.files)} item(s) it saved are kept.")
+            rec.state["stopped"] = {**req.for_record(), "seen": round(time.time(), 3), "where": "sub-agents",
+                                    "parent": self.rec.id}
+            rec.save()
+            trace.event(rec.dir, "end", status=rec.status, pause_reason=rec.pause_reason, steps=len(rec.steps),
+                        files=len(rec.files))
+        self._merge(rec)
+        self.notify(f"  [sub {part.n}] stopped ({len(rec.files)} item(s) kept)")
+
     def _fan_out(self, parts: list[Part]) -> list[dict]:
         """Run the parts, SUB_PARALLEL at a time, each in a daemon thread (a stalled one must not hold up the
         process's exit). A part given up frees its place for the next one."""
@@ -1475,8 +1528,15 @@ class Scout:
                 p.thread = threading.Thread(target=work, args=(p,), name=f"scout-sub-{p.n}", daemon=True)
                 p.thread.start()
                 active.append(p)
-            changed.wait(poll)
+            changed.wait(min(poll, stopping.POLL_SECONDS) if self._stop_watch is not None else poll)
             changed.clear()
+            req = self._stop_watch.check("sub-agents") if self._stop_watch is not None else None
+            if req is not None:                       # C10: every part stops through its stop flag
+                for p in active:
+                    self._stop_part(p, req)
+                for p in queue:
+                    self.notify(f"  [sub {p.n}] not started: the task was stopped")
+                raise stopping.Stopped(req, self._stop_watch.where or "sub-agents")
             for p in list(active):
                 if p.done:
                     results[p.n] = self._merge_part(p)
@@ -1553,7 +1613,7 @@ class Scout:
         timed_out_at: int | None = None         # the budget of this turn's last try that timed out
         cuts = timeouts = 0
         while True:
-            self._check_stop()
+            self._check_stop("model-call")
             t0 = time.perf_counter()
             try:
                 r = self.model_policy.call(
@@ -1563,7 +1623,8 @@ class Scout:
                     classify=_outage,
                     on_retry=self._on_outage_retry)
             except Exception as e:  # noqa: BLE001
-                self._check_stop()          # a part given up while its turn hung writes nothing more, its trace included
+                self._check_stop("model-call")   # a part given up while its turn hung writes nothing more, its trace
+                                                 # included; a run asked to stop never retries it
                 allowed = MODEL_TIMEOUT_RETRIES if not self.deadline.expired else (1 if final else 0)
                 retry = _timed_out(e) and timeouts < allowed
                 smaller = budgets.after_timeout(budget, _request_timeout(self.llm), self._tokens_per_s) if retry \
@@ -1580,13 +1641,13 @@ class Scout:
                     self.notify(f"model turn timed out ({type(e).__name__}); retry {timeouts} of "
                                 f"{allowed} in {wait:.0f}s{fewer}")
                     self._progress()        # Q7: a model call that ended (timed out) is a sign of life
-                    self.model_policy.sleep(wait)
-                    self._check_stop()
+                    self._model_sleep(wait)
+                    self._check_stop("model-call")
                     continue
                 if is_transient(e):
                     raise ModelUnavailable(f"{type(e).__name__}: {e}") from e
                 raise
-            self._check_stop()              # the same when the hung turn answers after all
+            self._check_stop("model-call")   # the same when the hung turn answers after all
             seconds = time.perf_counter() - t0
             if timed_out_at is not None and budget < timed_out_at:
                 self._timeout_learnt = True     # later turns start at what fits (budgets.run_fit)
@@ -1625,9 +1686,10 @@ class Scout:
         and the desktop's frames: the newest FRAMES_KEPT as images (when the planner reads them), older ones as one
         line each saying what they showed (V2 C6). The record keeps only the frames' files and descriptions."""
         msgs = self.rec.messages
+        noted = self._notes_message()                 # V2 C9: the person's notes for the app or site in front
         frames = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("scout_frame")]
         if not frames and self._computer is None:
-            return msgs
+            return msgs + noted
         keep = set(frames[-computer_loop.FRAMES_KEPT:]) if frames and self._sees_images("planner") else set()
         out: list[dict] = []
         for i, m in enumerate(msgs):
@@ -1654,18 +1716,85 @@ class Scout:
                     m = {"role": "user", "content": f"[Scout] An earlier frame was here and was removed to save "
                                                     f"room ({frame.get('what') or 'the desktop'})."}
             out.append(m)
-        return out
+        return out + noted
+
+    def _where(self) -> "notes.Where":
+        """V2 C9: what the run is on now, for the notes: the desktop's window in front and the browser's page."""
+        window = self._computer.window() if self._computer is not None else None
+        try:
+            url = self._browser_page_url()
+        except Exception:  # noqa: BLE001 - no page known
+            url = None
+        return notes.Where(app=str(window.get("app") or "") or None if window else None,
+                           window=str(window.get("title") or "") or None if window else None, url=url)
+
+    def _notes_message(self) -> list[dict]:
+        """V2 C9: one message (never saved in the record) with the notes whose app or site is the target now; none
+        when there are none. Notes are prompt text only: no gate reads them."""
+        if self._computer is None and self._browser is None:
+            return []
+        try:
+            found = notes.for_run(self._where())
+        except Exception:  # noqa: BLE001 - notes never fail a turn
+            return []
+        text = notes.message(found)
+        if text is None:
+            return []
+        trace.event(self.rec.dir, "note", text=f"notes sent for: {', '.join(sorted({n.kind + ' ' + n.name for n in found}))}"[:500])
+        return [{"role": "user", "content": text}]
 
     # -- Q7: a sub-agent's stop flag and progress -----------------------------------------------------
     def _on_outage_retry(self, n: int, e: BaseException, wait: float) -> None:
         """Before each outage retry of a model turn: a given-up part stops here; otherwise a sign of life (Q7)."""
-        self._check_stop()
+        self._check_stop("model-call")
         self._progress()
         self.notify(f"model unreachable ({type(e).__name__}); retry {n} in {wait:.0f}s")
 
-    def _check_stop(self) -> None:
+    def _check_stop(self, where: str = "between-steps") -> None:
+        """Q7: a part given up by its parent raises PartStopped. C10: a run asked to stop (its stop file, read here:
+        `where` is one of stop.CHECKS) raises stop.Stopped."""
         if self.stop is not None and self.stop.is_set():
             raise PartStopped(f"part {self.rec.id} was given up by its parent")
+        w = self._stop_watch
+        if w is not None:
+            req = w.check(where)
+            if req is not None:
+                raise stopping.Stopped(req, w.where or where)
+
+    def _stop_requested(self, where: str) -> bool:
+        """Whether this run (or this part) was asked to stop, without raising: for the waits that must end first."""
+        if self.stop is not None and self.stop.is_set():
+            return True
+        return self._stop_watch is not None and self._stop_watch.check(where) is not None
+
+    def _model_sleep(self, seconds: float) -> None:
+        """C10: a wait between model retries that a stop ends at once (the policy's own sleep when a test set one)."""
+        sleep = getattr(self, "_policy_sleep", None) or self.model_policy.sleep
+        if sleep is not time.sleep:
+            sleep(seconds)
+        elif self._stop_watch is not None:
+            self._stop_watch.wait(seconds, "model-call")
+        elif self.stop is not None:
+            self.stop.wait(seconds)
+        else:
+            time.sleep(seconds)
+
+    def _halt_desktop_turn(self, req: Any = None) -> None:
+        """C10: a desktop turn in flight ends now: the executor's stop is set, so it lets go of every key and button
+        it holds (C2) and runs no more lines."""
+        s = self._computer
+        driver = getattr(s, "driver", None) if s is not None else None
+        executor = getattr(driver, "executor", None)
+        if executor is not None:
+            executor.stop.set()
+
+    def _run_tool(self, limit: float | None, client: Any, name: str, args: dict) -> Any:
+        """One tool call in its own thread, within `limit`; a stop is looked for while it runs (stop.CHECKS "tool").
+        research_subtasks runs here, in this thread: it has its own budgets and checks (stop.CHECKS "sub-agents")."""
+        if name == "research_subtasks":
+            return self.call(client, name, args)
+        return run_watched(self.call, (client, name, args), limit, poll=stopping.POLL_SECONDS,
+                           stopped=lambda: self._stop_requested("tool"), linger=stopping.STOP_WAIT_SECONDS)
 
     def _progress(self) -> None:
         if self.on_progress is not None:
@@ -1942,6 +2071,13 @@ class Scout:
 
     def run(self) -> TaskRecord:
         rec = self.rec
+        if self.stop is None:                         # C10: a top-level run (a part has its parent's stop flag)
+            self._stop_watch = stopping.Watcher.for_run(rec.dir)
+            self._stop_watch.clear_stale()            # an earlier run's stop file never stops this one
+            self._stop_watch.on_stop(self._halt_desktop_turn)
+            if self.model_policy.sleep is time.sleep:     # the waits between model retries end at a stop
+                self._policy_sleep = time.sleep
+                self.model_policy = replace(self.model_policy, sleep=self._model_sleep)
         if not rec.messages:
             rec.messages = [{"role": "system", "content": SYSTEM},
                             {"role": "user", "content": rec.objective + RIGOR_NOTES.get(
@@ -2022,6 +2158,8 @@ class Scout:
                     if self._handle_calls(client, r.tool_calls):
                         return rec
                     rec.save()
+        except stopping.Stopped as e:                 # C10: `scout stop <id>` (or SIGTERM after its grace period)
+            self._stopped(e)
         except ModelUnavailable as e:
             self._close_session("model unavailable")
             rec.status, rec.pause_reason = "waiting", "model-timeout"
@@ -2038,13 +2176,20 @@ class Scout:
         finally:
             if self.stop is None or not self.stop.is_set():     # a part given up: its parent wrote its end
                 trace.event(rec.dir, "end", status=rec.status, pause_reason=rec.pause_reason, steps=len(rec.steps), files=len(rec.files))
+            if rec.status == "done" and rec.state.get("desktop_turns"):
+                try:                                   # V2 C9: the desktop flows that worked, for routines
+                    computer_routines.write_trace(rec.dir / computer_routines.TRACE_FILE, rec.state["desktop_turns"])
+                except Exception:  # noqa: BLE001
+                    pass
             if self._browser is not None and rec.status == "done" and self._browser.actions:
                 try:                                   # B5: a trace of what worked, for promotion into playbooks
                     playbooks.write_trace(rec.dir / "trace.yaml", self._browser.actions, rec.objective)
                 except Exception:  # noqa: BLE001
                     pass
-            if self._desktop is not None and not (self._desktop_kept and rec.status == "needs_human"):
-                self._close_desktop()                  # D1: disposable, whatever happened (C6: but a hand-off)
+            stop_asked = self._stop_watch is not None and self._stop_watch.request is not None
+            if self._desktop is not None and (stop_asked or not (self._desktop_kept and rec.status == "needs_human")):
+                self._close_desktop()                  # D1: disposable, whatever happened (C6: but a hand-off;
+                                                       # C10: a stop closes a desktop kept for one too)
             elif self._desktop is not None and self._computer is not None:
                 self._computer.close()                 # the desktop stays for the person; the connection goes
             if self._browser is not None:
@@ -2053,8 +2198,51 @@ class Scout:
                 except Exception:  # noqa: BLE001
                     pass
                 self._browser = None
+            if stop_asked:
+                self._stop_end()
         rec.save()
         return rec
+
+    def _stopped(self, e: "stopping.Stopped") -> None:
+        """C10: the run was asked to stop. The record says who stopped it, when, why and where the run saw it; the
+        desktop and the browser are closed by run's finally, sub-agents were stopped by _fan_out."""
+        rec, req = self.rec, e.request
+        if self._stop_watch is not None and self._stop_watch.request is None:
+            self._stop_watch.trigger(req, e.where)            # SIGTERM: the desktop turn and the waits end too
+        self._close_session("stopped")
+        rec.pending_approval = None
+        rec.status, rec.pause_reason = "stopped", "stopped"
+        rec.state["stopped"] = {**req.for_record(), "seen": round(time.time(), 3), "where": e.where,
+                                "steps": len(rec.steps)}
+        rec.report = (f"Stopped by {req.who} at {req.when()} ({req.reason}), after {len(rec.steps)} step(s). "
+                      f"Run `python -m scout resume {rec.id}` to continue.")
+        trace.event(rec.dir, "stop", who=req.who, reason=req.reason, where=e.where)
+        # the last turn's calls that have no result yet were cut short (or never started): said so, so a resumed run
+        # neither repeats what partly ran (a part's items are kept) nor believes it all happened
+        msgs = rec.messages
+        last = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i].get("role") == "assistant"), None)
+        if last is not None and msgs[last].get("tool_calls"):
+            answered = {m.get("tool_call_id") for m in msgs[last + 1:] if m.get("role") == "tool"}
+            cut = [{"role": "tool", "tool_call_id": tc.get("id"),
+                    "content": "STOPPED: the task was stopped (scout stop) while or before this call ran; what it did "
+                               "may be partial. Check the record (items saved are kept) before calling it again."}
+                   for tc in msgs[last]["tool_calls"] if tc.get("id") not in answered]
+            msgs[last + 1:last + 1] = cut
+        self._nudge(f"[Scout] The task was stopped from outside by {req.who} ({req.reason}) at {req.when()}. If you "
+                    "read this, it was resumed: continue from where it stopped.")
+        self.notify(rec.report)
+
+    def _stop_end(self) -> None:
+        """C10, at the end of a run that was asked to stop: the stop file is consumed (the record keeps what it said);
+        a request that came after the run had already ended another way (done, a hand-off) is noted there."""
+        w = self._stop_watch
+        if w is None or w.request is None:
+            return
+        if self.rec.status != "stopped":
+            self.rec.state["stopped"] = {**w.request.for_record(), "seen": round(time.time(), 3),
+                                         "where": w.where, "ended_as": self.rec.status,
+                                         "note": "the run had already ended when the stop was seen"}
+        w.consume()
 
     def _handle_calls(self, client: httpx.Client, calls: list) -> bool:
         """Run one turn's tool calls. Returns True when the task ended (finish or hand-off)."""
@@ -2164,6 +2352,11 @@ class Scout:
                 logged_args = {"commands": computer_loop.shown_commands(str(args.get("commands") or ""))}
                 self._hide_typed(c.id, logged_args)
                 sig = None
+            elif name == "run_playbook" and _is_desktop_playbook(args):
+                # C9: a desktop playbook's params are typed text: by their length only, as computer_act's
+                logged_args = {**args, "params": _shown_params(args.get("params"))}
+                self._hide_typed(c.id, logged_args)
+                sig = None
             else:
                 sig = _signature(name, args)
                 st["calls"][sig] = st["calls"].get(sig, 0) + 1
@@ -2178,7 +2371,7 @@ class Scout:
                     limit = None if name == "research_subtasks" else self.tool_seconds   # it has its own budgets
                     if name == "sign_up" and limit is not None:     # S5: it waits for the confirmation mail
                         limit = max(limit, signup.TOOL_SECONDS)
-                    result = run_with_time_limit(self.call, limit, client, name, args)
+                    result = self._run_tool(limit, client, name, args)
                     ok = not (isinstance(result, dict) and (result.get("error") or result.get("verified") is False))
                 except DeadlineExceeded as e:
                     result, ok = {"error": f"{e}; try a lighter step or another source"}, False
@@ -2290,6 +2483,23 @@ class Scout:
         self._flush_frames()
         rec.save()
         self.notify(f"Needs a person: {reason}")
+
+
+def _is_desktop_playbook(args: dict) -> bool:
+    try:
+        pb = playbooks.find_playbook(str(args.get("playbook") or args.get("name") or ""))
+    except Exception:  # noqa: BLE001 - a broken playbooks folder: the tool says so itself
+        return False
+    return pb is not None and pb.kind == computer_routines.KIND
+
+
+def _shown_params(params: Any) -> Any:
+    """V2 C9: a desktop playbook's params as recorded: each value by its length (typed text is never recorded)."""
+    if isinstance(params, str):
+        return f"({len(params)} chars)"
+    if not isinstance(params, dict):
+        return params
+    return {str(k): (f"({len(v)} chars)" if isinstance(v, str) else "(a value)") for k, v in params.items()}
 
 
 def sitematch_owners(url: str, cfg: Any) -> list:

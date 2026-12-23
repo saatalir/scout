@@ -65,6 +65,8 @@ class Playbook:
     params: dict[str, dict] = field(default_factory=dict)
     steps: list[dict] = field(default_factory=list)
     path: str = ""
+    kind: str = "browser"                  # V2 C9: "desktop" = a routine, replayed on the desktop (computer/routines.py)
+    apps: list[str] = field(default_factory=list)   # a desktop playbook's app (shown to the person; words match)
 
     def matches(self, objective: str) -> bool:
         o = objective.lower()
@@ -73,7 +75,8 @@ class Playbook:
         return bool(self.words) and all(w.lower() in o for w in self.words)
 
     def for_model(self) -> dict:
-        return {"name": self.name, "description": self.description,
+        return {"name": self.name, "description": self.description, **({"kind": self.kind} if self.kind != "browser"
+                                                                       else {}),
                 "params": {k: {kk: vv for kk, vv in v.items() if kk in ("description", "required", "type", "enum")}
                            for k, v in self.params.items()}}
 
@@ -89,7 +92,16 @@ def parse_playbook(data: dict, path: str = "") -> Playbook:
     steps = data.get("steps") or []
     if not isinstance(steps, list) or not steps:
         raise PlaybookError(f"{where}: needs a list of `steps`")
-    for i, s in enumerate(steps, 1):
+    kind = str(data.get("kind") or "browser")
+    if kind not in ("browser", "desktop"):
+        raise PlaybookError(f"{where}: kind is browser (the default) or desktop, not {kind!r}")
+    if kind == "desktop":                      # V2 C9: a routine's steps (scout/computer/routines.py)
+        from .computer import routines
+        try:
+            routines.check_steps(steps, where)
+        except routines.RoutineError as e:
+            raise PlaybookError(str(e)) from None
+    for i, s in enumerate(steps if kind == "browser" else [], 1):
         kinds = [k for k in s if k in STEP_KINDS] if isinstance(s, dict) else []
         if len(kinds) != 1:
             raise PlaybookError(f"{where}: step {i} must have exactly one of {', '.join(STEP_KINDS)}: {s!r}")
@@ -99,7 +111,7 @@ def parse_playbook(data: dict, path: str = "") -> Playbook:
     params = {k: (v if isinstance(v, dict) else {"description": str(v)}) for k, v in (data.get("params") or {}).items()}
     return Playbook(name=str(data["name"]), description=str(data.get("description") or ""),
                     urls=list(m.get("urls") or []), words=list(m.get("words") or []), params=params,
-                    steps=steps, path=path)
+                    steps=steps, path=path, kind=kind, apps=[str(a) for a in m.get("apps") or []])
 
 
 def load_playbooks(directory: Path | None = None) -> list[Playbook]:

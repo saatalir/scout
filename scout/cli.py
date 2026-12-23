@@ -233,6 +233,65 @@ def _status(a) -> int:
     return 0
 
 
+def _stop(a) -> int:
+    """C10: ask a live run on this machine to stop (scout/stop.py): its stop file, then SIGTERM to that exact process
+    only after the grace period."""
+    from . import stop
+    try:
+        rec = TaskRecord.load(a.task_id)
+    except FileNotFoundError:
+        print(f"error: no task {a.task_id!r}", file=sys.stderr)
+        return 2
+    if a.grace is not None and not (0 <= a.grace <= 3600):
+        print("error: --grace must be between 0 and 3600 seconds", file=sys.stderr)
+        return 2
+    try:
+        out = stop.request_stop(rec, reason=a.reason, grace=stop.GRACE_SECONDS if a.grace is None else a.grace,
+                                say=print)
+    except stop.StopError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if out.stopped:
+        try:
+            r = TaskRecord.load(rec.id)
+            line = f"{r.id}  {r.status}" + (f" ({r.pause_reason})" if r.pause_reason else "")
+            print(line + (f". Continue with `python -m scout resume {r.id}`." if r.status == "stopped" else ""))
+        except (OSError, ValueError):
+            pass
+    return 0 if out.stopped else 1
+
+
+def _notes(a) -> int:
+    """V2 C9: the person's notes for an app or a site (scout/notes.py), in $SCOUT_HOME/notes.yaml."""
+    from . import notes
+    from .config import HomeError
+    kind = "app" if getattr(a, "app", False) else "site" if getattr(a, "site", False) else None
+    try:
+        if a.notes_cmd == "add":
+            note, n = notes.add(a.target, a.note, kind)
+            print(f"Added a note for {note.kind} {note.name} ({n} of at most {notes.MAX_PER_TARGET}). It is sent to "
+                  f"the model only while {'that app is in front on the desktop' if note.kind == 'app' else 'the browser is on that site'}.")
+            return 0
+        if a.notes_cmd == "list":
+            found = notes.load()
+            if not found:
+                print("No notes. Add one with: python -m scout notes add <app or site> \"…\"")
+            for (k, name), group in notes.grouped(found).items():
+                print(f"{k} {name}:")
+                for i, n in enumerate(group, 1):
+                    print(f"  {i}. {n.text}")
+            return 0
+        gone = notes.remove(a.target, kind, a.index)
+        if not gone:
+            print(f"No notes for {a.target}.")
+            return 1
+        print(f"Removed {len(gone)} note(s) for {gone[0].kind} {gone[0].name}.")
+        return 0
+    except (notes.NotesError, HomeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+
 def _doctor(a) -> int:
     """V2 N9: every drift probe (scout/doctor.py), one line each (or --json); exit 0 when none fails. Nothing is
     changed: not .env, not known_hosts, not the Tor choice."""
@@ -611,6 +670,26 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("task_id", nargs="?")
     st.add_argument("--live", action="store_true", help="exit 0 when a run is live on this host (prints the ids)")
     st.add_argument("--fix", action="store_true", help="correct a stale `running` record so it can be resumed")
+    stp = sub.add_parser("stop", help="end a live run of a task on this machine, cleanly (V2 C10)")
+    stp.add_argument("task_id")
+    stp.add_argument("--reason", help="why: kept in the task's record and shown in its report")
+    stp.add_argument("--grace", type=float, default=None, metavar="SECONDS",
+                     help="how long to wait for the run to end before sending it SIGTERM (default 60)")
+    nts = sub.add_parser("notes", help="your notes for an app or a site, sent to the model only while it is the "
+                                       "target (V2 C9)")
+    nsub = nts.add_subparsers(dest="notes_cmd", required=True)
+    for name, helptext in (("add", "add one plain line for an app or a site"),
+                           ("remove", "remove an app's or a site's notes (all, or --index N)")):
+        np_ = nsub.add_parser(name, help=helptext)
+        np_.add_argument("target", help="an app's name (Text Editor) or a site's domain (example.org)")
+        if name == "add":
+            np_.add_argument("note", help="the note: one line, at most 200 characters")
+        else:
+            np_.add_argument("--index", type=int, help="only the N-th note (from notes list)")
+        ng = np_.add_mutually_exclusive_group()
+        ng.add_argument("--app", action="store_true", help="it is an app (default: a domain is a site, else an app)")
+        ng.add_argument("--site", action="store_true", help="it is a site's domain")
+    nsub.add_parser("list", help="every note, by app and site")
     hof = sub.add_parser("handoffs", help="check the drop folders of open hand-offs, then list them (S6)")
     hof.add_argument("task_id", nargs="?", help="a task id, or a hand-off id (<task id>-h<n>)")
     show = sub.add_parser("show", help="print a task record")
@@ -695,6 +774,12 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "doctor":
         return _doctor(a)
+
+    if a.cmd == "stop":
+        return _stop(a)
+
+    if a.cmd == "notes":
+        return _notes(a)
 
     if a.cmd == "handoffs":
         return _handoffs(a)
@@ -934,9 +1019,11 @@ def main(argv: list[str] | None = None) -> int:
                 "ask": " (the person approves)", "deny": " (dry run)"}[policy.mode])
             if steplog is not None:
                 rec.on_step = steplog                     # Q4: one flushed line per step
+            from . import stop
             try:
-                rec = Scout(rec, ask_approval=_approve, notify=lambda m: print("  " + m), max_steps=a.max_steps,
-                            approvals=policy, session_minutes=minutes).run()
+                with stop.terminate_as_stop(rec.dir):        # C10: SIGTERM ends the run as a stop, cleanly
+                    rec = Scout(rec, ask_approval=_approve, notify=lambda m: print("  " + m), max_steps=a.max_steps,
+                                approvals=policy, session_minutes=minutes).run()
             except KeyboardInterrupt:
                 print(f"\nInterrupted. Task {rec.id}: see `python -m scout status {rec.id}`; continue with "
                       f"`python -m scout resume {rec.id}`.", file=sys.stderr)
@@ -947,7 +1034,7 @@ def main(argv: list[str] | None = None) -> int:
         if steplog is not None:
             steplog.close()
     _print_result(rec)
-    return 0 if rec.status in ("done", "paused") else 1
+    return 0 if rec.status in ("done", "paused", "stopped") else 1
 
 
 if __name__ == "__main__":
