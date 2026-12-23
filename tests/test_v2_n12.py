@@ -332,10 +332,6 @@ def test_thorough_rules_are_not_cut_short_the_guard_says_what_is_missing():
 
 
 def test_a_thorough_finish_sent_back_by_a_rule_lifts_the_finish():
-    from scout import sufficiency
-    g = P.Guard({})
-    st = g.state
-    g.st.update(finishing=True, finish_step=5)
     from scout.agent import Scout
     rec = TaskRecord.create("x", tor=False)
     rec.state["rigor"] = "thorough"
@@ -345,7 +341,7 @@ def test_a_thorough_finish_sent_back_by_a_rule_lifts_the_finish():
     assert [t["function"]["name"] for t in s._guard_offer(tools)] == ["finish", "save_to_library"]
     rec.state["sufficiency_log"] = [{"step": 4, "misses": ["Breadth"]}]
     assert len(s._guard_offer(tools)) == 3 and not s._noprog.finishing
-    assert sufficiency.MAX_REFUSALS and st is not None
+    assert s._noprog.st["actions"][-1]["rule"] == "lifted"
 
 
 @pytest.mark.parametrize("shape", ["g1", "g2", "steady"])
@@ -572,4 +568,23 @@ def test_status_text_reading():
     assert P.status_of({"error": "HTTP 429 (Retry-After 3 s)"}) == 429
     assert P.status_of({"http_status": 410}) == 410
     assert P.status_of({"error": "ConnectError: no route"}) is None
+    assert P.status_of({"error": "HTTPError: no answer from 127.0.0.1:8080"}) is None
     assert P.norm_url("HTTPS://WWW.Example.org/a/?b=1&amp;c=2#top") == "https://example.org/a?b=1&c=2"
+
+
+def test_a_share_of_stale_steps_nudges_without_four_in_a_row():
+    g = P.Guard({})
+    n = 0
+    for k, stale in enumerate([1, 1, 1, 0, 1, 1, 1, 0, 1, 1]):
+        n += 1
+        res = {"results": []} if stale else {"results": [{"url": f"https://n{k}.example.org/"}]}
+        g.judge(P.Call("web_search", {"query": f"q{k}"}, res, True), step=n)
+        assert g.st["streak"] < P.NUDGE_STREAK
+        act = g.after_turn()
+    assert act is not None and act.rule == "nudge"                   # 8 of the last 10
+    # two of every three stale, for as long as it goes: never nudged (a task that moves)
+    g = P.Guard({})
+    for k in range(30):
+        res = {"results": [{"url": f"https://m{k}.example.org/"}]} if k % 3 == 2 else {"results": []}
+        g.judge(P.Call("web_search", {"query": f"z{k}"}, res, True), step=k)
+        assert g.after_turn() is None

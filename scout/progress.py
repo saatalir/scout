@@ -120,7 +120,7 @@ def near_copy(a: frozenset[str], b: frozenset[str]) -> bool:
 
 
 URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]{}\\|^`]+", re.I)
-STATUS_RE = re.compile(r"(?:HTTP(?:StatusError)?\D{0,40}?|error '|status[\s=:]*)([1-5]\d\d)\b")
+STATUS_RE = re.compile(r"(?:HTTP(?:StatusError)?\D{0,40}?|error '|status[\s=:]*)\b([1-5]\d\d)(?![\d.])")
 RETRY_RE = re.compile(r"(?:Retry-After[\s:]*|retryAfter\W{0,3}|retry in\s*)(\d+(?:\.\d+)?)\s*s?", re.I)
 
 
