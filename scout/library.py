@@ -11,7 +11,8 @@ the knowledge library"). One item = one folder:
 Front matter fields: title, authors, year, doi, arxiv, source_url, date_retrieved,
 task_id, licence, kind (paper | dataset | page | other), route (document |
 video | audio), file, sha256, source (arxiv | openalex | crossref | web), plus
-optional extra fields such as cited_by.
+optional extra fields such as cited_by, edition and isbn (the citation asked for), and proof (V2 F3: what the
+file says about itself against that citation: scout/proof.py, written by record_proof).
 
 Deduplication: <inbox>/.scout-index.jsonl holds one line per item with its DOI,
 arXiv id, normalised URL and file hash; Scout checks it before downloading.
@@ -242,3 +243,27 @@ def read_front_matter(md: Path) -> dict:
     if not text.startswith("---\n"):
         return {}
     return yaml.safe_load(text.split("\n---\n", 1)[0][4:]) or {}
+
+
+# -- F3: the proof from the file (scout/proof.py) --------------------------------------------------------------
+
+def record_proof(md: Path, proof: dict, *, task_id: str = "") -> bool:
+    """Write the `proof` field (what the file says about itself, against the citation asked for) into an item's
+    front matter. Only when the item's file is the one the proof read (the same sha256); scrubbed like the rest of
+    the item (S3). Returns whether it was written."""
+    from .redact import lookup
+    from .task import tasks_dir
+    secrets = lookup(tasks_dir() / task_id) if task_id else None
+    if secrets is not None:
+        proof = secrets.scrubbed(proof, skip=frozenset({"sha256", "confidence", "confidence_rule", "checks",
+                                                        "editions", "year", "read_from", "source_class"}))
+    with _SAVE_LOCK:
+        meta = read_front_matter(md)
+        if not meta.get("sha256") or meta.get("sha256") != proof.get("sha256"):
+            return False
+        body = md.read_text().split("\n---\n", 1)[-1]
+        meta["proof"] = proof
+        tmp = md.with_name(md.name + ".tmp")
+        tmp.write_text("---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n" + body)
+        os.replace(tmp, md)
+    return True

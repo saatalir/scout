@@ -173,6 +173,8 @@ cp .env.example .env
 | `SCOUT_VAULT_FILE` | (empty) | The vault file; empty = `$SCOUT_HOME/vault`. |
 | `SCOUT_VAULT_KEY` | (empty) | Only on a host with no OS keyring: the vault key (§4.5). |
 | `SCOUT_SITE_PROFILES_FILE` | (empty) | The site profiles; empty = `$SCOUT_HOME/site-profiles.yaml` (§6.1). |
+| `SCOUT_SHADOW_LIBRARY_HOSTS` | (empty) | V2 F3: sites whose files are recorded as from a shadow library (comma-separated domains, subdomains included). The repository lists none (§12, "Proof from the file"). |
+| `SCOUT_PUBLISHER_HOSTS`, `SCOUT_REPOSITORY_HOSTS`, `SCOUT_PREPRINT_HOSTS` | (empty) | V2 F3: more sites of those source classes, beside the built-in lists; your lists come first. |
 
 `config/browsers.yaml` reads these with `${VAR:-default}`, so the committed config holds no machine details. `.env` is in `.gitignore`; never commit it.
 
@@ -1238,6 +1240,34 @@ keeps the result); when the task ends on its budget, it is named in the report. 
 missing or changed are flagged without the model. If the check itself fails, the task still finishes. A task
 that saved nothing is asked about only when its report has a word of saving, filing or editions (in five
 languages, accents ignored); the record line at the end of every report shows the count of items saved in any case.
+
+**Proof from the file (V2 F3).** When a verified file is filed (`save_to_library` with a download, or a file a
+person dropped for a hand-off), Scout reads what the file says about itself, never what the page or the link said:
+a PDF's first pages (the eight Q6 reads) and its metadata title, an EPUB's metadata (title, ISBN, publisher, date)
+and its first documents in reading order (the title and copyright pages), a text file's start. From that text it
+takes the title, the editions (Q6's one reading), the ISBNs (checksums checked; an ISBN-10 is compared as its
+ISBN-13), the imprint (the publisher and the latest year on the copyright line), and any DOI or arXiv id. These are
+compared with the citation asked for (the title, and the `edition`, `isbn`, `doi` and `arxiv` the model passes,
+which the objective names): each is `confirmed`, `disagrees` (another edition, another ISBN, not the title),
+`unstated` or `unreadable`; a DOI or arXiv id is only ever confirmed, since a paper's first pages cite others. The
+link's text (`source_label`) is a hint only: it never confirms anything, and a label that names another edition or
+ISBN than the file is flagged as a mislabel. The source class says where the copy came from: `person` (a hand-off
+drop), `preprint`, `repository`, `publisher` (built-in host lists of public, legitimate sites, plus your own lists
+in `SCOUT_PREPRINT_HOSTS`, `SCOUT_REPOSITORY_HOSTS`, `SCOUT_PUBLISHER_HOSTS`, which come first), `shadow-library`
+(never listed in the repository: your own `SCOUT_SHADOW_LIBRARY_HOSTS`, or the model's declaration) and `web` (any
+other site). The model may only declare `shadow-library` or `web`, so a declaration lowers trust, never raises it.
+The confidence is computed in code, by the first rule that applies: **low** when the file disagrees with the
+citation, or when no text could be read from it (a scan without a text layer; it says so); **medium** for an
+unreadable file that matches a hash its source published (F1: the file is what the source published, but its
+edition is still read); **high** when the file's own text confirms everything asked and an ISBN, DOI or arXiv id
+confirms it, or a published hash, or the source is a publisher, repository or preprint server; **medium** when it
+confirms everything asked but comes from a shadow library or an unknown site with no identifier, or when it
+confirms only part; **low** when it confirms nothing. All of it goes into the item's front matter as one field,
+`proof` (the reading, `asked`, `checks`, `source_class`, `confidence` with its rule and why, `flags`, the file's
+`sha256`), and `edition` and `isbn` as the model passed them; the model is told the confidence and any flag at
+once, and every item of the task with a flag or a low confidence is listed in the report under "Proof from the
+files", computed in code. A flagged file is still filed (it passed verification): the flag says it is not the copy
+asked for. A proof that cannot be made never blocks the filing; the item then has no `proof` field.
 
 **Denial hints.** Every refusal by a safety gate is kept in the record (`denial_hints`): an approval denied (by
 the person, by the task's `deny` mode, a payment or identity action no person approved, by
