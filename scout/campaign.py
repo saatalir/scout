@@ -249,6 +249,9 @@ def blocked_reason(rec) -> str | None:
         return f"the campaign has ended ({ended})"
     if rec.tor is None:
         return "the Tor choice was never made for this task"
+    if getattr(rec, "desktop", None) == "local":            # C11: a person's own desktop, with no one watching
+        return ("the task uses your own desktop (--desktop local), and Scout acts there only while you can see it "
+                "and take over; run it by hand")
     return None
 
 

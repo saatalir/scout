@@ -111,7 +111,22 @@ FIXED_PER_TASK: tuple[FixedPerTask, ...] = (
                  "stored approval mode", "The approval mode is fixed per task"),
     FixedPerTask("slot", lambda v: f"--slot {v}", lambda v: f"the site profile {v}",
                  "site profile (slot)", "The site profile is fixed per task"),
+    FixedPerTask("desktop", lambda v: f"--desktop {v}", lambda v: f"the {v} desktop",
+                 "desktop choice", "The desktop (the VM's or your own) is fixed per task"),
+    FixedPerTask("app", lambda v: f"--app {v}", lambda v: f"the app {v}",
+                 "app for the local desktop", "The app a local desktop is bound to is fixed per task"),
 )
+
+DESKTOPS = ("vm", "local")
+
+
+def desktop_setting() -> str:
+    """V2 C11: SCOUT_DESKTOP, the desktop of a new task (vm: the VM's disposable one; local: your own X11 session);
+    `run --desktop` overrides it. ValueError with the fix for anything else."""
+    raw = (os.environ.get("SCOUT_DESKTOP") or "vm").strip().lower()
+    if raw not in DESKTOPS:
+        raise ValueError(f"SCOUT_DESKTOP is {raw[:20]!r}. Fix: set it to vm or local (empty: vm)")
+    return raw
 
 
 def _slot_refused(slot: str | None, tor: bool | None) -> bool:
@@ -309,7 +324,9 @@ def _doctor(a) -> int:
                   f"{'on' if rec.tor else 'off'}", file=sys.stderr)
             return 2
         tor = rec.tor if tor is None else tor
-    results = doctor.run(doctor.Context(tor=tor))
+        if a.desktop is None and rec.desktop:
+            a.desktop = rec.desktop
+    results = doctor.run(doctor.Context(tor=tor, desktop=a.desktop))
     if a.json:
         print(json.dumps(doctor.as_json(results), indent=1))
     else:
@@ -640,6 +657,11 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--log", metavar="FILE", help=log_help)
     slot_help = "use this site profile (python -m scout profile list) for the whole task; fixed per task"
     run.add_argument("--slot", metavar="PROFILE", help=slot_help)
+    desktop_help = ("the task's desktop: vm (the VM's disposable one) or local (your own X11 session, bound to one "
+                    "app); default: SCOUT_DESKTOP, else vm; fixed per task")
+    app_help = "with --desktop local: the app Scout is bound to (its name, e.g. gedit); fixed per task"
+    run.add_argument("--desktop", choices=list(DESKTOPS), default=None, help=desktop_help)
+    run.add_argument("--app", metavar="NAME", help=app_help)
     _campaign_args(run)
     res = sub.add_parser("resume", help="continue a paused or unfinished task")
     res.add_argument("task_id")
@@ -653,6 +675,9 @@ def main(argv: list[str] | None = None) -> int:
     res.add_argument("--where", choices=["vm", "local"], default=None, help=where_help)
     res.add_argument("--log", metavar="FILE", help=log_help)
     res.add_argument("--slot", metavar="PROFILE", help="must match the task's record (the site profile is fixed per task)")
+    res.add_argument("--desktop", choices=list(DESKTOPS), default=None,
+                     help="must match the task's record (the desktop is fixed per task)")
+    res.add_argument("--app", metavar="NAME", help="must match the task's record (the app is fixed per task)")
     res.add_argument("--rigor", choices=["quick", "standard", "thorough"], default=None,
                      help="change the task's rigor level (default: keep the one it started with)")
     _campaign_args(res)
@@ -740,6 +765,8 @@ def main(argv: list[str] | None = None) -> int:
     dg.add_argument("--no-tor", dest="tor", action="store_false", help="skip the Tor route")
     doc.add_argument("--task", metavar="ID", help="check for this task: its Tor choice")
     doc.add_argument("--where", choices=["vm", "local"], default=None, help=where_help)
+    doc.add_argument("--desktop", choices=list(DESKTOPS), default=None,
+                     help="also check your own X11 desktop (local): the session, accessibility, the input monitor")
     pro = sub.add_parser("promote", help="propose playbooks from flows that succeeded at least --min times (D4)")
     pro.add_argument("--min", type=int, default=2, dest="min_runs")
     a = ap.parse_args(argv)
@@ -918,6 +945,23 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as e:
             print(f"error: {e}", file=sys.stderr)
             return 2
+        # V2 C11: the desktop (the VM's, or the person's own bound to one app), fixed per task; the startup probes
+        # check the local one when it is this task's (SCOUT_DESKTOP, in this process only)
+        try:
+            if rec is None:
+                desktop = a.desktop or desktop_setting()
+                app = a.app
+            else:
+                desktop = rec.desktop or flags.takes.get("desktop") or "vm"
+                app = rec.app or flags.takes.get("app")
+        except ValueError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        if app is not None and (desktop != "local" or not app.strip()):
+            print("error: --app names the app of your own desktop: it needs --desktop local (and a name)",
+                  file=sys.stderr)
+            return 2
+        os.environ["SCOUT_DESKTOP"] = desktop
         # Q1: the model server must answer before the first step; for `run` before the record exists.
         problem = startup_check()
         if problem:
@@ -938,6 +982,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             rec = TaskRecord.create(a.objective, tor=tor)
             rec.slot = a.slot
+            rec.desktop, rec.app = desktop, app
             given_settings(rec)
         # a campaign task keeps its session length: a plain `resume` runs its next session
         minutes = session or rec.state.get("campaign", {}).get("session_minutes")

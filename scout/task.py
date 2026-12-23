@@ -95,6 +95,9 @@ class TaskRecord:
     pending_approval: str | None = None                  # the action waiting at a gate
     approvals: str | None = None                         # who approves (ask/auto/deny), fixed when the task starts
     slot: str | None = None                              # V2 S1: the site profile picked with --slot (fixed per task)
+    desktop: str | None = None                           # V2 C11: vm (the VM's disposable one) or local (the person's
+                                                         # own, --desktop local); fixed per task; None: vm
+    app: str | None = None                               # V2 C11: the app a local desktop is bound to (--app)
     pause_reason: str | None = None                      # Q2: one of PAUSE_REASONS when the task stopped short
     denial_hints: list[dict] = field(default_factory=list)   # Q8: what safety gates refused (scout/hints.py)
     handoffs: list[dict] = field(default_factory=list)       # S6: hand-offs to a person (scout/handoffs.py)

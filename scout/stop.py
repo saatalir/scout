@@ -2,7 +2,8 @@
 
 Ported in design from Freefall's kill switch (`safety/killswitch.py`, `act/interrupt.py`, MIT, walidboulanouar/
 freefall at 67d3757): one stop flag, set once, with the reason it was set, that every part of the run reads.
-Freefall's flag is set by Esc pressed twice; Scout's by a file the run watches (Esc twice comes with C11).
+Freefall's flag is set by Esc pressed twice; Scout's by a file the run watches, and on a person's own desktop by Esc
+pressed twice too (V2 C11: `Watcher.trigger`, CHECKS "person-keys").
 
 How it works:
 
@@ -191,6 +192,9 @@ CHECKS: tuple[Check, ...] = (
           "every part's stop flag is set (each stops at its next model turn or tool call), its record written stopped"),
     Check("signal", "terminate_handler, installed by the CLI for the run",
           "SIGTERM (sent by `scout stop` only after GRACE_SECONDS) raises Stopped in the run's main thread"),
+    Check("person-keys", "the input monitor on a person's own desktop (V2 C11, scout/computer/person.py)",
+          "Escape pressed twice within person.ESC_SECONDS triggers the watcher at once (who: the person at the "
+          "keyboard): the desktop turn lets go and the run ends stopped at its next check"),
 )
 CHECK_NAMES = tuple(c.name for c in CHECKS)
 
