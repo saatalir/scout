@@ -79,6 +79,11 @@ BUDGETS: dict[str, Budget] = {
     "startup-probe": Budget("planner", what="the startup check's one call: the budget the server accepts"),
     "image-probe": Budget("planner", what="whether the planner's model reads images: one tiny image, once a run "
                                           "(V2 C6)"),
+    "tools-probe": Budget("planner", what="whether the model calls tools: one tiny call, once per model (V2 N10)"),
+    "reasoning-probe": Budget("planner", what="whether the model reasons before answering: one short call, once per "
+                                              "model (V2 N10)"),
+    "coords-probe": Budget("vision", what="the vision position convention the model answers right: one call per "
+                                          "convention, once per model (V2 N10)"),
     "computer-question": Budget("extractor", what="a typed question about the desktop: step_done, needs_replan, "
                                                   "risk (V2 C7)"),
 }
@@ -220,6 +225,7 @@ class Ceiling:
     tokens: int
     source: str    # "server" (an explicit output limit), "context" (the default, lowered to the context length),
                    # "default" (no output limit reported), "setting", "refusal"
+    context: int | None = field(default=None, compare=False)   # the context length reported, when one was (V2 N10)
 
 
 _KNOWN: dict[tuple[str, str], Ceiling] = {}
@@ -263,7 +269,7 @@ def learn(key: tuple[str, str], tokens: int) -> None:
         _DOWN.pop(key, None)
         old = _KNOWN.get(key)
         if old is None or tokens < old.tokens:
-            _KNOWN[key] = Ceiling(tokens, "refusal")
+            _KNOWN[key] = Ceiling(tokens, "refusal", old.context if old else None)
 
 
 def forget() -> None:
@@ -279,10 +285,10 @@ def resolve(reported: Reported | None) -> Ceiling:
     reported = reported or Reported()
     ctx = reported.context
     if reported.output is not None:
-        return Ceiling(reported.output if ctx is None else min(reported.output, ctx), "server")
+        return Ceiling(reported.output if ctx is None else min(reported.output, ctx), "server", ctx)
     if ctx is not None and ctx < DEFAULT_MAX_TOKENS:
-        return Ceiling(ctx, "context")
-    return Ceiling(DEFAULT_MAX_TOKENS, "default")
+        return Ceiling(ctx, "context", ctx)
+    return Ceiling(DEFAULT_MAX_TOKENS, "default", ctx)
 
 
 def capped(c: Ceiling, cap: int | None) -> Ceiling:
@@ -290,7 +296,7 @@ def capped(c: Ceiling, cap: int | None) -> Ceiling:
     if cap is not None:
         cap = max(MIN_TOKENS, int(cap))
         if cap < c.tokens:
-            return Ceiling(cap, "setting")
+            return Ceiling(cap, "setting", c.context)
     return c
 
 

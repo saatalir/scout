@@ -1,18 +1,23 @@
 {
- "fingerprint": {
-  "model": "qwen4-35b-a3b-ud-q5_k_xl",
-  "n_ctx": 1048576,
-  "sampling": {
-   "n_predict": -1,
-   "temperature": 1.0,
-   "top_k": 20,
-   "top_p": 0.95
-  },
-  "service": "strata",
-  "slots": 1,
-  "template_sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
-  "version": null
- },
- "gate": "phase 3 tasks, 2026-12-22",
- "id": "d8d5efa0224d"
+ "latest": "qwen4-35b-a3b-ud-q5_k_xl",
+ "models": {
+  "qwen4-35b-a3b-ud-q5_k_xl": {
+   "fingerprint": {
+    "model": "qwen4-35b-a3b-ud-q5_k_xl",
+    "n_ctx": 1048576,
+    "sampling": {
+     "n_predict": -1,
+     "temperature": 1.0,
+     "top_k": 20,
+     "top_p": 0.95
+    },
+    "service": "strata",
+    "slots": 1,
+    "template_sha256": "50383841da44f207c2963a785171af043576cd160e905140878537cf72dd4e78",
+    "version": null
+   },
+   "gate": "phase 3 tasks, 2026-12-22",
+   "id": "d8d5efa0224d"
+  }
+ }
 }

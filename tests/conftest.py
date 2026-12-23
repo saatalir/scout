@@ -106,6 +106,26 @@ def _routes_answer(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _model_abilities_assumed(monkeypatch, tmp_path):
+    """V2 N10: a run (and the doctor) probes a new model's abilities with a few model calls; offline tests that run
+    Scout on a real client over a fake transport count their requests, so the probe makes none here: every ability
+    is its fallback, said as not probed (no gate and no cache is touched). The PICK_RULES' "measured" rule reads no
+    real pin: evals/strata_pin.json is a file that does not exist. Tests of the probe call
+    scout.models.real_probe, and of the pin pass a path or set strata_info.PIN."""
+    from scout import models, strata_info
+
+    def assumed(llm, model, *, role="planner", fingerprint=None, force=False, only=None):
+        ab = models.Abilities(model)
+        for a in models.ABILITIES:
+            ab.values[a.name] = a.fallback
+            ab.sources[a.name] = "fallback: not probed in tests"
+        return ab
+    monkeypatch.setattr(models, "real_probe", models.probe, raising=False)
+    monkeypatch.setattr(models, "probe", assumed)
+    monkeypatch.setattr(strata_info, "PIN", tmp_path / "no-pin" / "strata_pin.json")
+
+
+@pytest.fixture(autouse=True)
 def _model_server_answers(monkeypatch):
     """Q1: the CLI's startup check asks the model server; offline tests assume it answers. Tests of the check
     itself call scout.startup.model_server_problem directly, or put it back with monkeypatch."""
