@@ -43,8 +43,8 @@ from urllib.parse import urlsplit, urlunsplit
 # -- thresholds -------------------------------------------------------------------------------------------------------
 
 NUDGE_STREAK = 4            # stale steps in a row before the nudge (said once)
-NUDGE_WINDOW = 8            # ... or this share of the last NUDGE_WINDOW counted steps stale
-NUDGE_SHARE = 0.75
+NUDGE_WINDOW = 10           # ... or this share of the last NUDGE_WINDOW counted steps stale
+NUDGE_SHARE = 0.8 
 FINISH_STREAK = 8           # stale steps in a row before "finish now"
 FINISH_WINDOW = 12          # ... or this share of the last FINISH_WINDOW counted steps stale
 FINISH_SHARE = 0.75
@@ -99,9 +99,9 @@ def host_of(url: Any) -> str:
 
 
 def _fold(text: str) -> str:
-    """Text for a content fingerprint: lower case, digits and whitespace runs folded (a page whose only change is a
-    timing number or a counter is the same page)."""
-    return re.sub(r"\s+", " ", re.sub(r"\d+", "0", text.lower())).strip()
+    """Text for a content fingerprint: lower case, whitespace runs folded. Digits are kept: a page that differs
+    only by a number is another page (undercounting progress would nudge a task that moves)."""
+    return re.sub(r"\s+", " ", text.lower()).strip()
 
 
 def query_words(query: Any) -> frozenset[str]:
@@ -302,10 +302,14 @@ def _ok_is_new(what: str) -> Callable[[Seen, Call], tuple[str, str]]:
 
 
 def _desktop(seen: Seen, c: Call) -> tuple[str, str]:
+    """A changed screen is new; a turn whose line did not run adds nothing; a turn that ran on a screen that did
+    not change is not counted (C7's needs_replan judges a desktop that stands still, with the screen in view)."""
     r = c.result if isinstance(c.result, dict) else {}
     if r.get("screen") == "changed":
         return NEW, "the screen changed"
-    return STALE, "a line did not run" if r.get("error") else "the screen did not change"
+    if r.get("error"):
+        return STALE, "a line did not run"
+    return NEUTRAL, "the lines ran; the screen did not change"
 
 
 def _neutral(seen: Seen, c: Call) -> tuple[str, str]:
@@ -338,7 +342,8 @@ NOVELTY: tuple[Novelty, ...] = (
     Novelty("sub-agents", ("research_subtasks",), "sub-agents count their own steps; their results are new",
             _ok_is_new("the sub-agents' results")),
     Novelty("playbook", ("run_playbook",), "a playbook that ran", _ok_is_new("a playbook ran")),
-    Novelty("desktop", ("computer_act",), "a changed screen on the desktop", _desktop),
+    Novelty("desktop", ("computer_act",), "a changed screen on the desktop; a line that did not run adds nothing; "
+            "lines that ran on a screen that stood still are not counted (C7 judges those)", _desktop),
     Novelty("person", ("request_approval", "hand_to_human", "sign_in", "sign_up"),
             "a step that waits for a person or signs in: never counted", _neutral, counted=False),
     Novelty("input", ("browser_type", "browser_select", "browser_screenshot", "vision_look", "vision_click",
@@ -725,6 +730,13 @@ GUARD_RULES: tuple[GuardRule, ...] = (
     GuardRule("nudge", "after", "a few stale steps: what was found, report what the sources say or try a clearly "
               "different source", _nudge, "NUDGE_STREAK, NUDGE_WINDOW, NUDGE_SHARE", once=True),
 )
+
+
+SHORT = re.compile(r"\[(not done|partial)\]", re.I)      # a report's checklist line that is short (as complete.NOT_DONE)
+
+
+def reports_short(report: str) -> bool:
+    return bool(SHORT.search(report or ""))
 
 
 # -- the record's views -----------------------------------------------------------------------------------------------

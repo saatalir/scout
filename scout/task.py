@@ -30,13 +30,16 @@ STATUSES = ("running", "paused", "done", "partial", "failed", "needs_human", "wa
 # partial: budget ran out or parts could not be done; the report says which. waiting: the model was
 # unreachable; `scout resume <id>` continues where it stopped. stopped (C10): ended from outside by `scout stop <id>`;
 # not finished: `scout resume <id>` continues it.
-PAUSE_REASONS = ("model-timeout", "handoff", "step-cap", "wall", "approval", "session-end", "stopped", "route-down")
+PAUSE_REASONS = ("model-timeout", "handoff", "step-cap", "wall", "approval", "session-end", "stopped", "route-down",
+                 "no-progress")
 # Q2: why a task stopped short of finishing. model-timeout: the model did not answer (status waiting); handoff: a
 # person must act (needs_human); step-cap / wall: the step or time budget ran out (partial or failed, with an honest
 # report); approval: stopped while an action waited at the approval gate (paused); session-end: a campaign session's
 # time box ended (paused); stopped: `scout stop <id>` ended the run (status stopped; `state["stopped"]` says who, when
 # and why); route-down (V2 N1): no route the task lists could be used (Tor alone: Tor is down; status waiting; resume
-# when it is back, never on another route). None while running and after a normal finish.
+# when it is back, never on another route); no-progress (V2 N12): the no-progress guard asked for the finish because
+# the last steps found nothing new, and the report says a part is short (status partial; scout/progress.py). None
+# while running and after a normal finish.
 
 
 _TMP_COUNTER = itertools.count(1)

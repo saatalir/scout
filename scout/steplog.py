@@ -31,8 +31,9 @@ class StepLog:
         args = json.dumps(a, ensure_ascii=False)
         args = args if len(args) <= 160 else args[:160] + "…"
         summary = " ".join(summary.split())[:200]
+        from .progress import step_tag                  # V2 N12: a step that added nothing new is marked
         return (f"{when} {rec.id} [{step.n}] {step.tool} {'ok' if step.ok else 'ERR'} {step.seconds:.1f}s "
-                f"{args} -> {summary}")
+                f"{args} -> {summary}{step_tag(rec, step)}")
 
     def __call__(self, rec, step) -> None:
         self._f.write(self.line(rec, step) + "\n")
@@ -41,6 +42,15 @@ class StepLog:
             os.fsync(self._f.fileno())          # on disk before the next step starts
         except OSError:
             pass
+
+    def note(self, rec, text: str) -> None:
+        """A line that is not a step (V2 N12: a no-progress guard action), flushed as the steps are."""
+        from .redact import of_record
+        secrets = of_record(rec)
+        text = secrets.scrub(str(text)) if secrets is not None else str(text)
+        when = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime())
+        self._f.write(f"{when} {rec.id} [guard] {' '.join(text.split())[:200]}\n")
+        self._f.flush()
 
     def close(self) -> None:
         try:

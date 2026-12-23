@@ -40,6 +40,7 @@ from .tools import fetch as fetching, locations
 from . import leads
 from . import engine as engines
 from . import models as model_picking
+from . import progress as noprogress
 
 MAX_STEPS = 40
 TOOL_RESULT_CHARS = 7000
@@ -211,6 +212,8 @@ How to work
   If a tool says an item is already in the library, that part is done: do not fetch, save or open it again; say
   "already in the library" in the report. If you saved a paper first and download its PDF later, call
   save_to_library again with the download_path: the file is attached to the saved item.
+- When a source disagrees with what you expected or remember, report what the source says and name the
+  difference; do not search for your own answer.
   For a book, pass the edition and ISBN the objective names, and the link's text as source_label: Scout reads the
   file's own pages; when its proof says the file is another edition or ISBN, look for the one asked for.
 - For a dataset, download the archive its own page offers (the dataset page's Download link, often a .zip) rather
@@ -464,6 +467,7 @@ class Scout:
         st.setdefault("finish_challenged", False)
         st.setdefault("wrapup_sent", False)
         st.setdefault("verified", False)
+        self._guard_init()                     # V2 N12: the no-progress guard
 
     # -- tools ------------------------------------------------------------------------------
     def _search_papers(self, client: httpx.Client, a: dict) -> Any:
@@ -1997,7 +2001,7 @@ class Scout:
         if self._local_desktop():
             tools = [LOCAL_DESKTOP_OPEN if (t.get("function") or {}).get("name") == "desktop_open" else t
                      for t in tools]
-        return tools + [COMPUTER_TOOL] if self._computer is not None else tools
+        return self._guard_offer(tools + [COMPUTER_TOOL] if self._computer is not None else tools)
 
     def _prompt_messages(self) -> list[dict]:
         """What the planner is sent: the record's messages, with the desktop's prompt section while one is open,
@@ -2496,6 +2500,8 @@ class Scout:
                     rec.messages.append(_assistant_dict(r.message))
                     if not r.tool_calls and self.deadline.expired:
                         continue                  # cut off past the time box: the loop's top closes the task
+                    if not r.tool_calls and self._guard_idle():
+                        break                     # V2 N12: no finish came after "finish now": closed
                     if not r.tool_calls:
                         idle += 1
                         if idle >= 3:
@@ -2738,7 +2744,7 @@ class Scout:
             if name == "finish":
                 recent_failures = [s for s in rec.steps[-8:] if not s.ok]
                 if recent_failures and not st["finish_challenged"] and self._used() < self.max_steps - 2 \
-                        and not self.deadline.expired:
+                        and not self.deadline.expired and not self._noprog.finishing:
                     st["finish_challenged"] = True        # R7: challenge a premature finish once
                     rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": (
                         "Not finished yet — check first. Some steps failed:\n" + self._failures_text()
@@ -2812,6 +2818,7 @@ class Scout:
                 report += self._rules_line()
                 rec.report = report + self._record_line()
                 rec.status = "done"
+                self._guard_finished()                 # V2 N12: a finish Scout asked for, short: partial
                 self._close_session("finish")
                 rec.log("finish", {}, True, rec.report[:200])
                 rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": "ok"})
@@ -2836,9 +2843,15 @@ class Scout:
             else:
                 sig = _signature(name, args)
                 st["calls"][sig] = st["calls"].get(sig, 0) + 1
-            if sig is not None and st["calls"][sig] > 2 and name != "request_approval":   # R4: a third identical call
+            pre = self._guard_before(name, args)          # V2 N12: refused, or stale before it runs
+            if pre.refusal is not None:
+                result, ok = pre.refusal, False
+                self._guard_judge(name, args, result, ok, pre, refused=True)
+                step = rec.log(name, logged_args, ok, _short(result, 500), call_id=c.id)
+            elif sig is not None and st["calls"][sig] > 2 and name != "request_approval":   # R4: a third identical call
                 result, ok = {"error": f"You already made this exact {name} call {st['calls'][sig] - 1} times; "
                                        "its result is above. Change the arguments or use another tool."}, False
+                self._guard_judge(name, args, result, ok, pre, refused=True)
                 step = rec.log(name, logged_args, ok, _short(result, 500), call_id=c.id)
             else:
                 t0 = time.perf_counter()
@@ -2865,6 +2878,7 @@ class Scout:
                 # S3: the choke point of every tool result: no secret sign_in used is logged or shown to the model
                 result = self._secrets.scrub_obj(result)
                 handoff = self._secrets.scrub_obj(handoff)
+                result = self._guard_judge(name, args, result, ok, pre)     # V2 N12: what the step added
                 step = rec.log(name, logged_args, ok, _short(result, 500), time.perf_counter() - t0, call_id=c.id)
                 if name != "research_subtasks":
                     self._stretch.tool(step.seconds)          # V2 N8: for the fan-out
@@ -2878,7 +2892,109 @@ class Scout:
                 return True
             self._after_step(name, ok, result)
         self._flush_frames()
+        return self._guard_after_turn()               # V2 N12: a nudge, finish now, or closed
+
+    # -- V2 N12: the no-progress guard (scout/progress.py) -------------------------------------------------------
+    def _guard_init(self) -> None:
+        """The guard over the record's state; a campaign session starts its counts afresh (the seen sets stay)."""
+        self._noprog = noprogress.Guard(self.rec.state, self.rec.route_verdicts, objective=self.rec.objective)
+        if self.session_minutes:
+            self._noprog.new_session()
+
+    def _guard_before(self, name: str, args: dict) -> "noprogress.Before":
+        """Before a call: refused (Scout waits for the finish, a host that answered 429, a guessed URL) or stale
+        before it runs (a near-duplicate search). Never fails the call."""
+        self._noprog.verdict_rows = self.rec.route_verdicts
+        try:
+            pre = self._noprog.before(name, args)
+        except Exception:  # noqa: BLE001 - the guard never fails a call
+            return noprogress.Before()
+        if pre.refusal is not None:
+            self._guard_tell("guard", rule=pre.rule, effect="refuse", tool=name,
+                             text=f"{pre.rule}: {name} refused before it ran")
+        return pre
+
+    def _guard_judge(self, name: str, args: dict, result: Any, ok: bool, pre: "noprogress.Before",
+                     refused: bool = False) -> Any:
+        """After a call, before it is logged: what it added (the step log marks a stale step); a near-duplicate
+        search's answer says it counts as no progress. Returns the result to log and show."""
+        try:
+            j = self._noprog.judge(noprogress.Call(name, args, result, ok, refused=refused), pre,
+                                   step=len(self.rec.steps) + 1)
+        except Exception:  # noqa: BLE001
+            return result
+        if j.verdict == noprogress.STALE:
+            trace.event(self.rec.dir, "progress", n=len(self.rec.steps) + 1, name=name, verdict=j.verdict,
+                        why=j.why, streak=self._noprog.st.get("streak"))
+        if pre.note and isinstance(result, dict) and not refused:
+            result = {**result, "note": pre.note}
+        return result
+
+    def _guard_after_turn(self) -> bool:
+        """After a turn: the guard's rule (a nudge, finish now, what thorough still misses, or closing the task).
+        Returns True when the task ended."""
+        ctx = noprogress.AfterContext(rigor=self.rigor, session=bool(self.session_minutes),
+                                      misses=lambda: sufficiency.process_misses(self.rec.state, self._sites_read()))
+        try:
+            act = self._noprog.after_turn(ctx)
+        except Exception:  # noqa: BLE001
+            return False
+        if act is None:
+            return False
+        self._guard_tell("guard", rule=act.rule, effect=act.effect, text=f"no-progress guard: {act.rule}")
+        if act.effect == "finish":
+            self._noprog.st["finish_step"] = len(self.rec.steps)
+        if act.effect == "close":
+            self._guard_close(act.message)
+            return True
+        if act.effect == "finish" and self.session_minutes:
+            self._end_session(act.message)           # a campaign session ends; the campaign's own rules go on
+            self.rec.save()
+            return True
+        self._nudge(act.message)
         return False
+
+    def _guard_offer(self, tools: list[dict]) -> list[dict]:
+        """The tools of a turn: after "finish now", only finish, save_to_library and hand_to_human. At rigor
+        thorough a finish that a thoroughness rule sent back lifts it (RG3 is never cut short)."""
+        g = self._noprog
+        if not g.finishing:
+            return tools
+        if self.rigor == "thorough":
+            since = int(g.st.get("finish_step") or 0)
+            if any(int(x.get("step") or 0) >= since for x in self.rec.state.get("sufficiency_log") or []):
+                g.lift("a thoroughness rule sent the finish back")
+                self._guard_tell("guard", rule="lifted", effect="lifted", text="no-progress guard: finish lifted "
+                                 "(rigor thorough)")
+                return tools
+        return [t for t in tools if (t.get("function") or {}).get("name") in noprogress.FINISH_TOOLS]
+
+    def _guard_idle(self) -> bool:
+        """A turn with no tool call while Scout waits for the finish: counted; after FINISH_TURNS, closed."""
+        if not self._noprog.finishing:
+            return False
+        return self._guard_after_turn()
+
+    def _guard_close(self, why: str) -> None:
+        """No finish came after "finish now": the closing report, as at the step cap (partial with what was found)."""
+        self._final_report(why, "no-progress")
+        self.rec.save()
+
+    def _guard_finished(self) -> None:
+        """A finish that came after "finish now" and says a part is short ends partial (pause reason no-progress),
+        so `scout show` and the report say why."""
+        if self._noprog.finishing and noprogress.reports_short(self.rec.report):
+            self.rec.status, self.rec.pause_reason = "partial", "no-progress"
+
+    def _guard_tell(self, kind: str, *, text: str, **fields: Any) -> None:
+        """A guard action in the trace and the step log (Q4)."""
+        trace.event(self.rec.dir, kind, text=text[:300], **fields)
+        note = getattr(self.rec.on_step, "note", None)
+        if note is not None:
+            try:
+                note(self.rec, text)
+            except Exception:  # noqa: BLE001 - a log line never fails a task
+                pass
 
     def _flush_frames(self) -> None:
         """C6: the desktop's frames of this turn, after all of its tool results (which must follow the assistant
