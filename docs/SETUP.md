@@ -1094,6 +1094,22 @@ resume again); `--unattended` skips both. A research sub-agent writes its own `r
 process runs it, so it shows as live, not dead. The start time is read with the time zone fixed, so a shell, cron
 and launchd read the same process the same way.
 
+**Stopping a run from outside.** `python -m scout stop <id> [--reason "…"] [--grace SECONDS]` ends a live run of
+the task on this machine, cleanly (V2 C10). It finds the run by its `run.json` (the pid and its start time, so a
+reused pid is never taken for it), writes `tasks/<id>/stop.json` (who, when, why, and which run it is for) and
+waits for the run to end. The run reads that file between steps, around each model call and in the waits between
+model retries, every quarter second while a tool runs, and while sub-agents run. A desktop turn in flight is ended
+at once: every key and button it holds is let go. A model call in flight is waited for until it answers or its own
+timeout (`SCOUT_REQUEST_TIMEOUT`) and is never retried after the stop. Then the desktop is removed (one kept for a
+hand-off too), each sub-agent is stopped through its stop flag (its own record ends `stopped`, its items are kept),
+and the record is saved with status `stopped`, pause reason `stopped`, and `state.stopped` saying who, when, why
+and where the run saw it. `scout stop` never kills a process outright: if the run has not ended after the grace
+period (60 s by default), it sends SIGTERM to that exact process, checked again by pid and start time just before,
+and says so; the run takes SIGTERM as the same clean stop. A task that is not running is refused with its status, a
+run on another host with the host to stop it from. A stop file older than the run (left from an earlier one) never
+stops it and is removed when a run starts. `python -m scout resume <id>` continues a stopped task; an unattended
+(scheduled) session skips it, since a person stopped it.
+
 **A log to follow.** `run` and `resume` take `--log FILE`: one line per step (time, task id, step, tool, ok/ERR,
 seconds, arguments, result), appended and flushed to disk as each step is recorded, so `tail -f FILE` follows the
 run. `task.json` and `events.jsonl` stay the record; the log is only a view.
