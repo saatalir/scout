@@ -587,7 +587,14 @@ class LocalX11Backend(Backend):
         """Wait until the person has been idle long enough (at most `seconds`); True when Scout may go on."""
         if self.monitor is None:
             return False
-        return self.monitor.wait_idle(seconds, stop)
+        real = self.sleep is time.sleep
+
+        def step(s: float) -> None:                 # a stop wakes a real wait at once
+            if real and stop is not None:
+                stop.wait(s)
+            else:
+                self.sleep(s)
+        return self.monitor.wait_idle(seconds, stop, sleep=step)
 
     # -- the binding
     def view(self) -> bnd.View:
