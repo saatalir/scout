@@ -38,6 +38,7 @@ from .task import TaskRecord
 from .tools import academic, web
 from .tools import fetch as fetching, locations
 from . import leads
+from . import engine as engines
 
 MAX_STEPS = 40
 TOOL_RESULT_CHARS = 7000
@@ -275,7 +276,8 @@ MODEL_TIMEOUT_BACKOFF = 30         # ... waiting 30 s, then 60 s, then 120 s, be
 REPORT_CHECK_SECONDS = {"quick": 300, "standard": 900, "thorough": 900}   # _check_report's time limit; the
                                    # Q6 saved-items check runs in what is left of it (at least SAVED_CHECK_MIN)
 SAVED_CHECK_MIN = 60
-SUB_PARALLEL = 2                   # Strata answers about two requests at once (measured)
+SUB_PARALLEL = engines.SUB_PARALLEL_DEFAULT   # V2 N8: sub-agents at once before a turn is measured; then
+                                   # engines.fan_out (the engine's slots and the measured turn latency)
 SUB_STEPS, SUB_MINUTES = 15, 15    # budget per research sub-agent
 SUB_RESERVE_SHARE, SUB_RESERVE_MIN = 0.15, 180   # parent time kept back from sub-agents for its own wrap-up (s)
 SUB_MIN_SECONDS = 120              # a part with less time than this left is not started
@@ -376,7 +378,8 @@ class Scout:
                  stop: threading.Event | None = None, on_progress: Callable[[], None] | None = None,
                  site_moves: bool = True, desktop_factory: Callable[[str], Any] | None = None,
                  computer_backend: Callable[[Any], Any] | None = None,
-                 computer_options: dict | None = None):
+                 computer_options: dict | None = None, task_cap_minutes: float | None = None,
+                 hard_limit_minutes: float | None = None):
         if record.routes is None:
             raise ValueError("record.routes must be decided (ask the user: the task's routes, or its Tor choice) "
                              "before the task runs")
@@ -384,7 +387,12 @@ class Scout:
         # S3: the task's secrets (scout/redact.py), registered by its folder now and kept on the record; every
         # message to the model, for every role and in sub-agents too, passes through them (ScrubbingLLM)
         self._secrets = redact.attach(record)
-        self.llm = redact.wrap_llm(llm or LLM(), self._secrets)
+        # V2 N8: every model call of the run (and of its sub-agents: they get this client) holds one of the
+        # engine's slots (scout/engine.py); a sub-agent's slots count for its parent's run
+        self.llm = redact.wrap_llm(engines.wrap(llm or LLM(), record.state.get("parent") or record.id),
+                                   self._secrets)
+        self._engine = engines.find(self.llm).engine
+        self._stretch = engines.Stretch()
         self.ask_approval = ask_approval or (lambda summary: False)       # no human attached: deny
         user_notify = notify or (lambda msg: None)
 
@@ -432,7 +440,7 @@ class Scout:
         if self.rigor == "thorough":          # RG3: more room to corroborate; explicit budgets are kept as given
             if self.max_steps == MAX_STEPS:
                 self.max_steps = THOROUGH_STEPS
-            if task_minutes == TASK_MINUTES:
+            if task_minutes == TASK_MINUTES and task_cap_minutes is None:
                 self.deadline = Deadline(THOROUGH_MINUTES * 60)
         # RG8: a campaign session has its own time box; max_steps then counts this session's steps only
         self.session_minutes = session_minutes
@@ -443,6 +451,7 @@ class Scout:
         # turn and tool call. `on_progress` is called when a model turn finishes or a step is logged.
         self.sub_stall_seconds = sub_stall_seconds
         self.stop, self.on_progress = stop, on_progress
+        self._set_cap(task_cap_minutes, hard_limit_minutes)   # V2 N8: how far the time budget may grow
         # C10: a top-level run watches its stop file (`scout stop <id>`, scout/stop.py); a part has its stop flag
         self._stop_watch: stopping.Watcher | None = None
         self._tool_now: str | None = None        # Q8: the tool being run, for the denial hints its gates record
@@ -1633,6 +1642,7 @@ class Scout:
                         notify=lambda m: None if part.stop.is_set() else self.notify(f"  [sub {n}] {m}"),
                         max_steps=SUB_STEPS, client_factory=self.client_factory, web_search_fn=self.web_search_fn,
                         task_minutes=minutes, tool_seconds=self.tool_seconds, model_policy=self.model_policy,
+                        task_cap_minutes=self._sub_cap(),
                         tools=sub_tools, save_task_id=self.save_task_id, verify=False,
                         stop=part.stop, on_progress=part.touch, site_moves=False,      # S1: a part does not move;
                         browser_profile=(self._browser.profile if self._browser        # parent's, or its slot
@@ -1748,6 +1758,7 @@ class Scout:
         process's exit). A part given up frees its place for the next one."""
         changed = threading.Event()
         queue, active, results = list(parts), [], {}
+        parallel = self._parallel()                  # V2 N8: decided once, before the parts start
         poll = max(0.01, min(1.0, self.sub_stall_seconds / 4))
 
         def work(p: Part) -> None:
@@ -1762,7 +1773,7 @@ class Scout:
                 changed.set()
 
         while queue or active:
-            while queue and len(active) < SUB_PARALLEL:
+            while queue and len(active) < parallel:
                 p = queue.pop(0)
                 p.touch()
                 p.thread = threading.Thread(target=work, args=(p,), name=f"scout-sub-{p.n}", daemon=True)
@@ -1787,6 +1798,55 @@ class Scout:
                     active.remove(p)
         return [results[p.n] for p in parts]
 
+    def _set_cap(self, cap_minutes: float | None, hard_minutes: float | None = None) -> None:
+        """V2 N8: how far the time budget may stretch with the engine (`_engine_lost`). The person's cap
+        (`--task-minutes`) is the budget and is never passed; a campaign session's time box is its own cap; Scout's
+        own budget (TASK_MINUTES, THOROUGH_MINUTES, a sub-agent's) stretches to engines.STRETCH_MAX times itself,
+        never past `cap_minutes` when one is given (a sub-agent: what its parent has left for parts). `hard_minutes`
+        (V2 N7: the time left before the job's deadline) bounds both the budget and its cap, and never lengthens
+        either."""
+        d = self.deadline
+        if d.seconds is None:
+            return
+        if self.session_minutes:                       # the session's box
+            d.cap = d.seconds
+        elif self.rec.state.get("parent"):             # a sub-agent: up to what its parent left for parts
+            d.cap = max(d.seconds, cap_minutes * 60) if cap_minutes is not None else d.seconds * engines.STRETCH_MAX
+        elif cap_minutes is not None:                  # the person's --task-minutes: the budget, never passed
+            d.seconds = d.cap = cap_minutes * 60
+        else:
+            d.cap = d.seconds * engines.STRETCH_MAX
+        if hard_minutes is not None:
+            d.seconds = min(d.seconds, hard_minutes * 60)
+            d.cap = min(d.cap if d.cap is not None else d.seconds, hard_minutes * 60)
+
+    def _engine_lost(self, lost: float, what: str) -> None:
+        """V2 N8: time lost to the engine goes back into the time budget, within its cap."""
+        added = self.deadline.extend(lost)
+        if lost > 0:
+            trace.event(self.rec.dir, "engine", what=what, lost=round(lost, 2), added=round(added, 2),
+                        budget=round(self.deadline.seconds or 0, 1), cap=round(self.deadline.cap or 0, 1))
+        if added and not self.rec.state.get("engine_stretched"):
+            self.rec.state["engine_stretched"] = True
+            self.notify(f"the engine is slow or busy: the time budget grows with the time lost to it (now "
+                        f"{self.deadline.seconds / 60:.0f} min, at most {self.deadline.cap / 60:.0f} min)")
+
+    def _parallel(self) -> int:
+        """V2 N8: sub-agents at once: the engine's slots and this run's measured turn latency and tool time."""
+        try:
+            slots = self._engine.slots()
+        except ValueError:
+            slots = engines.DEFAULT_SLOTS
+        tools = self._stretch.tool_seconds
+        return engines.fan_out(slots, self._stretch.latency(), sum(tools) / len(tools) if tools else None)
+
+    def _sub_cap(self) -> float | None:
+        """A sub-agent's cap: what the parent has left for parts (its own reserve kept back), in minutes."""
+        if self.deadline.seconds is None:
+            return None
+        reserve = max(SUB_RESERVE_MIN, SUB_RESERVE_SHARE * self.deadline.seconds)
+        return max(0.0, self.deadline.remaining() - reserve) / 60
+
     def _sub_minutes(self) -> float | None:
         """A sub-agent's time: SUB_MINUTES, but never past the parent's own deadline (a campaign session or the task
         budget) less a reserve for the parent's wrap-up. None when too little is left to start one."""
@@ -1808,7 +1868,7 @@ class Scout:
         if self._sub_minutes() is None:
             return {"error": "too little time is left for sub-agents; work on the most important part directly, "
                              "or save what you have and finish", **payload}
-        self.notify(f"research_subtasks: {len(norm.questions)} parts, {SUB_PARALLEL} at a time")
+        self.notify(f"research_subtasks: {len(norm.questions)} parts, {self._parallel()} at a time")
         results = self._fan_out([Part(i + 1, q) for i, q in enumerate(norm.questions)])
         self.rec.save()
         out = {"parts": results, "saved_total": sum(r["saved"] for r in results), **payload}
@@ -1855,6 +1915,7 @@ class Scout:
         while True:
             self._check_stop("model-call")
             t0 = time.perf_counter()
+            self._engine.note_call(engines.CallStats())
             try:
                 r = self.model_policy.call(
                     self.llm.chat, "planner", self._prompt_messages(),
@@ -1865,6 +1926,10 @@ class Scout:
             except Exception as e:  # noqa: BLE001
                 self._check_stop("model-call")   # a part given up while its turn hung writes nothing more, its trace
                                                  # included; a run asked to stop never retries it
+                if isinstance(e, engines.EngineBusy):
+                    raise                        # V2 N8: no slot came in time: the run pauses (model-timeout)
+                self._engine_lost(self._stretch.turn(self._engine.last_call(), time.perf_counter() - t0),
+                                  "a model turn that failed")
                 allowed = MODEL_TIMEOUT_RETRIES if not self.deadline.expired else (1 if final else 0)
                 retry = _timed_out(e) and timeouts < allowed
                 smaller = budgets.after_timeout(budget, _request_timeout(self.llm), self._tokens_per_s) if retry \
@@ -1881,6 +1946,7 @@ class Scout:
                     self.notify(f"model turn timed out ({type(e).__name__}); retry {timeouts} of "
                                 f"{allowed} in {wait:.0f}s{fewer}")
                     self._progress()        # Q7: a model call that ended (timed out) is a sign of life
+                    self._engine_lost(self._stretch.wait(wait), "the wait after a timed-out turn")
                     self._model_sleep(wait)
                     self._check_stop("model-call")
                     continue
@@ -1889,6 +1955,7 @@ class Scout:
                 raise
             self._check_stop("model-call")   # the same when the hung turn answers after all
             seconds = time.perf_counter() - t0
+            self._engine_lost(self._stretch.turn(self._engine.last_call(), seconds), "a model turn")
             if timed_out_at is not None and budget < timed_out_at:
                 self._timeout_learnt = True     # later turns start at what fits (budgets.run_fit)
             accepted = r.max_tokens if isinstance(getattr(r, "max_tokens", None), int) else budget
@@ -2438,6 +2505,12 @@ class Scout:
             self._stopped(e)
         except routing.RouteUnavailable as e:         # N1: no listed route can be used (Tor alone: Tor is down)
             self._route_down(e)
+        except engines.EngineBusy as e:               # V2 N8: no engine slot within SCOUT_ENGINE_WAIT
+            self._close_session("engine busy")
+            rec.status, rec.pause_reason = "waiting", "model-timeout"
+            rec.report = (f"Paused: {e}. Run `python -m scout resume {rec.id}` when the engine is free (a resume "
+                          "queues for it).")
+            self.notify(rec.report)
         except ModelUnavailable as e:
             self._close_session("model unavailable")
             rec.status, rec.pause_reason = "waiting", "model-timeout"
@@ -2753,6 +2826,8 @@ class Scout:
                 result = self._secrets.scrub_obj(result)
                 handoff = self._secrets.scrub_obj(handoff)
                 step = rec.log(name, logged_args, ok, _short(result, 500), time.perf_counter() - t0, call_id=c.id)
+                if name != "research_subtasks":
+                    self._stretch.tool(step.seconds)          # V2 N8: for the fan-out
             self._progress()
             trace.event(rec.dir, "tool", n=step.n, name=name, ok=ok, seconds=step.seconds, summary=step.summary[:300])
             self.notify(f"[{step.n}] {name} {'ok' if ok else 'FAILED'} ({step.seconds:.1f}s)")

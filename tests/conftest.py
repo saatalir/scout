@@ -35,6 +35,11 @@ def _neutral_policy_env(monkeypatch):
     monkeypatch.setenv("SCOUT_SIGNUP_DOMAINS", "")          # retired (S5): when set, run/resume print a note
     monkeypatch.setenv("SCOUT_CONSENT_WAIT", "0")          # no waiting for late consent banners (tests that need it set it)
     monkeypatch.setenv("SCOUT_MAX_TOKENS", "")             # the default (max) unless a test sets it; set, so .env cannot
+    # V2 N8: the engine's slots: room for every test's parallel model calls (tests/test_v2_n8.py sets its own); the
+    # waits at their defaults
+    monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "8")
+    monkeypatch.setenv("SCOUT_ENGINE_WAIT", "")
+    monkeypatch.setenv("SCOUT_ENGINE_QUEUE", "")
 
 
 @pytest.fixture(autouse=True)

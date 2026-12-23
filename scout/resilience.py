@@ -242,9 +242,18 @@ class Deadline:
     seconds: float | None                     # None = no limit
     clock: Callable[[], float] = field(default=time.monotonic, repr=False)
     started: float = field(default=0.0)
+    cap: float | None = None                  # V2 N8: the most `extend` may grow `seconds` to (None: never grows)
 
     def __post_init__(self) -> None:
         self.started = self.clock()
+
+    def extend(self, seconds: float) -> float:
+        """V2 N8: grow the budget by `seconds` (time lost to the engine), never past `cap`; returns what was added."""
+        if self.seconds is None or self.cap is None or seconds <= 0:
+            return 0.0
+        added = max(0.0, min(seconds, self.cap - self.seconds))
+        self.seconds += added
+        return added
 
     def remaining(self) -> float:
         return float("inf") if self.seconds is None else self.seconds - (self.clock() - self.started)

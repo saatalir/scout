@@ -79,7 +79,7 @@ def scout_home(create: bool = True) -> Path:
                         "(tests/conftest.py sets it to a temporary folder)")
     path = outside_repository(Path(raw or HOME_DEFAULT), "SCOUT_HOME")
     if create and not path.exists():
-        path.mkdir(parents=True, mode=0o700)
+        path.mkdir(parents=True, mode=0o700, exist_ok=True)   # two threads at once (V2 N8: the engine's file)
         os.chmod(path, 0o700)                     # mkdir's mode is masked by the umask
     return path
 

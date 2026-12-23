@@ -608,6 +608,7 @@ def _p_strata_pin(ctx: Context) -> Result:
     finally:
         if ctx.http_client is None:
             client.close()
+    ctx.cache["fingerprint"] = fp         # V2 N8: its slots are the engine's (StartupReport.slots)
     if not any(fp.get(k) for k in strata_info.FIELDS if k != "version"):
         return dataclasses.replace(none, detail=none.detail.format(why="nothing Scout knows in them"))
     diff = strata_info.differences(fp, pin)
@@ -1358,6 +1359,7 @@ class StartupReport:
     notes: list[str] = field(default_factory=list)   # WARN and FAIL of the others: printed, the run goes on
     use: dict[str, str] = field(default_factory=dict)   # the alternates in use for this run
     listing: list | None = None                      # the model list, for the token-budget probe
+    slots: int | None = None                         # V2 N8: the engine's slots, from the Strata fingerprint
 
 
 def startup(ctx: Context | None = None) -> StartupReport:
@@ -1382,6 +1384,9 @@ def startup(ctx: Context | None = None) -> StartupReport:
         report.notes.append(f"this run uses {var}={value} (an alternate you listed; .env is unchanged).")
     if "model" in ctx.cache:
         report.listing = ctx.cache["model"].answer.listing
+    slots = (ctx.cache.get("fingerprint") or {}).get("slots")
+    if isinstance(slots, int) and not isinstance(slots, bool) and slots > 0:
+        report.slots = slots
     return report
 
 

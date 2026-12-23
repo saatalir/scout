@@ -54,6 +54,7 @@ import argparse
 import os
 import re
 import sys
+import time
 from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -123,6 +124,9 @@ def startup_check() -> str | None:
     from . import doctor
     from .startup import token_budget
     report = doctor.startup()
+    if report.slots is not None:                      # V2 N8: the engine's slots, for every run on this machine
+        from . import engine
+        engine.engine().report_slots(report.slots)
     for note in report.notes:
         print(f"note: {note}", file=sys.stderr)
     if report.problem:
@@ -761,6 +765,119 @@ def _fetch(a: argparse.Namespace) -> int:
     return 0 if isinstance(d, web.Download) and d.verified else 1
 
 
+def _minutes(text: str) -> float:
+    """--task-minutes: a number of minutes, more than 0 and at most a day."""
+    try:
+        value = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of minutes") from None
+    if not 0 < value <= 24 * 60:
+        raise argparse.ArgumentTypeError(f"{text!r}: more than 0 and at most 1440 (a day)")
+    return value
+
+
+def _job_parsers(sub: Any) -> None:
+    """V2 N7: `job start / list / stop`, and the supervisor's own entry (`job _supervise`, started by `job start`)."""
+    from . import jobs
+    job = sub.add_parser("job", help="run a task detached, with a hard deadline and a cap on restarts (V2 N7)")
+    jsub = job.add_subparsers(dest="job_cmd", required=True, metavar="{start,list,stop}")
+    st = jsub.add_parser("start", help="start `run …` or `resume …` detached, in its own session: it outlives this "
+                                       "shell, is started again if it dies (within the limits), and is stopped and "
+                                       "its process tree killed at the deadline")
+    for lim in jobs.LIMITS:
+        st.add_argument(lim.flag, dest=f"job_{lim.name}", metavar="VALUE",
+                        help=f"{lim.meaning} (default {lim.default})")
+    st.add_argument("command", nargs=argparse.REMAINDER,
+                    help="the run's arguments, as for `python -m scout`: run \"objective\" … or resume <task> …")
+    jsub.add_parser("list", help="every job: its state, attempts, task and deadline")
+    js = jsub.add_parser("stop", help="stop a job: no attempt starts again, its run is stopped (as scout stop) and "
+                                      "its process tree killed")
+    js.add_argument("job_id")
+    js.add_argument("--reason", default=None, help="why (kept in the job's record and the task's)")
+    js.add_argument("--grace", type=float, default=None, metavar="SECONDS",
+                    help="how long the run has to stop cleanly before its tree is killed (default: the job's)")
+    sv = jsub.add_parser("_supervise", help=argparse.SUPPRESS)
+    sv.add_argument("job_id")
+
+
+def _job_command(command: list[str]) -> list[str]:
+    """A job's command, checked as `main` would read it, before anything starts (P0.9: a bad flag found at once, not
+    by a restart). JobError with the fix."""
+    from . import jobs
+    from . import routes as routing
+    cmd = list(command)
+    if cmd[:1] == ["--"]:
+        cmd = cmd[1:]
+    if not cmd or cmd[0] not in jobs.COMMANDS:
+        raise jobs.JobError(f"a job runs {' or '.join(jobs.COMMANDS)}: `python -m scout job start [--deadline 3h] "
+                            "run \"objective\" --routes direct …` or `… resume <task>`")
+    try:
+        parsed = parse_args(cmd)
+    except SystemExit:
+        raise jobs.JobError(f"the job's command is not valid (see above): `python -m scout {' '.join(cmd)}`") from None
+    problem = _route_flags(parsed)
+    if problem:
+        raise jobs.JobError(problem.removeprefix("error: "))
+    if cmd[0] == "run" and parsed.routes is None:
+        try:
+            chosen = routing.setting()
+        except routing.RouteError as e:
+            raise jobs.JobError(str(e)) from None
+        if chosen is None:            # rule 3: never defaulted; a job has no terminal to ask on
+            raise jobs.JobError("SCOUT_TOR=ask, and a job has no terminal to ask which routes: give --routes (or "
+                                "--tor / --no-tor) in the job's command")
+    try:
+        desktop = parsed.desktop or (desktop_setting() if cmd[0] == "run" else None)
+    except ValueError as e:
+        raise jobs.JobError(str(e)) from None
+    if desktop == "local":            # C11, rule 18: Scout acts on your own desktop only while you can see it
+        raise jobs.JobError("a job runs with no one watching, and Scout acts on your own desktop (--desktop local) "
+                            "only while you can see it and take over: run that task by hand")
+    if cmd[0] == "resume" and not parsed.unattended:
+        cmd.append("--unattended")    # no terminal: a task waiting for a person is skipped, never resumed
+    return cmd
+
+
+def _job_limit() -> float | None:
+    """V2 N7: in a job's run, the minutes left before the job's deadline (the run's hard limit); else None."""
+    from . import jobs
+    return jobs.run_limit_minutes()
+
+
+def _job(a: Any) -> int:
+    from . import jobs
+    from .stop import who
+    try:
+        if a.job_cmd == "_supervise":
+            return jobs.supervise(a.job_id)
+        if a.job_cmd == "list":
+            found = jobs.rows()
+            for job in found:
+                print(jobs.describe(job))
+            if not found:
+                print(f"No jobs in {jobs.jobs_dir()}.")
+            return 0
+        if a.job_cmd == "stop":
+            job = jobs.stop_job(a.job_id, reason=a.reason or "asked with job stop", who=who().replace(
+                "(scout stop)", "(job stop)"), grace=a.grace, say=print)
+            print(f"Job {job['id']}: {job.get('state')} ({job.get('reason')})")
+            return 0
+        cmd = _job_command(a.command)
+        limits = jobs.limits_from({lim.name: getattr(a, f"job_{lim.name}") for lim in jobs.LIMITS})
+        job = jobs.start(cmd, limits)
+    except (jobs.JobError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    lim = job["limits"]
+    print(f"Job {job['id']} started (supervisor pid {(job.get('supervisor') or {}).get('pid')}): "
+          f"{' '.join(cmd)}")
+    print(f"  deadline {time.strftime('%Y-%m-%d %H:%M', time.localtime(job['deadline_at']))}, at most "
+          f"{int(lim['attempts'])} attempt(s), backoff {lim['backoff']:g} s doubling to {lim['backoff_cap']:g} s")
+    print(f"  log: {jobs.log_path(job['id'])}")
+    print(f"  `python -m scout job list` shows it; `python -m scout job stop {job['id']}` stops it.")
+    return 0
+
+
 def _ledger_parsers(sub: Any) -> None:
     """V2 N4, N5: the lead ledger's commands (scout/leads.py) and `complete` (scout/complete.py)."""
     led = sub.add_parser("leads", help="what tasks wanted and did not get yet: why, the evidence, when to retry (N4)")
@@ -816,7 +933,8 @@ def _ledger(a: Any) -> int | None:
             "complete": complete.cmd_complete}.get(a.cmd, lambda a: None)(a)
 
 
-def main(argv: list[str] | None = None) -> int:
+def build_parser() -> argparse.ArgumentParser:
+    """Every command's arguments (`main` parses with it; V2 N7: a job's command is checked with it first)."""
     ap = argparse.ArgumentParser(prog="scout", description="Online Scout: a local-first web research agent.")
     sub = ap.add_subparsers(dest="cmd", required=True)
     where_help = "where the browsers run (default: SCOUT_WHERE, else vm)"
@@ -832,6 +950,10 @@ def main(argv: list[str] | None = None) -> int:
                    "--tor = tor, --no-tor = direct (default: SCOUT_ROUTES, else SCOUT_TOR; ask: asked)")
     run.add_argument("--routes", metavar="LIST", default=None, help=routes_help)
     run.add_argument("--max-steps", type=int, default=40)
+    task_minutes_help = ("this run's time budget in minutes, your cap: it never stretches (without it, Scout's own "
+                         "budget, 45 or 90 at thorough, grows with time lost to a slow or busy engine, up to twice: "
+                         "V2 N8); per run, not fixed per task")
+    run.add_argument("--task-minutes", type=_minutes, metavar="MINUTES", default=None, help=task_minutes_help)
     run.add_argument("--approvals", choices=["ask", "auto", "deny"],
                      help="who approves irreversible actions, for this task's every run (default: SCOUT_APPROVALS, "
                           "else auto); payments and identity documents always ask the person")
@@ -851,6 +973,7 @@ def main(argv: list[str] | None = None) -> int:
     res = sub.add_parser("resume", help="continue a paused or unfinished task")
     res.add_argument("task_id")
     res.add_argument("--max-steps", type=int, default=40)
+    res.add_argument("--task-minutes", type=_minutes, metavar="MINUTES", default=None, help=task_minutes_help)
     rg = res.add_mutually_exclusive_group()
     rg.add_argument("--tor", dest="tor", action="store_true", default=None,
                     help="must match the task's record (the Tor choice is made once per task)")
@@ -975,6 +1098,17 @@ def main(argv: list[str] | None = None) -> int:
     pro = sub.add_parser("promote", help="propose playbooks from flows that succeeded at least --min times (D4)")
     pro.add_argument("--min", type=int, default=2, dest="min_runs")
     _ledger_parsers(sub)
+    _job_parsers(sub)
+    return ap
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    """`argv` read as `main` reads it (SystemExit with argparse's message when it is not valid)."""
+    return build_parser().parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
     a = ap.parse_args(argv)
 
     # Set right after parsing: everything below may load the browser config.
@@ -984,6 +1118,9 @@ def main(argv: list[str] | None = None) -> int:
     if bad_routes:
         print(bad_routes, file=sys.stderr)
         return 2
+
+    if a.cmd == "job":                                 # V2 N7
+        return _job(a)
 
     done = _ledger(a)                                  # V2 N4, N5
     if done is not None:
@@ -1090,6 +1227,11 @@ def main(argv: list[str] | None = None) -> int:
             campaign.configure({}, minutes=session, until=a.until, max_sessions=a.max_sessions)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
+        return 2
+    from . import engine as engines
+    bad_engine = engines.settings_problem()           # V2 N8: before anything is made
+    if bad_engine:
+        print(f"error: {bad_engine}", file=sys.stderr)
         return 2
     targets = _run_targets(a)                         # V2 N6: checked before anything is made
     if targets is False:
@@ -1210,6 +1352,8 @@ def main(argv: list[str] | None = None) -> int:
             if _slot_refused(a.slot, _browser_goes_tor(routes)):   # S1: before the record exists
                 return 2
             rec = TaskRecord.create(a.objective, routes=routes)
+            from . import jobs
+            jobs.note_task(rec.id)                    # V2 N7: in a job, its restarts resume this task
             rec.slot = a.slot
             rec.desktop, rec.app = desktop, app
             rec.targets = targets or []
@@ -1238,6 +1382,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"error: {e}", file=sys.stderr)
                 return 2
         with ExitStack() as live:
+            # V2 N8: the run is on the engine while it runs; a resume that would race the runs already on it queues
+            try:
+                live.enter_context(engines.engine().admit(rec.id, queue=a.cmd == "resume", say=print))
+            except engines.EngineBusy as e:
+                if unattended:
+                    return _skip(rec, f"the engine stayed busy: {e}", session, given_settings)
+                print(f"error: task {rec.id}: the engine stayed busy: {e}. Fix: resume it later, or raise "
+                      "SCOUT_ENGINE_QUEUE", file=sys.stderr)
+                return 1
             # R4: the move to live holds the task's lock, the lock `scout handoffs` holds for its whole check. Inside
             # it: liveness asked again, the record read again from disk (a hand-off another process closed while this
             # resume asked the model server or the person stays closed), this task's hand-off check (the inner one:
@@ -1302,7 +1455,8 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 with stop.terminate_as_stop(rec.dir):        # C10: SIGTERM ends the run as a stop, cleanly
                     rec = Scout(rec, ask_approval=_approve, notify=lambda m: print("  " + m), max_steps=a.max_steps,
-                                approvals=policy, session_minutes=minutes).run()
+                                approvals=policy, session_minutes=minutes,
+                                task_cap_minutes=a.task_minutes, hard_limit_minutes=_job_limit()).run()
             except KeyboardInterrupt:
                 print(f"\nInterrupted. Task {rec.id}: see `python -m scout status {rec.id}`; continue with "
                       f"`python -m scout resume {rec.id}`.", file=sys.stderr)
