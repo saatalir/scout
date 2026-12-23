@@ -122,7 +122,6 @@ def main() -> int:
             if not line(differs, "exit", f"through the VPN: {mine.get('country', '?')}; the VM directly: "
                         f"{vms.get('country', '?')}" + ("" if differs else " (the same address: NOT through PIA)")):
                 return 1
-            print(f"note: {vpn.region_note()}")
             if a.no_down:
                 print("skip fail-closed (--no-down)")
                 return 0 if not failures else 1
