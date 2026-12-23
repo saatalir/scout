@@ -813,3 +813,16 @@ def test_the_input_source_reads_raw_events_and_a_lost_connection_is_a_stop():
     assert died == []
     a_.close()
     b_.close()
+
+
+def test_an_unattended_session_never_runs_a_task_on_the_persons_own_desktop():
+    # The orchestrator's decision (2026-12-23): Scout acts on a person's own desktop only while they can see it and
+    # take over; a scheduled session of such a task is skipped, a VM-desktop task is not.
+    from scout import campaign
+    from scout.task import TaskRecord
+    local = TaskRecord.create("Type a line into gedit.", tor=False)
+    local.desktop, local.app = "local", "gedit"
+    assert "your own desktop" in (campaign.blocked_reason(local) or "")
+    vm = TaskRecord.create("Save a page from the desktop.", tor=False)
+    vm.desktop = "vm"
+    assert campaign.blocked_reason(vm) is None
