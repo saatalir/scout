@@ -29,6 +29,7 @@ from .llm import LLM
 from .net import http_client
 from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_watched, run_with_time_limit
 from . import budgets, campaign, evidence, handoffs, hints, liveness, redact, signin, signup, subtasks, sufficiency, trace
+from . import notes
 from . import stop as stopping
 from .subtasks import Part, PartStopped
 from .task import TaskRecord
@@ -1667,9 +1668,10 @@ class Scout:
         and the desktop's frames: the newest FRAMES_KEPT as images (when the planner reads them), older ones as one
         line each saying what they showed (V2 C6). The record keeps only the frames' files and descriptions."""
         msgs = self.rec.messages
+        noted = self._notes_message()                 # V2 C9: the person's notes for the app or site in front
         frames = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("scout_frame")]
         if not frames and self._computer is None:
-            return msgs
+            return msgs + noted
         keep = set(frames[-computer_loop.FRAMES_KEPT:]) if frames and self._sees_images("planner") else set()
         out: list[dict] = []
         for i, m in enumerate(msgs):
@@ -1696,7 +1698,32 @@ class Scout:
                     m = {"role": "user", "content": f"[Scout] An earlier frame was here and was removed to save "
                                                     f"room ({frame.get('what') or 'the desktop'})."}
             out.append(m)
-        return out
+        return out + noted
+
+    def _where(self) -> "notes.Where":
+        """V2 C9: what the run is on now, for the notes: the desktop's window in front and the browser's page."""
+        window = self._computer.window() if self._computer is not None else None
+        try:
+            url = self._browser_page_url()
+        except Exception:  # noqa: BLE001 - no page known
+            url = None
+        return notes.Where(app=str(window.get("app") or "") or None if window else None,
+                           window=str(window.get("title") or "") or None if window else None, url=url)
+
+    def _notes_message(self) -> list[dict]:
+        """V2 C9: one message (never saved in the record) with the notes whose app or site is the target now; none
+        when there are none. Notes are prompt text only: no gate reads them."""
+        if self._computer is None and self._browser is None:
+            return []
+        try:
+            found = notes.for_run(self._where())
+        except Exception:  # noqa: BLE001 - notes never fail a turn
+            return []
+        text = notes.message(found)
+        if text is None:
+            return []
+        trace.event(self.rec.dir, "note", text=f"notes sent for: {', '.join(sorted({n.kind + ' ' + n.name for n in found}))}"[:500])
+        return [{"role": "user", "content": text}]
 
     # -- Q7: a sub-agent's stop flag and progress -----------------------------------------------------
     def _on_outage_retry(self, n: int, e: BaseException, wait: float) -> None:

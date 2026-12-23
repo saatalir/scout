@@ -214,7 +214,8 @@ class ComputerSession:
     def _facts(self) -> g.Facts:
         return g.Facts(app=self._front(), captcha=self.captcha)
 
-    def _front(self) -> str | None:
+    def window(self) -> dict | None:
+        """The window in front, as the backend reports it ({"title", "app", …}), or None."""
         windows = getattr(self.backend, "windows", None)
         if not callable(windows):
             return None
@@ -224,7 +225,10 @@ class ComputerSession:
             return None
         if not getattr(r, "ok", False) or not isinstance(r.value, list):
             return None
-        front = next((w for w in r.value if isinstance(w, dict) and w.get("focused")), None)
+        return next((w for w in r.value if isinstance(w, dict) and w.get("focused")), None)
+
+    def _front(self) -> str | None:
+        front = self.window()
         if front is None:
             return None
         return plain(front.get("title") or front.get("app") or "", 80) or None
