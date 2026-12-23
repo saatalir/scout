@@ -840,3 +840,17 @@ def test_a_recipe_kept_from_one_task_is_used_by_the_next_and_offered_after_two(s
     assert rec3.status == "done"
     events = (rec3.dir / "events.jsonl").read_text()
     assert "API recipes offered for: open.localhost" in events
+
+
+def test_the_latest_matching_call_is_the_one_checked():
+    older, newer = captured(1, query="q=hydrogen&page=1&sort=relevance&size=5"), \
+        captured(1, query="q=hydrogen&page=2&sort=relevance&size=5", data=answer(page=2))
+    r = ar.check(ar.read_proposal(proposal(1)), [older, newer])
+    assert r.param("page").value == 2
+
+
+def test_a_long_answer_is_fitted_to_the_tool_result_size():
+    out = {"recipe": "r1", "results": [{"title": f"t{n}", "summary": "s" * 300} for n in range(25)]}
+    small = ar.fit(out, 2000)
+    assert len(json.dumps(small)) <= 2000 and "summary" not in small["results"][0] and "shown" in small
+    assert ar.fit({"results": [{"title": "x"}]}, 2000) == {"results": [{"title": "x"}]}

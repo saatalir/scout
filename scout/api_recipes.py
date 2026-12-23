@@ -751,7 +751,7 @@ def check_call(proposal: dict, calls: list[Captured]) -> tuple[Recipe, Captured]
     seen = matching_calls(proposal["method"], proposal["endpoint"], calls)
     if not seen:
         raise Refused("invented", f"no captured {proposal['method']} call to {host}{path}")
-    call = seen[0]
+    call = seen[-1]                                   # the latest: what the page shows now
     path_names = re.findall(r"\{([A-Za-z_][\w-]{0,40})\}", path)
     params, named = [], set()
     for p in proposal["params"]:
@@ -1599,7 +1599,8 @@ class Session:
         except Refused as e:
             if e.reason in ("bot-check", "rate-limited"):
                 raise
-            session = call.had_credentials and e.reason in ("refused", "not-json", "gone", "unreachable")
+            session = call.had_credentials and e.reason in ("refused", "not-json", "gone", "unreachable",
+                                                            "mismatch", "malformed")
             if not session:
                 raise
             if origin_of(page_url) != recipe.origin:
@@ -1695,9 +1696,8 @@ def fit(out: Any, limit: int) -> Any:
     total = len(out["results"])
     while size(out) > limit and len(out["results"]) > 1:
         out["results"] = out["results"][:-1]
-    if len(out["results"]) < total:
-        out["shown"] = (f"{len(out['results'])} of the {total} results of this call are shown (summaries left out); "
-                        "ask for a smaller page to see the rest")
+    out["shown"] = (f"{len(out['results'])} of the {total} results of this call are shown, without their summaries"
+                    + ("; ask for a smaller page to see the rest" if len(out["results"]) < total else ""))
     return out
 
 
