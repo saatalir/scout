@@ -135,6 +135,8 @@ from .vision import VISION_TOOL_NAMES, VISION_TOOLS, VisionTools  # noqa: E402
 from .desktop import DESKTOP_TOOL_NAMES, DESKTOP_TOOLS, Desktop, desktop_name  # noqa: E402
 # V2 C6: computer use on the open desktop (scout/computer/loop.py); offered only while a desktop is open.
 from .computer import loop as computer_loop  # noqa: E402
+from .computer import person as computer_person  # noqa: E402
+from .computer.local_x11 import LOCAL_DESKTOP_OPEN, LocalDesktop  # noqa: E402
 from .computer import prompt as computer_prompt  # noqa: E402
 from .computer import recording as computer_recording  # noqa: E402
 from .computer import routines as computer_routines  # noqa: E402
@@ -1052,7 +1054,8 @@ class Scout:
                              "(it would leave without Tor). Use the browser (the vision tools work there too) or "
                              "hand_to_human."}
         url = str(a.get("url") or "")
-        if not url.startswith(("http://", "https://")):
+        local = self._local_desktop()
+        if not local and not url.startswith(("http://", "https://")):
             return {"error": "desktop_open needs an http(s) URL"}
         if self._desktop is not None:
             self._close_desktop()
@@ -1065,12 +1068,35 @@ class Scout:
         self._desktop = d
         self._desktop_losses = 0
         self.rec.state["desktop"] = {"name": d.name, "url": url}
-        return {**out, **self._start_computer(d)}
+        started = self._start_computer(d)
+        if getattr(d, "local", False) and self._computer is None:
+            # V2 C11: the person's own desktop is used only through computer_act, bound to one app: when that cannot
+            # start, nothing acts there (never the vision tools)
+            self._close_desktop()
+            return {"error": f"could not use your own desktop: {started.get('cause') or started.get('note')}"[:600],
+                    "next": "Continue in the browser, or hand_to_human."}
+        return {**out, **started}
+
+    def _local_desktop(self) -> bool:
+        """V2 C11: this task's desktop is the person's own (run --desktop local), not the VM's disposable one."""
+        return getattr(self.rec, "desktop", None) == "local"
+
+    def _person_stop(self, reason: str) -> None:
+        """V2 C11: Escape pressed twice on the person's own desktop: C10's stop, at once (stop.CHECKS "person-keys");
+        the desktop turn in flight lets go of what it holds through the watcher's callback."""
+        req = stopping.Request(who=computer_person.WHO, at=round(time.time(), 3), reason=str(reason)[:500])
+        if self._stop_watch is not None:
+            self._stop_watch.trigger(req, "person-keys")
+        else:
+            self._halt_desktop_turn(req)
 
     def _new_desktop(self) -> Any:
         name = desktop_name(self.rec.id)
         if self.desktop_factory is not None:
             return self.desktop_factory(name)
+        if self._local_desktop():                   # V2 C11: the person's own X11 session, bound to one app
+            return LocalDesktop(name, app=getattr(self.rec, "app", None), ask=self._computer_ask,
+                                on_stop=self._person_stop)
         return Desktop(self._desktop_profile(), name)
 
     # -- V2 C6: computer use on the open desktop ------------------------------------------------------------------
@@ -1114,12 +1140,16 @@ class Scout:
                     close()
                 except Exception:  # noqa: BLE001
                     pass
+            if getattr(d, "local", False):           # V2 C11: never the vision tools on a person's own desktop
+                return {"cause": str(e)[:500]}
             return {"note": f"Computer use could not start on this desktop ({str(e)[:300]}): the vision tools act "
                             "on it instead. Start with vision_look."}
         self._computer = session
         self._remember_turn(first)
+        about = getattr(backend, "describe", None)
         return {**first.result, "note": "Act on this desktop with computer_act (command lines). This is its first "
                                         "screen; the desktop section of the prompt lists the commands."
+                + (f" {about()}" if callable(about) else "")
                 + (" Recording is on (SCOUT_DESKTOP_RECORD): a video of the desktop is kept in the task folder, "
                    "never sent to you." if session.recorder is not None else "")}
 
@@ -1166,6 +1196,10 @@ class Scout:
         self.rec.state["desktop"] = {"name": d.name, "url": url}
         losses, started = self._desktop_losses, self._start_computer(d)
         self._desktop_losses = losses
+        if getattr(d, "local", False) and self._computer is None:       # V2 C11: bound again, or nothing
+            self._close_desktop()
+            return {"error": f"Your own desktop was lost ({cause[:300]}) and could not be bound again "
+                             f"({str(started.get('cause') or '')[:300]}). Continue in the browser, or hand_to_human."}
         return {**out, **started, "error": f"The desktop was lost ({cause[:300]}). Scout opened a new one: "
                                            "everything on the old one is gone (open apps, typed text, files not "
                                            "copied out). Start again from this new screen."}
@@ -1678,8 +1712,13 @@ class Scout:
             return r
 
     def _offered(self) -> list[dict]:
-        """The tools of this turn: computer_act only while a desktop with computer use is open (V2 C6)."""
-        return self.tools + [COMPUTER_TOOL] if self._computer is not None else self.tools
+        """The tools of this turn: computer_act only while a desktop with computer use is open (V2 C6); on a task
+        whose desktop is the person's own (V2 C11), desktop_open says so."""
+        tools = self.tools
+        if self._local_desktop():
+            tools = [LOCAL_DESKTOP_OPEN if (t.get("function") or {}).get("name") == "desktop_open" else t
+                     for t in tools]
+        return tools + [COMPUTER_TOOL] if self._computer is not None else tools
 
     def _prompt_messages(self) -> list[dict]:
         """What the planner is sent: the record's messages, with the desktop's prompt section while one is open,

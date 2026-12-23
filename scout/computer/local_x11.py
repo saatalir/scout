@@ -834,6 +834,16 @@ class LocalX11Backend(Backend):
 
 
 # ------------------------------------------------------------------------------------------------ the desktop
+LOCAL_DESKTOP_OPEN = {"type": "function", "function": {
+    "name": "desktop_open",
+    "description": "Open the person's own desktop (this task's desktop is theirs, not a disposable one): Scout binds "
+                   "to one app (the task's --app, or the window in front, which the person confirms), sees only its "
+                   "windows and acts only there with computer_act; open is refused there and no URL is opened. Only "
+                   "when the step needs that app. desktop_close when done.",
+    "parameters": {"type": "object", "properties": {"url": {"type": "string", "description": "not used here"}},
+                   "required": []}}}
+
+
 class LocalDesktop:
     """The person's own desktop as the agent opens it (the counterpart of scout/desktop.py's `Desktop`): nothing is
     started or removed; `backend()` is the bound session; the vision tools never act here."""

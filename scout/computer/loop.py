@@ -48,7 +48,7 @@ from .. import budgets, vision, vision_coords
 from ..approvals import DENY, PERSON, ApprovalPolicy, classify
 from . import commands as c
 from . import gate as g
-from . import questions, target
+from . import person, questions, target
 from .backend import Element, LineResult
 from .capture import CaptureError, Capturer, CaptureSettings, Image, Refused, Shot, encode
 from .driver import Driver
@@ -388,7 +388,31 @@ class ComputerSession:
         return None if answer == "none" else answer
 
     # -- a turn
+    def _person_first(self) -> TurnOutput | None:
+        """C11: on a person's own desktop, a turn that comes while the person uses their keyboard or mouse waits until
+        they have been idle (at most `person.WAIT_SECONDS`); its lines were written for the screen before the person
+        worked, so none of them runs: the model gets the screen as it is now and sends them again."""
+        reason = getattr(self.backend, "pause_reason", None)
+        wait = getattr(self.backend, "wait_for_person", None)
+        why = reason() if callable(reason) else None
+        if not why or not callable(wait):
+            return None
+        idle = wait(person.WAIT_SECONDS, self.driver.executor.stop)
+        out: dict[str, Any] = {"refused": [why], "note": (
+            "Nothing ran: the person used the computer. " + (
+                "They are idle now; this is the screen as it is: look again and send your lines again." if idle else
+                f"They are still working after {person.WAIT_SECONDS:g} s: wait (or hand_to_human), then look again."))}
+        images: list[tuple[str, str]] = []
+        self.turns += 1
+        obs = self.observe()
+        self._screen_out(obs, out, images, f"the desktop after the person worked (turn {self.turns})")
+        return TurnOutput(out, images, {"turn": self.turns, "lines": [], "ran": False, "person": True,
+                                        "screen": out.get("screen"), "app": self._front_app()}, False)
+
     def act(self, text: str) -> TurnOutput:
+        waited = self._person_first()
+        if waited is not None:
+            return waited
         if self.last is None:
             self.observe(force=True)
         obs = self.last

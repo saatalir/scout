@@ -200,7 +200,7 @@ def test_sigterm_ends_a_run_as_a_stop_with_the_stop_file_s_who():
 
 def test_the_statuses_and_the_tables():
     assert "stopped" in STATUSES and "stopped" in PAUSE_REASONS
-    assert stop.CHECK_NAMES == ("between-steps", "model-call", "tool", "sub-agents", "signal")
+    assert stop.CHECK_NAMES == ("between-steps", "model-call", "tool", "sub-agents", "signal", "person-keys")
     code = (ROOT / "scout" / "agent.py").read_text() + (ROOT / "scout" / "stop.py").read_text()
     for name in stop.CHECK_NAMES:                              # every check is made somewhere
         assert f'"{name}"' in code.split("CHECKS: tuple")[0] + code.split("CHECK_NAMES =")[1], name

@@ -73,6 +73,7 @@ MESSAGE_RULE = {"role": KEEP, "tool_call_id": KEEP, "type": KEEP,
                 "tool_calls": [{"id": KEEP, "type": KEEP, "function": {"name": KEEP}}]}
 MESSAGES_RULE = [MESSAGE_RULE]
 RECORD_RULE = {"id": KEEP, "status": KEEP, "pause_reason": KEEP, "approvals": KEEP, "slot": KEEP, "tor": KEEP,
+               "desktop": KEEP,
                "files": KEEP, "created": KEEP, "updated": KEEP,
                "steps": [STEP_RULE], "messages": MESSAGES_RULE}
 # trace.event: its explicit structural fields, at its top level only (a nested value is scrubbed)

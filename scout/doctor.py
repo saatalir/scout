@@ -272,6 +272,7 @@ class Context:
     which: Callable[[str], str | None] | None = None     # a command's path (default: find_command)
     resolve: Callable[[str], str] | None = None          # a name -> an address, raising OSError (default: getaddrinfo)
     http_client: Any = None                       # the model server's client (tests); None: Scout's own, closed after
+    desktop: str | None = None                    # V2 C11: "local" checks your own X11 desktop; None: SCOUT_DESKTOP
     results: dict[str, Result] = field(default_factory=dict)
     cache: dict[str, Any] = field(default_factory=dict)
 
@@ -1103,6 +1104,22 @@ def _p_desktop(ctx: Context) -> Result:
                       "(nothing was started)")
 
 
+def _p_local_desktop(ctx: Context) -> Result:
+    """V2 C11: your own X11 desktop, only when it is asked for (--desktop local, a task's, SCOUT_DESKTOP=local): the
+    session (X11, not Wayland), the X display, the accessibility bus, the input monitor, SCOUT_COMPUTER_DRIVE. Nothing
+    is bound and no input is posted."""
+    from .computer import local_x11
+    want = (ctx.desktop or os.environ.get("SCOUT_DESKTOP") or "vm").strip().lower()
+    if want != "local":
+        return Result(SKIP, f"skipped: the desktop is {want} (the VM's disposable one); `python -m scout doctor "
+                            "--desktop local` checks your own")
+    checks = ctx.memo("local-desktop", local_x11.preflight)
+    bad = next((c for c in checks if not c.ok), None)
+    if bad is not None:
+        return Result(FAIL, f"{bad.name}: {bad.detail}", bad.fix)
+    return Result(OK, "; ".join(c.detail for c in checks))
+
+
 def _tor_choice(ctx: Context, cfg) -> tuple[bool | None, str]:
     if ctx.tor is not None:
         return ctx.tor, "as asked"
@@ -1321,6 +1338,8 @@ PROBES: tuple[Probe, ...] = (
     Probe("desktop", "the helper's version answer", _p_desktop, after=("vm-helper",)),
     Probe("tor", "the Tor choice on (--tor, --task, SCOUT_TOR=on)", _p_tor, after=("browser-config",)),
     Probe("local-browser", "SCOUT_WHERE=local", _p_local_browser, startup="note", after=("browser-config",)),
+    Probe("local-desktop", "--desktop local (or SCOUT_DESKTOP=local, a task's); this machine's X11 session",
+          _p_local_desktop, startup="note"),
     Probe("tailscale", "the tailscale command", _p_tailscale),
     Probe("scout-home", "SCOUT_HOME", _p_scout_home),
     Probe("vault", "SCOUT_HOME; the vault's key sources (never read)", _p_vault, after=("scout-home",)),
