@@ -426,6 +426,29 @@ def filed(rec: Any, *, urls: list[str | None], doi: str | None, arxiv: str | Non
     return done
 
 
+def merge(source: Any, target: Any) -> list[dict]:
+    """A sub-agent's leads into its parent's record, each marked with the task it came from: an open lead on the
+    same thing in the parent takes the part's newer reason and evidence; a lead the part closed closes the parent's."""
+    added = []
+    for ld in getattr(source, "leads", None) or []:
+        mine = next((x for x in open_ones(target) if key_of(x) == key_of(ld)), None)
+        if mine is not None:
+            if ld.get("status") == "closed":
+                close(mine, ld.get("closed_by") or "filed", item=ld.get("item"))
+            elif (ld.get("updated") or 0) >= (mine.get("updated") or 0):
+                mine.update({k: ld[k] for k in ("reason", "retry_at", "route") if k in ld})
+                mine["evidence"] = (mine["evidence"] + [e for e in ld.get("evidence") or []
+                                                        if e not in mine["evidence"]])[-MAX_EVIDENCE:]
+            continue
+        if any(key_of(x) == key_of(ld) and x.get("from_lead") == ld.get("id") for x in target.leads):
+            continue                                  # merged before (a closed copy)
+        c = {**ld, "id": f"l{len(target.leads) + 1}", "from_task": ld.get("from_task") or source.id,
+             "from_lead": ld.get("id")}
+        target.leads.append(c)
+        added.append(c)
+    return added
+
+
 def refresh(rec: Any, now: float | None = None) -> list[dict]:
     """Leads whose hand-off a person closed (S6) close too: as filed when the hand-off saved a file."""
     by_id = {h.get("id"): h for h in getattr(rec, "handoffs", None) or []}

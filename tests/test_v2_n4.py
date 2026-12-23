@@ -288,3 +288,16 @@ def test_scout_leads_lists_every_task(capsys):
     out = capsys.readouterr().out
     assert rec.id in out and "outage" in out and "retry-leads" in out
     assert scout.cli.main(["leads", "no-such-task"]) == 2
+
+
+def test_a_part_s_leads_join_its_parent():
+    parent = TaskRecord.create("p", tor=False)
+    child = TaskRecord.create("c", tor=False)
+    out = {"seen": [leads.Seen(httpx.ConnectError("down"), "https://files.example/data.csv", "asked")]}
+    leads.from_fetch(child, {"url": "https://files.example/data.csv"}, out, tool="download_file")
+    leads.from_denial(child, "captcha", "grid", "https://shop.example/p")
+    assert len(leads.merge(child, parent)) == 2 and leads.merge(child, parent) == []
+    assert {ld["from_task"] for ld in parent.leads} == {child.id}
+    leads.filed(child, urls=["https://files.example/data.csv"], doi=None, arxiv=None, item="x.md")
+    leads.merge(child, parent)
+    assert parent.leads[0]["status"] == "closed" and len(parent.leads) == 2

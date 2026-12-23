@@ -1642,6 +1642,7 @@ class Scout:
             evidence.merge(self.rec.state, child.state.get("evidence", []))
             sufficiency.merge_searches(self.rec.state, child.state)
             hints.merge(child, self.rec)                 # Q8: a part's gate denials are the task's too
+            leads.merge(child, self.rec)                 # N4: and its leads
 
     def _merge_part(self, part: Part) -> dict:
         r = part.result

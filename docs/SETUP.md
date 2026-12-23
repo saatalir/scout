@@ -1318,6 +1318,64 @@ or a hand-off for a sign-in or a CAPTCHA). When the task runs again,
 the model is told them once, before its first turn, with the instruction not to retry them as they are; a
 campaign's next session gets them in its compacted transcript. `python -m scout show <id>` prints them.
 
+**Leads (V2 N4).** What a task wanted and did not get yet is a lead in its record (`leads`): what it is (a paper,
+a file, a page, a dataset; its URL, DOI or arXiv id), why it is blocked, the evidence, when to try again and how
+often it was tried. A lead is written where a tool gives up: a download that found no verified copy at any location
+(each location's failure is read: a server error, a dropped connection or a timeout is an `outage`; a 429 a
+`rate-limit`; 401/407 `login`; 402 or a landing page instead of the file `paywall`; 403/451, or a host skipped
+after refusing twice, `refused`; 404/410 `not-found`; a cut file `truncated`; another file `wrong-file`), a hand-off
+to a person, and a CAPTCHA, a bot check or a failed sign-in. The model is told the lead in the tool's answer.
+A negative is never confused: an **outage** (or rate limit) is retried later, with a time (an hour; a rate limit
+15 minutes, or the server's `Retry-After`); a **proven absence** is never retried, and only an authority proves
+one: doi.org's 404 for the DOI, arXiv's 404 for the arXiv id, or, for a target that is only a URL, its own host's
+404 or 410; every identifier the lead has must be proven absent. A 404 anywhere else is `not-found`: other copies
+may exist. A lead closes when the thing is filed (by the task, by a retry, or by a person's drop that closes its
+hand-off).
+
+```bash
+python -m scout leads [<id>] [--open]                     # one line per lead, with its evidence
+python -m scout retry-leads <id> --automatable [--early]  # replay outages and rate limits that are due
+```
+
+`retry-leads` replays only what a later time can fix (outages, rate limits; never a CAPTCHA, a sign-in, a paywall,
+a hand-off or an absence), as `save_to_library` with the URL (download, verify, file: the same tool and gates), on
+the task's own Tor choice, with no model; it holds the task's lock and writes `run.json` while it runs, refuses a
+live task, logs each replay as a step and says which leads closed (exit 0 when all of them did). `--early` also
+replays the ones whose time has not come.
+
+**Targets (V2 N6).** `python -m scout run --targets targets.yaml "…"` gives the task a target list:
+
+```yaml
+targets:
+  - id: vaswani2017                          # letters, digits, . _ -; unique
+    citation: {title: Attention Is All You Need, arxiv: "1706.03762"}   # or free text: "… doi:10.1787/…"
+    pages: "pp. 5-6"                         # optional: the page reference
+    notes: the table on page 6               # optional
+```
+
+A citation is free text (its DOI, arXiv id and ISBN are read from it) or a mapping of `title`, `authors`, `year`,
+`doi`, `arxiv`, `isbn`, `edition`, `url`, `kind`, `text`. The file is checked when it is read: an error names the
+file, the entry and the fix, and no task is made. The model is told the list before its first turn. The report then
+gives exactly one outcome per target, computed in code from the record, whatever the report says: **filed** (the
+library item, also one the library already held), **negative** (an outage to retry, or a proven absence) or
+**lead** (its reason), with the route the task used. A target with no outcome is a lead "not tried", written into
+the record. `scout show <id>` prints the outcomes as they are now (after a `retry-leads`, for example).
+
+**Completing a task (V2 N5).** A task that used its steps or its time (`partial` or `failed`, pause reason
+`step-cap` or `wall`) continues as a new task that holds only what is missing:
+
+```bash
+python -m scout complete <id> [--create-only] [--max-steps N] [--rigor LEVEL] [--log FILE]
+```
+
+The new task gets the targets without an outcome (not filed, not proven absent), the open leads, or, for a task
+without either, the lines of its report marked `[not done]` or `[partial]`; the denial hints; the route log (the
+hosts that refused); and the old task's Tor choice, approval mode, site profile, desktop and rigor. Its objective
+names what the old task filed, which is not fetched again. The two records name each other (`completes`,
+`completed_by`; `scout show` prints them), and a task is completed once. Then it runs as `resume` runs it;
+`--create-only` only makes it. A task that is done, waiting, handed off, stopped or live is refused with what to do
+instead.
+
 **Sub-tasks.** Before `research_subtasks` fans out, its list is normalised: a JSON-encoded string, one string of
 numbered or bulleted lines, objects with a text field (`question`, `subtask`, `task`, `query`, `objective`,
 `description`, `text`) and a list nested one level are repaired; numbering, bullets, extra whitespace and exact
