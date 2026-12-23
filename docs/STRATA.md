@@ -206,12 +206,12 @@ How the manual rule behaves:
    ```bash
    STRATA_BASE_URL=https://<strata-host>.<tailnet>/v1
    STRATA_API_KEY=<strata-key>
-   STRATA_MODEL=qwen3.8-flash-next-unsloth-ud-q4_k_xl   # pinned: must equal the id in /v1/models
+   STRATA_MODEL=qwen3.8-flash-next-unsloth-ud-q4_k_xl   # asked for first; not served: Scout uses what is (a note)
    SCOUT_ROUTER=direct
    SCOUT_REQUEST_TIMEOUT=300                            # first requests after a start can be slow
    ```
 
-4. Scout's client (`scout/llm.py`) is the standard OpenAI Python client with `base_url=STRATA_BASE_URL` and `api_key=STRATA_API_KEY`. Every role (`planner`, `browser`, `vision`, `extractor`) resolves to `STRATA_MODEL`.
+4. Scout's client (`scout/llm.py`) is the standard OpenAI Python client with `base_url=STRATA_BASE_URL` and `api_key=STRATA_API_KEY`. Every role (`planner`, `browser`, `vision`, `extractor`) resolves to the one model of the run: `STRATA_MODEL` when Strata serves it, else the model Scout picks from `/v1/models` (V2 N10: a gateway's active entry, else the only one, else one the gates were measured on, else the first), with a note (docs/SETUP.md, "Picking the model").
 
 `strata connect <app>` prints ready-made settings for other clients (opencode, codex, claude-code, …). Scout needs only the three values above.
 
@@ -293,8 +293,8 @@ To make Strata start automatically, run that same command from a systemd **user*
 | Change | Command |
 | --- | --- |
 | Try a setting for one start | `strata launch --preset "<preset>" --set KEY=VALUE --no-tui` |
-| Switch preset or model | `strata launch --preset "<other>" --restart --no-tui`, then check `/v1/models` and update `STRATA_MODEL` if the id changed, then rerun `check_connection.py` and the eval gate |
-| Upgrade Strata | Note `strata --version` in `STRATA_VERSION` (`.env`) before and after. `check_connection.py` compares the server with `evals/strata_pin.json` (the Strata the last gate passed on: model, context, slots, sampling defaults, chat template); a mismatch means rerun `python -m evals.run --repeats 3` and the task gates, which write a new pin when they pass. Commit the new pin |
+| Switch preset or model | `strata launch --preset "<other>" --restart --no-tui`. Scout uses the new model at its next run (a note names it; `python -m scout models` shows what it probed); set `STRATA_MODEL` to the new id to silence the note, then rerun the eval gate to measure it |
+| Upgrade Strata | Note `strata --version` in `STRATA_VERSION` (`.env`) before and after. `check_connection.py` compares the server with `evals/strata_pin.json` (the Strata the last gate passed on, one entry per model measured: model, context, slots, sampling defaults, chat template); a mismatch is a note, never a gate: rerun `python -m evals.run --repeats 3` and the task gates, which write a new pin when they pass. Commit the new pin |
 | Rotate the key | `strata launch --preset "<preset>" --new-key --restart --no-tui`, then `--show-key`, then update `.env` on every client |
 | Update Strata | `strata update` (switches only after a test start), then the §7 checks and the eval gate |
 

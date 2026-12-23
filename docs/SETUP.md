@@ -72,8 +72,8 @@ The browser VM does not have to live on the model host. Any Linux machine on the
 
 | Decision | Reason |
 | --- | --- |
-| Agents ask for a **role** (`planner`, `browser`, `vision`, `extractor`), never a model. | The model behind a role can change in one place (`.env` or the LiteLLM template) without code changes. |
-| The model is **pinned** (`STRATA_MODEL`). | Scout can never silently use a different model than the one that passed the eval gate. |
+| Agents ask for a **role** (`planner`, `browser`, `vision`, `extractor`), never a model. | The model behind a role is decided in one place (`scout/models.py`, or the LiteLLM template) without code changes. |
+| **Plug and play** (V2 N10): Scout runs whatever model the engine serves. `STRATA_MODEL` is asked for first; when it is not served, the run uses the model the server has loaded and says so. | The engine's models change often. A model change is a note, never a stop; what the model can do is probed once (tools, images, the vision convention, its limits), and no safety gate depends on which model runs. `evals/strata_pin.json` says which model the gates were measured on. |
 | **Search uses no API keys.** It goes through a real browser: DuckDuckGo, then Brave Search, then Google. | No accounts or quotas. The next engine is used only when the current one is blocked or returns too few results. |
 | **Scout never bypasses a CAPTCHA.** | A blocked engine is recorded and skipped. If every engine is blocked, the search returns `needs_human` with the live-view link. |
 | **Browsers keep their state** (one data directory per profile). | A site you sign into once stays signed in for later tasks. |
@@ -117,8 +117,8 @@ Scout needs only Strata's **OpenAI-compatible endpoint**, reachable from the wor
 ### Requirements for Strata
 
 1. **It must be reachable on the tailnet, not only on `127.0.0.1`.** The cleanest way is to keep Strata on loopback and publish it with `tailscale serve` on `<strata-host>`, which gives an HTTPS address that only the tailnet can reach.
-2. **It must support tool calling and image input.** `scripts/check_connection.py` checks both.
-3. **It must serve the pinned model id.** If you change the variant, update `STRATA_MODEL` too.
+2. **It must support tool calling, and should support image input.** Scout probes both for each model it uses (`python -m scout models` shows what it found); a model without tool calls cannot run Scout and the startup check says so; without images the desktop frames are described in words. `scripts/check_connection.py` checks both too.
+3. **It should serve `STRATA_MODEL`.** If it serves another model (you switched the variant, or a gateway loaded another), Scout uses it with a note (§"Picking the model" below); set `STRATA_MODEL` to it to make that permanent.
 
 ### Behaviour that affects Scout
 
@@ -154,7 +154,7 @@ cp .env.example .env
 | --- | --- | --- |
 | `STRATA_BASE_URL` | `https://<strata-host>.<tailnet>/v1` | Strata's endpoint, ending in `/v1`. |
 | `STRATA_API_KEY` | `<strata-key>` | Strata rejects requests without it. |
-| `STRATA_MODEL` | `qwen3.8-flash-next-unsloth-ud-q4_k_xl` | **Pinned.** `auto` would pick whatever model Strata lists first. |
+| `STRATA_MODEL` | `qwen3.8-flash-next-unsloth-ud-q4_k_xl` | The model asked for first. Not served (or `auto`): the run uses what the server serves, with a note (V2 N10). |
 | `SCOUT_ROUTER` | `direct` | Scout talks straight to Strata. There is no proxy and no other provider. |
 | `SCOUT_REQUEST_TIMEOUT` | `300` | Covers cold starts. |
 | `SCOUT_VM_HOST` | `browser-vm` | The browser VM's tailnet name (or 100.x address). |
@@ -166,7 +166,7 @@ cp .env.example .env
 | `SCOUT_ROUTES` | (empty) | V2 N1: the routes of a new task, in order, from `tor`, `vpn` (N2), `direct` (e.g. `tor,direct`); empty = `SCOUT_TOR`; see §7.3. |
 | `SCOUT_SCRUB_PLACES` | `Springfield,Ohio` | Place names to remove from captured search pages (§8 step 6). |
 | `SCOUT_SCRUB_REGIONS` | `US` | ISO country codes to remove from captured pages. |
-| `SCOUT_VISION_COORDS` | `grid` | How the vision role gives a position on a screenshot: `grid` or `pixels` (below). |
+| `SCOUT_VISION_COORDS` | (empty) | How the vision role gives a position on a screenshot: `grid` or `pixels` (below); empty = probed once per model (V2 N10), else `grid`. |
 | `SCOUT_COMPUTER_FRAME` | `full` | The desktop frame sent to the model: `full` (the whole screen at full resolution) or a maximum width in pixels (below). |
 | `SCOUT_DESKTOP_RECORD` | `off` | `on`: a low-rate video of the desktop (`desktop.apng`) in the task folder, password fields masked; never sent to the model or the library (§12, "Using the desktop"). |
 | `SCOUT_MAX_TOKENS` | `max` | How long a model answer may be: `max` (the model's own maximum) or a number of at least 512 (below). |
@@ -179,7 +179,7 @@ cp .env.example .env
 
 `config/browsers.yaml` reads these with `${VAR:-default}`, so the committed config holds no machine details. `.env` is in `.gitignore`; never commit it.
 
-**Vision coordinates (`SCOUT_VISION_COORDS`).** When a vision tool clicks or types, the vision role says where the target is. With `grid` (the default) Scout asks for the centre on a 0–1000 grid on both axes ((0, 0) top left, (1000, 1000) bottom right), does not state the screenshot's size, and converts the answer to pixels itself (`px = round(x · (width − 1) / 1000)`, the same for y). With `pixels` Scout states the size and reads the answer as pixels. A value outside the range is a miss and nothing is clicked. Many vision models (Qwen-VL builds among them) are trained on the grid and answer on it even when asked for pixels, which is why `grid` is the default. Switch to `pixels` only for a model that answers in pixels: run `python -m evals.run --suites vision --repeats 3` with each value and keep the one whose point cases pass. In the browser, when the element under the converted point and the model's answer both carry a label, they must agree (one of the element's names; opposite words such as accept/reject never agree), or the action is a miss (`scout/vision.py`, `labels_agree`). Any other value is refused when Scout starts.
+**Vision coordinates (`SCOUT_VISION_COORDS`).** When a vision tool clicks or types, the vision role says where the target is. With `grid` (the default) Scout asks for the centre on a 0–1000 grid on both axes ((0, 0) top left, (1000, 1000) bottom right), does not state the screenshot's size, and converts the answer to pixels itself (`px = round(x · (width − 1) / 1000)`, the same for y). With `pixels` Scout states the size and reads the answer as pixels. A value outside the range is a miss and nothing is clicked. Many vision models (Qwen-VL builds among them) are trained on the grid and answer on it even when asked for pixels, which is why `grid` is the default. With the setting empty (V2 N10), Scout asks each new model once to point at a black square on a small picture in each convention and keeps the first it answers right (else `grid`); `python -m scout models` shows the result. Set it to override the probe, for instance after `python -m evals.run --suites vision --repeats 3` with each value showed which one's point cases pass. In the browser, when the element under the converted point and the model's answer both carry a label, they must agree (one of the element's names; opposite words such as accept/reject never agree), or the action is a miss (`scout/vision.py`, `labels_agree`). Any other value is refused when Scout starts.
 
 **Desktop frames (`SCOUT_COMPUTER_FRAME`) and the engine's image cap.** On a desktop (V2 computer use, `scout/computer/capture.py`) Scout sends the model a frame only when the screen changed and then stayed still for a moment (300 ms, waiting at most 3 s); an unchanged screen is reported as unchanged instead of being sent again. By the user's decision the frame is the backend's own screenshot, untouched: the full screen at full resolution. Set `SCOUT_COMPUTER_FRAME` to a width in pixels (320 to 16384) to send a smaller frame to a slower engine; Scout scales it down itself (box averages, aspect kept, never up) and maps clicks to it; the element table keeps the desktop's own full-resolution coordinates (only its listing for the model shows them on the smaller frame), so a click is always judged on the element it lands on. `inspect X Y W H` always crops from the full-resolution capture. Any other value stops the run with the fix.
 
@@ -986,7 +986,7 @@ An earlier run, before a vision update on Strata, scored 86% on vision and took 
 | `check_connection`: a DNS error or "reachable" fails | Tailscale is logged out on the workstation | Sign in; check `tailscale status` |
 | `check_connection`: HTTP 401 | Wrong or missing `STRATA_API_KEY` | Copy the key Strata was started with into `.env` |
 | `check_connection`: "empty answer (finish_reason=length)" | Reasoning used up the token budget | Raise `max_tokens`. Never go below 512 for this model |
-| Every call fails with "model not found" | The Strata variant changed but `STRATA_MODEL` is still pinned to the old id | `curl -H "Authorization: Bearer $STRATA_API_KEY" $STRATA_BASE_URL/models`, then update `.env` |
+| A note says "STRATA_MODEL=… is not served: this run uses …" | The Strata variant changed, or a gateway loaded another model | Nothing for the run (it uses the model served). To keep it, set `STRATA_MODEL` to the id the note names (`python -m scout models` lists them) |
 | `ssh …` hangs, printing "Tailscale SSH requires an additional check" | Tailscale SSH is on for that machine | On the VM, run `sudo tailscale set --ssh=false` (Scout uses OpenSSH). On other hosts, open the link and approve. |
 | `Permission denied (publickey)` as `scout` | `authorized_keys` was not installed | Rerun §5.4 with `deploy/browser-vm/authorized_keys` in place |
 | `Connection refused` on port 22 | No SSH server (Desktop install) | `sudo apt install -y openssh-server` |
@@ -1029,9 +1029,13 @@ all there (`doctor.STARTUP_VM_SECONDS`), so a VM that is down never holds up for
 | `model-server`: nothing listens, no route, the name does not resolve, a timeout | Start Strata, or set `STRATA_BASE_URL` to where it listens now. If it may be in one of a few places, list them in `STRATA_BASE_URL_ALTERNATES` (below) |
 | `model-server`/`tailscale`: Tailscale logged out, or the host offline in the tailnet | Sign in (`tailscale up` or the app) on this machine; start the host, or `sudo tailscale up` on its console |
 | `api-key`: the server refused the key (401/403) | Set `STRATA_API_KEY` (or `LITELLM_API_KEY`) to the key the server was started with |
-| `model`: another model is served | The line names it and `STRATA_MODEL=<served>`. Scout never switches by itself: set it only if you mean to, then rerun the gates (`python -m evals.run --repeats 3`), since the last passed gate was measured on another model |
-| `answer-budget`: "model not loaded" | Load the model in Strata, or pin the one it serves (as above) |
-| `strata-pin`: WARN, fields changed (model, context, slots, template) | A run works; results are not comparable with the last passed gate until the gates are rerun |
+| `model`: WARN, another model is used | `STRATA_MODEL` is not served (or is `auto`): the line names the model the run uses and why (the gateway's loaded one, the only one, one a gate was measured on, else the first) and `STRATA_MODEL=<it>` to keep it. A run goes on with it (V2 N10) |
+| `model`: WARN, "measured on X, running Y" | The gates were measured on another model. A note, never a gate: rerun `python -m evals.run --repeats 3` and the task gates to measure Y (a passed gate pins it, beside X's) |
+| `model`: FAIL, lists no models | Load a model in Strata, or point `STRATA_BASE_URL` at a server that has one |
+| `abilities`: FAIL, the model does not call tools | Scout's planner works only through tool calls: load a model (and chat template) that supports them, or set `STRATA_MODEL` to one the server serves. `python -m scout models --forget <id>` makes Scout probe that model again |
+| `abilities`: WARN, a probe fell back | The model did not answer a probe (still loading?): the run goes on with the fallback named, and the probe is asked again next time |
+| `answer-budget`: "model not loaded" | Load the model in Strata, or set `STRATA_MODEL` to one it serves |
+| `strata-pin`: WARN, fields changed (context, slots, template) | The engine differs from the one the last gate on this model passed on. A run works; results are not comparable until the gates are rerun |
 | `vm-name`: the name does not resolve | Set `SCOUT_VM_HOST` to the VM's name or address now (`tailscale status` lists the tailnet) |
 | `vm-ssh`: a changed host key, with the expected and the presented fingerprints | Check the key on the VM's own console (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`). Only if it matches the presented one: `ssh-keygen -R <host>`, then connect once by hand (the line is printed). If it does not match, do not connect. No alternate is ever tried after a changed key |
 | `vm-ssh`: no key is known for the host | Compare the console's fingerprint with `ssh-keyscan -t ed25519 <host> \| ssh-keygen -lf -`; only if they match, connect once by hand |
@@ -1051,7 +1055,8 @@ all there (`doctor.STARTUP_VM_SECONDS`), so a VM that is down never holds up for
 
 **Alternates (safe fallbacks only).** `STRATA_BASE_URL_ALTERNATES` (with `SCOUT_ROUTER=direct`) and
 `SCOUT_VM_HOST_ALTERNATES` are comma lists, empty by default. When the configured value fails, Scout tries them in
-order; the first that passes the same checks (the model server: answers, accepts the key, serves `STRATA_MODEL`;
+order; the first that passes the same checks (the model server: answers, accepts the key, serves `STRATA_MODEL`, else
+the first that serves any model, with the model it serves;
 the VM: ssh in batch mode with Scout's key and strict host-key checking, and the helper answering) is used for that
 run only, and the run says which (`note: this run uses …; .env is unchanged`). An alternate that connects but fails a
 later check is named with why, and not used: the run keeps the configured value, and `vm-ssh` reports the configured
@@ -1151,12 +1156,34 @@ choice is always skipped by `resume --unattended`: run it once by hand, and Scou
 follows the same rule: the record's mode, else (an older record) `SCOUT_APPROVALS`.
 
 **Startup check.** Before the first step, `run` and `resume` (also `--unattended`) ask the model server for its
-model list. It must answer and list `STRATA_MODEL` (with `STRATA_MODEL=auto` it only has to answer; with
-`SCOUT_ROUTER=litellm` the proxy must list the role `planner`). If not, Scout exits with status 1, the URL it
-tried and the `.env` variable to fix; a key is never printed, also not when the server echoes it. A failed check
+model list. It must answer and list a model (with `SCOUT_ROUTER=litellm` the proxy must list the role `planner`).
+When it does not list `STRATA_MODEL`, the run uses the model Scout picks (below) and says so; that model's abilities
+are then probed (once per model), and a model that calls no tools stops the run. If the server does not answer or
+lists nothing, Scout exits with status 1, the URL it tried and the `.env` variable to fix; a key is never printed, also not when the server echoes it. A failed check
 on `run` leaves no task record; on `resume` the record's status is not touched (an unattended campaign session
 notes in its record why it was skipped). Campaign values (`--session`, `--until`, `--max-sessions`) are checked
 before the record is made as well.
+
+**Picking the model** (V2 N10, `scout/models.py`). Scout runs whatever model the engine serves, in this order (the
+first rule that applies decides): `STRATA_MODEL` when the server lists it; else, behind a gateway that marks one
+entry active (loaded), that one; else the only model listed; else a model the passed gates were measured on
+(`evals/strata_pin.json`), if listed; else the first listed, with a note. `STRATA_MODEL=auto` follows the same
+order. The pick is used for that run only (in Scout's own process; `.env` is never written) and every role uses it.
+Scout never asks a gateway for an unloaded model when a loaded one will do. When the model goes away during a run,
+the next model call picks again (a note says which, and every role moves to it at once); its abilities are probed
+before it answers; when nothing is served, the task pauses (`model-timeout`) and `resume` continues it.
+
+What each model can do is probed once and kept in `$SCOUT_HOME/models.json`: whether it calls tools (without them
+Scout cannot run), reads images (without them desktop frames are described in words), which vision position
+convention it answers right (only while `SCOUT_VISION_COORDS` is unset: the setting wins), its answer limit and
+context length (as the token budget finds them), whether it reasons before answering, and the engine's slots. A
+changed engine fingerprint probes again; a probe that fails gives its fallback for that run and is asked again next
+time. `python -m scout models` lists what the server serves (the active entry and the model a run would use marked)
+and what Scout knows of each; `--json` for agents; `--forget <id>` probes that model again before its next run.
+
+The eval runners name the model they measured in the report, and a passed gate writes its pin under that model
+(`evals/strata_pin.json` keeps one entry per model, so switching back to a measured model finds its results); a gate
+measured while the engine changed its model pins nothing.
 
 **Unattended runs** (`resume --unattended`, used by schedules) first decide what needs no model: a task that is
 finished, waits for a person, is already running, or whose last run was on another host is skipped with exit
