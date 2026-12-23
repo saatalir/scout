@@ -595,6 +595,8 @@ def local_scout(script, *, app="gedit", yes=True, mode="auto", backend_kw=None, 
         made.update(backend=b, screen=screen, bus=bus, source=source, probe=probe, clock=clock)
         return b
     monkeypatch.setattr(lx, "LocalX11Backend", factory)
+    from scout.computer import local
+    monkeypatch.setattr(local, "current_platform", lambda: "linux")      # C12: the backend is picked by platform
     asked = []
     rec = TaskRecord.create("Make a new note in gedit", tor=False)
     rec.desktop, rec.app = "local", app

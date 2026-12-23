@@ -136,7 +136,7 @@ from .desktop import DESKTOP_TOOL_NAMES, DESKTOP_TOOLS, Desktop, desktop_name  #
 # V2 C6: computer use on the open desktop (scout/computer/loop.py); offered only while a desktop is open.
 from .computer import loop as computer_loop  # noqa: E402
 from .computer import person as computer_person  # noqa: E402
-from .computer.local_x11 import LOCAL_DESKTOP_OPEN, LocalDesktop  # noqa: E402
+from .computer.local import LOCAL_DESKTOP_OPEN, LocalDesktop  # noqa: E402
 from .computer import prompt as computer_prompt  # noqa: E402
 from .computer import recording as computer_recording  # noqa: E402
 from .computer import routines as computer_routines  # noqa: E402
