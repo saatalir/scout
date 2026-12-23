@@ -27,7 +27,8 @@ code against what was captured, verified against what the page itself showed, an
    it (`approvals.classify`).
 3. **Verify** (`verify`). A recipe is used only when replaying it with the values seen returns what the page itself
    showed (the same items, by title or identifier, in the visible page: scout/browser/page.py's view), and one change
-   of a parameter (`VARIATIONS`: the next page, the next offset, another sort, the other order, a smaller page)
+   of a parameter (`VARIATIONS`: the next page, the next offset, the next cursor the answer gave, another sort, the other
+   order, a smaller page)
    returns a well-formed, different answer. A recipe that fails is dropped with its reason.
 4. **Replay** (`Session.query`, the `api_query` tool). Directly through the task's HTTP client (scout.net, rule 10:
    the task's routes, Tor alone never direct), only for endpoints that answered without credentials. An API that
@@ -425,6 +426,9 @@ PARAM_KINDS: dict[str, ParamKind] = {k.name: k for k in (
     ParamKind("query", "the search terms", private=True),
     ParamKind("page", "the page number", integer=True),
     ParamKind("offset", "the index of the first item", integer=True),
+    ParamKind("cursor", "an opaque position the API gives back in each answer for the next page (cursor-based "
+              "paging; the first call's value is the start, often *): map that answer field as the result field "
+              "next; Scout never counts it up"),
     ParamKind("page_size", "the number of items per page", integer=True),
     ParamKind("sort", "what the items are sorted by"),
     ParamKind("order", "the sort direction (ascending or descending)"),
@@ -1044,9 +1048,23 @@ def _flip(p: Param, value: Any, a: Answer) -> Any:
     return pairs.get(str(value).lower()) or _other_choice(p, value, a)
 
 
+def cursor_from(p: Param, nxt: Any) -> str | None:
+    """The value of a cursor parameter for the next page, from an answer's `next` field: the field itself, or,
+    when it is the next page's URL, that URL's value of the parameter (None when it has none)."""
+    if nxt in (None, ""):
+        return None
+    text = str(nxt)
+    if re.match(r"(?i)^(https?:)?//|^/|^\?", text):
+        from urllib.parse import parse_qs, urlsplit
+        vals = parse_qs(urlsplit(text).query, keep_blank_values=False).get(p.name)
+        return vals[0] if vals else None
+    return text
+
+
 VARIATIONS: tuple[Variation, ...] = (
     Variation("page", "the next page", lambda p, v, a: int(v) + 1),
     Variation("offset", "the next offset", lambda p, v, a: int(v) + max(1, len(a.items))),
+    Variation("cursor", "the next cursor the answer gave", lambda p, v, a: cursor_from(p, a.next)),
     Variation("sort", "another sort", _other_choice),
     Variation("order", "the other order", _flip),
     Variation("page_size", "a smaller page", lambda p, v, a: max(1, int(v) // 2) if int(v) > 1 else None),
@@ -1659,6 +1677,11 @@ class Session:
             if p is not None and isinstance(values.get(p.name), int):
                 nxt = {p.name: values[p.name] + (1 if kind == "page" else max(1, len(answer.items)))}
                 break
+        if not nxt and answer.items:
+            p = recipe.param("cursor")
+            c = cursor_from(p, answer.next) if p is not None else None
+            if c is not None and str(c) != str(values.get(p.name)):
+                nxt = {p.name: c}
         if nxt and answer.items:
             out["next_parameters"] = nxt
         out["note"] = (("Learnt from the page and verified against what it shows: " if learnt else "")

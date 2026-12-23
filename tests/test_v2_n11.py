@@ -854,3 +854,69 @@ def test_a_long_answer_is_fitted_to_the_tool_result_size():
     small = ar.fit(out, 2000)
     assert len(json.dumps(small)) <= 2000 and "summary" not in small["results"][0] and "shown" in small
     assert ar.fit({"results": [{"title": "x"}]}, 2000) == {"results": [{"title": "x"}]}
+
+
+# -- cursor-based paging (the live a01 run of 2026-12-23: Europe PMC pages by cursorMark=*, nextCursorMark) ---------
+
+CURSORS = ["*", "AoIIQOs8tig0NDAy", "AoIIQOs8tig0NDA5", "AoIIQOs8tig0NDE3", "AoIIQOs8tig0NDIx"]
+
+
+def cursor_answer(cursor: str = "*", size: int = 5) -> dict:
+    start = CURSORS.index(cursor) * size
+    items = ITEMS[start:start + size]
+    nxt = CURSORS[CURSORS.index(cursor) + 1] if start + size < len(ITEMS) else cursor
+    return {"hitCount": len(ITEMS), "nextCursorMark": nxt, "resultList": {"result": items}}
+
+
+def cursor_proposal(port: int) -> dict:
+    return proposal(port, params=[{"name": "q", "kind": "query"}, {"name": "cursorMark", "kind": "cursor"},
+                                  {"name": "size", "kind": "page_size"}],
+                    results="resultList.result[*]",
+                    fields={"title": "title", "url": "link", "doi": "ids.doi", "count": "hitCount",
+                            "next": "nextCursorMark"})
+
+
+def cursor_ok(values) -> ar.Reply:
+    return ar.Reply(200, "application/json", json.dumps(cursor_answer(values["cursorMark"], int(values["size"]))))
+
+
+def test_a_cursor_is_not_a_page_number_and_is_never_counted_up():
+    assert "cursor" in ar.PARAM_KINDS and not ar.PARAM_KINDS["cursor"].integer
+    assert not ar.PARAM_KINDS["cursor"].private                     # the start value (often *) is kept
+    assert "cursor" in {v.kind for v in ar.VARIATIONS}
+    p = ar.Param("cursorMark", "cursor", "query", False, "*")
+    assert ar.cursor_from(p, "AoIIQOs8tig0NDAy") == "AoIIQOs8tig0NDAy"
+    assert ar.cursor_from(p, "https://api.example.org/search?q=x&cursorMark=AoE%3D&size=5") == "AoE="
+    assert ar.cursor_from(p, "/search?cursorMark=AoF") == "AoF"
+    assert ar.cursor_from(p, "https://api.example.org/search?q=x") is None   # a next URL without the cursor
+    assert ar.cursor_from(p, None) is None and ar.cursor_from(p, "") is None
+
+
+def test_a_cursor_paged_api_is_checked_and_verified_by_the_cursor_its_answer_gives():
+    call = captured(1, query="q=hydrogen&cursorMark=*&size=5", data=cursor_answer())
+    r = ar.check(ar.read_proposal(cursor_proposal(1)), [call])      # before: refused, "not a whole number"
+    assert r.param("cursor").value == "*"
+    f = fake_fetch(cursor_ok)
+    first = ar.verify(r, f, visible())
+    assert [v["cursorMark"] for v in f.seen] == ["*", CURSORS[1]]  # the value seen, then the answer's next cursor
+    assert first.next == CURSORS[1] and len(first.items) == 5
+    with pytest.raises(ar.Refused) as e:                           # an API that ignores the cursor
+        ar.verify(r, fake_fetch(lambda v: cursor_ok({**v, "cursorMark": "*"})), visible())
+    assert e.value.reason == "unchanged"
+    assert r.template()["params"][1]["value"] == "*"                # the start value is stored, the search is not
+
+
+def test_replaying_a_cursor_paged_api_tells_the_model_the_next_cursor():
+    def cursor_reply(request: httpx.Request) -> httpx.Response:
+        q = dict(request.url.params.items())
+        return httpx.Response(200, json=cursor_answer(q.get("cursorMark", "*"), int(q.get("size", 5))))
+
+    runner = Runner([captured(1, query="q=hydrogen&cursorMark=*&size=5", data=cursor_answer())], visible(),
+                    "http://open.localhost:1/list")
+    s = session(runner, Extractor(cursor_proposal(1)))
+    with mock_client(cursor_reply) as c:
+        out = s.query(c, {})
+        assert out["next_parameters"] == {"cursorMark": CURSORS[1]}
+        second = s.query(c, {"parameters": out["next_parameters"]})
+    assert [i["title"] for i in second["results"]] == [i["title"] for i in ITEMS[5:10]]
+    assert second["next_parameters"] == {"cursorMark": CURSORS[2]}
