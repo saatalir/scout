@@ -55,7 +55,7 @@ class Reading:
     read_from: str = "none"
     text: str = ""                         # everything read: the metadata lines, then the pages
     body: str = ""                         # the pages alone (a PDF's or EPUB's metadata is not its text)
-    title: str = ""                        # the file's own title: its metadata, else its first line
+    title: str = ""                        # the file's own title as recorded: its metadata, else its first line
     editions: list[int] = field(default_factory=list)
     isbns: list[str] = field(default_factory=list)        # ISBN-13, checksums checked
     publisher: str = ""
@@ -276,16 +276,18 @@ def read_file(path: Path) -> Reading:
     if JUNK_TITLES.match(r.title or ""):
         r.title = ""
     r.title = (r.title or _first_line(r.body))[:TITLE_CHARS]
-    r.editions = sorted(filecheck.editions_in(r.text))
+    # From the pages only: a PDF's metadata title is whatever whoever made the file typed (a label, not proof). An
+    # EPUB's package metadata is the publication's own: its identifiers, publisher and date count.
+    r.editions = sorted(filecheck.editions_in(r.body))
     isbns = [n for v in meta.get("identifier", []) if (n := isbn13(re.sub(r"(?i)^urn:isbn:", "", v)))]
-    r.isbns = list(dict.fromkeys([*isbns, *isbns_in(r.text)]))
-    r.publisher, r.year = imprint(r.text)
+    r.isbns = list(dict.fromkeys([*isbns, *isbns_in(r.body)]))
+    r.publisher, r.year = imprint(r.body)
     if meta.get("publisher"):
         r.publisher = meta["publisher"][0][:80]
     if meta.get("date") and (m := re.search(r"\b" + _YEAR + r"\b", meta["date"][0])):
         r.year = int(m.group(1))
-    r.dois = list(dict.fromkeys(norm_doi(m.group(1).rstrip(".,;)]")) for m in DOI_IN_TEXT.finditer(r.text)))
-    r.arxivs = list(dict.fromkeys(norm_arxiv(m.group(1)) for m in ARXIV_IN_TEXT.finditer(r.text)))
+    r.dois = list(dict.fromkeys(norm_doi(m.group(1).rstrip(".,;)]")) for m in DOI_IN_TEXT.finditer(r.body)))
+    r.arxivs = list(dict.fromkeys(norm_arxiv(m.group(1)) for m in ARXIV_IN_TEXT.finditer(r.body)))
     return r
 
 
@@ -317,11 +319,11 @@ def _ord(n: int) -> str:
 def check_title(asked: Citation, r: Reading) -> Finding | None:
     if not asked.title.strip():
         return None
-    if not r.readable and not r.title:
-        return Finding(UNREADABLE)
-    if filecheck.title_in_text(asked.title, f"{r.title}\n{r.text}", 0.8):
+    if not r.readable:
+        return Finding(UNREADABLE)                       # a metadata title alone is not the file's pages
+    if filecheck.title_in_text(asked.title, r.body, 0.8):
         return Finding(CONFIRMED)
-    opening = r.title or re.sub(r"\s+", " ", r.text)[:OPENING_CHARS]
+    opening = _first_line(r.body) or re.sub(r"\s+", " ", r.body)[:OPENING_CHARS]
     return Finding(DISAGREES, f"the file's first pages do not name the title asked ({asked.title!r}); "
                               f"they begin {opening[:OPENING_CHARS]!r}")
 
@@ -335,7 +337,7 @@ def check_edition(asked: Citation, r: Reading) -> Finding | None:
     wanted = filecheck.edition_number(words)
     if wanted is None:                                   # a named edition ("international edition"): its words
         said = re.sub(r"\W+", " ", filecheck._fold(words)).strip()
-        hit = said and re.search(r"\b" + re.escape(said) + r"\b", re.sub(r"\W+", " ", filecheck._fold(r.text)))
+        hit = said and re.search(r"\b" + re.escape(said) + r"\b", re.sub(r"\W+", " ", filecheck._fold(r.body)))
         return Finding(CONFIRMED) if hit else Finding(UNSTATED, f"the file does not name the edition asked ({words})")
     if wanted in r.editions:
         return Finding(CONFIRMED)

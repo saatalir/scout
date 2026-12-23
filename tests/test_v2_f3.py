@@ -72,10 +72,13 @@ def ninth() -> bytes:
                      f"ISBN-13: {ISBN_9}", "10 9 8 7 6 5 4 3 2 1"])
 
 
+def eighth_pages() -> list[list[str]]:
+    return [["Campbell Biology", "Eighth Edition", "Neil A. Campbell"],
+            ["Copyright (c) 2008, 2005 Pearson Education, Inc.", f"ISBN-10: {ISBN_8_10}", "10 9 8 7 6 5 4 3 2 1"]]
+
+
 def eighth() -> bytes:
-    return book_pdf(["Campbell Biology", "Eighth Edition", "Neil A. Campbell"],
-                    ["Copyright (c) 2008, 2005 Pearson Education, Inc.", f"ISBN-10: {ISBN_8_10}",
-                     "10 9 8 7 6 5 4 3 2 1"])
+    return book_pdf(*eighth_pages())
 
 
 def write(tmp_path: Path, name: str, data: bytes) -> Path:
@@ -208,6 +211,16 @@ def test_a_mislabelled_file_is_flagged(tmp_path):
                     label="Campbell Biology 9th Edition, ISBN " + ISBN_9)
     assert q["checks"] == {"title": "confirmed"} and q["confidence"] == "medium"
     assert len(q["flags"]) == 2 and all(x.startswith("mislabelled") for x in q["flags"])
+
+
+def test_a_pdf_s_metadata_title_is_a_label_not_proof(tmp_path):
+    """Whoever made the PDF typed its metadata title: the edition and the title are read from its pages."""
+    f = write(tmp_path, "b.pdf", book_pdf(*eighth_pages(), title="Campbell Biology 9th Edition"))
+    p = proof.build(f, ASK_9, url="https://www.pearson.com/b.pdf")
+    assert p["title"] == "Campbell Biology 9th Edition" and p["editions"] == [8]
+    assert p["checks"]["edition"] == "disagrees" and p["confidence"] == "low"
+    other = write(tmp_path, "c.pdf", book_pdf(["Principles of Chemistry"], title="Campbell Biology"))
+    assert proof.build(other, ASK_9)["checks"]["title"] == "disagrees"
 
 
 def test_a_file_with_no_readable_text_gets_a_low_confidence_and_says_so(tmp_path):

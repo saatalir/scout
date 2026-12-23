@@ -11,7 +11,8 @@ the knowledge library"). One item = one folder:
 Front matter fields: title, authors, year, doi, arxiv, source_url, date_retrieved,
 task_id, licence, kind (paper | dataset | page | other), route (document |
 video | audio), file, sha256, source (arxiv | openalex | crossref | web), plus
-optional extra fields such as cited_by.
+optional extra fields such as cited_by, edition and isbn (the citation asked for), and proof (V2 F3: what the
+file says about itself against that citation: scout/proof.py, written by record_proof).
 
 Deduplication: <inbox>/.scout-index.jsonl holds one line per item with its DOI,
 arXiv id, normalised URL and file hash; Scout checks it before downloading.
