@@ -127,7 +127,7 @@ Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md]
 
 **Left for the user:** the engine check (the vision suite over 3 repeats under `grid`); the orchestrator runs nothing against the model server.
 
-## If the session stops (updated 2026-12-23, 05:00)
+## If the session stops (updated 2026-12-23, 06:25)
 
 **What went wrong at 18:21, so it is not repeated.** The alarm fired on time, but a scheduled prompt runs on whatever provider the orchestrator's thread is set to at that moment. The thread had been switched to Antigravity's Opus, whose own quota had run out at about 16:10 (it resets the next morning), so the run failed at once. The Claude limit had refreshed; nothing used it. **The thread must be on the Claude provider when an alarm fires.** Alarms are set every 5 hours until Sunday 2026-12-27, 23:21.
 
@@ -138,7 +138,8 @@ In flight. The builders were started again at about 19:05 and continue the work 
 | C3 gate, C5 capture | **Merged** `841c44b` (2354 tests) | Nothing; the second fix round's review is in the backlog |
 | C4 desktop helper | **Merged** `1183f7f` (2398 tests); live check all OK (`scripts/desktop_check.py`, and a web page's element table) | Nothing; its review is in the backlog |
 | C6, C7, C8 the loop, typed questions, described points | **Merged** `ea8db4f` (2471 tests; builder `78f0376` on `t3/v2-stage3-c6-c8-3`, the eval task renamed k01 in `eaa8f83`). Live on the VM: `desktop_check.py --task --no-planner` all OK (a scripted turn typed and clicked a target found by its description; the fixture saw it). **Not yet run:** `desktop_check.py --task` (the real planner) and `python -m evals.phase_tasks --phase 5 --phase-only` (k01): on 2026-12-23 at 04:50 the GPU host served `qwen3.8-flash-next-unsloth-ud-q4_k_xl` on port 8080 and the pinned `qwen4-35b-a3b-ud-q5_k_xl` on 8085 refused connections; asked the user | Run both once Strata serves the pinned model again (the user's call); meanwhile C10 + C9 |
-| C10 stop, C9 routines and notes | brief docs/V2-brief-c9-c10.md; Claude Opus builder on branch `t3/v2-stage3-c9-c10` (from `3d3825c`), WIP commits as it goes | If it stopped: continue from its last commit, never restart. When done: the orchestrator's check, the full suite, merge (review to the backlog) |
+| C10 stop, C9 routines and notes | **Merged** `e5a82a9` (2503 tests on the merge; builder `f7fd01c..ae1586c`). The merge was pushed before its suite ended (the orchestrator's slip; the merged tree equals the builder's tested commit), and commit `a7f7ed4`'s message wrongly says merged: it holds only the C11 brief | A live `scout stop` against a real run once Strata serves the pinned model |
+| C11 a person's own Linux desktop (X11) | brief docs/V2-brief-c11.md; Claude Opus builder on branch `t3/v2-stage3-c11` (from `a7f7ed4`), WIP commits as it goes | If it stopped: continue from its last commit. When done: the orchestrator's check, merge; its live check is the user's (an X11 session) |
 | V0 | **Done.** G4: repeat 1 7/7, repeat 2 6/7 (o04), repeat 3 6/7 (o01) = 19/21, 90 % (threshold 75 %; 95 % on the old model). Run in chunks because of the 2-hour limit; the VM went from 4 to 8 GB during repeat 2 | Nothing. V0's numbers are in V2.md |
 | Regression check: G1–G3 on `v2` code | **Done: 92 % (55/60), the same as Version 1.** Misses: r02 three times (over 30 steps: publishers refuse the downloads; Version 1 had it once, 39 steps) and d01 twice (the right dataset saved as its data file, the check wants the zip; also twice on Version 1) | For F2: look for a free copy (arXiv, Europe PMC `?pdf=render`, OpenAlex locations) before the publisher, and stop trying a host that keeps refusing |
 
@@ -155,6 +156,7 @@ Reviewed later by Gemini Neon, oldest first; each review is a fresh `delegate_ta
 | C3/C5 second fix round | `5dafafb..b2e0bfe` | [V2-brief-c3-c5-fixes2.md](V2-brief-c3-c5-fixes2.md) | `841c44b` | no. Also look at: `xargs rm -rf` is not a destructive command; `echo 'rm -rf ~'` is denied (harmless false positive); `rm -rf ~/proj` is denied in every mode (a top home folder) |
 | C4 desktop helper | `c7f6a7b..3daf0e4` | [V2-brief-c4.md](V2-brief-c4.md) | `1183f7f` | no. Live check passed. The VM helper (`scout-browser`) installed there is still the old one (needs sudo to update); C4 does not depend on it |
 | C6, C7, C8 | `8c1344a..eaa8f83` | [V2-brief-c6-c8.md](V2-brief-c6-c8.md) | `ea8db4f` | no. Look at: frames of an unreadable table are sent unmasked; a kept desktop of a task never resumed stays on the VM; `import base64` inside a loop in `Scout._prompt_messages` |
+| C9, C10 | `5771bc6..ae1586c` | [V2-brief-c9-c10.md](V2-brief-c9-c10.md) | `e5a82a9` | no |
 
 ## Stage 3
 
