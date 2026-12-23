@@ -747,3 +747,23 @@ def test_the_docs_name_the_mac_backend():
     assert "scripts/mac_desktop_check.py" in setup and "Input Monitoring" in setup and lm.INSTALL in setup
     assert "| C12 |" in (ROOT / "docs" / "V2.md").read_text() and "**Built**" in next(
         line for line in (ROOT / "docs" / "V2.md").read_text().splitlines() if line.startswith("| C12 |"))
+
+
+def test_the_live_check_says_what_it_will_do_and_does_nothing_without_a_yes(monkeypatch, capsys):
+    import importlib.util
+    import subprocess
+    spec = importlib.util.spec_from_file_location("mac_desktop_check", ROOT / "scripts" / "mac_desktop_check.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    def never(*a, **kw):
+        raise AssertionError("the check acted before the person said yes")
+    monkeypatch.setattr(subprocess, "run", never)
+    monkeypatch.setattr(subprocess, "Popen", never)
+    monkeypatch.setattr(mod.lm, "preflight", never)
+    monkeypatch.setattr("builtins.input", lambda q="": "n")
+    monkeypatch.setattr(sys, "argv", ["mac_desktop_check.py"])
+    monkeypatch.setattr(sys, "platform", "darwin")
+    assert mod.main() == 1
+    out = capsys.readouterr().out
+    assert "This check will:" in out and "TextEdit" in out and "Nothing was done." in out

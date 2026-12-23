@@ -556,6 +556,61 @@ accessibility bus, the input monitor and `SCOUT_COMPUTER_DRIVE`, without binding
 fixture, `deploy/desktop/fixture_app.py`, and asks you to move the mouse, bring another window to the front and
 press Escape twice): `python scripts/local_desktop_check.py` (add `--drive` to check real events too).
 
+### 4.9 Your own Mac (V2 C12)
+
+On a Mac, `--desktop local` uses **your Mac** (Scout picks the backend by platform: `scout/computer/local.py`). It is
+the same contract as your own Linux desktop (§4.8), with what macOS needs on top.
+
+**Install the macOS extra** in Scout's virtualenv (PyObjC; it is not a required dependency, so nothing else needs
+it): `pip install -e '.[mac]'` (it brings `pyobjc-framework-Quartz`, `-ApplicationServices`, `-Cocoa` and, on
+macOS 14 and later, `-ScreenCaptureKit`). Without it Scout says so and does not use your Mac.
+
+**Grant three permissions** to the app you run Scout from (Terminal, iTerm, your IDE: macOS gives a terminal's
+permissions to every command run in it), in System Settings > Privacy & Security:
+
+| Permission | Pane | What it is for |
+| --- | --- | --- |
+| Accessibility | Accessibility | the element table, pressing and typing into elements, and (with `SCOUT_COMPUTER_DRIVE=yes`) posting events |
+| Screen Recording | Screen & System Audio Recording (Screen Recording before macOS 15) | the frames of the app Scout works in, and the windows' titles |
+| Input Monitoring | Input Monitoring | your own keyboard and mouse pausing Scout, and Escape twice stopping it |
+
+Turn the app on in each pane, then quit and reopen it. Scout only reads whether they are granted (by the preflight
+calls, which show no prompt) and **never asks macOS for one**; without all three it does not use your Mac and says
+which is missing, where to grant it, and the `open "x-apple.systempreferences:…"` command that opens that pane.
+
+**What it does.** As on Linux: it works in one app, by `--app <name>` (`TextEdit`, `Safari`; the name in the menu
+bar, or its bundle id, case ignored) or the window in front, which you confirm. The binding is to that app's
+process by pid and start time (to the microsecond). Its frames are made from **that app's windows only** (another
+app's pixels are never even read: ScreenCaptureKit with a filter of its windows, or Quartz's window capture), with
+everything else black; while the app is in front its own menus in the menu bar are shown and listed too (press a
+menu's title, then the item), never the Apple menu (Shut Down, Log Out, System Settings are not the app's). It acts
+through accessibility only by default (`AXPress`, focus, inserting text); `SCOUT_COMPUTER_DRIVE=yes` lets it post
+real Quartz events too, only inside the app's windows, each tagged as Scout's so the input monitor never takes them
+for yours. Positions are in points and frames in your display's pixels (2 per point on a Retina display); only the
+main display is used. The app you run Scout in is never bound (Terminal, iTerm, your IDE), and a password field
+(`AXSecureTextField`) is flagged and never read.
+
+**You come first.** A listen-only event tap (it never blocks or changes an event) sees your keyboard and mouse: your
+input pauses Scout at once until you have been idle for 5 seconds; **Escape twice within a second stops the run**.
+Without the tap (no Input Monitoring) Scout does not use your Mac, and if the tap dies mid-run the run stops.
+
+**Checks.** `python -m scout doctor --desktop local` checks macOS, the extra, each permission (every missing one
+named, with its pane), the tap and `SCOUT_COMPUTER_DRIVE`, without binding, capturing or posting anything. **The
+live check**, on your Mac, from the app that has the three permissions:
+
+```bash
+pip install -e '.[mac]'
+python -m scout doctor --desktop local        # every line OK (grant what it names first)
+python scripts/mac_desktop_check.py           # says what it will do and asks; add --drive to check real events
+```
+
+It opens a temporary text file in TextEdit, binds to TextEdit, checks the frame (nothing outside TextEdit shown),
+the element table, typing by element, a real click refused (with `--drive`: one inside allowed, one outside
+refused), then a dialog with a hidden answer (its password field flagged, its text in nothing that came back; press
+Cancel), then asks you to move the mouse, bring another app to the front and press Escape twice. Afterwards close
+TextEdit's window yourself (Don't Save); the temporary file is deleted. `--no-person` and `--no-password` skip those
+steps.
+
 ## 5. The browser VM
 
 ### 5.1 Create the VM
@@ -1234,6 +1289,7 @@ the system temp folder, and the profile, its log and the downloads are in `scrat
 - **Notes for an app or a site (V2 C9).** `python -m scout notes add <app or site> "…"` keeps one plain line (at most 200 characters, five per app or site, twenty apps and sites) in `$SCOUT_HOME/notes.yaml` (never in the repository); `notes list` shows them, `notes remove <app or site> [--index N]` removes them. A name that is a domain (`example.org`) is a site, anything else an app (`--app` or `--site` decides when that guess is wrong; `Mail.app` is an app). A note reaches the model only while its target is in front: an app while the desktop's window in front is that app (by its app name, or the app its title ends with: `notes.txt - Text Editor`), a site while the browser is on one of its pages (the domain or a subdomain, as for the vault). It is sent with each model turn as one flattened line inside a marked block, with prompt-like markup removed, and is never saved in the record. A note never changes a gate: the model is told so, and no safety check reads the notes.
 - **The desktop image (C4).** The disposable desktop's image (`scout-desktop`, built from `deploy/desktop/`) now carries `desk-helper`, Scout's hands and eyes inside the container: screenshots (a PNG only when the screen changed), XTest input, the element table over the accessibility bus (AT-SPI; Chromium starts with accessibility on, so web pages have elements too), acting on an element after checking it has not changed, and letting go of every key and button when the connection ends for any reason. Scout reaches it with `podman exec -i <container> desk-helper` over its own ssh connection (one per task, Scout's key, strict host-key checking); it listens on no port. **No sudo is needed to install or update it**: the image is labelled with the sha256 of the files it is built from (`scout.desktop.hash`), and when it is missing or its label differs from the repository's, the next desktop start copies `deploy/desktop/` to the VM and runs `podman build` as the Scout user (rootless), saying so; a first build takes about 5 to 15 minutes on the reference VM (the Debian packages are about 1 GB), a change to the helper about a minute (the package layer is cached). A failed build names the cause and the fix (no podman, a full disk, no internet on the VM, rootless podman not set up, a package Debian lacks). `setup.sh` builds the same image with the same label, so a freshly set-up VM is not built again. Without the accessibility bus (an old image) screenshots and raw input still work and the element table is an error that says so. The live check: `python scripts/desktop_check.py` (§4 of AGENTS.md).
 - **What the desktop gate asks (C3).** Ordinary work never asks, in auto or ask mode: browsing, mail folders, files, typing in documents and editors (shell text there is only text), searches, and terminal commands Scout typed in full (`ls`, `git status`, `pip install`, `rm -rf build`). Dangerous shell text (`sudo`, `rm -r` on the system or a home folder, a script fetched and piped to a shell) is refused on every desktop. When Return would run a terminal line Scout cannot fully know (after an arrow, history, a paste or completion), Scout runs it on its own disposable desktop (the VM container) and asks the person on a person's own desktop, in every mode. Payments and identity documents always ask the person.
+- **Your own Mac (C12).** Not yet run on a real Mac: the offline tests fake every macOS call, and the live check (§4.9, `scripts/mac_desktop_check.py`) is the person's. Only the main display is used. Keys go by the ANSI key codes (Freefall's table): on another keyboard layout a shortcut such as cmd+z may sit on another key; typed text is sent as Unicode and does not depend on the layout. Frames come from ScreenCaptureKit (macOS 14 and later, with the extra) or else Quartz's window capture, which Apple marks deprecated. A window of another app that is fully transparent but not marked so would black out what it covers (fail closed: the frame shows less, never more).
 - **Not built yet (Phase 1):** the task record, academic APIs, library hand-off, sub-agents, the planner loop (which must ask the Tor question per §7.1), the CLI and the Phase 1 eval.
 
 ---
