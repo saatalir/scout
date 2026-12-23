@@ -484,7 +484,8 @@ class Runner:
     def current_url(self):
         return self.url
 
-    def api_calls(self):
+    def api_calls(self, wait=0.0):
+        self.waited = wait
         return self.calls
 
     def api_snapshot(self):
@@ -920,3 +921,40 @@ def test_replaying_a_cursor_paged_api_tells_the_model_the_next_cursor():
         second = s.query(c, {"parameters": out["next_parameters"]})
     assert [i["title"] for i in second["results"]] == [i["title"] for i in ITEMS[5:10]]
     assert second["next_parameters"] == {"cursorMark": CURSORS[2]}
+
+
+# -- replaying a stored recipe (the live a01 repeats of 2026-12-23) ---------------------------------------------------
+
+def test_a_stored_recipe_takes_the_page_s_own_values_once_its_calls_finished():
+    """The repeats asked the model for each private value in turn: the page's own call was still in flight."""
+    runner = Runner([captured(1)], visible(), "http://open.localhost:1/list")
+    with mock_client(json_reply) as c:
+        first = session(runner, Extractor(proposal(1))).query(c, {})
+    runner2 = Runner([captured(1, query="q=ammonia&page=1&sort=relevance&size=5")], visible(),
+                     "http://open.localhost:1/list")
+    ex = Extractor(proposal(1))
+    with mock_client(json_reply) as c:
+        out = session(runner2, ex).query(c, {"site": "open.localhost"})
+    assert out["recipe"] == first["recipe"] and out["parameters"]["q"] == "ammonia"
+    assert ex.asked == [] and runner2.waited == ar.SETTLE_SECONDS     # replayed, not learnt; it waited for the page
+    assert out["from_page"] == {"q": "ammonia"} and "the site's own page sent" in out["note"]
+    with mock_client(json_reply) as c:
+        mine = session(runner2, Extractor(proposal(1))).query(c, {"site": "open.localhost",
+                                                                   "parameters": {"q": "methane"}})
+    assert "from_page" not in mine and mine["parameters"]["q"] == "methane"   # a value the model gave is its own
+
+
+def test_a_stored_recipe_names_every_missing_value_at_once_and_takes_true_false_in_the_site_s_spelling():
+    r = ar.check(ar.read_proposal(proposal(1, params=[
+        {"name": "q", "kind": "query"}, {"name": "page", "kind": "page"},
+        {"name": "syn", "kind": "filter", "choices": ["TRUE", "FALSE"]}])),
+        [captured(1, query="q=hydrogen&page=1&syn=TRUE")])
+    stored = ar.Recipe.from_template(r.template())
+    with pytest.raises(ar.Refused) as e:
+        ar.values_for(stored, {})
+    assert "give q (" in e.value.why and "syn (" in e.value.why    # both in one answer
+    assert ar.values_for(r, {"syn": False})["syn"] == "FALSE"       # a JSON false, as the site writes it
+    assert ar.values_for(r, {"syn": "true"})["syn"] == "TRUE"
+    assert ar.values_for(r, {"syn": True, "q": "x"})["q"] == "x"
+    with pytest.raises(ar.Refused):
+        ar.values_for(r, {"page": True})                            # still not a page number

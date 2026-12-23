@@ -923,12 +923,21 @@ def values_for(recipe: Recipe, given: dict | None) -> dict:
     if unknown:
         raise Refused("invented", f"no parameter {unknown[0]!r}; this recipe takes "
                                   f"{', '.join(p.name for p in recipe.params if p.kind != 'fixed') or 'none'}")
+    missing = [p for p in recipe.params if p.value is None and (p.name not in given or p.kind == "fixed")]
+    if missing:
+        raise Refused("needs-value", "give " + ", ".join(f"{p.name} ({PARAM_KINDS[p.kind].meaning})" for p in missing)
+                      + ": this recipe was stored without the values the page used")
     out = {}
     for p in recipe.params:
         if p.name in given and p.kind != "fixed":
             v = given[p.name]
-            if isinstance(v, bool) or not isinstance(v, (str, int, float)):
-                raise Refused("invented", f"{p.name} takes a plain value")
+            if isinstance(v, bool):          # a JSON true/false: the site's own spelling when it is one it uses
+                v = "true" if v else "false"
+            if not isinstance(v, (str, int, float)):
+                raise Refused("invented", f"{p.name} takes a plain value (text or a number)")
+            if isinstance(v, str):
+                v = next((str(c) for c in (p.value, *p.choices) if c is not None and isinstance(c, str)
+                          and c.casefold() == v.casefold()), v)
             if p.integer or PARAM_KINDS[p.kind].integer:
                 if not _integer(v if not isinstance(v, float) or not v.is_integer() else int(v)):
                     raise Refused("invented", f"{p.name} takes a whole number")
@@ -1418,6 +1427,7 @@ class Session:
         self.evidence = evidence or (lambda url, title, text: None)
         self.sleep, self.clock, self.remember = sleep, clock, remember
         self.recipes: dict[str, Recipe] = {}                 # this run's, full (values seen included)
+        self._from_page: dict[str, Any] = {}                 # a replay's values the page's own call sent
         for t in (rec.state.get("api_recipes") or {}).values():   # a resumed task's: their templates
             try:
                 r = Recipe.from_template(t)
@@ -1498,6 +1508,7 @@ class Session:
         if not isinstance(given, dict):
             return {"error": "parameters must be an object of values by name"}
         recipe, learnt, first = None, False, None
+        self._from_page = {}
         try:
             recipe, stored = self._find(a)
             for host in ([recipe.host, recipe.site] if recipe is not None else [self._site_asked(a)]):
@@ -1510,7 +1521,7 @@ class Session:
                 recipe, first = self._learn(client, a)
                 learnt = True
             try:
-                answer = self._replay(recipe, client, given, first)
+                recipe, answer = self._replay(recipe, client, given, first)
             except Refused as e:
                 if not NOT_USED.get(e.reason, NOT_USED["invented"]).drops or learnt:
                     raise
@@ -1521,7 +1532,7 @@ class Session:
                                      "again: Scout learns it anew from the page.", "reason": e.reason}
                 recipe, first = self._learn(client, a)
                 learnt = True
-                answer = self._replay(recipe, client, given, first)
+                recipe, answer = self._replay(recipe, client, given, first)
         except Refused as e:
             return self._refusal(getattr(e, "recipe", None) or recipe, e)
         return self._result(recipe, answer, given, learnt)
@@ -1627,12 +1638,14 @@ class Session:
         paged = replace(recipe, mode="page")
         return paged, verify(paged, self._spaced(page_fetch(runner)), visible)
 
-    def _replay(self, recipe: Recipe, client: Any, given: dict, first: Answer | None) -> Answer:
+    def _replay(self, recipe: Recipe, client: Any, given: dict, first: Answer | None) -> tuple[Recipe, Answer]:
+        """The recipe as replayed (a stored one with the page's own values filled in: the result reads those
+        values again) and its answer."""
         if first is not None and not given:
-            return first
+            return recipe, first
         recipe = self._page_values(recipe)
         fetch = self._fetcher(recipe, client)
-        return answer_of(recipe, fetch(recipe, values_for(recipe, given)))
+        return recipe, answer_of(recipe, fetch(recipe, values_for(recipe, given)))
 
     def _page_values(self, recipe: Recipe) -> Recipe:
         """A stored recipe keeps no private value (search terms, filters): when the browser's page made the same
@@ -1640,8 +1653,8 @@ class Session:
         if all(p.value is not None for p in recipe.params):
             return recipe
         b = self.browser()
-        try:
-            calls = b.api_calls() if b is not None else []
+        try:                                 # the page's own calls may still be in flight (the live a01 repeats)
+            calls = b.api_calls(wait=SETTLE_SECONDS) if b is not None else []
         except Exception:  # noqa: BLE001
             calls = []
         seen = matching_calls(recipe.method, recipe.endpoint, calls)
@@ -1650,7 +1663,11 @@ class Session:
         call, params = seen[-1], []
         for p in recipe.params:
             v = {"query": call.query, "body": call.body}.get(p.where, {}).get(p.name)
-            params.append(replace(p, value=v) if p.value is None and isinstance(v, (str, int, float)) else p)
+            if p.value is None and isinstance(v, (str, int, float)):
+                params.append(replace(p, value=v))
+                self._from_page[p.name] = v
+            else:
+                params.append(p)
         return replace(recipe, params=params)
 
     def _forget(self, recipe: Recipe, e: Refused, stored: bool) -> None:
@@ -1684,7 +1701,12 @@ class Session:
                 nxt = {p.name: c}
         if nxt and answer.items:
             out["next_parameters"] = nxt
+        page_sent = {k: v for k, v in self._from_page.items() if k not in given}
+        if page_sent:
+            out["from_page"] = page_sent
         out["note"] = (("Learnt from the page and verified against what it shows: " if learnt else "")
+                       + (f"{', '.join(page_sent)}: the value the site's own page sent with this call, so the "
+                          "results are what the site itself shows for it. " if page_sent else "")
                        + f"{recipe.describe()}. Structured results from the site's own API: call api_query again "
                          "with other parameters instead of clicking through the page; files still go through "
                          "download_file or save_to_library.")
