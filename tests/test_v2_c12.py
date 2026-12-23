@@ -317,6 +317,23 @@ def test_shortcuts_carry_their_modifier_flags_and_keys_have_mac_key_codes():
         lm.key_code("insert")
 
 
+@pytest.mark.parametrize("chord", ["cmd+space", "cmd+tab", "cmd+alt+escape", "ctrl+cmd+q", "cmd+shift+q",
+                                   "ctrl+up", "cmd+shift+4"])
+def test_macos_own_shortcuts_are_refused_before_anything_is_sent(chord):
+    b, screen, ax, source, probe, clock, inp = connected(drive=True)
+    out, asked = drive(b, f"press {chord}")
+    assert statuses(out) == ["refused"] and "macOS's own shortcut" in out.turn.lines[0].detail
+    assert not [e for e in inp.events if e[0] == "key" and e[2]] or all(
+        e[1] in (55, 59, 58, 56) for e in inp.events if e[0] == "key" and e[2])     # at most a modifier went down
+    assert b.held().value == []                                        # and it was let go
+    out, _ = drive(b, "press cmd+z")                                   # the app's own shortcuts are fine
+    assert statuses(out) == ["done"]
+    assert b.post([ev.MouseMove(50, 50), ev.KeyDown("cmd"), ev.Text(" ")]).ok is False      # typing under cmd
+    assert b.held().value == []
+    assert lm.system_shortcut({"cmd", "space"}).what.startswith("opens Spotlight")
+    assert lm.system_shortcut({"cmd", "s"}) is None
+
+
 def test_typing_goes_one_character_at_a_time_and_the_person_cuts_it_short():
     b, screen, ax, source, probe, clock, inp = connected(drive=True)
     count = []
@@ -706,6 +723,7 @@ def test_the_macos_prompt_section():
     text = pr.section("macos", "grid", disposable=False)
     assert "the person's own macOS desktop" in text and "cmd (⌘) is the shortcut key" in text
     assert "menu bar" in text and "Never use Spotlight" in text and "Apple menu" in text
+    assert "refuses those shortcuts" in text
     assert "a disposable Linux desktop" in pr.section("linux", "grid")
 
 

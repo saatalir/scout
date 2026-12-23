@@ -586,7 +586,8 @@ everything else black; while the app is in front its own menus in the menu bar a
 menu's title, then the item), never the Apple menu (Shut Down, Log Out, System Settings are not the app's). It acts
 through accessibility only by default (`AXPress`, focus, inserting text); `SCOUT_COMPUTER_DRIVE=yes` lets it post
 real Quartz events too, only inside the app's windows, each tagged as Scout's so the input monitor never takes them
-for yours. Positions are in points and frames in your display's pixels (2 per point on a Retina display); only the
+for yours. macOS's own shortcuts (Spotlight, cmd+tab, Force Quit, lock, log out, Mission Control,
+screenshots) are refused: a key goes wherever macOS sends it, so they would reach outside the app. Positions are in points and frames in your display's pixels (2 per point on a Retina display); only the
 main display is used. The app you run Scout in is never bound (Terminal, iTerm, your IDE), and a password field
 (`AXSecureTextField`) is flagged and never read.
 

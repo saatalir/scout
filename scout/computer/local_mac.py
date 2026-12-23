@@ -16,7 +16,9 @@ never `disposable`: an unchecked or destructive terminal command asks the person
   read as the gate's role names), name, value (text fields only), enabled, focused, rectangle; an
   `AXSecureTextField` is a password field: its value is never read and nothing under it is walked.
 - **Elements only by default**: `AXPress`, `AXFocused`, `AXSelectedText` / `AXValue` for text. Real Quartz events
-  (`CGEventPost`) only with `SCOUT_COMPUTER_DRIVE=yes`, each tagged with `SCOUT_TAG` in `kCGEventSourceUserData`.
+  (`CGEventPost`) only with `SCOUT_COMPUTER_DRIVE=yes`, each tagged with `SCOUT_TAG` in `kCGEventSourceUserData`;
+  macOS's own shortcuts (`SYSTEM_SHORTCUTS`: Spotlight, the app switcher, Force Quit, Mission Control, log out …)
+  are refused before anything is sent, since a key goes wherever macOS sends it, not to a point inside the app.
 - **The person comes first**: a listen-only event tap (`CGEventTapCreate` with `kCGEventTapOptionListenOnly`:
   `TapSource`) feeds C11's `PersonMonitor`; Scout's tagged events are its own. Their input pauses Scout (what it holds
   is let go), idle resumes, Escape twice stops the run (C10).
@@ -355,6 +357,44 @@ KEY_CODES: dict[str, tuple[int, bool]] = {
 }
 ESCAPE_KEYCODE = 53
 MODIFIER_FLAGS = {"shift": 0x20000, "control": 0x40000, "option": 0x80000, "cmd": 0x100000}   # kCGEventFlagMask…
+
+
+@dataclass(frozen=True)
+class SystemShortcut:
+    """A chord macOS itself takes (never the app in front): it would reach outside the bound app, so the backend
+    refuses it before anything is sent. Keys by the key table's names."""
+    keys: frozenset[str]
+    what: str
+
+
+def _sys(what: str, *keys: str) -> SystemShortcut:
+    return SystemShortcut(frozenset(keys), what)
+
+
+SYSTEM_SHORTCUTS: tuple[SystemShortcut, ...] = (
+    _sys("opens Spotlight (it starts other apps)", "cmd", "space"),
+    _sys("opens a Finder search window", "cmd", "alt", "space"),
+    _sys("switches to another app", "cmd", "tab"),
+    _sys("opens Force Quit Applications", "cmd", "alt", "escape"),
+    _sys("locks the screen", "ctrl", "cmd", "q"),
+    _sys("logs out", "cmd", "shift", "q"),
+    _sys("hides every other app", "cmd", "alt", "h"),
+    _sys("shows or hides the Dock", "cmd", "alt", "d"),
+    _sys("takes a screenshot (another app saves it)", "cmd", "shift", "3"),
+    _sys("takes a screenshot (another app saves it)", "cmd", "shift", "4"),
+    _sys("opens the screenshot tool", "cmd", "shift", "5"),
+    _sys("opens Mission Control", "ctrl", "up"),
+    _sys("shows the app's windows in Mission Control", "ctrl", "down"),
+    _sys("moves to another Space", "ctrl", "left"),
+    _sys("moves to another Space", "ctrl", "right"),
+)
+CHORD_KEYS = frozenset({"cmd", "ctrl", "alt"})      # held, they make typed text a shortcut
+
+
+def system_shortcut(held: frozenset[str] | set[str]) -> SystemShortcut | None:
+    """The first of SYSTEM_SHORTCUTS whose keys are all down."""
+    down = frozenset(held)
+    return next((sc for sc in SYSTEM_SHORTCUTS if sc.keys <= down), None)
 
 
 def key_code(key: str) -> tuple[str, int, bool]:
@@ -1153,9 +1193,17 @@ class LocalMacBackend(LocalBackend):
 
     def _pieces(self, e: ev.Event) -> list[ev.Event]:
         if isinstance(e, ev.Text):                # one character at a time: a pause cuts typing at once
+            held = CHORD_KEYS & set(self._keys)
+            if held and e.text:
+                raise Cut(f"typing while {'+'.join(sorted(held))} is held would press shortcuts, not type: refused "
+                          "(let go first, or press the shortcut on its own line)")
             return [ev.Text(ch) for ch in e.text]
         if isinstance(e, (ev.KeyDown, ev.KeyUp)):
             key_code(e.key)                       # no such key here: Cut, before anything is sent
+            sc = system_shortcut({*self._keys, e.key}) if isinstance(e, ev.KeyDown) else None
+            if sc is not None:
+                raise Cut(f"{'+'.join(sorted(sc.keys))} is macOS's own shortcut: it {sc.what}, outside the app "
+                          "Scout is bound to: refused")
             return [e]
         if isinstance(e, (ev.MouseMove, ev.MouseDown, ev.MouseUp, ev.Scroll)):
             return [e]

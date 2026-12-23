@@ -71,8 +71,8 @@ PLATFORMS: dict[str, Platform] = {p.name: p for p in (
         "saves as (or duplicates), cmd+z undoes, cmd+a selects all, cmd+c and cmd+v copy and paste.",
         "Each app's menus are in the menu bar at the top of the screen (listed while the app is in front: press the "
         "menu's title, then the item); the Apple menu is not the app's and is never listed.",
-        "Never use Spotlight (cmd+space), the Dock or cmd+tab: they start or bring up other apps, and Scout works "
-        "only in the app it is bound to (it refuses to act anywhere else).",
+        "Never use Spotlight (cmd+space), the Dock, cmd+tab or Mission Control: they start or bring up other apps, "
+        "and Scout works only in the app it is bound to (it refuses those shortcuts and acting anywhere else).",
         "press backspace removes the previous character, press delete the next one; Return ends a line or presses "
         "the default button of a dialog.",
         "In a save or open dialog, cmd+shift+g lets you type a folder path; Return accepts, escape cancels.",
