@@ -48,6 +48,7 @@ from urllib.parse import urlparse
 from playwright.async_api import Error as PWError
 from playwright.async_api import TimeoutError as PWTimeout
 
+from .. import api_recipes
 from ..approvals import Action, FormFacts, needs_person, page_action, passive
 from ..tools import web
 from . import hosts
@@ -429,6 +430,11 @@ class BrowserRunner:
         self._guard_routes: set[int] = set()
         self._guard_pages: dict[int, Any] = {}       # id(page or frame) -> the task attaching its CDP interception
         self._own: set[int] = set()                  # S3 (R10): Scout's own pages and those opened from them
+        # V2 N11: the JSON calls of Scout's own pages (scout/api_recipes.py), in memory only; the agent sets the
+        # task's scrubber, so a call carrying a secret of the task is never kept
+        self.api_capture = api_recipes.Capture()
+        self.api_secrets: Any = None
+        self._api_pending: set[Any] = set()
 
     def _denied(self, gate: str, refused: str, url: str | None = None) -> None:
         """Q8: a gate here refused: the agent keeps a denial hint (never a value that was to be typed)."""
@@ -452,6 +458,83 @@ class BrowserRunner:
         page.on("popup", on_popup)
         page.on("dialog", self._on_dialog)
         page.on("download", lambda d: self._downloads.append(d))
+        page.on("request", lambda req: self._api_navigation(page, req))      # V2 N11: the page's JSON calls
+
+        def on_response(resp):
+            fut = asyncio.ensure_future(self._api_response(page, resp))
+            self._api_pending.add(fut)
+            fut.add_done_callback(self._api_pending.discard)
+        page.on("response", on_response)
+
+    # -- V2 N11: the JSON calls of Scout's own pages ------------------------------------------------------------
+    def _api_navigation(self, page: Any, req: Any) -> None:
+        """A new document in a page's main frame: its captured calls start again."""
+        try:
+            if req.is_navigation_request() and req.frame == page.main_frame:
+                self.api_capture.reset(id(page), req.url)
+        except Exception:  # noqa: BLE001 - capture never breaks the page
+            pass
+
+    async def _api_response(self, page: Any, resp: Any) -> None:
+        """One answer to a script's request of one of Scout's own pages (never a user's tab): kept when it is JSON,
+        through api_recipes.clean_call (credentials dropped, a secret of the task: not kept)."""
+        try:
+            if not self._is_own(page):
+                return
+            req = resp.request
+            if req.resource_type not in ("xhr", "fetch"):
+                return
+            ctype = resp.headers.get("content-type", "")
+            if not api_recipes.JSON_TYPE.search(ctype):
+                return
+            length = resp.headers.get("content-length", "")
+            if length.isdigit() and int(length) > api_recipes.MAX_RESPONSE_BYTES:
+                return
+            body = await resp.body()
+            headers = await req.all_headers()
+            self.api_capture.add(id(page), page_url=page.url, method=req.method, url=req.url, headers=headers,
+                                 post=req.post_data_buffer, status=resp.status, content_type=ctype, payload=body,
+                                 secrets=self.api_secrets)
+        except Exception:  # noqa: BLE001 - a page that went away, a body that cannot be read: nothing kept
+            pass
+
+    def api_calls(self) -> list:
+        """The JSON calls the current page made so far (in memory)."""
+        page = self.page
+        return self.api_capture.calls(id(page)) if page is not None else []
+
+    def api_snapshot(self) -> tuple[list, PageView]:
+        """For learning a recipe: the page's network allowed to go quiet (at most api_recipes.SETTLE_SECONDS), the
+        captures in progress finished, then its JSON calls and a fresh view of what it shows."""
+        async def go():
+            page = await self._ensure()
+            try:
+                await page.wait_for_load_state("networkidle", timeout=api_recipes.SETTLE_SECONDS * 1000)
+            except (PWTimeout, PWError):
+                pass
+            pending = [f for f in list(self._api_pending) if not f.done()]
+            if pending:
+                await asyncio.wait(pending, timeout=5)
+            view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
+            return self.api_capture.calls(id(page)), view
+        return self.run(go(), timeout=60)
+
+    def page_fetch(self, url: str, method: str, body: str | None, ctype: str | None) -> dict:
+        """V2 N11: one API call from inside Scout's own current page, with the page's own fetch, on the page's own
+        origin only (api_recipes.PAGE_FETCH_JS checks it again): the browser attaches the session; Scout never
+        reads a cookie."""
+        async def go():
+            page = self.page
+            if page is None or page.is_closed() or not self._is_own(page):
+                return {"error": "no page of Scout's is open"}
+            if api_recipes.origin_of(page.url) != api_recipes.origin_of(url):
+                return {"error": "not the page's own origin"}
+            try:
+                return await page.evaluate(api_recipes.PAGE_FETCH_JS,
+                                           [url, method, body, ctype, api_recipes.REPLY_CHARS])
+            except PWError as e:
+                return {"error": f"the page could not call it: {str(e).splitlines()[0][:160]}"}
+        return self.run(go(), timeout=90)
 
     async def _on_dialog(self, dialog) -> None:
         kind, msg = dialog.type, (dialog.message or "")[:200]
@@ -1046,6 +1129,7 @@ class BrowserRunner:
         self._consent_tried, self.dialogs = set(), []
         self._guard_ctx, self._guard_routes, self._guard_pages = None, set(), {}   # S3: on the next context again
         self._own = set()
+        self.api_capture.clear()                     # V2 N11: another profile's pages
         self.profile = profile
         return left
 

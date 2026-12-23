@@ -31,6 +31,7 @@ from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, r
 from . import budgets, campaign, evidence, handoffs, hints, liveness, redact, signin, signup, subtasks, sufficiency, trace
 from . import notes
 from . import route_notes
+from . import api_recipes
 from . import routes as routing
 from . import stop as stopping
 from .subtasks import Part, PartStopped
@@ -423,6 +424,7 @@ class Scout:
         self._secret_domains: tuple[str, ...] = ()     # S3: the domains sign_in used in this task (_hide_on)
         self._guards: dict[str, signin.RequestGuard] = {}   # S3: per site signed in: on the browser for the task
         self._vision: VisionTools | None = None
+        self._api: api_recipes.Session | None = None   # V2 N11: api_query (made when first needed)
         self._desktop: Desktop | None = None
         # V2 C6: computer use on the open desktop. The factories are for tests (a fake desktop and backend); the
         # options are passed on to the session (capture settings, sleep, clock).
@@ -817,6 +819,7 @@ class Scout:
             self._browser.scratch_dir = self.rec.scratch       # Q4: temporary files stay in the task folder
             self._browser.on_denial = self._denied_by_tool     # Q8: its gates record denial hints
             self._browser.secret_domains = self._secret_domains   # S3: wider hiding where sign_in was used
+            self._browser.api_secrets = self._secrets           # N11: a JSON call carrying a secret is not kept
             for g in self._guards.values():                     # S3: the request guards stay for the task
                 self._browser.add_guard(g)
         return self._browser
@@ -889,7 +892,64 @@ class Scout:
             self._keep_evidence(view.url, view.title, view.text, name)
         if self._browser is not None and self._browser.page is not None and not self._browser.page.is_closed():
             self.rec.state["browser_url"] = self._browser.page.url      # where to pick up after a hand-off
+        return self._api_hint(out)
+
+    # -- V2 N11: API recipes ------------------------------------------------------------------------------------------
+    @property
+    def api(self) -> api_recipes.Session:
+        if self._api is None:
+            self._api = api_recipes.Session(
+                self.rec, self.llm, browser=lambda: self._browser, notify=self.notify,
+                deny=lambda gate, refused, url=None: self._deny(gate, refused, url=url),
+                evidence=lambda url, title, text: self._keep_evidence(url, title, text, "api_query"))
+        return self._api
+
+    def _api_hint(self, out: Any) -> Any:
+        """A browser tool's result says, once per page, that the page loaded its data from a JSON API (api_query)."""
+        b = self._browser
+        if b is None or not isinstance(out, dict) or out.get("error") or "browser_open" not in self._tool_names():
+            return out
+        try:
+            calls = b.api_calls()
+            url = b.current_url() or ""
+        except Exception:  # noqa: BLE001 - a hint never breaks a tool
+            return out
+        text = api_recipes.hint(calls)
+        if text and self.__dict__.get("_api_hinted") != url:
+            self.__dict__["_api_hinted"] = url
+            out = {**out, "api": text}
         return out
+
+    def _tool_names(self) -> set[str]:
+        return {(t.get("function") or {}).get("name") for t in self.tools}
+
+    def _api_offered(self) -> bool:
+        """api_query is offered only when it can do something (a page of Scout's is open, the task has a recipe, or
+        one is offered for a host the run met), and only where the browser tools are."""
+        if "browser_open" not in self._tool_names():
+            return False
+        try:
+            return self.api.available(reversed(self.__dict__.get("_hosts_seen") or []))
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _api_query(self, client: httpx.Client, a: dict) -> Any:
+        return api_recipes.fit(self.api.query(client, a), TOOL_RESULT_CHARS - 500)
+
+    def _api_recipes_message(self) -> list[dict]:
+        """N11: one message (never saved in the record) with the recipes offered for the hosts this run met (a
+        recipe that worked in api_recipes.OFFER_AFTER tasks); none when there are none."""
+        seen = self.__dict__.get("_hosts_seen") or []
+        if not seen or "browser_open" not in self._tool_names():
+            return []
+        found = api_recipes.offered(list(reversed(seen))[:route_notes.MAX_HOSTS_SHOWN])
+        text = api_recipes.message(found)
+        if text is None:
+            return []
+        if tuple(found) != self.__dict__.get("_api_offers_sent"):
+            self.__dict__["_api_offers_sent"] = tuple(found)
+            trace.event(self.rec.dir, "note", text=f"API recipes offered for: {', '.join(found)}"[:500])
+        return [{"role": "user", "content": text}]
 
     # -- S3: sign_in ----------------------------------------------------------------------------------------------
     def _sign_in(self, a: dict) -> dict:
@@ -1612,6 +1672,8 @@ class Scout:
             return self._desktop_call(name, a)
         if name == "run_playbook":
             return self._playbook(a)
+        if name == "api_query":
+            return self._api_query(client, a)
         raise ValueError(f"unknown tool {name!r}; tools: {', '.join(TOOL_NAMES)}")
 
     def _run_sub(self, part: Part) -> Any:
@@ -1997,6 +2059,8 @@ class Scout:
         if self._local_desktop():
             tools = [LOCAL_DESKTOP_OPEN if (t.get("function") or {}).get("name") == "desktop_open" else t
                      for t in tools]
+        if self._api_offered():                      # V2 N11: only when it can do something
+            tools = tools + [api_recipes.TOOL]
         return tools + [COMPUTER_TOOL] if self._computer is not None else tools
 
     def _prompt_messages(self) -> list[dict]:
@@ -2006,6 +2070,7 @@ class Scout:
         msgs = self.rec.messages
         noted = self._notes_message()                 # V2 C9: the person's notes for the app or site in front
         noted += self._route_notes_message()          # V2 N3: what earlier tasks learned about this run's hosts
+        noted += self._api_recipes_message()          # V2 N11: recipes that worked for this run's sites
         frames = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("scout_frame")]
         if not frames and self._computer is None:
             return msgs + noted
