@@ -123,6 +123,10 @@ def test_sub_agents_are_stopped_through_their_flags_and_their_records_say_so():
         assert child.status == "stopped" and child.pause_reason == "stopped"
         assert child.state["stopped"]["parent"] == parent.id and child.state["stopped"]["who"] == "tester"
         assert not (child.dir / liveness.FILE).exists()
+    # the cut-short call is answered as such: a resumed run neither repeats it blindly nor believes it all ran
+    tool = [m for m in rec.messages if m.get("role") == "tool"]
+    assert len(tool) == 1 and tool[0]["content"].startswith("STOPPED: the task was stopped")
+    assert rec.messages[-1]["content"].startswith("[Scout] The task was stopped from outside by tester")
     events = {c.id: (c.dir / "events.jsonl").read_text() for c in children}
     wake_abandoned_parts(llm)                                  # the parts wake up later: they write nothing more
     for child in children:
@@ -158,8 +162,12 @@ def test_a_stop_file_for_another_run_or_one_that_cannot_be_read_from_before_is_i
 
 def test_resume_continues_a_stopped_task_and_an_unattended_one_skips_it():
     rec = TaskRecord.create("Find the paper.", tor=False)
-    stop.write(rec.dir, who="tester", reason="enough for today", at=time.time() + 0.001)
-    first = Scout(rec, llm=FakeLLM([[call("finish", report="x")]]), client_factory=mock_client).run()
+
+    class Stops(FakeLLM):
+        def chat(self, role, messages, **kw):
+            stop.write(rec.dir, who="tester", reason="enough for today")
+            return super().chat(role, messages, **kw)
+    first = Scout(rec, llm=Stops([[call("finish", report="x")]]), client_factory=mock_client).run()
     assert first.status == "stopped"
     assert "stopped by tester" in campaign.blocked_reason(first)
     assert liveness.classify(first)[0] == liveness.FINISHED and "stopped" in liveness.classify(first)[1]

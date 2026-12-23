@@ -2217,6 +2217,19 @@ class Scout:
         rec.report = (f"Stopped by {req.who} at {req.when()} ({req.reason}), after {len(rec.steps)} step(s). "
                       f"Run `python -m scout resume {rec.id}` to continue.")
         trace.event(rec.dir, "stop", who=req.who, reason=req.reason, where=e.where)
+        # the last turn's calls that have no result yet were cut short (or never started): said so, so a resumed run
+        # neither repeats what partly ran (a part's items are kept) nor believes it all happened
+        msgs = rec.messages
+        last = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i].get("role") == "assistant"), None)
+        if last is not None and msgs[last].get("tool_calls"):
+            answered = {m.get("tool_call_id") for m in msgs[last + 1:] if m.get("role") == "tool"}
+            cut = [{"role": "tool", "tool_call_id": tc.get("id"),
+                    "content": "STOPPED: the task was stopped (scout stop) while or before this call ran; what it did "
+                               "may be partial. Check the record (items saved are kept) before calling it again."}
+                   for tc in msgs[last]["tool_calls"] if tc.get("id") not in answered]
+            msgs[last + 1:last + 1] = cut
+        self._nudge(f"[Scout] The task was stopped from outside by {req.who} ({req.reason}) at {req.when()}. If you "
+                    "read this, it was resumed: continue from where it stopped.")
         self.notify(rec.report)
 
     def _stop_end(self) -> None:
