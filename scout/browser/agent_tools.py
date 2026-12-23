@@ -436,6 +436,7 @@ class BrowserRunner:
         self.api_secrets: Any = None
         self._api_pending: set[Any] = set()
         self._api_inflight: set[Any] = set()         # script requests (xhr, fetch) not finished yet
+        self._api_replayed: set[str] = set()         # URLs Scout itself called from the page (never captured)
 
     def _denied(self, gate: str, refused: str, url: str | None = None) -> None:
         """Q8: a gate here refused: the agent keeps a denial hint (never a value that was to be typed)."""
@@ -487,8 +488,8 @@ class BrowserRunner:
             if not self._is_own(page):
                 return
             req = resp.request
-            if req.resource_type not in ("xhr", "fetch"):
-                return
+            if req.resource_type not in ("xhr", "fetch") or req.url in self._api_replayed:
+                return                                 # not a script's call, or Scout's own replay
             ctype = resp.headers.get("content-type", "")
             if not api_recipes.JSON_TYPE.search(ctype):
                 return
@@ -546,6 +547,7 @@ class BrowserRunner:
                 return {"error": "no page of Scout's is open"}
             if api_recipes.origin_of(page.url) != api_recipes.origin_of(url):
                 return {"error": "not the page's own origin"}
+            self._api_replayed.add(url)
             try:
                 return await page.evaluate(api_recipes.PAGE_FETCH_JS,
                                            [url, method, body, ctype, api_recipes.REPLY_CHARS])

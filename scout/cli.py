@@ -30,6 +30,7 @@
     python -m scout retry-leads <task id> --automatable [--early]   # replay outages and rate limits (V2 N4)
     python -m scout complete <task id> [--create-only]   # a task that ran out of steps or time continues (V2 N5)
     python -m scout routes show [host] | forget <host>       # what earlier tasks learned about hosts (V2 N3)
+    python -m scout recipes list | show <site> | forget <site>   # the API recipes Scout verified, per site (V2 N11)
     python -m scout models [--json] | --forget <id>          # what the server serves, what Scout knows of each (N10)
 
 Routes (V2 N1, scout/routes.py): SCOUT_ROUTES lists the routes a task may use, in order (tor, vpn, direct); else

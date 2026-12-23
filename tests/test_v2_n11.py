@@ -808,6 +808,7 @@ def test_the_page_s_fetch_is_refused_off_the_page_s_origin(site):
         got = r.page_fetch(url(site, "/api/search?q=x&page=1&sort=relevance&size=2", "session.localhost"), "GET",
                            None, None)
         assert got["status"] == 200 and len(json.loads(got["text"])["results"]) == 2
+        assert len(r.api_snapshot()[0]) == 1                  # Scout's own call from the page is not captured
     finally:
         r.close()
 
