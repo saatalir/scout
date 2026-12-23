@@ -52,19 +52,20 @@ ROOT.mkdir(parents=True, exist_ok=True)
 with (ROOT / "calls.log").open("a") as _log:
     _log.write(json.dumps(args) + "\n")
 VPN_SAYS = os.environ.get("FAKE_VPN_SAYS", "ok")
+COUNTRY = os.environ.get("FAKE_VPN_COUNTRY", "Atlantis")      # the country gluetun's public-address line names
 VPN_LOGS = {
     "ok": ["[openvpn] TUN/TAP device tun0 opened", "[openvpn] Initialization Sequence Completed",
-           "[ip getter] Public IP address is 203.0.113.77 (Atlantis, Somewhere)", "[healthcheck] healthy!"],
+           f"[ip getter] Public IP address is 203.0.113.77 ({COUNTRY}, Somewhere)", "[healthcheck] healthy!"],
     "late": ["[openvpn] TUN/TAP device tun0 opened", "[openvpn] Initialization Sequence Completed",
-             "[ip getter] Public IP address is 203.0.113.77 (Atlantis, Somewhere)"],
-    "auth": ["[ip getter] Public IP address is 203.0.113.77 (Atlantis)",
+             f"[ip getter] Public IP address is 203.0.113.77 ({COUNTRY}, Somewhere)"],
+    "auth": [f"[ip getter] Public IP address is 203.0.113.77 ({COUNTRY})",
              "ERROR [openvpn] AUTH: Received control message: AUTH_FAILED", "INFO [openvpn] retrying in 10s"],
     "region": ['ERROR VPN settings: provider settings: server selection: filter choices: region value "Atlantis" is '
                "not valid, choices available are DE Frankfurt, UK London"],
     "slow": ["[openvpn] TCP/UDP: Preparing socket", "[openvpn] Attempting to establish TCP connection with "
              "198.51.100.9:443"],
     "nohealth": ["[openvpn] Initialization Sequence Completed",
-                 "[ip getter] Public IP address is 203.0.113.77 (Atlantis)"],
+                 f"[ip getter] Public IP address is 203.0.113.77 ({COUNTRY})"],
 }
 if cmd == "secret" and args[1:2] == ["ls"]:
     d = ROOT / "secrets"
@@ -139,18 +140,25 @@ if cmd == "ps":
     names = sorted(p.name for p in CONTAINERS.iterdir()) if CONTAINERS.exists() else []
     want = name_filter()
     names = [n for n in names if want is None or n == want]
-    print("\n".join(names if "--format" in args else [f"id-{n}" for n in names]))
+    fmt = args[args.index("--format") + 1] if "--format" in args else ""
+    if "{{.State}}" in fmt:                       # V2 N2: name|state, each container's `status` file (running)
+        def status(n):
+            f = CONTAINERS / n / "status"
+            return f.read_text().strip() if f.exists() else "running"
+        print("\n".join(f"{n}|{status(n)}" for n in names))
+        sys.exit(0)
+    print("\n".join(names if fmt else [f"id-{n}" for n in names]))
     sys.exit(0)
 if cmd == "run":
     name = args[args.index("--name") + 1]
-    if name == "scout-vpn" and VPN_SAYS == "notun":
+    if name.startswith("scout-vpn") and VPN_SAYS == "notun":
         print('Error: crun: error gathering device information while adding custom device "/dev/net/tun": no such '
               "file or directory: OCI runtime attempted to invoke a command that was not found", file=sys.stderr)
         sys.exit(126)
     d = CONTAINERS / name
     (d / "Downloads").mkdir(parents=True)
     (d / "run.json").write_text(json.dumps(args))
-    if name == "scout-vpn" and VPN_SAYS == "region":
+    if name.startswith("scout-vpn") and VPN_SAYS == "region":
         (d / "status").write_text("exited")
     print(f"id-{name}")
     sys.exit(0)

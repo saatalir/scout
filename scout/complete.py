@@ -145,6 +145,7 @@ def make(old_id: str, *, now: float | None = None) -> TaskRecord:
                             tor=None if old.routes else old.tor)          # N1: the same routes, in order
     new.route_verdicts = copy.deepcopy(old.route_verdicts)                 # N1: they expire on their own
     new.approvals, new.slot, new.desktop, new.app = old.approvals, old.slot, old.desktop, old.app
+    new.vpn_region = old.vpn_region                                         # N2: the same exit country
     for k in ("rigor",):
         if old.state.get(k):
             new.state[k] = old.state[k]

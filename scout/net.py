@@ -156,8 +156,10 @@ def http_client(routes: Any = None, *, tor: bool | None = None, on_retry: Callab
     be opened is opened now; a route that cannot is a failed route-wide verdict and is skipped. None can be opened:
     TorUnavailable when tor is listed (rule 10: never direct instead), else RouteUnavailable. A route that is not
     listed is never used."""
+    task = None
     if isinstance(routes, TaskRoutes):
         verdicts = verdicts or routes.verdicts
+        task = routes.rec
         routes = routes.names
     names = routes_mod.normalise(routes if routes is not None else tor)
     if not names:
@@ -173,12 +175,14 @@ def http_client(routes: Any = None, *, tor: bool | None = None, on_retry: Callab
                 problems[name] = held.get("evidence") or "its check failed"
                 continue
             try:
-                proxy = route.open(stack)
+                with routes_mod.for_task(task):
+                    proxy = route.open(stack)
             except routes_mod.RouteUnavailable as e:          # TorUnavailable too: the tunnel did not open
                 verdicts.record(routes_mod.ANY_HOST, name, False, str(e))
                 problems[name] = str(e)
                 continue
-            opened[name] = RetryTransport(_inner(proxy), policy or _policy(route, last=i == len(names) - 1),
+            inner = proxy if isinstance(proxy, httpx.BaseTransport) else _inner(proxy)    # N2: vpn's own transport
+            opened[name] = RetryTransport(inner, policy or _policy(route, last=i == len(names) - 1),
                                           breakers=_breakers(name), on_retry=on_retry)
         if not opened:
             raise routes_mod.unavailable_error(names, problems)
@@ -193,6 +197,7 @@ class TaskRoutes:
     """What the agent hands its client factory: the task's route names and its verdict table (kept in the record)."""
     names: list[str]
     verdicts: routes_mod.Verdicts
+    rec: Any = None                        # N2: the task's record (the vpn route's region); None: no task
 
     def __bool__(self) -> bool:            # an old factory that reads its argument as the Tor bool
         return routes_mod.TOR in self.names

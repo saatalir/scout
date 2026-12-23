@@ -450,7 +450,7 @@ def _doctor(a) -> int:
     import json
     from . import doctor
     tor = a.tor
-    task_routes = None
+    task_routes, task_rec = None, None
     if a.task:
         try:
             rec = TaskRecord.load(a.task)
@@ -464,9 +464,11 @@ def _doctor(a) -> int:
             return 2
         tor = listed if tor is None else tor
         task_routes = list(rec.routes) if rec.routes is not None else None      # N2: the vpn probe reads them
+        task_rec = rec
         if a.desktop is None and rec.desktop:
             a.desktop = rec.desktop
-    results = doctor.run(doctor.Context(tor=tor, desktop=a.desktop, routes=task_routes))
+    results = doctor.run(doctor.Context(tor=tor, desktop=a.desktop, routes=task_routes, task=task_rec,
+                                        vpn_region=getattr(a, "region", None)))
     if a.json:
         print(json.dumps(doctor.as_json(results), indent=1))
     else:
@@ -1129,7 +1131,9 @@ def build_parser() -> argparse.ArgumentParser:
     dg = doc.add_mutually_exclusive_group()
     dg.add_argument("--tor", dest="tor", action="store_true", default=None, help="also check the Tor route")
     dg.add_argument("--no-tor", dest="tor", action="store_false", help="skip the Tor route")
-    doc.add_argument("--task", metavar="ID", help="check for this task: its Tor choice")
+    doc.add_argument("--task", metavar="ID", help="check for this task: its Tor choice, its routes and vpn region")
+    doc.add_argument("--region", metavar="NAME", default=None,
+                     help="V2 N2: the vpn region to check (default: the one Scout's rules choose)")
     doc.add_argument("--where", choices=["vm", "local"], default=None, help=where_help)
     doc.add_argument("--desktop", choices=list(DESKTOPS), default=None,
                      help="also check your own desktop (local): on Linux the X11 session, accessibility, the input "

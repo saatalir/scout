@@ -185,7 +185,7 @@ def merge(cfg, profiles: dict[str, SiteProfile] | None = None, source: Path | No
         if clash:
             raise err(f"port {sp.port} is also used by {clash} on {base.host.name}")
         used[(base.host.name, sp.port)] = sp.name
-        route = profile_route(cfg, sp.base)
+        route = profile_way(cfg, sp.base)
         for s in sp.sites:
             if (s, route) in owner:
                 raise err(f"the site {s} also belongs to {owner[(s, route)]}, which goes the same way "
@@ -219,10 +219,23 @@ def profile_route(cfg, name: str) -> str:
     return "direct"
 
 
-def _want(route) -> str:
-    """A task's browser route: a route name, or the old Tor bool (True = tor, False = direct)."""
-    if isinstance(route, str):
+def profile_way(cfg, name: str) -> str:
+    """Where a profile's traffic leaves: "tor", "direct", or for the vpn "vpn:<region slug>" (V2 N2: a profile derived
+    for one region, or a site profile based on one; "vpn:auto" for the automatic region's). Two profiles of different
+    ways are never swapped for each other."""
+    route = profile_route(cfg, name)
+    if route != "vpn":
         return route
+    from .vpn import slug
+    p = cfg.profiles.get(name)
+    return f"vpn:{slug(p.vpn_region if p is not None else None)}"
+
+
+def _want(route) -> str:
+    """A task's browser way: a route name or way ("vpn" alone is the automatic region's), or the old Tor bool (True
+    = tor, False = direct)."""
+    if isinstance(route, str):
+        return "vpn:auto" if route == "vpn" else route
     return "tor" if route else "direct"
 
 
@@ -240,21 +253,37 @@ def site_profiles(cfg) -> list:
 
 # -- the rules a task follows ---------------------------------------------------------------------------------
 
+def _region_of(way: str) -> str:
+    return way.split(":", 1)[1] if way.startswith("vpn:") else ""
+
+
 def _route(route) -> str:
-    return {"tor": "through Tor", "vpn": "through the VPN"}.get(_want(route), "directly (not through Tor)")
+    way = _want(route)
+    if way.startswith("vpn:"):
+        return f"through the VPN ({_region_of(way)})"
+    return {"tor": "through Tor"}.get(way, "directly (not through Tor)")
 
 
 def _choice(route) -> str:
     """How a message names the task's route: the old words for Tor on and off."""
-    return {"tor": "Tor choice is on", "direct": "Tor choice is off"}.get(_want(route), f"route is {_want(route)}")
+    way = _want(route)
+    if way.startswith("vpn:"):
+        return f"route is the vpn, region {_region_of(way)}"
+    return {"tor": "Tor choice is on", "direct": "Tor choice is off"}.get(way, f"route is {way}")
 
 
 def _kept(route) -> str:
-    return {"tor": "with Tor on", "direct": "with Tor off"}.get(_want(route), f"on the {_want(route)} route")
+    way = _want(route)
+    if way.startswith("vpn:"):
+        return f"on the vpn route in the region {_region_of(way)}"
+    return {"tor": "with Tor on", "direct": "with Tor off"}.get(way, f"on the {way} route")
 
 
 def _base_word(route) -> str:
-    return {"tor": "Tor", "direct": "non-Tor"}.get(_want(route), _want(route))
+    way = _want(route)
+    if way.startswith("vpn:"):
+        return f"vpn ({_region_of(way)})"
+    return {"tor": "Tor", "direct": "non-Tor"}.get(way, way)
 
 
 def move_for(cfg, url: str, *, current: str, tor) -> Move | None:
@@ -269,11 +298,11 @@ def move_for(cfg, url: str, *, current: str, tor) -> Move | None:
     found = sitematch.owners(url, {p.name: p.sites for p in site_profiles(cfg)})
     if not found:
         return None
-    same = [(name, site) for name, site in found if profile_route(cfg, name) == want]
+    same = [(name, site) for name, site in found if profile_way(cfg, name) == want]
     if not same:
         name, site = found[0]
         return Move(site=site, gate="site-profile-tor", why=(
-            f"the site profile {name} for {site} goes {_route(profile_route(cfg, name))}, and this task's "
+            f"the site profile {name} for {site} goes {_route(profile_way(cfg, name))}, and this task's "
             f"{_choice(want)}: Scout stays in {current} (a task never changes its route). For a sign-in kept across "
             f"tasks {_kept(want)}, the user adds a site profile for {site} based on the {_base_word(want)} profile"))
     here = cfg.profiles.get(current)
@@ -294,8 +323,8 @@ def slot_problem(cfg, slot: str, tor) -> str | None:
     if p is None or not p.base:
         have = ", ".join(sorted(x.name for x in site_profiles(cfg))) or "none"
         return f"no site profile {slot!r} (site profiles: {have}; see `python -m scout profile list`)"
-    if profile_route(cfg, slot) != _want(tor):
-        return (f"the site profile {slot} goes {_route(profile_route(cfg, slot))}, and this task's {_choice(tor)}: a "
+    if profile_way(cfg, slot) != _want(tor):
+        return (f"the site profile {slot} goes {_route(profile_way(cfg, slot))}, and this task's {_choice(tor)}: a "
                 "task never changes its route")
     return None
 
@@ -342,10 +371,10 @@ def add(name: str, sites: list[str], base: str | None = None, cfg=None) -> SiteP
         if b.base:
             raise SiteProfileError(f"{base} is itself a site profile: base a site profile on a profile of "
                                    "config/browsers.yaml")
-        route = profile_route(cfg, base)               # one site profile per site and route
+        route = profile_way(cfg, base)                 # one site profile per site and way (route, vpn region)
         for p in site_profiles(cfg):
             taken = sorted(set(p.sites) & set(doms))
-            if taken and profile_route(cfg, p.name) == route:
+            if taken and profile_way(cfg, p.name) == route:
                 raise SiteProfileError(f"{', '.join(taken)} already belongs to the site profile {p.name}, which goes "
                                        f"the same way ({_route(route)}); a second one for a site must go another way")
         sp = SiteProfile(name=name, sites=doms, base=base, port=next_port(cfg, b.host))

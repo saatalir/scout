@@ -62,16 +62,18 @@ profiles:
       - "--webrtc-ip-handling-policy=disable_non_proxied_udp"
       - "--disable-quic"
 
-  # V2 N2: the vpn route. Every request leaves through PIA, from the VPN container
-  # on the VM (scout/vpn.py: gluetun, an HTTP proxy on the VM's 127.0.0.1:9070
-  # only). The browser runs on the VM, so it uses the proxy directly; Scout
-  # starts the container first. The exit country changes at each reconnect
-  # unless SCOUT_VPN_REGION is set (docs/SETUP.md, the VPN section).
+  # V2 N2: the vpn route. Every request leaves through PIA, from a VPN container
+  # on the VM (scout/vpn.py: gluetun, one container per region, each an HTTP
+  # proxy on the VM's 127.0.0.1 only). This profile is the automatic region's
+  # (port 9110); Scout derives one per region from it (research-vpn-<region>,
+  # their own ports, their region's proxy) and picks the region per task
+  # (docs/SETUP.md §7.4). The browser runs on the VM, so it uses the proxy
+  # directly; Scout starts the container first.
   research-vpn:
     host: browser-vm
     port: 9303
-    proxy: http://127.0.0.1:9070
-    timezone: UTC          # the exit's country changes: a local time zone would stand out
+    proxy: http://127.0.0.1:9110
+    timezone: UTC          # the Tor profile's convention: a time zone off the exit's country would stand out
     flags:
       # No DNS outside the proxy: every hostname is resolved behind the VPN.
       - "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"

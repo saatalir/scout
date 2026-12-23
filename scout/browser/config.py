@@ -59,6 +59,8 @@ class Profile:
     base: str | None = None
     sites: tuple[str, ...] = ()
     data_dir: str | None = None
+    # V2 N2: set on a vpn profile derived for one region (scout/vpn.py derive_profiles): the region its proxy exits in.
+    vpn_region: str | None = None
 
 
 @dataclass(frozen=True)
@@ -121,8 +123,8 @@ def load_browser_config(path: str | os.PathLike | None = None) -> BrowserConfig:
     load_dotenv(ROOT / ".env", override=False)
     path = Path(path or os.getenv("SCOUT_BROWSERS_FILE") or DEFAULT_FILE)
     raw = expand_env(yaml.safe_load(path.read_text()) or {})
-    from .. import site_profiles
-    return site_profiles.merge(parse_browser_config(raw, source=path))
+    from .. import site_profiles, vpn
+    return site_profiles.merge(vpn.derive_profiles(parse_browser_config(raw, source=path)))
 
 
 def parse_browser_config(raw: dict, source: Path = DEFAULT_FILE) -> BrowserConfig:

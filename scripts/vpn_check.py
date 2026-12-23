@@ -2,21 +2,23 @@
 """V2 N2 live check of the vpn route on the browser VM (needs the VM and PIA; run by the person or the orchestrator,
 never by the tests).
 
-    python scripts/vpn_check.py [--no-down]
+    python scripts/vpn_check.py [--no-down] [--region NAME]
 
 One OK / FAIL line per layer, in order, so the first failure names the broken layer:
 
 1. ssh: the VM answers with Scout's key (hosts.SSH_OPTS);
 2. the secrets: both podman secrets exist for the VM's Scout user (by name; their values are never read);
 3. the image: the pinned gluetun image is there (pulled when it is not);
-4. the container: running with the current configuration (started when it is not; scout/vpn.py's `ensure`);
+4. the region: the one Scout's rules choose (scout/vpn.py REGION_RULES; with no task: the setting, else the VM's own
+   country or the nearest one), or `--region`; then its container: running with the current configuration (started
+   when it is not; `ensure`);
 5. the tunnel: up (gluetun's health check, or its log);
 6. the exit: one request through the proxy (this machine → the SSH tunnel → the container) and one directly from
    the VM, each to `ECHO_URL`, a public address-echo service: the two addresses must differ. Only the countries
    are printed, never an address;
 7. fail closed (skipped with `--no-down`): with the tunnel taken down inside the container (`ip link set tun0
-   down`), a request through the proxy must fail; then gluetun must bring it back within `BACK_SECONDS` (the exit
-   country may change: it is printed again).
+   down`), a request through the proxy must fail; then gluetun must bring it back within `BACK_SECONDS`, in the same
+   country (a region's reconnects stay in the region; the automatic one may change country).
 """
 
 from __future__ import annotations
@@ -75,6 +77,7 @@ def from_the_vm(host) -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--no-down", action="store_true", help="skip taking the tunnel down (layer 7)")
+    ap.add_argument("--region", default=None, help="a PIA region to try (default: the one Scout's rules choose)")
     a = ap.parse_args()
     try:
         host = vpn.vpn_host()
@@ -97,16 +100,23 @@ def main() -> int:
         if not st.image:
             vpn.pull(host, print)
         line(True, "image", vpn.IMAGE.split("@")[0] + " (pinned by digest)")
-        done = vpn.ensure(host, print)
-        line(True, "container", f"{vpn.NAME}: {done}")
-        st = vpn.state(host, with_log=True)
+        if a.region and not vpn.known(a.region):
+            line(False, "region", f"{a.region!r} is not in scout/vpn.py's REGIONS; closest: "
+                 f"{', '.join(vpn.closest(a.region))}")
+            return 1
+        choice = vpn.Choice(a.region, "asked", "--region") if a.region else vpn.choose(None, host)
+        region = choice.region
+        line(True, "region", choice.said())
+        done = vpn.ensure(host, region, print)
+        line(True, "container", f"{vpn.container_name(region)}: {done}")
+        st = vpn.state(host, region=region, with_log=True)
         if not line(st.up, "tunnel", st.shown()):
             return 1
     except vpn.VpnError as e:
         line(False, "container", str(e))
         return 1
     try:
-        with vpn.proxy_url(host) as url:
+        with vpn.proxy_url(host, vpn.port_for(region)) as url:
             mine, vms = through_proxy(url), from_the_vm(host)
             differs = bool(mine.get("ip")) and mine.get("ip") != vms.get("ip")
             if not line(differs, "exit", f"through the VPN: {mine.get('country', '?')}; the VM directly: "
@@ -116,7 +126,7 @@ def main() -> int:
             if a.no_down:
                 print("skip fail-closed (--no-down)")
                 return 0 if not failures else 1
-            r = ssh(host, ["podman", "exec", vpn.NAME, "ip", "link", "set", "tun0", "down"])
+            r = ssh(host, ["podman", "exec", vpn.container_name(region), "ip", "link", "set", "tun0", "down"])
             if not line(r.returncode == 0, "tunnel down", "tun0 taken down inside the container" if r.returncode == 0
                         else r.stderr.decode(errors="replace").strip()[-200:]):
                 return 1
@@ -136,13 +146,15 @@ def main() -> int:
             while time.monotonic() < end:
                 time.sleep(5)
                 try:
-                    if vpn.state(host, with_log=True).up:
+                    if vpn.state(host, region=region, with_log=True).up:
                         back = through_proxy(url)
                         break
                 except (vpn.VpnError, httpx.HTTPError, ValueError):
                     continue
-            line(back is not None, "back", f"the tunnel came back after {time.monotonic() - began:.0f} s; exit now "
-                 f"{back.get('country', '?')}" if back else f"not back within {BACK_SECONDS:.0f} s")
+            same = back is not None and (region is None or back.get("country") == mine.get("country"))
+            line(same, "back", (f"the tunnel came back after {time.monotonic() - began:.0f} s; exit now "
+                                f"{back.get('country', '?')}" + ("" if same else " (another country than before)"))
+                 if back else f"not back within {BACK_SECONDS:.0f} s")
     except (vpn.VpnError, httpx.HTTPError, RuntimeError, ValueError) as e:
         line(False, "exit", f"{type(e).__name__}: {str(e)[:200]}")
     return 0 if not failures else 1

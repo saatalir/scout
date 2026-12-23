@@ -267,6 +267,8 @@ def explain(text: str, kind: str, **values: Any) -> Hint | None:
 class Context:
     tor: bool | None = None                       # the Tor choice to check (--tor/--no-tor, a task's); None: SCOUT_TOR
     routes: list[str] | None = None               # V2 N2: a task's routes (--task); None: SCOUT_ROUTES / SCOUT_TOR
+    task: Any = None                              # V2 N2: the task's record (its vpn region), read only
+    vpn_region: str | None = None                 # V2 N2: --region: the vpn region to check; None: the rules
     http_seconds: float = HTTP_SECONDS
     answer_seconds: float = ANSWER_SECONDS
     pin_seconds: float = HTTP_SECONDS             # the fingerprint (/props, /health): short, at startup too
@@ -1311,7 +1313,15 @@ def _p_vpn(ctx: Context) -> Result:
     try:
         with _env(use):
             host = vpn.vpn_host(load_cfg_again(ctx, use))
-            st = vpn.state(host, with_log=True)
+            if ctx.vpn_region:
+                if not (vpn.known(ctx.vpn_region) or vpn.REGION_RE.fullmatch(ctx.vpn_region)):
+                    return Result(FAIL, f"--region {ctx.vpn_region[:40]!r} is not a region name",
+                                  f"one of: {', '.join(vpn.closest(ctx.vpn_region))}")
+                choice = vpn.Choice(ctx.vpn_region, "asked", "--region")
+            else:
+                choice = vpn.choose(ctx.task, host, learn=False)      # never a request from the VM here
+            region = choice.region
+            st = vpn.state(host, region=region, with_log=True)
             if st.missing_secrets:
                 return Result(FAIL, f"the VPN's credentials are not on the VM (no podman secret "
                                     f"{' or '.join(st.missing_secrets)}; only their names were read)",
@@ -1325,17 +1335,17 @@ def _p_vpn(ctx: Context) -> Result:
                     return Result(FAIL, f"the VPN container runs but did not connect: {f.cause}", vpn._fix(f, host))
                 return Result(FAIL, f"{st.shown()} (PIA did not connect yet, or it is reconnecting)",
                               "run `python scripts/vpn_check.py`, or read `podman logs scout-vpn` on the VM")
-            with vpn.proxy_url(host) as url:
+            with vpn.proxy_url(host, vpn.port_for(region)) as url:
                 problem = vpn.connect_check(url)
     except vpn.VpnUnavailable as e:
         return failed(e)
     if problem is not None:
         return Result(FAIL, f"the VPN proxy does not answer through the tunnel ({problem})",
-                      "run `python scripts/vpn_check.py`; on the VM `podman ps` shows whether scout-vpn publishes "
-                      f"127.0.0.1:{vpn.PROXY_PORT}")
+                      f"run `python scripts/vpn_check.py`; on the VM `podman ps` shows whether "
+                      f"{vpn.container_name(region)} publishes 127.0.0.1:{vpn.port_for(region)}")
     note = "" if st.current else " (with an older configuration: the next task's start check starts it again)"
     return Result(OK if st.current else WARN, f"the vpn route answers: {st.shown()}{note}; the proxy answered one "
-                                              f"CONNECT through the tunnel ({why}; {vpn.region_note()}; no secret was "
+                                              f"CONNECT through the tunnel ({why}; {choice.said()}; no secret was "
                                               "read, nothing was sent to another site)")
 
 

@@ -100,6 +100,8 @@ class TaskRecord:
     pending_approval: str | None = None                  # the action waiting at a gate
     approvals: str | None = None                         # who approves (ask/auto/deny), fixed when the task starts
     slot: str | None = None                              # V2 S1: the site profile picked with --slot (fixed per task)
+    vpn_region: str | None = None                        # V2 N2: the vpn route's region (scout/vpn.py REGION_RULES),
+                                                         # fixed when the route first opens; None: not chosen yet
     desktop: str | None = None                           # V2 C11: vm (the VM's disposable one) or local (the person's
                                                          # own, --desktop local); fixed per task; None: vm
     app: str | None = None                               # V2 C11: the app a local desktop is bound to (--app)

@@ -1,10 +1,11 @@
-"""V2 N2: the vpn route (PIA through gluetun on the browser VM), offline.
+"""V2 N2: the vpn route (PIA through gluetun on the browser VM, one container per region), offline.
 
 A fake VM: ssh runs locally (tests/fake_ssh.py: commands through `sh`, `-L` tunnels as TCP forwarders), podman is
-tests/fake_podman.py (the VPN container's secrets, pull, run with labels, inspect, health check, logs, rm), and the
-VM's proxy port is a fake HTTP proxy on 127.0.0.1 that answers every request itself, recording the host it was
-asked for (nothing leaves this machine). The fake podman secrets hold a known fake value: it must appear in no
-record, log, error or command line.
+tests/fake_podman.py (the VPN containers' secrets, pull, run with labels, ps, inspect, health check, logs, rm), the
+VM's own location comes from a fake `python3` that answers the one learning request ($FAKE_VM_LOCATION), and each
+region's proxy port is a fake HTTP proxy on 127.0.0.1 that answers every request itself, saying its region and the
+host it was asked for (nothing leaves this machine). The fake podman secrets hold a known fake value: it must
+appear in no record, log, error or command line; neither may the fake exit address gluetun's log names.
 """
 
 from __future__ import annotations
@@ -26,8 +27,8 @@ import yaml
 
 import scout.agent
 import scout.net as net
-from scout import doctor, routes, site_profiles, vpn
-from scout.browser.config import load_browser_config, parse_browser_config
+from scout import doctor, liveness, routes, site_profiles, vpn
+from scout.browser.config import load_browser_config
 from scout.task import TaskRecord
 
 from test_phase1 import FakeLLM, call, mock_client
@@ -37,14 +38,17 @@ SECRET_USER = "p1234567-fake-user"
 SECRET_PASSWORD = "Pia-Fake-Secret-31337"            # the fake secret: never anywhere Scout writes or shows
 FAKE_EXIT = "203.0.113.77"                           # the address the fake gluetun log names: never shown
 FAST = dict(policy=net.RetryPolicy(attempts=1, base=0, sleep=lambda s: None))
+DE = '{"country": "DE", "loc": "50.11,8.68"}'
+REAL_PORT_FOR = vpn.port_for
 
 
 class FakeProxy:
-    """An HTTP proxy on 127.0.0.1 that answers itself: a plain http request with a small page naming the host it was
-    asked for; a CONNECT with 403 (refused, as for the start check's probe). `refuse`: hosts answered 403; `down`:
-    every connection closed at once (the VPN's tunnel is down: gluetun fails closed)."""
+    """An HTTP proxy on 127.0.0.1 that answers itself: a plain http request with a small page naming its region and
+    the host it was asked for; a CONNECT with 403 (refused, as for the start check's probe). `refuse`: hosts answered
+    403; `down`: every connection closed at once (the tunnel is down: gluetun fails closed)."""
 
-    def __init__(self):
+    def __init__(self, label: str = "auto"):
+        self.label = label
         self.s = socket.socket()
         self.s.bind(("127.0.0.1", 0))
         self.s.listen(32)
@@ -84,7 +88,8 @@ class FakeProxy:
             host = urlparse(target).hostname or "?"
             self.seen.append((method, host))
             status = 403 if host in self.refuse else 200
-            body = f"<html><head><title>Through the VPN</title></head><body><p>{host} through the vpn</p></body></html>"
+            body = (f"<html><head><title>Through the VPN</title></head><body><p>{host} through the vpn "
+                    f"[{self.label}]</p></body></html>")
             c.sendall((f"HTTP/1.1 {status} X\r\nContent-Type: text/html\r\nContent-Length: {len(body)}\r\n"
                        f"Connection: close\r\n\r\n{body}").encode())
 
@@ -100,6 +105,12 @@ def vm(tmp_path, monkeypatch):
     podman = bindir / "podman"
     podman.write_text(f"#!/bin/sh\nexec {sys.executable} {ROOT / 'tests' / 'fake_podman.py'} \"$@\"\n")
     podman.chmod(0o755)
+    py = bindir / "python3"            # the VM's python3: the learning request answered here, anything else is real
+    py.write_text("#!/bin/sh\nif [ \"$1\" = -c ] && printf %s \"$2\" | grep -q ipinfo; then\n"
+                  "  [ -n \"$FAKE_VM_LOCATION\" ] || exit 1\n  printf '%s\\n' \"$FAKE_VM_LOCATION\"\n"
+                  "  echo learnt >> \"$FAKE_PODMAN_DIR/learnt.log\"; exit 0\nfi\n"
+                  f"exec {sys.executable} \"$@\"\n")
+    py.chmod(0o755)
     state = tmp_path / "podman"
     (state / "secrets").mkdir(parents=True)
     (state / "secrets" / "openvpn_user").write_text(SECRET_USER)
@@ -109,33 +120,49 @@ def vm(tmp_path, monkeypatch):
     monkeypatch.setenv("FAKE_PODMAN_DIR", str(state))
     monkeypatch.setenv("FAKE_SSH_ARGV", str(argv_log))
     monkeypatch.setenv("FAKE_VPN_SAYS", "ok")
+    monkeypatch.setenv("FAKE_VM_LOCATION", DE)
     monkeypatch.delenv("SCOUT_VPN_REGION", raising=False)
-    proxy = FakeProxy()
-    monkeypatch.setattr(vpn, "PROXY_PORT", proxy.port)
+    proxies: dict[str, FakeProxy] = {}
+
+    def proxy_for(region):
+        key = vpn.slug(region)
+        if key not in proxies:
+            proxies[key] = FakeProxy(key)
+        return proxies[key]
+    monkeypatch.setattr(vpn, "port_for", lambda region: proxy_for(region).port)
     monkeypatch.setattr(vpn, "POLL_SECONDS", 0.05)
     monkeypatch.setattr(vpn, "UP_SECONDS", 3.0)
+    monkeypatch.setattr(vpn, "_said", vpn._Once())
     cfg = tmp_path / "browsers.yaml"
     cfg.write_text(yaml.safe_dump({
         "hosts": {"browser-vm": {"kind": "ssh", "address": "vm", "user": "scout", "helper": "scout-browser"},
                   "local": {"kind": "local"}},
         "profiles": {"research": {"host": "browser-vm", "port": 9301},
                      "research-tor": {"host": "browser-vm", "port": 9302, "proxy": "socks5://127.0.0.1:9050"},
-                     "research-vpn": {"host": "browser-vm", "port": 9303, "proxy": f"http://127.0.0.1:{proxy.port}"},
+                     "research-vpn": {"host": "browser-vm", "port": 9303,
+                                      "proxy": f"http://127.0.0.1:{proxy_for(None).port}"},
                      "local-research": {"host": "local", "port": 9311}},
         "search": {"profile": "research", "tor_profile": "research-tor", "vpn_profile": "research-vpn",
                    "local_profile": "local-research", "tor": "ask", "where": "vm"}}))
     monkeypatch.setenv("SCOUT_BROWSERS_FILE", str(cfg))
+    monkeypatch.setenv("SCOUT_WHERE", "vm")
     monkeypatch.setitem(routes.ROUTES, "vpn", routes.real_vpn_route)      # the real route, on the fake VM
-    v = SimpleNamespace(tmp=tmp_path, state=state, proxy=proxy, argv_log=argv_log, mp=monkeypatch)
+    v = SimpleNamespace(tmp=tmp_path, state=state, argv_log=argv_log, mp=monkeypatch, proxies=proxies,
+                        proxy=proxy_for)
     v.host = vpn.vpn_host()
     v.calls = lambda: [json.loads(line) for line in (state / "calls.log").read_text().splitlines()] \
         if (state / "calls.log").exists() else []
     v.ran = lambda verb: [c for c in v.calls() if c[0] == verb]
-    v.container = lambda: json.loads((state / "containers" / vpn.NAME / "run.json").read_text())
+    v.container = lambda region=None: json.loads(
+        (state / "containers" / vpn.container_name(region) / "run.json").read_text())
+    v.running = lambda: sorted(p.name for p in (state / "containers").iterdir()) \
+        if (state / "containers").exists() else []
     v.pulled = lambda: (state / "pulled.txt").read_text().split() if (state / "pulled.txt").exists() else []
     v.says = lambda mode: monkeypatch.setenv("FAKE_VPN_SAYS", mode)
+    v.learnt = lambda: len((state / "learnt.log").read_text().split()) if (state / "learnt.log").exists() else 0
     yield v
-    proxy.close()
+    for p in proxies.values():
+        p.close()
 
 
 def no_secret_in(*texts: str) -> None:
@@ -144,12 +171,20 @@ def no_secret_in(*texts: str) -> None:
 
 
 def everything_written(v, rec: TaskRecord | None = None) -> str:
-    """The command lines ssh was given, every file of the task folder, and the fake podman's own call log."""
+    """The command lines ssh was given, every file of the task folder and of SCOUT_HOME, and the fake podman's own
+    call log."""
     parts = [v.argv_log.read_text() if v.argv_log.exists() else "",
              (v.state / "calls.log").read_text() if (v.state / "calls.log").exists() else ""]
-    if rec is not None:
-        parts += [p.read_text(errors="replace") for p in rec.dir.rglob("*") if p.is_file()]
+    home = Path(os.environ["SCOUT_HOME"])
+    for folder in ([rec.dir] if rec is not None else []) + ([home] if home.exists() else []):
+        parts += [p.read_text(errors="replace") for p in folder.rglob("*") if p.is_file()]
     return "\n".join(parts)
+
+
+def record(listed, **state) -> TaskRecord:
+    rec = TaskRecord.create("Find papers on hydrogen.", routes=listed)
+    rec.state.update(state)
+    return rec
 
 
 # -- the tables and the settings --------------------------------------------------------------------------------------
@@ -171,52 +206,90 @@ def test_every_failure_recognises_its_example_and_is_not_hidden(failure):
     assert "{" not in vpn._fix(failure, host)
 
 
-def test_the_container_publishes_only_the_proxy_on_the_vm_loopback_and_pins_the_image():
-    args = vpn.run_args()
+def test_the_region_table_and_the_region_rules_are_well_formed():
+    import re
+    names = [r.name for r in vpn.REGIONS]
+    assert len(names) == len(set(n.lower() for n in names))
+    assert len({vpn.slug(n) for n in names}) == len(names)                  # one container and profile name each
+    for r in vpn.REGIONS:
+        assert re.fullmatch(r"[A-Z]{2}", r.country) and r.country_name and -90 <= r.lat <= 90 and -180 <= r.lon <= 180
+        assert vpn.REGION_RE.fullmatch(r.name)
+        name = f"research-vpn-{vpn.slug(r.name)}"
+        assert len(name) <= 40 and re.fullmatch(site_profiles.NAME_RE_TEXT, name)   # the VM helper's rule
+    assert [r.name for r in vpn.REGION_RULES] == ["setting", "record", "asked", "near", "any"]
+    assert all(r.meaning and callable(r.choose) for r in vpn.REGION_RULES)
+    assert vpn.MAX_VPN_CONTAINERS >= 2 and vpn.MAX_REGION_CHANGES >= 1
+
+
+def test_each_container_publishes_only_its_proxy_on_the_vm_loopback_and_pins_the_image():
     assert vpn.IMAGE.startswith("docker.io/qmcgaw/gluetun@sha256:") and len(vpn.IMAGE.split("@sha256:")[1]) == 64
-    assert args[-1] == vpn.IMAGE
-    published = [args[i + 1] for i, a in enumerate(args) if a == "-p"]
-    assert published == [f"127.0.0.1:{vpn.PROXY_PORT}:{vpn.CONTAINER_PORT}"]
-    assert args[args.index("--cap-add") + 1] == "NET_ADMIN" and args.count("--cap-add") == 1     # no NET_RAW
-    assert "--device" in args and "/dev/net/tun" in args
-    assert [args[i + 1] for i, a in enumerate(args) if a == "--secret"] == list(vpn.SECRETS)
-    env = [args[i + 1] for i, a in enumerate(args) if a == "-e"]
-    assert "VPN_SERVICE_PROVIDER=private internet access" in env and "HTTPPROXY=on" in env
-    assert not any(e.startswith(("OPENVPN_USER=", "OPENVPN_PASSWORD=")) for e in env)       # only by podman secret
+    for region in (None, "DE Frankfurt", "UK London"):
+        args = vpn.run_args(region)
+        assert args[-1] == vpn.IMAGE and args[args.index("--name") + 1] == vpn.container_name(region)
+        published = [args[i + 1] for i, a in enumerate(args) if a == "-p"]
+        assert published == [f"127.0.0.1:{vpn.port_for(region)}:{vpn.CONTAINER_PORT}"]
+        assert args[args.index("--cap-add") + 1] == "NET_ADMIN" and args.count("--cap-add") == 1   # no NET_RAW
+        assert "--device" in args and "/dev/net/tun" in args
+        assert [args[i + 1] for i, a in enumerate(args) if a == "--secret"] == list(vpn.SECRETS)
+        env = [args[i + 1] for i, a in enumerate(args) if a == "-e"]
+        assert "VPN_SERVICE_PROVIDER=private internet access" in env and "HTTPPROXY=on" in env
+        assert not any(e.startswith(("OPENVPN_USER=", "OPENVPN_PASSWORD=")) for e in env)   # only by podman secret
+        assert sum(e.startswith("SERVER_REGIONS=") for e in env) == (1 if region else 0)
+        assert (f"SERVER_REGIONS={region}" in env) == bool(region)
+    assert len({vpn.config_label(r) for r in ("DE Frankfurt", "UK London", None)}) == 3
+    assert vpn.container_name(None) == "scout-vpn-auto"
+    assert vpn.container_name("DE Frankfurt") == "scout-vpn-de-frankfurt"
 
 
-def test_the_proxy_port_collides_with_nothing_scout_uses_on_the_vm():
+def test_the_port_ranges_collide_with_nothing(monkeypatch):
+    monkeypatch.setenv("SCOUT_WHERE", "vm")
     cfg = load_browser_config(ROOT / "config" / "browsers.yaml")
-    ports = {p.port for p in cfg.profiles.values()}
-    assert vpn.PROXY_PORT not in ports and vpn.PROXY_PORT != 9050
-    assert not site_profiles.PORT_START <= vpn.PROXY_PORT < site_profiles.PORT_START + 1000
-    assert not 6100 <= vpn.PROXY_PORT < 6200                           # the desktops' live views (scout-browser)
+    proxy = {REAL_PORT_FOR(None)} | {REAL_PORT_FOR(r.name) for r in vpn.REGIONS} | {REAL_PORT_FOR("Atlantis")}
+    browser = {vpn.browser_port_for(r.name) for r in vpn.REGIONS} | {vpn.browser_port_for("Atlantis")}
+    assert len(proxy) == len(vpn.REGIONS) + 2 and proxy <= set(vpn.PROXY_PORTS)
+    assert len(browser) == len(vpn.REGIONS) + 1 and browser <= set(vpn.BROWSER_PORTS)
+    assert not set(vpn.PROXY_PORTS) & set(vpn.BROWSER_PORTS)
+    fixed = {p.port for p in cfg.profiles.values() if not p.vpn_region} | {9050}
+    for r in (vpn.PROXY_PORTS, vpn.BROWSER_PORTS):
+        assert not set(r) & fixed
+        assert max(r) < site_profiles.PORT_START and not set(r) & set(range(6100, 6200))   # live views
     assert vpn.CONTAINER_PORT not in (8000, 9999, 53)                  # gluetun's own servers stay unpublished
 
 
-def test_the_research_vpn_profile_and_its_flags(monkeypatch):
+def test_the_research_vpn_profile_and_its_derived_region_profiles(monkeypatch):
     monkeypatch.setenv("SCOUT_WHERE", "vm")
+    monkeypatch.delenv("SCOUT_VPN_REGION", raising=False)
     cfg = load_browser_config(ROOT / "config" / "browsers.yaml")
     p, tor = cfg.profile("research-vpn"), cfg.profile("research-tor")
-    assert cfg.search.vpn_profile == "research-vpn" and cfg.search.vpn_profiles == ("research-vpn",)
-    assert p.host.kind == "ssh" and p.host.name == tor.host.name
-    assert p.proxy == f"http://127.0.0.1:{vpn.PROXY_PORT}" and p.timezone == "UTC"
+    assert cfg.search.vpn_profile == "research-vpn" and cfg.search.vpn_profiles[0] == "research-vpn"
+    assert p.host.kind == "ssh" and p.host.name == tor.host.name and p.vpn_region is None
+    assert p.proxy == f"http://127.0.0.1:{vpn.PROXY_PORTS[0]}" and p.timezone == "UTC"
     assert p.flags == tor.flags and any("host-resolver-rules" in f for f in p.flags) and "--disable-quic" in p.flags
-    assert p.port not in {q.port for q in cfg.profiles.values() if q.name != p.name and q.host.name == p.host.name}
-    rec = TaskRecord.create("q", routes=["vpn"])
-    assert routes.browser_profile(cfg, rec) == ("research-vpn", "vpn")
-    assert site_profiles.profile_route(cfg, "research-vpn") == "vpn"
-    assert site_profiles.profile_route(cfg, "research-tor") == "tor"
-    assert site_profiles.profile_route(cfg, "research") == "direct"
+    d = cfg.profile("research-vpn-de-frankfurt")
+    assert d.vpn_region == "DE Frankfurt" and d.proxy == f"http://127.0.0.1:{vpn.port_for('DE Frankfurt')}"
+    assert d.flags == p.flags and d.host == p.host and d.port == vpn.browser_port_for("DE Frankfurt")
+    assert len(cfg.search.vpn_profiles) == len(vpn.REGIONS) + 1
+    ports = [q.port for q in cfg.profiles.values() if q.host.name == p.host.name]
+    assert len(ports) == len(set(ports))                                   # no two profiles of the VM share a port
+    assert site_profiles.profile_route(cfg, "research-vpn-de-frankfurt") == "vpn"
+    assert site_profiles.profile_way(cfg, "research-vpn-de-frankfurt") == "vpn:de-frankfurt"
+    assert site_profiles.profile_way(cfg, "research-vpn") == "vpn:auto"
+    assert site_profiles.profile_way(cfg, "research-tor") == "tor"
+    assert site_profiles.profile_way(cfg, "research") == "direct"
+    assert vpn.profile_for(cfg, "UK London") == "research-vpn-uk-london" and vpn.profile_for(cfg, None) == "research-vpn"
+    assert site_profiles.site_profiles(cfg) == []                          # derived profiles are not site profiles
     from scout.browser.hosts import helper_start_args
-    args = helper_start_args(p)
-    assert args[args.index("--proxy") + 1] == p.proxy                  # the VM's browser uses the proxy directly
+    args = helper_start_args(d)
+    assert args[args.index("--proxy") + 1] == d.proxy                     # the VM's browser uses the proxy directly
+    monkeypatch.setenv("SCOUT_VPN_REGION", "Atlantis")                    # an override the table does not hold
+    cfg = load_browser_config(ROOT / "config" / "browsers.yaml")
+    assert cfg.profile("research-vpn-atlantis").proxy.endswith(f":{vpn.PROXY_PORTS[-1]}")
 
 
 def test_in_local_mode_the_browser_takes_the_next_listed_route_and_the_vpn_keeps_its_host(monkeypatch):
     monkeypatch.setenv("SCOUT_WHERE", "local")
     cfg = load_browser_config(ROOT / "config" / "browsers.yaml")
-    assert cfg.search.vpn_profile is None and cfg.search.vpn_profiles == ("research-vpn",)
+    assert cfg.search.vpn_profile is None and cfg.search.vpn_profiles[0] == "research-vpn"
     assert vpn.vpn_host(cfg).kind == "ssh"
     monkeypatch.setenv("SCOUT_BROWSERS_FILE", str(ROOT / "config" / "browsers.yaml"))
     rec = TaskRecord.create("q", routes=["vpn", "direct"])
@@ -224,75 +297,215 @@ def test_in_local_mode_the_browser_takes_the_next_listed_route_and_the_vpn_keeps
     assert rec.state["browser_route"] == "direct"
 
 
-def test_the_region_setting(monkeypatch):
-    base = vpn.config_label()
-    assert not any(a.startswith("SERVER_REGIONS=") for a in vpn.run_args())
-    assert "changes at every reconnect" in vpn.region_note()
+def test_the_region_setting_is_checked(monkeypatch):
     monkeypatch.setenv("SCOUT_VPN_REGION", "DE Frankfurt")
-    assert "SERVER_REGIONS=DE Frankfurt" in vpn.run_args() and vpn.config_label() != base
-    assert "DE Frankfurt" in vpn.region_note()
+    assert vpn.setting() == "DE Frankfurt"
     for bad in ("x;rm -rf /", "$(id)", "a" * 60, "1abc", "DE,US"):
         monkeypatch.setenv("SCOUT_VPN_REGION", bad)
         with pytest.raises(vpn.VpnError, match="SCOUT_VPN_REGION") as e:
-            vpn.run_args()
+            vpn.setting()
         assert "fix:" in str(e.value)
 
 
-# -- ensure: the container on the VM -----------------------------------------------------------------------------------
+# -- choosing the region ---------------------------------------------------------------------------------------------
+
+def test_each_region_rule(vm, monkeypatch):
+    rec = record(["vpn"])
+    c = vpn.choose(rec, vm.host)                                          # near: the VM is in Germany, near Frankfurt
+    assert (c.region, c.rule) == ("DE Frankfurt", "near") and "own country" in c.why
+    assert vpn.fix(rec, c) and rec.vpn_region == "DE Frankfurt" and rec.state["vpn_region"]["rule"] == "near"
+    assert vpn.choose(rec, vm.host).rule == "record"                      # kept from now on
+    monkeypatch.setenv("SCOUT_VPN_REGION", "UK London")                   # the person's override wins
+    c = vpn.choose(rec, vm.host)
+    assert (c.region, c.rule) == ("UK London", "setting")
+    monkeypatch.delenv("SCOUT_VPN_REGION")
+    fresh = record(["vpn"], vpn_region_asked={"region": "Japan", "reason": "a Japanese catalogue"})
+    c = vpn.choose(fresh, vm.host)
+    assert (c.region, c.rule) == ("Japan", "asked") and "Japanese catalogue" in c.why
+    vpn.fix(fresh, c)
+    assert fresh.vpn_region == "Japan" and "vpn_region_asked" not in fresh.state
+
+
+def test_near_takes_the_nearest_region_when_the_vm_s_country_has_none():
+    assert vpn.nearest({"country": "LI", "loc": [47, 9.5]}).name == "Switzerland"
+    assert vpn.nearest({"country": "DE", "loc": [53, 13]}).name == "DE Berlin"     # the nearest of the country's own
+    assert vpn.nearest({"country": "US", "loc": None}).name == "US East"           # no position: the first one
+    assert vpn.nearest({"country": "LI", "loc": None}) is None                     # nothing to go by
+
+
+def test_the_vm_s_location_is_learnt_once_kept_in_scout_home_and_holds_no_address(vm):
+    assert vpn.vm_location(vm.host, learn=False) is None                   # the doctor never asks
+    got = vpn.vm_location(vm.host)
+    assert got["country"] == "DE" and got["loc"] == [50, 9] and vm.learnt() == 1
+    assert vpn.vm_location(vm.host) == got and vm.learnt() == 1            # cached: asked once
+    kept = vpn.path().read_text()
+    assert "DE" in kept and "50.11" not in kept and vm.host.target not in kept
+    assert oct(vpn.path().stat().st_mode & 0o777) == "0o600"
+    assert str(vpn.path()).startswith(os.environ["SCOUT_HOME"])
+
+
+def test_any_when_nothing_is_known_then_fixed_from_the_country_gluetun_reports(vm, monkeypatch):
+    monkeypatch.delenv("FAKE_VM_LOCATION")
+    monkeypatch.setenv("FAKE_VPN_COUNTRY", "Germany")
+    rec = record(["vpn"])
+    c = vpn.choose(rec, vm.host)
+    assert (c.region, c.rule) == (None, "any")
+    notes = []
+    assert vpn.ready(rec, vm.host, notes.append) is None                  # the automatic container connected
+    assert vm.running() == ["scout-vpn-auto"]
+    assert rec.vpn_region == "DE Frankfurt" and rec.state["vpn_region"]["rule"] == "any"
+    assert any("connected in Germany" in n for n in notes)
+    no_secret_in(*notes)
+
+
+def test_the_record_keeps_its_region_across_a_resume(vm, monkeypatch):
+    monkeypatch.setattr(routes, "start_check", routes.real_start_check)
+    rec = scout.agent.Scout(record(["vpn"]), llm=FakeLLM([[call("finish", report="done")]]),
+                            client_factory=lambda r: mock_client(), verify=False).run()
+    assert rec.status == "done" and rec.vpn_region == "DE Frankfurt"
+    again = TaskRecord.load(rec.id)
+    assert again.vpn_region == "DE Frankfurt" and again.state["vpn_region"]["rule"] == "near"
+    vpn.forget()
+    vpn.path().unlink()                                                  # the VM moved: it would be near elsewhere
+    monkeypatch.setenv("FAKE_VM_LOCATION", '{"country": "US", "loc": "40.7,-74"}')
+    notes = []
+    again.status = "running"
+    out = scout.agent.Scout(again, llm=FakeLLM([[call("finish", report="done")]]),
+                            client_factory=lambda r: mock_client(), notify=notes.append, verify=False).run()
+    assert out.vpn_region == "DE Frankfurt" and vm.learnt() == 1          # the record's, never asked again
+    assert any("exits in the region DE Frankfurt" in n for n in notes)
+
+
+def test_an_old_record_loads_with_no_region():
+    rec = TaskRecord.create("old", routes=["vpn"])
+    raw = json.loads((rec.dir / "task.json").read_text())
+    raw.pop("vpn_region")
+    (rec.dir / "task.json").write_text(json.dumps(raw))
+    assert TaskRecord.load(rec.id).vpn_region is None
+
+
+# -- the model's request ---------------------------------------------------------------------------------------------
+
+def test_the_model_s_request_within_and_beyond_the_limit():
+    rec = record(["vpn"])
+    rec.vpn_region = "DE Frankfurt"
+    out = vpn.request_region(rec, "uk london", "the BBC page says it is only available in the UK")
+    assert out["changed"] and out["region"] == "UK London" and out["was"] == "DE Frankfurt"
+    assert rec.vpn_region == "UK London" and rec.state["vpn_region"]["rule"] == "asked"
+    assert rec.state["vpn_region_changes"][0]["reason"].startswith("the BBC page")
+    assert vpn.request_region(rec, "UK London", "again")["changed"] is False              # no change, not counted
+    assert vpn.request_region(rec, "Japan", "a Japanese archive")["changes_left"] == 0
+    over = vpn.request_region(rec, "France", "a French catalogue")
+    assert "at most 2" in over["error"] and rec.vpn_region == "Japan"
+    assert len(rec.state["vpn_region_changes"]) == vpn.MAX_REGION_CHANGES
+    assert rec.routes == ["vpn"]                                                           # never the routes
+
+
+def test_the_model_s_request_is_refused_with_the_closest_names_and_when_the_person_decided(monkeypatch):
+    monkeypatch.delenv("SCOUT_VPN_REGION", raising=False)
+    rec = record(["vpn"])
+    out = vpn.request_region(rec, "Germny", "German content")
+    assert "no PIA region" in out["error"] and "DE " in out["error"]
+    assert "DE Frankfurt, DE Berlin" in vpn.request_region(rec, "Germany", "German content")["error"]
+    assert "say why" in vpn.request_region(rec, "Japan", " ")["error"]
+    assert "does not list the vpn" in vpn.request_region(record(["tor"]), "Japan", "x")["error"]
+    monkeypatch.setenv("SCOUT_VPN_REGION", "DE Berlin")
+    assert "wins over a request" in vpn.request_region(rec, "Japan", "x")["error"]
+    monkeypatch.delenv("SCOUT_VPN_REGION")
+    early = vpn.request_region(rec, "Japan", "a Japanese archive")             # before the route opened: asked
+    assert early["changed"] and rec.vpn_region is None and rec.state["vpn_region_asked"]["region"] == "Japan"
+
+
+def test_the_tool_is_offered_only_while_the_task_lists_the_vpn():
+    def names(s):
+        return [t["function"]["name"] for t in s._offered()]
+    assert "vpn_region" in names(scout.agent.Scout(record(["vpn", "direct"]), llm=FakeLLM([]),
+                                                   client_factory=mock_client))
+    assert "vpn_region" not in names(scout.agent.Scout(record(["tor", "direct"]), llm=FakeLLM([]),
+                                                       client_factory=mock_client))
+    assert "vpn_region" not in names(scout.agent.Scout(record(["vpn"], parent="t0"), llm=FakeLLM([]),
+                                                       client_factory=mock_client))     # never in a sub-agent
+
+
+def test_a_region_asked_mid_run_applies_to_the_next_request(vm):
+    rec = record(["vpn"])
+    with net.http_client(net.TaskRoutes(["vpn"], routes.Verdicts(), rec), **FAST) as c:
+        assert "[de-frankfurt]" in c.get("http://a.example/").text
+        s = scout.agent.Scout(rec, llm=FakeLLM([]), client_factory=mock_client)
+        out = s.call(c, "vpn_region", {"region": "UK London", "reason": "UK-only content"})
+        assert out["changed"] and rec.vpn_region == "UK London"
+        assert "[uk-london]" in c.get("http://a.example/").text
+    assert sorted(vm.running()) == ["scout-vpn-de-frankfurt", "scout-vpn-uk-london"]
+    assert "UK-only content" in (rec.dir / "events.jsonl").read_text()
+
+
+# -- the containers ----------------------------------------------------------------------------------------------
 
 def test_ensure_pulls_starts_and_then_leaves_a_healthy_current_container_alone(vm):
     notes: list[str] = []
     assert vm.pulled() == []
-    assert vpn.ensure(vm.host, notes.append) == "pulled"
+    assert vpn.ensure(vm.host, "DE Frankfurt", notes.append) == "pulled"
     assert vm.pulled() == [vpn.IMAGE]
-    run = vm.container()
-    assert run[run.index("--label") + 1] == f"{vpn.LABEL}={vpn.config_label()}"
+    run = vm.container("DE Frankfurt")
+    assert run[run.index("--label") + 1] == f"{vpn.LABEL}={vpn.config_label('DE Frankfurt')}"
     assert any("pulled in" in n for n in notes) and any("is up" in n for n in notes)
     before = len(vm.calls())
-    assert vpn.ensure(vm.host, notes.append) == "current"
-    after = vm.calls()[before:]
-    assert not [c for c in after if c[0] in ("run", "pull", "rm")]                 # nothing started again
+    assert vpn.ensure(vm.host, "DE Frankfurt", notes.append) == "current"
+    assert not [c for c in vm.calls()[before:] if c[0] in ("run", "pull", "rm")]     # nothing started again
     no_secret_in(*notes, everything_written(vm))
 
 
-def test_ensure_starts_a_missing_container_and_restarts_another_configuration_or_a_stopped_one(vm):
+def test_ensure_restarts_another_configuration_or_a_stopped_container(vm):
     (vm.state / "pulled.txt").write_text(vpn.IMAGE + "\n")
-    assert vpn.ensure(vm.host, lambda t: None) == "started" and not vm.ran("pull")
-    vm.mp.setenv("SCOUT_VPN_REGION", "UK London")                  # another configuration: removed and started again
+    assert vpn.ensure(vm.host, "UK London", lambda t: None) == "started" and not vm.ran("pull")
+    run_json = vm.state / "containers" / "scout-vpn-uk-london" / "run.json"
+    run = json.loads(run_json.read_text())
+    run[run.index("--label") + 1] = f"{vpn.LABEL}=an-older-configuration"
+    run_json.write_text(json.dumps(run))
     notes: list[str] = []
-    assert vpn.ensure(vm.host, notes.append) == "restarted"
-    assert "SERVER_REGIONS=UK London" in vm.container() and vm.ran("rm")
-    assert any("older configuration" in n for n in notes)
-    (vm.state / "containers" / vpn.NAME / "status").write_text("exited")          # stopped (e.g. the VM rebooted)
-    assert vpn.ensure(vm.host, lambda t: None) == "restarted"
-    assert vpn.state(vm.host).running
+    assert vpn.ensure(vm.host, "UK London", notes.append) == "restarted"
+    assert any("older configuration" in n for n in notes) and vm.ran("rm")
+    (vm.state / "containers" / "scout-vpn-uk-london" / "status").write_text("exited")   # e.g. the VM rebooted
+    assert vpn.ensure(vm.host, "UK London", lambda t: None) == "restarted"
+    assert vpn.state(vm.host, region="UK London").running
 
 
 def test_ensure_waits_while_the_tunnel_comes_up(vm):
     (vm.state / "pulled.txt").write_text(vpn.IMAGE + "\n")
     vm.says("late")                                                 # healthy from the third check on
-    assert vpn.ensure(vm.host, lambda t: None) == "started"
+    assert vpn.ensure(vm.host, "DE Frankfurt", lambda t: None) == "started"
     vm.says("nohealth")                                             # no health check: gluetun's log line decides
-    vpn.stop(vm.host)
-    assert vpn.ensure(vm.host, lambda t: None) == "started" and vpn.state(vm.host, with_log=True).up
+    vpn.stop(vm.host, "DE Frankfurt")
+    assert vpn.ensure(vm.host, "DE Frankfurt", lambda t: None) == "started"
+    assert vpn.state(vm.host, region="DE Frankfurt", with_log=True).up
+
+
+def test_a_log_whose_last_word_is_a_reconnect_is_not_up():
+    st = vpn.State(status="running", health="none", label=vpn.config_label(None),
+                   log=["x Initialization Sequence Completed", "x [healthcheck] program has been unhealthy for 6s: "
+                        "restarting VPN"])
+    assert not st.up and st.current
+    st.log.append("x Initialization Sequence Completed")
+    assert st.up
+    assert not vpn.State(status="exited", health="healthy").up
 
 
 def test_ensure_cached_asks_the_vm_once_in_a_while(vm):
-    vpn.ensure(vm.host, lambda t: None)
+    vpn.ensure(vm.host, "DE Frankfurt", lambda t: None)
     n = len(vm.calls())
-    assert vpn.ensure_cached(vm.host, lambda t: None) == "current" and len(vm.calls()) == n
+    assert vpn.ensure_cached(vm.host, "DE Frankfurt", lambda t: None) == "current" and len(vm.calls()) == n
     vm.mp.setattr(vpn, "FRESH_SECONDS", 0.0)
-    vpn.ensure_cached(vm.host, lambda t: None)
+    vpn.ensure_cached(vm.host, "DE Frankfurt", lambda t: None)
     assert len(vm.calls()) > n
 
 
-def test_clients_opened_at_once_start_the_container_once(vm):
+def test_clients_opened_at_once_start_a_container_once(vm):
     (vm.state / "pulled.txt").write_text(vpn.IMAGE + "\n")
     errors: list = []
 
     def opener():
         try:
-            vpn.ensure_cached(vm.host, lambda t: None)
+            vpn.ensure_cached(vm.host, "DE Frankfurt", lambda t: None)
         except Exception as e:  # noqa: BLE001
             errors.append(e)
     threads = [threading.Thread(target=opener) for _ in range(3)]
@@ -303,20 +516,75 @@ def test_clients_opened_at_once_start_the_container_once(vm):
     assert errors == [] and len(vm.ran("run")) == 1
 
 
-def test_a_log_whose_last_word_is_a_reconnect_is_not_up():
-    st = vpn.State(status="running", health="none", label=vpn.config_label(),
-                   log=["x Initialization Sequence Completed", "x [healthcheck] program has been unhealthy for 6s: "
-                        "restarting VPN"])
-    assert not st.up and st.current
-    st.log.append("x Initialization Sequence Completed")
-    assert st.up
-    assert not vpn.State(status="exited", health="healthy").up
+def live(rec: TaskRecord) -> None:
+    """The task looks live on this machine: run.json of this very process."""
+    rec.save()
+    liveness.write(rec.dir)
 
+
+def seed(vm, name: str, status: str = "running") -> None:
+    d = vm.state / "containers" / name
+    (d / "Downloads").mkdir(parents=True)
+    (d / "run.json").write_text(json.dumps(["run", "--name", name, "--label", f"{vpn.LABEL}=x"]))
+    (d / "status").write_text(status)
+
+
+def test_two_tasks_in_two_regions_at_once(vm):
+    a, b = record(["vpn"]), record(["vpn"])
+    a.vpn_region, b.vpn_region = "DE Frankfurt", "UK London"
+    live(a)
+    live(b)
+    with net.http_client(net.TaskRoutes(["vpn"], routes.Verdicts(), a), **FAST) as ca, \
+            net.http_client(net.TaskRoutes(["vpn"], routes.Verdicts(), b), **FAST) as cb:
+        assert "[de-frankfurt]" in ca.get("http://x.example/").text
+        assert "[uk-london]" in cb.get("http://x.example/").text
+        assert "[de-frankfurt]" in ca.get("http://y.example/").text
+    assert vm.running() == ["scout-vpn-de-frankfurt", "scout-vpn-uk-london"]
+    assert vpn.in_use_by_live_tasks() == {"scout-vpn-de-frankfurt": a.id, "scout-vpn-uk-london": b.id}
+
+
+def test_the_container_limit_removes_the_least_recently_used_free_one_never_a_live_task_s(vm):
+    (vm.state / "pulled.txt").write_text(vpn.IMAGE + "\n")
+    for name in ("scout-vpn-japan", "scout-vpn-france", "scout-vpn-italy"):
+        seed(vm, name)
+    busy = record(["vpn"])
+    busy.vpn_region = "Japan"
+    live(busy)
+    vpn._used(vm.host, "scout-vpn-italy")
+    vpn._used(vm.host, "scout-vpn-france")                               # used after italy: italy goes first
+    notes: list[str] = []
+    vpn.ensure(vm.host, "DE Frankfurt", notes.append)
+    assert vm.running() == ["scout-vpn-de-frankfurt", "scout-vpn-france", "scout-vpn-japan"]
+    assert any("removing the VPN container scout-vpn-italy" in n for n in notes)
+    seed(vm, "scout-vpn-spain", status="exited")                         # a stopped one goes first
+    vpn.ensure(vm.host, "UK London", notes.append)
+    assert "scout-vpn-spain" not in vm.running() and "scout-vpn-japan" in vm.running()
+    assert "scout-vpn-uk-london" in vm.running()
+
+
+def test_at_the_limit_with_every_container_in_use_the_route_cannot_be_used_now(vm, monkeypatch):
+    (vm.state / "pulled.txt").write_text(vpn.IMAGE + "\n")
+    for region in ("Japan", "France", "Italy"):
+        seed(vm, vpn.container_name(region))
+        r = record(["vpn"])
+        r.vpn_region = region
+        live(r)
+    with pytest.raises(vpn.VpnError, match="at most 3") as e:
+        vpn.ensure(vm.host, "DE Frankfurt", lambda t: None)
+    assert "wait until one of them ends" in str(e.value)
+    assert vm.running() == ["scout-vpn-france", "scout-vpn-italy", "scout-vpn-japan"]
+    monkeypatch.setattr(routes, "start_check", routes.real_start_check)  # a new vpn-only task waits: route-down
+    rec = scout.agent.Scout(record(["vpn"]), llm=FakeLLM([[call("finish", report="x")]]),
+                            client_factory=lambda r: mock_client()).run()
+    assert rec.status == "waiting" and rec.pause_reason == "route-down" and "at most 3" in rec.report
+
+
+# -- failures ------------------------------------------------------------------------------------------------------
 
 def test_missing_secrets_name_the_stdin_command_and_nothing_is_started(vm):
     (vm.state / "secrets" / "openvpn_password").unlink()
     with pytest.raises(vpn.VpnError) as e:
-        vpn.ensure(vm.host, lambda t: None)
+        vpn.ensure(vm.host, "DE Frankfurt", lambda t: None)
     msg = str(e.value)
     assert "no podman secret openvpn_password" in msg and "openvpn_user" not in msg.split("fix:")[0]
     assert 'read -rs P && printf %s "$P" | ssh -- scout@vm podman secret create openvpn_password -' in msg
@@ -327,13 +595,13 @@ def test_missing_secrets_name_the_stdin_command_and_nothing_is_started(vm):
 @pytest.mark.parametrize("mode, says", [
     ("auth", "AUTH_FAILED"),
     ("notun", "TUN device"),
-    ("region", "no region by the name"),
+    ("region", "no region by that name"),
     ("slow", "did not come up within"),
 ])
 def test_a_failure_gives_its_cause_and_fix_and_never_a_secret_or_an_address(vm, mode, says):
     vm.says(mode)
     with pytest.raises(vpn.VpnError) as e:
-        vpn.ensure(vm.host, lambda t: None)
+        vpn.ensure(vm.host, "DE Frankfurt", lambda t: None)
     msg = str(e.value)
     assert says in msg and "fix:" in msg
     if mode == "auth":
@@ -345,7 +613,7 @@ def test_a_pull_that_fails_says_why(vm):
     vm.mp.setenv("FAKE_PODMAN_PULL_FAIL", "Error: initializing source docker://qmcgaw/gluetun: pinging container "
                                          "registry registry-1.docker.io: dial tcp 198.51.100.4:443: i/o timeout")
     with pytest.raises(vpn.VpnError, match="could not download the gluetun image") as e:
-        vpn.ensure(vm.host, lambda t: None)
+        vpn.ensure(vm.host, "DE Frankfurt", lambda t: None)
     assert "198.51.100.4" not in str(e.value) and not vm.ran("run")
 
 
@@ -360,8 +628,8 @@ def test_podman_missing_and_ssh_failing_are_named(vm, monkeypatch):
 
 def test_every_ssh_call_keeps_scouts_options_and_the_target_after_the_double_dash(vm):
     from scout.browser import hosts
-    vpn.ensure(vm.host, lambda t: None)
-    with vpn.proxy_url(vm.host) as url:
+    vpn.ready(record(["vpn"]), vm.host, lambda t: None)
+    with vpn.proxy_url(vm.host, vpn.port_for("DE Frankfurt")) as url:
         assert url.startswith("http://127.0.0.1:")
     lines = [line.split("\x1f") for line in vm.argv_log.read_text().splitlines()
              if line.startswith("-o")]                     # an ssh call's first line (a script's lines follow it)
@@ -369,8 +637,8 @@ def test_every_ssh_call_keeps_scouts_options_and_the_target_after_the_double_das
     for argv in lines:
         assert argv[:len(hosts.SSH_OPTS)] == hosts.SSH_OPTS and argv[argv.index("--") + 1] == "scout@vm"
     tunnels = [a for a in lines if "-L" in a]
-    assert tunnels and all(a[a.index("-L") + 1].endswith(f":127.0.0.1:{vpn.PROXY_PORT}")
-                           and a[a.index("-L") + 1].startswith("127.0.0.1:") for a in tunnels)
+    assert tunnels and all(a[a.index("-L") + 1].startswith("127.0.0.1:")
+                           and ":127.0.0.1:" in a[a.index("-L") + 1] for a in tunnels)
 
 
 # -- the route: requests ---------------------------------------------------------------------------------------------
@@ -393,33 +661,32 @@ def spy(monkeypatch):
 def test_the_route_opens_and_every_vpn_request_goes_through_its_proxy_and_none_direct(vm, spy):
     with net.http_client(["vpn"], **FAST) as c:
         r = c.get("http://papers.example/x")
-        assert r.status_code == 200 and "papers.example through the vpn" in r.text
+        assert r.status_code == 200 and "papers.example through the vpn [de-frankfurt]" in r.text
         assert c.get("http://no-such-host.invalid/y").status_code == 200    # resolved behind the proxy, not here
-    assert vm.proxy.seen == [("GET", "papers.example"), ("GET", "no-such-host.invalid")]
+    assert vm.proxy("DE Frankfurt").seen == [("GET", "papers.example"), ("GET", "no-such-host.invalid")]
     assert len(spy) == 1 and spy[0].startswith("http://127.0.0.1:")         # one transport, the proxy's: no direct
-    assert vm.ran("run")                                                    # the route started the container
+    assert vm.running() == ["scout-vpn-de-frankfurt"]                       # the route started the container
 
 
 def test_an_https_request_is_a_connect_that_carries_the_host_name(vm, spy):
     with net.http_client(["vpn"], **FAST) as c:
         with pytest.raises(httpx.ProxyError):
             c.get("https://secret-site.invalid/")
-    assert ("CONNECT", "secret-site.invalid:443") in vm.proxy.seen
+    assert ("CONNECT", "secret-site.invalid:443") in vm.proxy("DE Frankfurt").seen
 
 
 def test_a_host_refused_on_the_vpn_moves_to_the_next_listed_route(vm, spy):
-    vm.proxy.refuse.add("blocks-vpn.example")
+    vm.proxy("DE Frankfurt").refuse.add("blocks-vpn.example")
     v = routes.Verdicts()
     with net.http_client(["vpn", "direct"], verdicts=v, **FAST) as c:
         assert c.get("http://blocks-vpn.example/a").json() == {"route": "direct"}
         assert "through the vpn" in c.get("http://fine.example/").text
     assert v.bad("blocks-vpn.example", "vpn") and not v.bad("fine.example", "vpn")
-    assert ("GET", "blocks-vpn.example") in vm.proxy.seen
 
 
 def test_with_the_tunnel_down_requests_fail_and_go_only_to_a_listed_route(vm, spy):
-    vpn.ensure(vm.host, lambda t: None)
-    vm.proxy.down = True
+    vpn.ensure(vm.host, "DE Frankfurt", lambda t: None)
+    vm.proxy("DE Frankfurt").down = True
     with net.http_client(["vpn"], **FAST) as c:
         with pytest.raises(httpx.TransportError):
             c.get("http://down.example/")
@@ -430,6 +697,17 @@ def test_with_the_tunnel_down_requests_fail_and_go_only_to_a_listed_route(vm, sp
     assert v.bad("down.example", "vpn")
 
 
+def test_a_region_that_cannot_be_opened_mid_client_is_a_connection_failure(vm, spy):
+    rec = record(["vpn"])
+    v = routes.Verdicts()
+    with net.http_client(net.TaskRoutes(["vpn", "direct"], v, rec), **FAST) as c:
+        assert "[de-frankfurt]" in c.get("http://a.example/").text
+        vm.says("auth")
+        rec.vpn_region = "UK London"                                       # its container will not connect
+        assert c.get("http://a.example/").json() == {"route": "direct"}    # the next listed route, never another
+    assert v.bad("a.example", "vpn")
+
+
 def test_vpn_then_tor_goes_to_tor_and_never_direct(vm, monkeypatch):
     seen = []
 
@@ -438,13 +716,17 @@ def test_vpn_then_tor_goes_to_tor_and_never_direct(vm, monkeypatch):
         yield "socks5://127.0.0.1:1"
     monkeypatch.setattr(net, "tor_proxy_url", fake_tor)
 
+    class Failing(httpx.BaseTransport):
+        def handle_request(self, request):
+            seen.append("vpn")
+            raise httpx.ConnectError("the tunnel is down", request=request)
+    monkeypatch.setitem(routes.ROUTES, "vpn", replace(routes.real_vpn_route, open=lambda stack: Failing()))
+
     def inner(proxy):
-        route = "tor" if proxy and proxy.startswith("socks5") else "vpn" if proxy else "direct"
+        route = "tor" if proxy and proxy.startswith("socks5") else "direct"
 
         def handler(request):
             seen.append(route)
-            if route == "vpn":
-                raise httpx.ConnectError("the tunnel is down")
             return httpx.Response(200, json={"route": route})
         return httpx.MockTransport(handler)
     monkeypatch.setattr(net, "_inner", inner)
@@ -455,15 +737,11 @@ def test_vpn_then_tor_goes_to_tor_and_never_direct(vm, monkeypatch):
 
 # -- the start check and the run -------------------------------------------------------------------------------------
 
-def test_the_start_check_ensures_the_container_and_asks_the_proxy_one_connect(vm):
+def test_the_start_check_chooses_the_region_and_asks_the_proxy_one_connect(vm):
     rec = TaskRecord.create("q", routes=["vpn"])
-    notes: list = []
-    vm.mp.setattr(vpn, "_say", notes.append)
-    vm.mp.setattr(vpn, "_said", vpn._Once())
     assert routes.real_start_check(rec) == {"vpn": None}
-    assert rec.state["browser_route"] == "vpn" and rec.tor is False
-    assert vm.proxy.seen == [("CONNECT", vpn.PROBE_TARGET)]                 # its own loopback: no third-party site
-    assert any("changes at every reconnect" in n for n in notes)
+    assert rec.state["browser_route"] == "vpn" and rec.tor is False and rec.vpn_region == "DE Frankfurt"
+    assert vm.proxy("DE Frankfurt").seen == [("CONNECT", vpn.PROBE_TARGET)]   # its own loopback: no third party
 
 
 def test_the_connect_check():
@@ -479,12 +757,6 @@ def test_the_connect_check():
     port = srv.getsockname()[1]
     srv.close()
     assert "Error" in (vpn.connect_check(f"http://127.0.0.1:{port}") or "")
-
-
-def record(listed, **state) -> TaskRecord:
-    rec = TaskRecord.create("Find papers on hydrogen.", routes=listed)
-    rec.state.update(state)
-    return rec
 
 
 def test_a_vpn_only_task_stops_route_down_when_the_check_fails_and_never_goes_direct(vm, monkeypatch):
@@ -513,7 +785,7 @@ def test_vpn_then_direct_goes_on_directly_after_the_vpn_fails(vm, monkeypatch):
     rec = scout.agent.Scout(record(["vpn", "direct"]), llm=FakeLLM([[call("finish", report="done")]]),
                             client_factory=factory, notify=notes.append, verify=False).run()
     assert rec.status == "done" and rec.state["browser_route"] == "direct"
-    assert got[0].names == ["vpn", "direct"] and got[0].verdicts.unavailable("vpn")
+    assert got[0].names == ["vpn", "direct"] and got[0].verdicts.unavailable("vpn") and got[0].rec is rec
     assert any("vpn route is not used in this run" in n for n in notes)
     no_secret_in(everything_written(vm, rec))
 
@@ -527,28 +799,38 @@ def test_vpn_then_tor_goes_to_tor_when_the_vpn_fails(vm, monkeypatch):
     assert rec.status == "done" and rec.state["browser_route"] == "tor" and rec.tor is True
 
 
-def test_a_whole_run_on_the_vpn_fetches_through_its_proxy_and_records_no_secret(vm, monkeypatch, spy):
+def test_a_whole_run_on_the_vpn_fetches_through_its_region_and_records_no_secret(vm, monkeypatch, spy):
     monkeypatch.setattr(routes, "start_check", routes.real_start_check)
-    llm = FakeLLM([[call("fetch_page", url="http://papers.example/hydrogen")], [call("finish", report="done")]])
-    rec = scout.agent.Scout(record(["vpn"]), llm=llm, verify=False).run()
-    assert rec.status == "done" and rec.state["browser_route"] == "vpn"
-    assert ("GET", "papers.example") in vm.proxy.seen and None not in spy
-    step = next(s for s in rec.steps if s.tool == "fetch_page")
-    assert step.ok and "through the vpn" in step.summary
+    llm = FakeLLM([[call("fetch_page", url="http://papers.example/hydrogen")],
+                   [call("vpn_region", region="UK London", reason="a UK-only archive")],
+                   [call("fetch_page", url="http://papers.example/uk")], [call("finish", report="done")]])
+    notes: list[str] = []
+    rec = scout.agent.Scout(record(["vpn"]), llm=llm, verify=False, notify=notes.append).run()
+    assert rec.status == "done" and rec.state["browser_route"] == "vpn" and rec.vpn_region == "UK London"
+    assert ("GET", "papers.example") in vm.proxy("DE Frankfurt").seen
+    assert ("GET", "papers.example") in vm.proxy("UK London").seen and None not in spy
+    fetched = [s for s in rec.steps if s.tool == "fetch_page"]
+    assert "de-frankfurt" in fetched[0].summary and "uk-london" in fetched[1].summary
+    assert any("exits in the region DE Frankfurt (near" in n for n in notes)
     no_secret_in(everything_written(vm, rec))
 
 
 # -- the browser on the vpn route ------------------------------------------------------------------------------------
 
-def test_the_browser_on_the_vpn_route_starts_only_after_the_container_is_ensured(vm, monkeypatch):
+def test_the_browser_opens_the_region_s_profile_after_its_container_is_ensured(vm, monkeypatch):
     asked = []
-    monkeypatch.setattr(vpn, "ensure_cached", lambda host, notify=None: asked.append(host.target) or "current")
-    s = scout.agent.Scout(record(["vpn"], browser_route="vpn"), llm=FakeLLM([]), client_factory=mock_client)
+    real = vpn.ensure_cached
+    monkeypatch.setattr(vpn, "ensure_cached", lambda host, region=None, notify=None: asked.append(region)
+                        or real(host, region, notify))
+    rec = record(["vpn"], browser_route="vpn")
+    rec.vpn_region = "UK London"
+    s = scout.agent.Scout(rec, llm=FakeLLM([]), client_factory=mock_client)
     started = []
     monkeypatch.setattr(scout.agent, "BrowserRunner", lambda profile, setup=None: started.append(
-        (profile, list(asked))) or SimpleNamespace(add_guard=lambda g: None))
+        (profile, list(asked))) or SimpleNamespace(add_guard=lambda g: None, profile=profile))
     s.browser
-    assert started == [("research-vpn", ["scout@vm"])]
+    assert started == [("research-vpn-uk-london", ["UK London", "UK London"])]
+    assert s._browser_way() == "vpn:uk-london"
 
 
 def test_a_vpn_that_cannot_be_ensured_refuses_the_browser_never_another_route(vm, monkeypatch):
@@ -560,31 +842,47 @@ def test_a_vpn_that_cannot_be_ensured_refuses_the_browser_never_another_route(vm
         s.browser
 
 
-def test_web_search_on_the_vpn_route_uses_the_vpn_profile(vm):
+def test_a_region_change_moves_an_open_vpn_browser(vm):
+    rec = record(["vpn"], browser_route="vpn")
+    rec.vpn_region = "DE Frankfurt"
+    s = scout.agent.Scout(rec, llm=FakeLLM([]), client_factory=mock_client)
+    moved = []
+    s._browser = SimpleNamespace(profile="research-vpn-de-frankfurt", switch=lambda to: moved.append(to))
+    out = s._vpn_region({"region": "Japan", "reason": "a Japanese archive"})
+    assert out["changed"] and moved == ["research-vpn-japan"] and "moved to research-vpn-japan" in out["browser"]
+
+
+def test_web_search_on_the_vpn_route_uses_the_region_s_profile(vm):
     asked = []
 
     async def search(query, **kw):
         asked.append(kw)
         return SimpleNamespace(results=[], tor=False, needs_human=False, live_view=None)
-    s = scout.agent.Scout(record(["vpn"], browser_route="vpn"), llm=FakeLLM([]), client_factory=mock_client,
-                          web_search_fn=search)
+    rec = record(["vpn"], browser_route="vpn")
+    rec.vpn_region = "France"
+    s = scout.agent.Scout(rec, llm=FakeLLM([]), client_factory=mock_client, web_search_fn=search)
     out = s._web_search({"query": "q"})
-    assert "error" not in out and asked[0]["profile"] == "research-vpn" and asked[0]["tor"] is False
+    assert "error" not in out and asked[0]["profile"] == "research-vpn-france" and asked[0]["tor"] is False
 
 
-def test_a_vpn_task_never_moves_to_a_site_profile_of_another_route(vm):
+def test_a_vpn_task_never_moves_to_a_site_profile_of_another_way(vm):
     cfg = load_browser_config()
     direct = site_profiles.SiteProfile(name="bank", sites=("bank.example",), base="research", port=9400)
-    cfg2 = site_profiles.merge(cfg, {"bank": direct}, source=vm.tmp / "sp.yaml")
-    m = site_profiles.move_for(cfg2, "https://bank.example/login", current="research-vpn", tor="vpn")
-    assert m is not None and m.to is None and m.gate == "site-profile-tor" and "through the VPN" not in m.why
-    assert "goes directly" in m.why and "route is vpn" in m.why
-    mine = site_profiles.SiteProfile(name="bank-vpn", sites=("bank.example",), base="research-vpn", port=9401)
-    cfg3 = site_profiles.merge(cfg, {"bank": direct, "bank-vpn": mine}, source=vm.tmp / "sp.yaml")
-    assert site_profiles.move_for(cfg3, "https://bank.example/", current="research-vpn", tor="vpn").to == "bank-vpn"
-    assert site_profiles.move_for(cfg3, "https://bank.example/", current="research", tor=False).to == "bank"
-    assert site_profiles.slot_problem(cfg3, "bank", "vpn") and not site_profiles.slot_problem(cfg3, "bank-vpn", "vpn")
-    assert not site_profiles.slot_problem(cfg3, "bank", False)
+    de = site_profiles.SiteProfile(name="bank-de", sites=("bank.example",), base="research-vpn-de-frankfurt",
+                                   port=9401)
+    cfg2 = site_profiles.merge(cfg, {"bank": direct, "bank-de": de}, source=vm.tmp / "sp.yaml")
+    assert cfg2.profile("bank-de").vpn_region == "DE Frankfurt"
+    assert site_profiles.profile_way(cfg2, "bank-de") == "vpn:de-frankfurt"
+    here = "research-vpn-de-frankfurt"
+    assert site_profiles.move_for(cfg2, "https://bank.example/", current=here, tor="vpn:de-frankfurt").to == "bank-de"
+    m = site_profiles.move_for(cfg2, "https://bank.example/", current="research-vpn-uk-london", tor="vpn:uk-london")
+    assert m.to is None and m.gate == "site-profile-tor" and "region uk-london" in m.why
+    assert site_profiles.move_for(cfg2, "https://bank.example/", current="research", tor=False).to == "bank"
+    assert site_profiles.slot_problem(cfg2, "bank", "vpn:de-frankfurt")
+    assert not site_profiles.slot_problem(cfg2, "bank-de", "vpn:de-frankfurt")
+    assert site_profiles.slot_problem(cfg2, "bank-de", "vpn:uk-london")
+    uk = site_profiles.SiteProfile(name="bank-uk", sites=("bank.example",), base="research-vpn-uk-london", port=9402)
+    site_profiles.merge(cfg, {"bank-de": de, "bank-uk": uk}, source=vm.tmp / "sp.yaml")   # one per site and way
 
 
 # -- the doctor ------------------------------------------------------------------------------------------------------
@@ -616,30 +914,41 @@ def test_the_vpn_probe_runs_only_when_the_vpn_is_among_the_routes(doctor_vm, mon
     monkeypatch.delenv("SCOUT_TOR")
     r = vpn_probe(doctor.Context())
     assert r.status == "WARN" and "starts it by itself" in r.detail and not doctor_vm.ran("run")   # nothing started
+    assert doctor_vm.learnt() == 0                                         # the doctor never asks the VM's location
 
 
-def test_the_vpn_probe_passes_on_a_running_container_and_names_each_failure(doctor_vm):
-    vpn.ensure(doctor_vm.host, lambda t: None)
-    r = vpn_probe(doctor.Context(routes=["vpn"]))
-    assert r.status == "OK" and "no secret was read" in r.detail
+def test_the_vpn_probe_checks_the_task_s_region_and_names_each_failure(doctor_vm):
+    rec = record(["vpn"])
+    rec.vpn_region = "UK London"
+    vpn.ensure(doctor_vm.host, "UK London", lambda t: None)
+    r = vpn_probe(doctor.Context(routes=["vpn"], task=rec))
+    assert r.status == "OK" and "no secret was read" in r.detail and "UK London" in r.detail
+    assert vpn_probe(doctor.Context(routes=["vpn"], task=rec, vpn_region="Japan")).status == "WARN"   # not running
+    assert vpn_probe(doctor.Context(routes=["vpn"], vpn_region="Japn!")).status == "FAIL"
     doctor_vm.says("auth")
-    r = vpn_probe(doctor.Context(routes=["vpn"]))
+    r = vpn_probe(doctor.Context(routes=["vpn"], task=rec))
     assert r.status == "FAIL" and "AUTH_FAILED" in r.detail and "openvpn_password" in r.fix
     no_secret_in(r.detail, r.fix)
     doctor_vm.says("ok")
-    doctor_vm.proxy.down = True
-    r = vpn_probe(doctor.Context(routes=["vpn"]))
+    doctor_vm.proxy("UK London").down = True
+    r = vpn_probe(doctor.Context(routes=["vpn"], task=rec))
     assert r.status == "FAIL" and "does not answer through the tunnel" in r.detail
     (doctor_vm.state / "secrets" / "openvpn_user").unlink()
-    r = vpn_probe(doctor.Context(routes=["vpn"]))
+    r = vpn_probe(doctor.Context(routes=["vpn"], task=rec))
     assert r.status == "FAIL" and "podman secret create openvpn_user -" in r.fix
     no_secret_in(r.detail, r.fix, everything_written(doctor_vm))
 
 
-def test_doctor_task_reads_the_task_s_routes(monkeypatch):
+def test_doctor_task_reads_the_task_s_routes_and_region(monkeypatch):
     import scout.cli
     seen = []
     monkeypatch.setattr(doctor, "run", lambda c: seen.append(c) or [])
     rec = TaskRecord.create("q", routes=["vpn", "direct"])
-    assert scout.cli.main(["doctor", "--task", rec.id]) == 0
-    assert seen[0].routes == ["vpn", "direct"]
+    assert scout.cli.main(["doctor", "--task", rec.id, "--region", "Japan"]) == 0
+    assert seen[0].routes == ["vpn", "direct"] and seen[0].task.id == rec.id and seen[0].vpn_region == "Japan"
+
+
+def test_complete_carries_the_region():
+    import inspect
+    from scout import complete
+    assert "new.vpn_region = old.vpn_region" in inspect.getsource(complete.make)

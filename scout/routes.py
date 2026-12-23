@@ -29,7 +29,8 @@ import os
 import socket
 import threading
 import time
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence
 from urllib.parse import urlparse
@@ -50,6 +51,18 @@ CHECK_SECONDS = 8.0                  # a start check's own time limit
 REFUSAL_STATUS = frozenset({403, 429, 451})   # an answer that says "not from here": the next listed route may do
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})   # requests sent again on the next route within one call
 VPN_PROFILE = "research-vpn"         # N2: the vpn route's browser profile (search.vpn_profile)
+# N2: the task record a route is opened or checked for (None: no task), set around `open` and `check` in the thread
+# that calls them (http_client, check_routes): the vpn route reads the task's region from it.
+TASK: ContextVar[Any] = ContextVar("route_task", default=None)
+
+
+@contextmanager
+def for_task(rec: Any):
+    token = TASK.set(rec)
+    try:
+        yield
+    finally:
+        TASK.reset(token)
 
 
 class RouteError(ValueError):
@@ -75,7 +88,7 @@ class Route:
     check_doc: str                    # how its cheap check works
     profile_key: str | None           # the field of browser.config.SearchConfig naming its browser profile
     built: bool                       # False: declared, not usable yet (its check says why)
-    open: Callable[[ExitStack], str | None]      # opens what it needs; the proxy URL (None: no proxy)
+    open: Callable[[ExitStack], Any]  # opens what it needs; the proxy URL (None: no proxy) or a transport (vpn)
     check: Callable[[], str | None]   # None when it answers; else the problem with the fix
     timeout: httpx.Timeout = field(default_factory=lambda: httpx.Timeout(30.0, connect=15.0))
     attempts: int = 4                 # retries on this route when it is the last listed one
@@ -318,13 +331,14 @@ def socks_greets(url: str, timeout: float = CHECK_SECONDS) -> str | None:
     return "it answered nothing" if not reply else f"it did not answer as SOCKS5 ({reply!r})"
 
 
-def check_routes(routes: Sequence[str], verdicts: Verdicts) -> dict[str, str | None]:
-    """One cheap check per listed route (ROUTES[...].check); each answer becomes a route-wide verdict. Returns
-    {route: problem or None}."""
+def check_routes(routes: Sequence[str], verdicts: Verdicts, rec: Any = None) -> dict[str, str | None]:
+    """One cheap check per listed route (ROUTES[...].check, for the task `rec`: `TASK`); each answer becomes a
+    route-wide verdict. Returns {route: problem or None}."""
     out: dict[str, str | None] = {}
     for name in routes:
         try:
-            problem = ROUTES[name].check()
+            with for_task(rec):
+                problem = ROUTES[name].check()
         except Exception as e:  # noqa: BLE001 - a check that breaks is a route that cannot be used
             problem = f"{type(e).__name__}: {e}"
         out[name] = problem
@@ -347,7 +361,7 @@ def start_check(rec: Any) -> dict[str, str | None]:
     for this run (`state["browser_route"]`). Raises RouteUnavailable (TorUnavailable when tor is listed) when no
     listed route passed (TorUnavailable when tor is listed, else VpnUnavailable when vpn is). Tests replace this
     function (tests/conftest.py) unless they test it."""
-    return choose(rec, check_routes(list(rec.routes or ()), verdicts_of(rec)))
+    return choose(rec, check_routes(list(rec.routes or ()), verdicts_of(rec), rec))
 
 
 def choose(rec: Any, problems: dict[str, str | None]) -> dict[str, str | None]:
