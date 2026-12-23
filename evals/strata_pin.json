@@ -1,6 +1,19 @@
 {
- "latest": "qwen4-35b-a3b-ud-q5_k_xl",
+ "latest": "nemochonk",
  "models": {
+  "nemochonk": {
+   "fingerprint": {
+    "model": null,
+    "n_ctx": null,
+    "sampling": {},
+    "service": null,
+    "slots": null,
+    "template_sha256": null,
+    "version": null
+   },
+   "gate": "model gate (100 % every role) and G1-G3 92 % (55/60), 2026-12-23",
+   "id": "e59ad4c7aed8"
+  },
   "qwen4-35b-a3b-ud-q5_k_xl": {
    "fingerprint": {
     "model": "qwen4-35b-a3b-ud-q5_k_xl",
