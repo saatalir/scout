@@ -806,18 +806,21 @@ class QuartzInput:
         self._post(e, flags)
 
     def button(self, button: str, down: bool, x: float, y: float, flags: int) -> None:
+        """A press or release; a press at the same place soon after the last click counts on (a double click is a
+        click state of 2), and its release carries the same count."""
         dn, up, _, btn = self._types(button)
         now = time.monotonic()
-        clicks = 1
-        last = self._last_up
-        if last and last[0] == button and abs(last[1] - x) < 4 and abs(last[2] - y) < 4 \
-                and now - last[3] <= self.DOUBLE_SECONDS:
-            clicks = last[4] + (1 if down else 0)
+        if down:
+            last = self._last_up
+            again = bool(last and last[0] == button and abs(last[1] - x) < 4 and abs(last[2] - y) < 4
+                         and now - last[3] <= self.DOUBLE_SECONDS)
+            self._down_clicks = last[4] + 1 if again else 1
+        clicks = max(1, getattr(self, "_down_clicks", 1))
         e = self.q.CGEventCreateMouseEvent(self.source, dn if down else up, (x, y), btn)
-        self.q.CGEventSetIntegerValueField(e, self.q.kCGMouseEventClickState, max(1, clicks))
+        self.q.CGEventSetIntegerValueField(e, self.q.kCGMouseEventClickState, clicks)
         self._post(e, flags)
         if not down:
-            self._last_up = (button, x, y, now, max(1, clicks))
+            self._last_up = (button, x, y, now, clicks)
 
     def key(self, code: int, down: bool, flags: int) -> None:
         self._post(self.q.CGEventCreateKeyboardEvent(self.source, code, down), flags)
