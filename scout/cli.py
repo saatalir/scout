@@ -124,6 +124,9 @@ def startup_check() -> str | None:
     from . import doctor
     from .startup import token_budget
     report = doctor.startup()
+    if report.slots is not None:                      # V2 N8: the engine's slots, for every run on this machine
+        from . import engine
+        engine.engine().report_slots(report.slots)
     for note in report.notes:
         print(f"note: {note}", file=sys.stderr)
     if report.problem:
@@ -1212,6 +1215,11 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    from . import engine as engines
+    bad_engine = engines.settings_problem()           # V2 N8: before anything is made
+    if bad_engine:
+        print(f"error: {bad_engine}", file=sys.stderr)
+        return 2
     targets = _run_targets(a)                         # V2 N6: checked before anything is made
     if targets is False:
         return 2
@@ -1361,6 +1369,15 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"error: {e}", file=sys.stderr)
                 return 2
         with ExitStack() as live:
+            # V2 N8: the run is on the engine while it runs; a resume that would race the runs already on it queues
+            try:
+                live.enter_context(engines.engine().admit(rec.id, queue=a.cmd == "resume", say=print))
+            except engines.EngineBusy as e:
+                if unattended:
+                    return _skip(rec, f"the engine stayed busy: {e}", session, given_settings)
+                print(f"error: task {rec.id}: the engine stayed busy: {e}. Fix: resume it later, or raise "
+                      "SCOUT_ENGINE_QUEUE", file=sys.stderr)
+                return 1
             # R4: the move to live holds the task's lock, the lock `scout handoffs` holds for its whole check. Inside
             # it: liveness asked again, the record read again from disk (a hand-off another process closed while this
             # resume asked the model server or the person stays closed), this task's hand-off check (the inner one:
@@ -1426,7 +1443,7 @@ def main(argv: list[str] | None = None) -> int:
                 with stop.terminate_as_stop(rec.dir):        # C10: SIGTERM ends the run as a stop, cleanly
                     rec = Scout(rec, ask_approval=_approve, notify=lambda m: print("  " + m), max_steps=a.max_steps,
                                 approvals=policy, session_minutes=minutes,
-                                **({"task_minutes": a.task_minutes} if a.task_minutes else {})).run()
+                                task_cap_minutes=a.task_minutes).run()
             except KeyboardInterrupt:
                 print(f"\nInterrupted. Task {rec.id}: see `python -m scout status {rec.id}`; continue with "
                       f"`python -m scout resume {rec.id}`.", file=sys.stderr)

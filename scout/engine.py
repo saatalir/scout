@@ -1,0 +1,490 @@
+"""V2 N8: the engine budget. One engine (the model server Strata runs) answers a few requests at once (its slots);
+the improvement backlog's P0.1, P0.3 and P0.5 came from runs that sent it more than that: the latency grew from 45 s
+to 600 s, fixed time budgets killed tasks that were making progress, and resumes started at once raced each other.
+
+- **Slots.** Every model call of every run and sub-agent on this machine takes one of the engine's slots first
+  (`EngineLLM`, the run's model client: every role, sub-agents and vision too). The slots are a file lock in
+  `$SCOUT_HOME/engine.json` (`engine.lock`, flock; never in the repository): a ticket per waiting call, granted in
+  turn, the run served least recently first (`Engine._grant`: two runs share the slots evenly, whatever their
+  sub-agents), in the order asked within a run. How many: `SCOUT_ENGINE_SLOTS` (a number), else what the Strata
+  fingerprint reported at the startup check (`report_slots`, from /props `total_slots`), else `DEFAULT_SLOTS`. A
+  ticket of a process that is gone (pid and start time, as Q3) is dropped by whoever looks next. A call that waits
+  longer than `SCOUT_ENGINE_WAIT` raises `EngineBusy`: the run pauses as for a model timeout (status waiting, pause
+  reason model-timeout), never a crash.
+- **Runs.** A run is on the engine while it runs (`Engine.admit`); a resume that would race the runs already on it
+  (as many as the slots) queues (FIFO) until one ends, at most `SCOUT_ENGINE_QUEUE` seconds; unattended it is then
+  skipped and tried next time.
+- **The wall budget and the fan-out** (`Stretch`, `fan_out`, used by the agent): the time a run loses to the engine
+  (waiting for a slot, turns slower than `REFERENCE_TURN_SECONDS`, the waits after a timed-out turn) is added to its
+  time budget, never past its cap (`--task-minutes`, else `STRETCH_MAX` times the budget); and the number of
+  sub-agents run at once follows the measured turn latency (`fan_out`).
+"""
+
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import os
+import threading
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Iterator
+
+from . import liveness
+
+FILE, LOCK = "engine.json", "engine.lock"
+DEFAULT_SLOTS = 1              # no slot count known: one call at a time (the safe side; the engine queues the rest)
+REFERENCE_TURN_SECONDS = 45.0  # the planner turn the time budgets were set for (45 min, 40 steps); slower is lost time
+STRETCH_MAX = 2.0              # without --task-minutes, the budget stretches to at most this many times itself
+SUB_PARALLEL_MAX = 4           # the most sub-agents at once, however fast the engine
+SUB_PARALLEL_DEFAULT = 2       # before any turn was measured
+POLL_FIRST, POLL_MAX = 0.01, 0.25   # a waiting call looks again after this, growing to at most this
+ALIVE_SECONDS = 2.0            # another process's liveness (a `ps`) is asked again after this
+SERVED_KEPT = 200              # runs remembered for fairness
+
+
+class EngineBusy(Exception):
+    """A model call, or a resume, waited for the engine longer than its setting allows."""
+
+    def __init__(self, message: str, waited: float):
+        super().__init__(message)
+        self.waited = waited
+
+
+# -- the settings ---------------------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Setting:
+    name: str                         # the environment variable
+    default: str
+    parse: Callable[[str], Any]       # ValueError with what is accepted
+    meaning: str
+
+
+def _slots(text: str) -> int | None:
+    t = text.strip().lower()
+    if t in ("", "auto"):
+        return None
+    if not t.isdigit() or not 1 <= int(t) <= 64:
+        raise ValueError("auto, or a whole number from 1 to 64")
+    return int(t)
+
+
+def _seconds(low: float, high: float) -> Callable[[str], float]:
+    def parse(text: str) -> float:
+        try:
+            value = float(text)
+        except ValueError:
+            raise ValueError(f"a number of seconds from {low:g} to {high:g}") from None
+        if not low <= value <= high:
+            raise ValueError(f"a number of seconds from {low:g} to {high:g}")
+        return value
+    return parse
+
+
+SETTINGS: tuple[Setting, ...] = (
+    Setting("SCOUT_ENGINE_SLOTS", "auto", _slots,
+            "how many model calls the engine answers at once: auto = what Strata's fingerprint reported at the "
+            "startup check, else 1; a number for a server that reports none (LiteLLM) or to leave room for others"),
+    Setting("SCOUT_ENGINE_WAIT", "900", _seconds(1, 86400),
+            "how long one model call may wait for a slot; then the run pauses as for a model timeout"),
+    Setting("SCOUT_ENGINE_QUEUE", "3600", _seconds(0, 7 * 86400),
+            "how long a resume waits in the engine's queue while other runs use every slot; then it is skipped "
+            "(unattended) or refused"),
+)
+
+
+def setting(name: str) -> Any:
+    """A setting's value (the environment, else its default); ValueError naming the variable and the fix."""
+    s = next(x for x in SETTINGS if x.name == name)
+    raw = os.environ.get(name, "")
+    try:
+        return s.parse(raw if raw.strip() else s.default)
+    except ValueError as e:
+        raise ValueError(f"{name}={raw[:20]!r}. Fix: set it to {e} (or leave it empty: {s.default})") from None
+
+
+def settings_problem() -> str | None:
+    """The first setting that cannot be read, with its fix (the CLI checks before a run starts)."""
+    for s in SETTINGS:
+        try:
+            setting(s.name)
+        except ValueError as e:
+            return str(e)
+    return None
+
+
+# -- the shared state -----------------------------------------------------------------------------------------------
+
+_alive_cache: dict[tuple[int, str], tuple[bool, float]] = {}
+_counter = iter(range(1, 1 << 62))
+_counter_lock = threading.Lock()
+
+
+def _next() -> int:
+    with _counter_lock:
+        return next(_counter)
+
+
+def _own() -> dict:
+    return {"pid": os.getpid(), "started": liveness.own_start(), "host": liveness.host()}
+
+
+def _entry_alive(e: dict) -> bool:
+    """A ticket's process (and, in this process, its thread) is still there. Another host's: kept (unknown)."""
+    if e.get("host") != liveness.host():
+        return True
+    pid = e.get("pid")
+    if pid == os.getpid():
+        thread = e.get("thread")
+        return thread is None or any(t.ident == thread for t in threading.enumerate())
+    if not liveness.pid_exists(pid):
+        return False
+    key = (pid, str(e.get("started")))
+    hit = _alive_cache.get(key)
+    now = time.monotonic()
+    if hit is not None and now - hit[1] < ALIVE_SECONDS:
+        return hit[0]
+    alive = liveness.alive({"pid": pid, "started": e.get("started"), "host": e.get("host")}) is not False
+    _alive_cache[key] = (alive, now)
+    return alive
+
+
+@dataclass
+class Grant:
+    waited: float                       # seconds this call waited for its slot
+    slots: int
+    nested: bool = False                # the thread already held a slot (a call inside a call): none taken
+
+
+@dataclass
+class CallStats:
+    waited: float = 0.0
+    held: float = 0.0
+
+
+class Engine:
+    """The engine's slots and runs, shared by every process on this machine through one locked file."""
+
+    def __init__(self, folder: Path | None = None, *, sleep: Callable[[float], Any] = time.sleep):
+        self._folder = folder
+        self.sleep = sleep
+        self._local = threading.local()
+
+    # -- the file --------------------------------------------------------------------------------------------------
+    @property
+    def folder(self) -> Path:
+        if self._folder is not None:
+            return self._folder
+        from .config import scout_home
+        return scout_home()
+
+    @contextmanager
+    def _state(self) -> Iterator[dict]:
+        folder = self.folder
+        folder.mkdir(parents=True, exist_ok=True)
+        with open(folder / LOCK, "a+") as f:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            try:
+                try:
+                    state = json.loads((folder / FILE).read_text())
+                    if not isinstance(state, dict):
+                        state = {}
+                except (OSError, json.JSONDecodeError):
+                    state = {}               # none yet, or damaged: rebuilt by whoever holds a slot now
+                for k in ("holders", "waiting", "runs", "queue"):
+                    if not isinstance(state.get(k), list):
+                        state[k] = []
+                if not isinstance(state.get("served"), dict):
+                    state["served"] = {}
+                before = json.dumps(state, sort_keys=True)
+                self._prune(state)
+                yield state
+                if json.dumps(state, sort_keys=True) != before:
+                    tmp = folder / f".{FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+                    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w") as out:
+                        json.dump(state, out)
+                    os.replace(tmp, folder / FILE)
+            finally:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+    @staticmethod
+    def _prune(state: dict) -> None:
+        for k in ("holders", "waiting", "runs", "queue"):
+            state[k] = [e for e in state[k] if isinstance(e, dict) and _entry_alive(e)]
+
+    # -- how many ----------------------------------------------------------------------------------------------------
+    def slots(self, state: dict | None = None) -> int:
+        given = setting("SCOUT_ENGINE_SLOTS")
+        if given is not None:
+            return given
+        if state is None:
+            with self._state() as st:
+                return self.slots(st)
+        reported = (state.get("reported") or {}).get("slots")
+        if isinstance(reported, int) and not isinstance(reported, bool) and 1 <= reported <= 64:
+            return reported
+        return DEFAULT_SLOTS
+
+    def report_slots(self, n: Any) -> None:
+        """What the Strata fingerprint says (`total_slots`), for every process on this machine."""
+        if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= 64:
+            with self._state() as st:
+                st["reported"] = {"slots": n, "at": round(time.time(), 3)}
+
+    def in_flight(self) -> int:
+        with self._state() as st:
+            return len(st["holders"])
+
+    # -- slots -------------------------------------------------------------------------------------------------------
+    def _grant(self, state: dict) -> None:
+        """Free slots go to the waiting tickets, the run served least recently first, then the earliest ticket."""
+        free = self.slots(state) - len(state["holders"])
+        served = state["served"]
+        while free > 0 and state["waiting"]:
+            pick = min(state["waiting"], key=lambda e: (served.get(e.get("run") or "", -1), e.get("seq", 0)))
+            state["waiting"].remove(pick)
+            state["holders"].append({**pick, "granted": round(time.time(), 3)})
+            state["seq"] = int(state.get("seq") or 0) + 1
+            served[pick.get("run") or ""] = state["seq"]
+            free -= 1
+        if len(served) > SERVED_KEPT:
+            for k in sorted(served, key=served.get)[:len(served) - SERVED_KEPT]:
+                del served[k]
+
+    @contextmanager
+    def slot(self, run: str, *, wait: float | None = None) -> Iterator[Grant]:
+        """Hold one of the engine's slots for the block (one model call). A call made while this thread holds one
+        takes none. EngineBusy after `wait` seconds (default SCOUT_ENGINE_WAIT)."""
+        depth = getattr(self._local, "depth", 0)
+        if depth:
+            self._local.depth = depth + 1
+            try:
+                yield Grant(0.0, 0, nested=True)
+            finally:
+                self._local.depth -= 1
+            return
+        limit = setting("SCOUT_ENGINE_WAIT") if wait is None else wait
+        ticket = {**_own(), "thread": threading.get_ident(), "run": str(run or ""),
+                  "id": f"{os.getpid()}-{threading.get_ident()}-{_next()}", "asked": round(time.time(), 3)}
+        t0 = time.monotonic()
+        with self._state() as st:
+            st["seq"] = int(st.get("seq") or 0) + 1
+            ticket["seq"] = st["seq"]
+            st["waiting"].append(ticket)
+            self._grant(st)
+            granted = any(e.get("id") == ticket["id"] for e in st["holders"])
+            slots = self.slots(st)
+        poll = POLL_FIRST
+        try:
+            while not granted:
+                waited = time.monotonic() - t0
+                if waited >= limit:
+                    raise EngineBusy(self._busy_text(waited), waited)
+                self.sleep(min(poll, max(0.0, limit - waited)))
+                poll = min(POLL_MAX, poll * 1.5)
+                with self._state() as st:
+                    if not any(e.get("id") == ticket["id"] for e in st["waiting"] + st["holders"]):
+                        st["waiting"].append(ticket)     # dropped (a damaged file was rebuilt): asked again
+                    self._grant(st)
+                    granted = any(e.get("id") == ticket["id"] for e in st["holders"])
+                    slots = self.slots(st)
+        except BaseException:
+            self._drop(ticket["id"])
+            raise
+        self._local.depth = 1
+        try:
+            yield Grant(time.monotonic() - t0, slots)
+        finally:
+            self._local.depth = 0
+            self._drop(ticket["id"])
+
+    def _drop(self, ticket_id: str) -> None:
+        with self._state() as st:
+            st["waiting"] = [e for e in st["waiting"] if e.get("id") != ticket_id]
+            st["holders"] = [e for e in st["holders"] if e.get("id") != ticket_id]
+            self._grant(st)
+
+    def _busy_text(self, waited: float) -> str:
+        with self._state() as st:
+            runs = sorted({e.get("run") or "?" for e in st["holders"]})
+            slots = self.slots(st)
+        return (f"the engine was busy for {waited:.0f} s ({slots} slot(s), held by {', '.join(runs) or 'nobody now'}); "
+                "SCOUT_ENGINE_WAIT is how long a call waits")
+
+    # -- runs --------------------------------------------------------------------------------------------------------
+    @contextmanager
+    def admit(self, task: str, *, queue: bool, wait: float | None = None,
+              say: Callable[[str], Any] = lambda line: None) -> Iterator[None]:
+        """The run of `task` is on the engine for the block. `queue` (a resume): while as many runs as the slots are
+        on it, wait in turn, at most `wait` seconds (default SCOUT_ENGINE_QUEUE); EngineBusy then."""
+        limit = setting("SCOUT_ENGINE_QUEUE") if wait is None else wait
+        ticket = {**_own(), "task": str(task), "id": f"run-{os.getpid()}-{_next()}", "asked": round(time.time(), 3)}
+        t0 = time.monotonic()
+        told = False
+        try:
+            while True:
+                with self._state() as st:
+                    mine = [e for e in st["queue"] if e.get("id") == ticket["id"]]
+                    first = not st["queue"] or (st["queue"][0].get("id") == ticket["id"])
+                    if not queue or (len(st["runs"]) < self.slots(st) and first):
+                        st["queue"] = [e for e in st["queue"] if e.get("id") != ticket["id"]]
+                        st["runs"].append({**ticket, "admitted": round(time.time(), 3)})
+                        break
+                    if not mine:
+                        st["queue"].append(ticket)
+                    ahead = [e.get("task") for e in st["queue"]][:[e.get("id") for e in st["queue"]].index(
+                        ticket["id"])]
+                    on = [e.get("task") for e in st["runs"]]
+                    slots = self.slots(st)
+                if not told:
+                    say(f"Task {task}: queued for the engine ({slots} slot(s); on it: {', '.join(on) or '-'}"
+                        + (f"; ahead: {', '.join(ahead)}" if ahead else "") + f"); waits up to {limit / 60:.0f} min")
+                    told = True
+                waited = time.monotonic() - t0
+                if waited >= limit:
+                    raise EngineBusy(f"other runs used the engine's {slots} slot(s) for {waited / 60:.0f} min "
+                                     f"(on it: {', '.join(on) or '-'}); SCOUT_ENGINE_QUEUE is how long a resume "
+                                     "waits", waited)
+                self.sleep(min(POLL_MAX * 4, max(0.0, limit - waited)))
+        except BaseException:
+            with self._state() as st:
+                st["queue"] = [e for e in st["queue"] if e.get("id") != ticket["id"]]
+            raise
+        if told:
+            say(f"Task {task}: the engine has room now (after {time.monotonic() - t0:.0f} s)")
+        try:
+            yield
+        finally:
+            with self._state() as st:
+                st["runs"] = [e for e in st["runs"] if e.get("id") != ticket["id"]]
+
+    # -- what a thread's last call cost --------------------------------------------------------------------------------
+    def note_call(self, stats: CallStats) -> None:
+        self._local.last = stats
+
+    def last_call(self) -> CallStats:
+        """The waiting and holding time of this thread's last model call through the engine."""
+        return getattr(self._local, "last", None) or CallStats()
+
+
+_ENGINE: Engine | None = None
+_ENGINE_LOCK = threading.Lock()
+
+
+def engine() -> Engine:
+    """This process's view of the engine (SCOUT_HOME is read when the file is used, so a test's own folder holds)."""
+    global _ENGINE
+    with _ENGINE_LOCK:
+        if _ENGINE is None:
+            _ENGINE = Engine()
+        return _ENGINE
+
+
+# -- the model client -----------------------------------------------------------------------------------------------
+
+class EngineLLM:
+    """A run's model client: every call holds one of the engine's slots while it runs. Everything else is the wrapped
+    client's (as redact.ScrubbingLLM)."""
+
+    def __init__(self, inner: Any, run: str, eng: Engine | None = None) -> None:
+        object.__setattr__(self, "_inner", inner)
+        object.__setattr__(self, "_run", run)
+        object.__setattr__(self, "_engine", eng or engine())
+
+    @property
+    def inner(self) -> Any:
+        return self._inner
+
+    @property
+    def engine(self) -> Engine:
+        return self._engine
+
+    def chat(self, role: str, messages: list, *args: Any, **kw: Any) -> Any:
+        with self._engine.slot(self._run) as grant:
+            t0 = time.monotonic()
+            try:
+                return self._inner.chat(role, messages, *args, **kw)
+            finally:
+                if not grant.nested:
+                    self._engine.note_call(CallStats(grant.waited, time.monotonic() - t0))
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(object.__getattribute__(self, "_inner"), name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        setattr(self._inner, name, value)
+
+    def __repr__(self) -> str:
+        return f"EngineLLM({self._inner!r})"
+
+
+def layers(llm: Any) -> Iterator[Any]:
+    seen = 0
+    while llm is not None and seen < 10:
+        yield llm
+        try:
+            llm = object.__getattribute__(llm, "_inner")
+        except AttributeError:
+            return
+        seen += 1
+
+
+def find(llm: Any) -> EngineLLM | None:
+    return next((x for x in layers(llm) if isinstance(x, EngineLLM)), None)
+
+
+def wrap(llm: Any, run: str) -> Any:
+    """`llm` taking the engine's slots for `run`; a client that already does (a sub-agent gets its parent's) is
+    returned as it is, so no call ever asks for two slots."""
+    return llm if find(llm) is not None else EngineLLM(llm, run)
+
+
+# -- the wall budget and the fan-out ----------------------------------------------------------------------------------
+
+@dataclass
+class Stretch:
+    """What a run lost to the engine, added to its time budget within its cap."""
+    reference: float = REFERENCE_TURN_SECONDS
+    lost: float = 0.0
+    turns: int = 0
+    turn_seconds: list[float] = field(default_factory=list)    # the last turns' latency (waiting included)
+    tool_seconds: list[float] = field(default_factory=list)    # the last steps' tool time
+
+    def turn(self, stats: CallStats, seconds: float | None = None) -> float:
+        """One model call of the planner: its wait for a slot and its time beyond the reference are lost. Returns
+        the seconds lost."""
+        total = stats.waited + stats.held if seconds is None else seconds
+        lost = stats.waited + max(0.0, total - stats.waited - self.reference)
+        self.lost += lost
+        self.turns += 1
+        self.turn_seconds = (self.turn_seconds + [total])[-8:]
+        return lost
+
+    def wait(self, seconds: float) -> float:
+        """A wait the engine caused (the backoff after a timed-out turn)."""
+        self.lost += max(0.0, seconds)
+        return max(0.0, seconds)
+
+    def tool(self, seconds: float) -> None:
+        self.tool_seconds = (self.tool_seconds + [max(0.0, seconds)])[-8:]
+
+    def latency(self) -> float | None:
+        return sum(self.turn_seconds) / len(self.turn_seconds) if self.turn_seconds else None
+
+
+def fan_out(slots: int, turn: float | None, tool: float | None) -> int:
+    """How many sub-agents at once: enough to keep the slots busy while parts run their tools (a part asks the
+    engine for `turn` seconds, then works `tool` seconds without it: slots × (turn + tool) / turn, rounded), at least 1, at
+    most SUB_PARALLEL_MAX. A slow (or crowded) engine gives fewer; before a turn and a tool step were measured,
+    SUB_PARALLEL_DEFAULT, within the slots' room."""
+    slots = max(1, int(slots))
+    if not turn or turn <= 0 or tool is None:
+        return max(1, min(SUB_PARALLEL_MAX, SUB_PARALLEL_DEFAULT, slots + 1))
+    parts = slots * (turn + max(0.0, tool or 0.0)) / turn
+    return max(1, min(SUB_PARALLEL_MAX, math.floor(parts + 0.5)))     # the nearest: a part more than half idle
+                                                                        # would only wait for the slot

@@ -244,8 +244,10 @@ def _probe(llm: Any, settings: Settings, model: str, roles: list[str], timeout: 
     works: int | None = None
     refused, refusal = None, ""          # the budget refused first and how the retry's was read (budgets.Retry)
     try:
-        r = llm.chat(role, PROBE, max_tokens=budgets.tokens("startup-probe", llm, top=before.tokens), think=False,
-                     max_retries=0)
+        from .engine import engine
+        with engine().slot("startup check", wait=timeout):     # V2 N8: one of the engine's slots, as every call
+            r = llm.chat(role, PROBE, max_tokens=budgets.tokens("startup-probe", llm, top=before.tokens),
+                         think=False, max_retries=0)
         works, refused, refusal = r.max_tokens, getattr(r, "refused", None), getattr(r, "refusal", "")
     except (openai.BadRequestError, openai.UnprocessableEntityError) as e:
         if budgets.NAMES_BUDGET.search(budgets.error_text(e)):
