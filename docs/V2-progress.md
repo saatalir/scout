@@ -127,7 +127,7 @@ Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md]
 
 **Left for the user:** the engine check (the vision suite over 3 repeats under `grid`); the orchestrator runs nothing against the model server.
 
-## If the session stops (updated 2026-12-23, 12:10)
+## If the session stops (updated 2026-12-23, 12:20)
 
 **What went wrong at 18:21, so it is not repeated.** The alarm fired on time, but a scheduled prompt runs on whatever provider the orchestrator's thread is set to at that moment. The thread had been switched to Antigravity's Opus, whose own quota had run out at about 16:10 (it resets the next morning), so the run failed at once. The Claude limit had refreshed; nothing used it. **The thread must be on the Claude provider when an alarm fires.** Alarms are set every 5 hours until Sunday 2026-12-27, 23:21.
 
@@ -142,6 +142,7 @@ In flight. The builders were started again at about 19:05 and continue the work 
 | C11 a person's own Linux desktop (X11) | **Merged** `9d3dd53` (2560 tests; builder `2e691a9..155355d`, orchestrator `347f872`: an unattended session skips a local-desktop task). Builder's open risks: a compositing window manager may break capture; apps whose accessibility tree lives in another process show no elements; Escape still reaches the app | **The user's live check** on an X11 session (docs/SETUP.md §4.8). Next: C12 (macOS) |
 | C12 a person's own Mac | **Merged** `d67e8ca` (2627 tests on the merge, run after the pause; builder `2e7b0bd..4794220`) | **The user's live check** on this Mac (three permissions, docs/SETUP.md §4.9). Stage 3 is complete but C13 (later) |
 | Stage 4 files (F1–F4) | **Merged**: F3 `0f765a0`, F1+F2+F4 `81a51b1` (2710 tests; builder `9108e27..e4dad0c`; F3 reads F1's published hash). The prompt gained one line (save_to_library with a url) | When Strata serves the pinned model again: G1–G3 on `v2` (does r02 pass now?). Next: Stage 5 (N1–N8) |
+| Stage 5 (brief docs/V2-brief-n.md) | Group A (N1 routes, N3 route notes) on `t3/v2-stage5-a`; group B (N4 leads, N5 `scout complete`, N6 targets) on `t3/v2-stage5-b`; both from `11b5c29`, Claude Opus, WIP commits as they go. Group C (N7, N8) after them; N2 (PIA) after N1, with a live step on the VM | If one stopped: continue from its last commit. When done: the orchestrator's check, merge one at a time with the full suite each time |
 | V0 | **Done.** G4: repeat 1 7/7, repeat 2 6/7 (o04), repeat 3 6/7 (o01) = 19/21, 90 % (threshold 75 %; 95 % on the old model). Run in chunks because of the 2-hour limit; the VM went from 4 to 8 GB during repeat 2 | Nothing. V0's numbers are in V2.md |
 | Regression check: G1–G3 on `v2` code | **Done: 92 % (55/60), the same as Version 1.** Misses: r02 three times (over 30 steps: publishers refuse the downloads; Version 1 had it once, 39 steps) and d01 twice (the right dataset saved as its data file, the check wants the zip; also twice on Version 1) | For F2: look for a free copy (arXiv, Europe PMC `?pdf=render`, OpenAlex locations) before the publisher, and stop trying a host that keeps refusing |
 
