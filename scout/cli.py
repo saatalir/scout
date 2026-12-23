@@ -950,8 +950,9 @@ def build_parser() -> argparse.ArgumentParser:
                    "--tor = tor, --no-tor = direct (default: SCOUT_ROUTES, else SCOUT_TOR; ask: asked)")
     run.add_argument("--routes", metavar="LIST", default=None, help=routes_help)
     run.add_argument("--max-steps", type=int, default=40)
-    task_minutes_help = ("the most this run may take, in minutes: Scout's own budget (45, 90 at thorough) never runs "
-                         "past it (V2 N8); per run, not fixed per task")
+    task_minutes_help = ("this run's time budget in minutes, your cap: it never stretches (without it, Scout's own "
+                         "budget, 45 or 90 at thorough, grows with time lost to a slow or busy engine, up to twice: "
+                         "V2 N8); per run, not fixed per task")
     run.add_argument("--task-minutes", type=_minutes, metavar="MINUTES", default=None, help=task_minutes_help)
     run.add_argument("--approvals", choices=["ask", "auto", "deny"],
                      help="who approves irreversible actions, for this task's every run (default: SCOUT_APPROVALS, "
