@@ -331,8 +331,8 @@ NOVELTY: tuple[Novelty, ...] = (
             "already read adds nothing", _pages),
     Novelty("search-results", ("web_search",), "search results whose URLs are new; none, or all seen, add nothing",
             _web),
-    Novelty("papers", ("search_papers", "search_datasets"),
-            "papers or datasets new by DOI, arXiv id, else normalised title (or URL)", _papers),
+    Novelty("papers", ("search_papers", "search_datasets", "api_query"),
+            "papers, datasets or API results (N11) new by DOI, arXiv id, else normalised title (or URL)", _papers),
     Novelty("files", ("download_file", "browser_download"),
             "a verified file new by sha256, or more bytes of a download that resumes (F1)", _download),
     Novelty("library", ("save_to_library",), "a library item saved (or a file attached); already in the library adds "

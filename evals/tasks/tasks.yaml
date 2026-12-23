@@ -6,7 +6,8 @@
 # Each task:
 #   id         stable identifier (results are keyed by it)
 #   phase      the first phase whose gate includes it (1 research/downloads,
-#              2 browser forms, 3 desktop vision)
+#              2 browser forms, 3 desktop vision; 4 open-ended rigor, 5 computer use,
+#              6 API recipes)
 #   objective  exactly what the user would type
 #   tor        false = direct; true = through Tor (exercises the Tor path)
 #   needs      what must be reachable: api (public APIs), web, browser, approval
@@ -33,6 +34,7 @@
 #     report_mentions_conflict: true                                    the report names a disagreement between sources
 #     campaign:           true                                          paused, compacted, resumed, added each time, ended
 #     desktop_file:       {name, contains}                              a verified file copied out of the desktop (V2 C6)
+#     tool_called:        tool                                          that tool ran and answered (V2 N11: api_query)
 #   rigor            quick | standard | thorough for that task (phase 4: the rigor gate G4)
 #   allow_partial    the task passes "finished" when it ends on its budget with a labelled report (R7)
 #   sessions         {n, minutes}: run as a campaign of up to n sessions of that length (RG8/RG9)
@@ -429,3 +431,18 @@ tasks:
         - [catl, hina, natron, byd, faradion, peak energy]
         - [lfp, lithium iron phosphate, lifepo]
       findings_have_confidence: true
+
+  # ---------------------------------------------------------------- phase 6: API recipes (V2 N11). Run alone:
+  # python -m evals.phase_tasks --phase 6 --phase-only. The page fills itself from a JSON API: sorted data in few steps.
+  - id: a01-api-sorted-listing
+    phase: 6
+    objective: >-
+      On the Europe PMC website, open https://europepmc.org/search?query=%22base%20editing%22 and find the
+      5 most cited articles for that search (sorted by times cited, as the site sorts them). Report their
+      titles and citation counts, most cited first. Use the site itself, not the academic search tools.
+    tor: false
+    needs: [browser]
+    checks:
+      tool_called: api_query
+      report_contains: {any: ["base edit"]}
+      max_steps: 6

@@ -30,6 +30,7 @@
     python -m scout retry-leads <task id> --automatable [--early]   # replay outages and rate limits (V2 N4)
     python -m scout complete <task id> [--create-only]   # a task that ran out of steps or time continues (V2 N5)
     python -m scout routes show [host] | forget <host>       # what earlier tasks learned about hosts (V2 N3)
+    python -m scout recipes list | show <site> | forget <site>   # the API recipes Scout verified, per site (V2 N11)
     python -m scout models [--json] | --forget <id>          # what the server serves, what Scout knows of each (N10)
 
 Routes (V2 N1, scout/routes.py): SCOUT_ROUTES lists the routes a task may use, in order (tor, vpn, direct); else
@@ -54,6 +55,7 @@ running, or the model or the browser host does not answer.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -401,6 +403,43 @@ def _routes_cmd(a) -> int:
         print(f"{sum(map(len, by_host.values()))} route note(s) for {len(by_host)} host(s) in {route_notes.path()}.")
         return 0
     except (route_notes.RouteNotesError, HomeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+
+def _recipes_cmd(a) -> int:
+    """V2 N11: `recipes list | show <site> | forget <site>`: the API recipes in SCOUT_HOME (scout/api_recipes.py)."""
+    from . import api_recipes
+    from .config import HomeError
+    try:
+        if a.recipes_cmd == "forget":
+            gone = api_recipes.forget(a.site)
+            if not gone:
+                print(f"No API recipes for {api_recipes.site_key(a.site) or a.site}.")
+                return 1
+            print(f"Forgot {len(gone)} API recipe(s) for {gone[0].site}.")
+            return 0
+        kept = api_recipes.load()
+        if a.recipes_cmd == "show":
+            mine = [k for k in kept if api_recipes.site_key(a.site) in
+                    (k.site, api_recipes.site_key(str(k.recipe.get("page") or "")))]
+            if not mine:
+                print(f"No API recipes for {api_recipes.site_key(a.site) or a.site}.")
+                return 1
+            for k in mine:
+                print(api_recipes.describe_kept(k))
+                print(json.dumps(k.recipe, indent=1, ensure_ascii=False))
+            return 0
+        by_site: dict[str, list] = {}
+        for k in kept:
+            by_site.setdefault(k.site, []).append(k)
+        for site, mine in sorted(by_site.items()):
+            print(site)
+            for k in mine:
+                print(f"  {api_recipes.describe_kept(k)}")
+        print(f"{len(kept)} API recipe(s) for {len(by_site)} site(s) in {api_recipes.path()}.")
+        return 0
+    except (api_recipes.StoreError, HomeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
@@ -1104,6 +1143,13 @@ def build_parser() -> argparse.ArgumentParser:
     rsh.add_argument("host", nargs="?", help="only this host (or a URL on it)")
     rfg = rsub.add_parser("forget", help="remove a host's notes")
     rfg.add_argument("host")
+    rcp = sub.add_parser("recipes", help="API recipes: the JSON APIs behind pages Scout verified, per site (V2 N11)")
+    rcsub = rcp.add_subparsers(dest="recipes_cmd", required=True)
+    rcsub.add_parser("list", help="every recipe, by site, with its confidence and the tasks it worked in")
+    rcs = rcsub.add_parser("show", help="a site's recipes in full (the template: endpoint, parameters, fields)")
+    rcs.add_argument("site", help="the site (a host, or a URL on it)")
+    rcf = rcsub.add_parser("forget", help="remove a site's recipes (they are learnt anew from its pages)")
+    rcf.add_argument("site")
     pro = sub.add_parser("promote", help="propose playbooks from flows that succeeded at least --min times (D4)")
     pro.add_argument("--min", type=int, default=2, dest="min_runs")
     _ledger_parsers(sub)
@@ -1164,6 +1210,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "routes":
         return _routes_cmd(a)
+
+    if a.cmd == "recipes":
+        return _recipes_cmd(a)
 
     if a.cmd == "models":                              # V2 N10
         from .models import cmd_models

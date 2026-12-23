@@ -843,7 +843,7 @@ python scripts/browser_check.py --no-tor --search "q"  # Tor off
 
 Without a terminal and without `--tor`/`--no-tor`, the check exits with code 2 rather than guessing.
 
-### 7.3 Routes (V2 N1) and route notes (N3)
+### 7.3 Routes (V2 N1), route notes (N3) and API recipes (N11)
 
 A task may list more than one route, in the order to try them: `SCOUT_ROUTES=tor,direct` (or `run --routes tor,direct`). `SCOUT_TOR` is its short form: `on` = `tor` only, `off` = `direct` only, `prefer` = `tor,direct`, `ask` = Scout asks once per task "Routes for this task, in the order to try them" (an empty answer or `n` = direct, `y` = tor). The routes are kept in the task's record from its first run to its last: `resume --routes …` (or `--tor`/`--no-tor`) must match it. A record written before N1 (`"tor": true/false`) loads as `tor` / `direct`.
 
@@ -863,6 +863,24 @@ A task may list more than one route, in the order to try them: `SCOUT_ROUTES=tor
 python -m scout routes show                 # every host's notes, with confidence and age
 python -m scout routes show example.org     # one host
 python -m scout routes forget example.org   # remove a host's notes
+```
+
+**API recipes (N11).** Many pages (catalogues, dataset portals, search pages that build themselves in the browser) load
+their data from a JSON API behind the page. While Scout's browser shows a page, the JSON calls of Scout's own tabs are
+kept in memory (never your own tabs; cookies, `Authorization` and token-like fields dropped at once; nothing written).
+When the model calls `api_query`, the extractor role proposes a recipe (the endpoint, what each parameter means, where
+the results are); Scout checks it against what was captured, then verifies it: the values the page used must give the
+items the page shows, and the next page (or another sort) must give a different answer. A verified recipe is then
+replayed on the task's routes (Tor alone: through Tor); an API that needs the page's session is called from inside
+Scout's own page, on its own origin only, so no cookie leaves the browser. A bot check, a CAPTCHA, a 401/403 or a 429
+stops the API of that host for the rest of the task. Verified recipes are kept per site in
+`$SCOUT_HOME/api-recipes.json` (templates only: never your search terms), and one that worked in two tasks is offered
+to the model when its site comes up; a recipe that stops fitting the site is dropped and learnt again. Nothing to set.
+
+```bash
+python -m scout recipes list                  # every recipe, by site, with its confidence and the tasks it worked in
+python -m scout recipes show example.org      # one site's recipes in full
+python -m scout recipes forget example.org    # remove them (learnt again from the site's pages)
 ```
 
 ### 7.2 What the Tor profile does

@@ -588,3 +588,9 @@ def test_a_share_of_stale_steps_nudges_without_four_in_a_row():
         res = {"results": [{"url": f"https://m{k}.example.org/"}]} if k % 3 == 2 else {"results": []}
         g.judge(P.Call("web_search", {"query": f"z{k}"}, res, True), step=k)
         assert g.after_turn() is None
+
+
+def test_an_api_query_that_returns_only_seen_results_is_stale():
+    # The orchestrator's link between N11 and N12 (2026-12-23): api_query's results count like a paper search's.
+    from scout import progress
+    assert progress.novelty_for("api_query").name == "papers"

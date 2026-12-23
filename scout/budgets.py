@@ -86,6 +86,7 @@ BUDGETS: dict[str, Budget] = {
                                           "convention, once per model (V2 N10)"),
     "computer-question": Budget("extractor", what="a typed question about the desktop: step_done, needs_replan, "
                                                   "risk (V2 C7)"),
+    "api-recipe": Budget("extractor", what="an API recipe proposed from a page's JSON calls (V2 N11)"),
 }
 
 
