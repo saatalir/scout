@@ -368,7 +368,10 @@ def choose(rec: Any, problems: dict[str, str | None]) -> dict[str, str | None]:
 def _profile_configured(route: str) -> bool:
     """Whether config/browsers.yaml names this route's browser profile for the current SCOUT_WHERE (N2: no vpn
     profile in local mode, so the run's browser takes the next listed route). A config that cannot be read: True
-    (the browser itself then says what is wrong)."""
+    (the browser itself then says what is wrong). Only the vpn is passed over so: tor and direct stay as N1 made
+    them (a Tor route with no profile is refused, never left for direct)."""
+    if route != VPN:
+        return True
     try:
         from .browser.config import load_browser_config
         cfg = load_browser_config()
