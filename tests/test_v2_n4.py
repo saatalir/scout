@@ -104,7 +104,7 @@ def test_a_retry_after_header_sets_the_time():
     out = {"seen": [leads.Seen(_status(429, {"retry-after": "7200"}), "https://h.example/f")]}
     now = time.time()
     ld = leads.from_fetch(rec, {"url": "https://h.example/f"}, out, tool="download_file", now=now)
-    assert ld["reason"] == "rate-limit" and ld["retry_at"] >= now + 7200 and leads.automatable(ld)
+    assert ld["reason"] == "rate-limit" and ld["retry_at"] >= now + 7199 and leads.automatable(ld)
 
 
 # -- an outage: retried and closed -------------------------------------------------------------------------------

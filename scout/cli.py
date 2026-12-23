@@ -24,6 +24,10 @@
     python -m scout run --slot <name> "…"     # the task uses that site profile (fixed per task)
     python -m scout handoffs [<task id>]     # check the drop folders, then list the open hand-offs (S6)
     python -m scout doctor [--json] [--tor | --task <id>]   # what moved, with the exact fix (V2 N9)
+    python -m scout run --targets targets.yaml "…"   # one outcome per target in the report (V2 N6)
+    python -m scout leads [<task id>] [--open]       # what tasks wanted and did not get yet, and why (V2 N4)
+    python -m scout retry-leads <task id> --automatable [--early]   # replay outages and rate limits (V2 N4)
+    python -m scout complete <task id> [--create-only]   # a task that ran out of steps or time continues (V2 N5)
 
 Tor (SCOUT_TOR): "ask" asks once at the start of the task; "on"/"off" decide;
 --tor/--no-tor override. The Tor choice and the approval mode are stored in the record: on `resume`,
@@ -678,12 +682,48 @@ def _ledger_parsers(sub: Any) -> None:
                     help="required: only leads a later time can fix are replayed (never a CAPTCHA, a sign-in, a "
                          "paywall, a hand-off or a proven absence)")
     rl.add_argument("--early", action="store_true", help="also the leads whose retry time has not come yet")
+    cpl = sub.add_parser("complete", help="continue a task that used its steps or time as a new task holding only "
+                                          "what is missing (N5)")
+    cpl.add_argument("task_id")
+    cpl.add_argument("--create-only", action="store_true", help="make the new task's record; run it with resume")
+    cpl.add_argument("--max-steps", type=int, default=40)
+    cpl.add_argument("--rigor", choices=["quick", "standard", "thorough"], default=None,
+                     help="default: the old task's level")
+    cpl.add_argument("--log", metavar="FILE", help="append one line per step to FILE")
+
+
+def _show_ledger(r: TaskRecord) -> None:
+    """`scout show`: the task's targets with their outcomes now (N6) and its leads (N4)."""
+    from . import leads, targets
+    if r.targets:
+        print(f"\nTargets ({len(r.targets)}), outcomes from the record now:")
+        print("\n".join(targets.for_show(r)))
+    if r.leads:
+        print(f"\nLeads ({sum(ld.get('status') == 'open' for ld in r.leads)} open of {len(r.leads)}):")
+        print("\n".join(leads.for_show(r.leads)))
+    links = [f"completes {r.state['completes']}"] if r.state.get("completes") else []
+    links += [f"completed by {t}" for t in r.state.get("completed_by") or []]
+    if links:
+        print("\nLinked tasks: " + "; ".join(links))
+
+
+def _run_targets(a: Any) -> list[dict] | None | bool:
+    """V2 N6: `run --targets`: the checked target list, None without one, False (printed) when it is refused."""
+    if getattr(a, "targets", None) is None:
+        return None
+    from .targets import TargetsError, load
+    try:
+        return load(a.targets)
+    except TargetsError as e:
+        print(f"error: --targets: {e}", file=sys.stderr)
+        return False
 
 
 def _ledger(a: Any) -> int | None:
     """The commands of _ledger_parsers; None for any other command."""
-    from . import leads
-    return {"leads": leads.cmd_leads, "retry-leads": leads.cmd_retry}.get(a.cmd, lambda a: None)(a)
+    from . import complete, leads
+    return {"leads": leads.cmd_leads, "retry-leads": leads.cmd_retry,
+            "complete": complete.cmd_complete}.get(a.cmd, lambda a: None)(a)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -712,6 +752,8 @@ def main(argv: list[str] | None = None) -> int:
     app_help = "with --desktop local: the app Scout is bound to (its name, e.g. gedit, TextEdit); fixed per task"
     run.add_argument("--desktop", choices=list(DESKTOPS), default=None, help=desktop_help)
     run.add_argument("--app", metavar="NAME", help=app_help)
+    run.add_argument("--targets", metavar="FILE.yaml", help="a target list (id, citation, pages, notes per target): "
+                     "the report gives each one outcome, filed, lead or negative (V2 N6); fixed per task")
     _campaign_args(run)
     res = sub.add_parser("resume", help="continue a paused or unfinished task")
     res.add_argument("task_id")
@@ -907,6 +949,7 @@ def main(argv: list[str] | None = None) -> int:
             from .hints import for_show
             print(f"\nRefused by safety gates ({len(r.denial_hints)}):")
             print("\n".join(for_show(r.denial_hints)))
+        _show_ledger(r)                                    # V2 N4, N6
         from . import trace
         t = trace.summary(trace.read(r.dir))
         if t["model_turns"] or t["tool_calls"]:
@@ -939,6 +982,10 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
+    targets = _run_targets(a)                         # V2 N6: checked before anything is made
+    if targets is False:
+        return 2
+
     def given_settings(rec: TaskRecord) -> None:
         """--rigor and the campaign values, as given on the command line: set on the record in memory, and kept
         by whatever is saved next (also a campaign's skip note, as before Version 2)."""
@@ -1052,6 +1099,7 @@ def main(argv: list[str] | None = None) -> int:
             rec = TaskRecord.create(a.objective, tor=tor)
             rec.slot = a.slot
             rec.desktop, rec.app = desktop, app
+            rec.targets = targets or []
             given_settings(rec)
         # a campaign task keeps its session length: a plain `resume` runs its next session
         minutes = session or rec.state.get("campaign", {}).get("session_minutes")

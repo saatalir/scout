@@ -2176,7 +2176,25 @@ class Scout:
                 pass
         n = len(self.rec.files)
         return (f"\n\n_Task record: {n} item{'s' if n != 1 else ''} saved to the library by this task, "
-                f"{with_file} with a verified file._") + handoffs.report_section(self.rec) + self._proof_section()
+                f"{with_file} with a verified file._") + handoffs.report_section(self.rec) + self._proof_section() \
+            + self._targets_section()
+
+    def _targets_section(self) -> str:
+        """N6: one outcome per target, computed from the record (scout/targets.py); a target with none becomes a
+        lead "not tried" in the record."""
+        from . import targets
+        try:
+            with self._files_lock:
+                return targets.report_section(self.rec)
+        except Exception as e:  # noqa: BLE001 - the report is written in any case
+            return f"\n\n_Targets: the outcomes could not be computed ({type(e).__name__})._"
+
+    def _show_targets(self) -> None:
+        """N6: the task's target list, told the model once (before its first turn)."""
+        if self.rec.targets and not self.rec.state.get("targets_shown"):
+            from . import targets
+            self.rec.state["targets_shown"] = True
+            self._nudge(targets.for_model(self.rec.targets))
 
     def _proof_section(self) -> str:
         """F3: the task's items whose file disagrees with the citation asked for, or could not be read."""
@@ -2354,6 +2372,7 @@ class Scout:
         if news:
             self._nudge(news)
         self._show_hints()                                       # Q8: what the gates refused, once per run
+        self._show_targets()                                     # N6: the target list, once per task
         rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
         rec.save()
         idle = 0
