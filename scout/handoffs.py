@@ -331,6 +331,19 @@ def _url_names_another_item(url: str, title: str, ids: dict, edition: str | None
     return a != b if a is not None and b is not None else norm(edition) != norm(meta["edition"])
 
 
+def _record_proof(rec: Any, md: Path, path: Path, digest: str | None, e: dict, ids: dict) -> None:
+    """F3: a dropped file's proof from its own pages (source class: a person's drop), into its item. Written only
+    when the item holds this very file (`library.record_proof` compares the hash); never blocks the filing."""
+    from . import proof
+    from .library import record_proof
+    try:
+        asked = proof.Citation(title=e.get("title") or "", edition=e.get("edition") or "",
+                               isbn=ids.get("isbn") or "", doi=ids.get("doi") or "", arxiv=ids.get("arxiv") or "")
+        record_proof(md, proof.build(path, asked, sha256=digest, origin="person"), task_id=rec.id)
+    except Exception:  # noqa: BLE001 - the file is filed; its proof is missing, not wrong
+        pass
+
+
 def check_file(rec: Any, h: dict, src: Path) -> dict:
     """One dropped file against its hand-off: verified and filed (the hand-off closes), or refused (moved to
     refused/ with its reason). Returns what happened."""
@@ -373,6 +386,8 @@ def check_file(rec: Any, h: dict, src: Path) -> dict:
     was_there = find_existing(sha256=dl.sha256) is not None
     md, created = save_item(item, task_id=rec.id, file=path,
                             body=f"Received from a person for hand-off {h['id']}: {h.get('reason', '')}")
+    if created or not was_there:
+        _record_proof(rec, md, path, dl.sha256, e, ids)
     path.unlink(missing_ok=True)
     meta = read_front_matter(md)
     in_library = meta.get("sha256") == dl.sha256 or find_existing(sha256=dl.sha256) is not None

@@ -108,6 +108,15 @@ TOOLS = [
            "licence": {"type": "string"},
            "cited_by": {"type": "integer"},
            "download_path": {"type": "string", "description": "The path download_file returned, if any."},
+           "edition": {"type": "string", "description": "For a book: the edition the task asks for (e.g. '9th'). "
+                                                        "Checked against the file's own pages."},
+           "isbn": {"type": "string", "description": "For a book: the ISBN the task asks for. Checked against the "
+                                                     "file."},
+           "source_label": {"type": "string", "description": "The text of the link or page that offered the file "
+                                                             "(a hint only: never proof of what the file is)."},
+           "source_class": {"type": "string", "enum": ["shadow-library", "web"],
+                            "description": "Only if the file came from a shadow library or an unknown site; "
+                                           "Scout knows publishers, repositories and preprint servers itself."},
            "notes": {"type": "string", "description": "Markdown: abstract, summary or the page text to keep."}},
           ["title", "kind"]),
     _tool("research_subtasks",
@@ -183,6 +192,8 @@ How to work
   If a tool says an item is already in the library, that part is done: do not fetch, save or open it again; say
   "already in the library" in the report. If you saved a paper first and download its PDF later, call
   save_to_library again with the download_path: the file is attached to the saved item.
+  For a book, pass the edition and ISBN the objective names, and the link's text as source_label: Scout reads the
+  file's own pages; when its proof says the file is another edition or ISBN, look for the one asked for.
 - For a dataset, download the archive its own page offers (the dataset page's Download link, often a .zip) rather
   than single files, unless the objective names a file.
 - Be efficient: decide what the objective needs, get it, save it, finish. Metadata from search_papers is enough to
@@ -574,6 +585,7 @@ class Scout:
                         "problems": d.problems}
             file = Path(dp)
         extra = {"cited_by": a["cited_by"]} if a.get("cited_by") is not None else {}
+        extra.update({k: str(a[k]).strip()[:100] for k in ("edition", "isbn") if str(a.get(k) or "").strip()})
         item = Item(title=a["title"].strip(), source_url=a.get("source_url"), authors=a.get("authors") or [],
                     year=a.get("year"), doi=a.get("doi"), arxiv=a.get("arxiv"), kind=a.get("kind", "other"),
                     source=a.get("source") or "web", licence=a.get("licence"), extra=extra)
@@ -582,16 +594,35 @@ class Scout:
         if created:
             self.rec.files.append(str(md))
             self.rec.save()          # at once: a part given up (Q7) right after this still has the item in its record
-            return {"saved": True, "item": md.name}
+            return {"saved": True, "item": md.name, **self._proof(md, a, file, self.downloads.get(dp))}
         meta = read_front_matter(md)
         if file is not None and not dup_file and meta.get("sha256") == self.downloads[dp].sha256:
             if str(md) not in self.rec.files:
                 self.rec.files.append(str(md))
                 self.rec.save()
             return {"saved": True, "file_attached": True, "item": md.name,
-                    "note": "This item was already saved without a file; the verified file is now attached to it."}
+                    "note": "This item was already saved without a file; the verified file is now attached to it.",
+                    **self._proof(md, a, file, self.downloads[dp])}
         return {"saved": False, "already_in_library": True, "item": md.name, "has_file": bool(meta.get("file")),
                 "note": DONE_NOTE}
+
+    def _proof(self, md: Path, a: dict, file: Path | None, d: web.Download | None) -> dict:
+        """F3: what the file just filed says about itself, against the citation asked for (scout/proof.py),
+        written into the item's front matter; the model is told the confidence and any flag. Never blocks a save:
+        a proof that cannot be made is left out and said so."""
+        if file is None or d is None:
+            return {}
+        from . import proof
+        from .library import record_proof
+        try:
+            p = proof.build(file, proof.Citation(**{k: str(a.get(k) or "").strip()
+                                                    for k in ("title", "edition", "isbn", "doi", "arxiv")}),
+                            sha256=d.sha256, url=d.url, declared_class=str(a.get("source_class") or ""),
+                            label=str(a.get("source_label") or ""), published_hash=proof.published_match(d))
+            record_proof(md, p, task_id=self.save_task_id)
+        except Exception as e:  # noqa: BLE001 - the item is filed; its proof is missing, not wrong
+            return {"proof": {"error": f"the file's own pages could not be read for proof: {type(e).__name__}"}}
+        return {"proof": proof.for_model(p)}
 
     @property
     def browser(self) -> BrowserRunner:
@@ -1989,7 +2020,15 @@ class Scout:
                 pass
         n = len(self.rec.files)
         return (f"\n\n_Task record: {n} item{'s' if n != 1 else ''} saved to the library by this task, "
-                f"{with_file} with a verified file._") + handoffs.report_section(self.rec)
+                f"{with_file} with a verified file._") + handoffs.report_section(self.rec) + self._proof_section()
+
+    def _proof_section(self) -> str:
+        """F3: the task's items whose file disagrees with the citation asked for, or could not be read."""
+        from . import proof
+        try:
+            return proof.report_section(list(self.rec.files))
+        except Exception:  # noqa: BLE001 - the report is written in any case
+            return ""
 
     # -- campaigns (RG8, RG9) ---------------------------------------------------------------------------
     def _used(self) -> int:

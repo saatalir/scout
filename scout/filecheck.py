@@ -231,9 +231,13 @@ def match(claim: dict, items: list[Holding], library: list[dict]) -> Holding | N
 # -- the claim kinds: one function each, listed in CLAIM_CHECKS ---------------------------------------------------
 
 def file_text(path: Path) -> str:
-    """The text a file states about itself (first pages of a PDF, the start of a text file); "" if none."""
+    """The text a file states about itself (first pages of a PDF, an EPUB's metadata and first documents, the start
+    of a text file); "" if none."""
     if path.suffix.lower() == ".pdf":
         return pdf_text(path, pages=EDITION_PAGES, keep_lines=True)      # lines matter to the edition check
+    if path.suffix.lower() in (".epub", ".zip"):
+        from .proof import is_epub, epub_text                          # F3: one EPUB reading for Q6 and the proof
+        return epub_text(path) if is_epub(path) else ""
     if path.suffix.lower() in (".txt", ".md", ".html", ".htm", ".xml"):
         try:
             return path.read_text(errors="ignore")[:TEXT_CHARS]
