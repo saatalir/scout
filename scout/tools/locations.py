@@ -112,7 +112,7 @@ def _openalex_locations(client: httpx.Client, ids: Ids, free: bool) -> list[Loca
 
 def _asked(free: bool) -> Callable[[httpx.Client, Ids], list[Location]]:
     def find(client: httpx.Client, ids: Ids) -> list[Location]:
-        return [Location(ids.url, "asked", free)] if is_free_host(ids.url) == free else []
+        return [Location(ids.url, "asked-free" if free else "asked", free)] if is_free_host(ids.url) == free else []
     return find
 
 

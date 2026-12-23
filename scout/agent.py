@@ -652,7 +652,7 @@ class Scout:
         self.downloads[d.path] = d
         try:
             meta = {k: v for k, v in a.items() if k not in ("url", "expected_kind", "sha256", "expected_title")}
-            meta.setdefault("source_url", a["url"] if out.get("source") in (None, "asked", "in progress") else d.url)
+            meta.setdefault("source_url", a["url"] if out.get("source") in (None, "asked", "asked-free", "in progress") else d.url)
             try:
                 res = self._save({**meta, "download_path": d.path})
             except Exception as e:  # noqa: BLE001 - the library left nothing half written (save_item is atomic)
