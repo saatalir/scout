@@ -225,6 +225,7 @@ class Probing:
     role: str = "planner"
     fingerprint: dict | None = None
     values: dict[str, Any] = field(default_factory=dict)      # the abilities known so far, for `after`
+    replies: list = field(default_factory=list)                # messages of probe calls made as a run makes them
 
     @property
     def inner(self) -> Any:
@@ -279,15 +280,17 @@ def _red_png() -> bytes:
     return encode(Image(16, 16, 3, tuple(b"\xd0\x10\x10" * 16 for _ in range(16))))
 
 
-def _sees_red(llm: Any, role: str) -> bool:
+def _sees_red(llm: Any, role: str, replies: list | None = None) -> bool:
     """One tiny image (16×16, red) and a one-word question: an answer that sees the colour is yes. Raises what the
-    call raises."""
+    call raises. `replies` gets the reply's message (the reasoning probe reads it)."""
     import base64
     from . import budgets
     msgs = [{"role": "user", "content": [
         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(_red_png()).decode()}},
         {"type": "text", "text": "What colour is this image? Answer with one word."}]}]
     r = llm.chat(role, msgs, max_tokens=budgets.tokens("image-probe", llm))
+    if replies is not None and getattr(r, "message", None) is not None:
+        replies.append(r.message)
     text = getattr(r, "text", None) or getattr(getattr(r, "message", None), "content", "") or ""
     return "red" in str(text).lower()
 
@@ -306,7 +309,7 @@ def _probe_images(p: Probing) -> bool:
     says nothing about images (a timeout, an outage) is the fallback, never cached."""
     import openai
     try:
-        return _sees_red(p.llm, p.role)
+        return _sees_red(p.llm, p.role, p.replies)
     except (openai.BadRequestError, openai.UnprocessableEntityError):
         return False
 
@@ -381,8 +384,11 @@ def _reasoning(message: Any) -> bool:
 
 
 def _probe_reasons(p: Probing) -> bool:
-    """One short call, as the run makes them: reasoning content in the reply (or a <think> block) is yes."""
+    """Reasoning content (or a <think> block) in a reply made as the run makes its calls (no think flag): the image
+    probe's reply when there is one, else one short call of its own."""
     from . import budgets
+    if p.replies:
+        return any(_reasoning(m) for m in p.replies)
     r = p.llm.chat(p.role, REASON_ASK, max_retries=0, max_tokens=budgets.tokens("reasoning-probe", p.llm))
     return _reasoning(getattr(r, "message", None))
 
@@ -407,7 +413,8 @@ ABILITIES: tuple[Ability, ...] = (
             _probe_coords, None, "SCOUT_VISION_COORDS, else the default convention", after=("images",)),
     Ability("limits", "its answer limit and context length (scout/budgets.py's ceiling)", _probe_limits, None,
             "the ceiling scout/budgets.py finds for each call", calls=False, stored=False),
-    Ability("reasons", "reasons before answering (reasoning content in a short reply)", _probe_reasons, None,
+    Ability("reasons", "reasons before answering (reasoning content in the image probe's reply, else a short one)",
+            _probe_reasons, None,
             "unknown: budgets stay at the ceiling either way (AGENTS.md rule 2)"),
     Ability("slots", "the engine's parallel slots (N8, from the fingerprint)", _probe_slots, None,
             "SCOUT_ENGINE_SLOTS, else one slot", calls=False),

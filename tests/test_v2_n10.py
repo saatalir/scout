@@ -80,6 +80,8 @@ class Gateway:
         spec = self.models.get(mid)
         if spec is None or spec.get("gone"):
             return httpx.Response(404, json={"error": {"message": f"model '{mid}' not found"}})
+        if spec.get("images") == "refuse" and isinstance((body.get("messages") or [{}])[-1].get("content"), list):
+            return httpx.Response(400, json={"error": {"message": "image input is not supported"}})
         if spec.get("active") is False:            # a swap gateway loads it on request: Scout must never ask
             spec["active"] = True
             for other, s in self.models.items():
@@ -366,7 +368,7 @@ def test_the_abilities_are_probed_once_and_cached_and_again_after_a_fingerprint_
     assert ab.values["limits"]["output"] == budgets.DEFAULT_MAX_TOKENS
     assert all(ab.sources[n] == "probed" for n in ("tools", "images", "coords", "reasons", "slots"))
     calls = len(gw.sent)
-    assert calls >= 4
+    assert calls >= 3                          # tools, images, coords (reasons read from the image reply)
     p = models.path()
     assert stat.S_IMODE(p.stat().st_mode) == 0o600 and str(ROOT) not in str(p)
     again = models.probe(llm, "wanted", fingerprint={"model": "wanted", "slots": 2})
@@ -454,6 +456,19 @@ def test_the_setting_wins_over_the_probe(probing, monkeypatch):
     ab = models.prepare(llm_on(gw, strata_model="m"))              # unset later: only the missing ability is asked
     assert ab.sources["coords"] == "probed" and ab.values["coords"] == "pixels"
     assert ab.sources["tools"] == "cached"
+
+
+def test_reasoning_is_read_from_the_image_reply_else_asked_once(probing):
+    """The image probe's reply (made without the no-think flag, as a run's calls are) shows whether the model
+    reasons; a model without images is asked one short question of its own."""
+    for spec, extra_calls in (({**GOOD, "reasons": True}, 0), ({**GOOD, "reasons": False}, 0),
+                              ({"tools": True, "images": "refuse", "reasons": True}, 1)):
+        gw = Gateway({"m": spec})
+        llm = llm_on(gw, strata_model="m")
+        ab = models.probe(llm, "m", only=("images", "reasons"))
+        assert ab.values["reasons"] is spec["reasons"] and ab.values["images"] is (spec["images"] is True)
+        assert len(gw.sent) == 1 + extra_calls
+        models.forget("m")
 
 
 def test_the_coordinate_picture_tells_the_conventions_apart():
