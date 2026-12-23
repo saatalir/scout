@@ -378,7 +378,8 @@ class Scout:
                  stop: threading.Event | None = None, on_progress: Callable[[], None] | None = None,
                  site_moves: bool = True, desktop_factory: Callable[[str], Any] | None = None,
                  computer_backend: Callable[[Any], Any] | None = None,
-                 computer_options: dict | None = None, task_cap_minutes: float | None = None):
+                 computer_options: dict | None = None, task_cap_minutes: float | None = None,
+                 hard_limit_minutes: float | None = None):
         if record.routes is None:
             raise ValueError("record.routes must be decided (ask the user: the task's routes, or its Tor choice) "
                              "before the task runs")
@@ -450,7 +451,7 @@ class Scout:
         # turn and tool call. `on_progress` is called when a model turn finishes or a step is logged.
         self.sub_stall_seconds = sub_stall_seconds
         self.stop, self.on_progress = stop, on_progress
-        self._set_cap(task_cap_minutes)               # V2 N8: how far the time budget may grow with the engine
+        self._set_cap(task_cap_minutes, hard_limit_minutes)   # V2 N8: how far the time budget may grow
         # C10: a top-level run watches its stop file (`scout stop <id>`, scout/stop.py); a part has its stop flag
         self._stop_watch: stopping.Watcher | None = None
         self._tool_now: str | None = None        # Q8: the tool being run, for the denial hints its gates record
@@ -1797,11 +1798,13 @@ class Scout:
                     active.remove(p)
         return [results[p.n] for p in parts]
 
-    def _set_cap(self, cap_minutes: float | None) -> None:
+    def _set_cap(self, cap_minutes: float | None, hard_minutes: float | None = None) -> None:
         """V2 N8: how far the time budget may stretch with the engine (`_engine_lost`). The person's cap
         (`--task-minutes`) is the budget and is never passed; a campaign session's time box is its own cap; Scout's
         own budget (TASK_MINUTES, THOROUGH_MINUTES, a sub-agent's) stretches to engines.STRETCH_MAX times itself,
-        never past `cap_minutes` when one is given (a sub-agent: what its parent has left for parts)."""
+        never past `cap_minutes` when one is given (a sub-agent: what its parent has left for parts). `hard_minutes`
+        (V2 N7: the time left before the job's deadline) bounds both the budget and its cap, and never lengthens
+        either."""
         d = self.deadline
         if d.seconds is None:
             return
@@ -1813,6 +1816,9 @@ class Scout:
             d.seconds = d.cap = cap_minutes * 60
         else:
             d.cap = d.seconds * engines.STRETCH_MAX
+        if hard_minutes is not None:
+            d.seconds = min(d.seconds, hard_minutes * 60)
+            d.cap = min(d.cap if d.cap is not None else d.seconds, hard_minutes * 60)
 
     def _engine_lost(self, lost: float, what: str) -> None:
         """V2 N8: time lost to the engine goes back into the time budget, within its cap."""

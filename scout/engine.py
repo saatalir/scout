@@ -279,6 +279,7 @@ class Engine:
             self._grant(st)
             granted = any(e.get("id") == ticket["id"] for e in st["holders"])
             slots = self.slots(st)
+        at_once = granted                       # no wait at all: nothing lost (the file's own lock is not a wait)
         poll = POLL_FIRST
         try:
             while not granted:
@@ -298,7 +299,7 @@ class Engine:
             raise
         self._local.depth = 1
         try:
-            yield Grant(time.monotonic() - t0, slots)
+            yield Grant(0.0 if at_once else time.monotonic() - t0, slots)
         finally:
             self._local.depth = 0
             self._drop(ticket["id"])

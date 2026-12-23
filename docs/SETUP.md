@@ -1246,6 +1246,45 @@ run on another host with the host to stop it from. A stop file older than the ru
 stops it and is removed when a run starts. `python -m scout resume <id>` continues a stopped task; an unattended
 (scheduled) session skips it, since a person stopped it.
 
+**Jobs: a run that outlives your shell (V2 N7).** `python -m scout job start [limits] run "…" --routes direct …`
+(or `… resume <id> …`) starts the run detached, in its own session, and returns at once with the job's id: closing
+the terminal, the agent session or the shell that launched it does not end it. The command is checked as `run` or
+`resume` would read it before anything starts (a bad flag is an error now, not at a restart), and its routes must
+be given or set (`SCOUT_ROUTES`, `SCOUT_TOR`): a job has no terminal to ask on, and approvals that would ask the
+person are denied. The job's record and log are in `$SCOUT_HOME/jobs/` (`<job>.json`, `<job>.log`; never in the
+repository). Its limits:
+
+| Option | Default | What it does |
+| --- | --- | --- |
+| `--deadline` | `3h` | the hard deadline from the job's start (`90m`, `1h30m`, `2d` …, at most 7 days): the run is asked to stop through `scout stop`'s file, gets `--grace` to stop cleanly, and then its whole process tree is killed (SIGTERM, then SIGKILL): every process seen under it while it ran, checked by pid and start time, so a reused pid is never killed; no attempt starts after the deadline, and each run gets the time left as its own limit, so it writes its report before |
+| `--attempts` | `3` | at most this many runs, the first included |
+| `--backoff`, `--backoff-cap` | `1m`, `15m` | the wait before the next attempt, doubled each time up to the cap |
+| `--grace` | `60s` | how long the run has to stop cleanly at the deadline or on `job stop` |
+
+A run that died (its record still says running, or it made none: a crash, a kill, a failed startup check) or that
+paused for an outage (`model-timeout`, `route-down`) is started again as `resume <task> --unattended`, never as a
+second new task, with the options of the first command that are not fixed per task (`--max-steps`, `--where`,
+`--log`, `--rigor`, `--task-minutes`, `--session`). A run that ended done, failed, stopped, short of steps or time
+(`scout complete` continues it), or waiting for a person (a hand-off, an approval) is never started again: the job
+ends with it. `python -m scout job list` shows every job (its state, attempts, task, deadline; `supervisor-gone`
+when its supervisor no longer runs). `python -m scout job stop <job> [--reason "…"] [--grace S]` is `scout stop`
+plus the tree: no attempt starts again, the run is stopped cleanly, then whatever is left of its tree is killed; it
+works when the supervisor itself is gone. Scout never starts a job itself (rule 18): `job start` inside a job is
+refused.
+
+**The engine budget (V2 N8).** Every model call of every run and sub-agent on this machine takes one of the
+engine's slots first, through one locked file (`$SCOUT_HOME/engine.json`), so the engine never gets more requests
+at once than it can answer. How many: `SCOUT_ENGINE_SLOTS` (a number), else what Strata's fingerprint reports at the
+startup check (`/props`, `total_slots`), else 1. Two runs share the slots evenly (the run served least recently goes
+first, however many sub-agents it has). A call that waits longer than `SCOUT_ENGINE_WAIT` (900 s) pauses its task as
+for a model timeout (status `waiting`, pause reason `model-timeout`; `resume` continues). A `resume` while as many
+runs as slots are on the engine queues for it (in turn, at most `SCOUT_ENGINE_QUEUE`, 3600 s; unattended it is then
+skipped and tried next time); a new `run` you start is never queued. The time a run loses to the engine (waiting
+for a slot, planner turns slower than 45 s, the waits after a timed-out turn) is added back to its time budget, up
+to twice the budget; `--task-minutes N` on `run` or `resume` is your own budget for that run and never stretches,
+and a campaign session's length (`--session`) is its box. Sub-agents run as many at once as keep the slots busy
+while parts work their tools (from the measured turn latency and tool time; 2 before anything is measured, at most 4).
+
 **A log to follow.** `run` and `resume` take `--log FILE`: one line per step (time, task id, step, tool, ok/ERR,
 seconds, arguments, result), appended and flushed to disk as each step is recorded, so `tail -f FILE` follows the
 run. `task.json` and `events.jsonl` stay the record; the log is only a view.

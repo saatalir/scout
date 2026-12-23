@@ -14,8 +14,10 @@ from pathlib import Path
 
 import pytest
 
+import scout.agent
 from scout import cli, jobs, liveness
 from scout.task import TaskRecord
+from test_v2_stage1 import StubScout
 from timing import SLOW, wait_for
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -141,7 +143,7 @@ def test_a_job_runs_its_command_detached_and_ends_with_it(plan):
     assert job["task"] and TaskRecord.load(job["task"]).status == "done"
     a = job["attempts"][0]
     assert a["exit"] == 0 and a["ending"] == "done" and a["started"]
-    assert plan.calls()[0][:2] == ["run", "find a thing"] and "--task-minutes" in plan.calls()[0]
+    assert plan.calls()[0] == ["run", "find a thing", "--routes", "direct"]
     log = jobs.log_path(job["id"]).read_text()
     assert "attempt 1:" in log and "done:" in log
     assert oct(jobs._path(job["id"]).stat().st_mode & 0o777) == "0o600"
@@ -349,13 +351,32 @@ def test_a_run_in_a_job_notes_its_task(monkeypatch):
     assert jobs.load(job["id"])["task"] == "t-1"
 
 
-def test_a_restart_carries_the_run_s_options_and_fits_the_deadline():
+def test_a_restart_carries_the_run_s_options():
     job = {"task": "t-9", "command": ["run", "x", "--no-tor", "--max-steps", "12", "--rigor", "standard",
                                       "--task-minutes", "200", "--slot", "s"]}
     argv = jobs.resume_argv(job)
     assert argv[:3] == ["resume", "t-9", "--unattended"] and "--slot" not in argv and "--no-tor" not in argv
-    fitted = jobs._fit(argv, left_seconds=30 * 60, grace=60)
-    assert fitted.count("--task-minutes") == 1 and float(fitted[fitted.index("--task-minutes") + 1]) < 30
-    small = jobs._fit(["run", "x", "--task-minutes", "5"], left_seconds=30 * 60, grace=60)
-    assert small == ["run", "x", "--task-minutes", "5"]          # a smaller cap is kept as given
+    assert argv[argv.index("--task-minutes") + 1] == "200.0" and argv[argv.index("--rigor") + 1] == "standard"
     assert jobs.resume_argv({"task": None, "command": ["run", "x"]}) is None
+
+
+def test_a_run_in_a_job_is_told_the_time_left_before_the_deadline(monkeypatch):
+    assert jobs.run_limit_minutes() is None                       # not in a job
+    job = {"id": jobs.new_id(), "command": ["run", "x"], "state": "running", "task": None, "attempts": [],
+           "deadline_at": time.time() + 30 * 60, "limits": {"grace": 60.0}, "kill_wait": 5.0}
+    with jobs._locked(job["id"]):
+        jobs._write(job)
+    monkeypatch.setenv(jobs.JOB_ENV, job["id"])
+    left = jobs.run_limit_minutes()
+    assert 28.5 < left < 29.0
+    from scout.agent import Scout
+    from test_phase1 import FakeLLM, mock_client
+    rec = TaskRecord.create("x", tor=False)
+    s = Scout(rec, llm=FakeLLM([]), client_factory=mock_client, hard_limit_minutes=left)
+    assert s.deadline.seconds == s.deadline.cap == pytest.approx(left * 60)   # 45 min would pass the deadline
+    s = Scout(TaskRecord.create("y", tor=False), llm=FakeLLM([]), client_factory=mock_client, hard_limit_minutes=120)
+    assert s.deadline.seconds == 45 * 60 and s.deadline.cap == 90 * 60       # never lengthened
+    StubScout.made = []
+    monkeypatch.setattr(scout.agent, "Scout", StubScout)
+    assert cli.main(["run", "x", "--no-tor"]) == 0
+    assert 28 < StubScout.made[-1]["hard_limit_minutes"] < 29

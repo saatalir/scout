@@ -832,6 +832,12 @@ def _job_command(command: list[str]) -> list[str]:
     return cmd
 
 
+def _job_limit() -> float | None:
+    """V2 N7: in a job's run, the minutes left before the job's deadline (the run's hard limit); else None."""
+    from . import jobs
+    return jobs.run_limit_minutes()
+
+
 def _job(a: Any) -> int:
     from . import jobs
     from .stop import who
@@ -1443,7 +1449,7 @@ def main(argv: list[str] | None = None) -> int:
                 with stop.terminate_as_stop(rec.dir):        # C10: SIGTERM ends the run as a stop, cleanly
                     rec = Scout(rec, ask_approval=_approve, notify=lambda m: print("  " + m), max_steps=a.max_steps,
                                 approvals=policy, session_minutes=minutes,
-                                task_cap_minutes=a.task_minutes).run()
+                                task_cap_minutes=a.task_minutes, hard_limit_minutes=_job_limit()).run()
             except KeyboardInterrupt:
                 print(f"\nInterrupted. Task {rec.id}: see `python -m scout status {rec.id}`; continue with "
                       f"`python -m scout resume {rec.id}`.", file=sys.stderr)

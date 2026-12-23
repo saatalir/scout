@@ -10,7 +10,8 @@ detached, in its own session (`start_new_session`), and watches:
 - **Its limits** (`LIMITS`, one table: the hard deadline, the cap on attempts, the backoff and its cap, the grace).
   A run that died before the deadline (`ENDINGS`: the record still says running, or an outage paused it) is started
   again as `resume <task> --unattended` (never a second new task), after a backoff that doubles up to its cap, until
-  the attempts are used. A run that ended done, failed, stopped, short (step-cap, wall) or waiting for a person is
+  the attempts are used; each run is told the time left before the deadline (`run_limit_minutes`), so it writes its
+  report before it. A run that ended done, failed, stopped, short (step-cap, wall) or waiting for a person is
   never started again: the job ends with it.
 - **At the deadline**, and on `job stop`: the run is asked to stop through C10's stop file (scout/stop.py, the same
   clean stop as `scout stop`); after the grace, its whole process tree is killed (SIGTERM, then SIGKILL): every
@@ -494,28 +495,21 @@ def resume_argv(job: dict) -> list[str] | None:
     return argv
 
 
-def _fit(argv: list[str], left_seconds: float, grace: float) -> list[str]:
-    """The run wraps up by itself before the deadline: --task-minutes no larger than the time left, less the grace."""
-    from . import cli
-    minutes = max(1.0, (left_seconds - grace - KILL_WAIT_SECONDS) / 60)
+def run_limit_minutes() -> float | None:
+    """In a job's run (JOB_ENV set): the minutes left before the job's deadline, less the grace and the kill wait,
+    so the run writes its report before the job ends it (the CLI passes it to the run as a hard limit: it bounds
+    the run's own budget and its stretch, and never lengthens it). None outside a job, or when the job's record
+    cannot be read."""
+    job_id = os.environ.get(JOB_ENV, "")
+    if not job_id:
+        return None
     try:
-        given = getattr(cli.parse_args(list(argv)), "task_minutes", None)
-    except SystemExit:
-        given = None
-    if given is not None and given <= minutes:
-        return argv
-    out, skip = [], False
-    for a in argv:
-        if skip:
-            skip = False
-            continue
-        if a == "--task-minutes":
-            skip = True
-            continue
-        if a.startswith("--task-minutes="):
-            continue
-        out.append(a)
-    return out + ["--task-minutes", f"{minutes:.1f}"]
+        job = load(job_id)
+        left = float(job["deadline_at"]) - time.time() - float(job["limits"]["grace"]) \
+            - float(job.get("kill_wait") or KILL_WAIT_SECONDS)
+    except (JobError, KeyError, TypeError, ValueError, OSError):
+        return None
+    return max(0.5, left / 60)
 
 
 def outcome_of(job: dict, exit_code: int | None, pid: int) -> Outcome:
@@ -590,8 +584,7 @@ class Supervisor:
                 last = (job["attempts"][-1] if job["attempts"] else {}).get("ending") or "?"
                 return self.finish("gave-up", f"{int(limits['attempts'])} attempt(s) used; the last ended: {last}")
             argv = job["command"] if n == 1 else (resume_argv(job) or job["command"])
-            argv = _fit(list(argv), left, limits["grace"])
-            ending = self._attempt(n, argv)
+            ending = self._attempt(n, list(argv))
             if ending is None:                       # ended by the deadline or job stop
                 job = self.job()
                 if job.get("stop"):
