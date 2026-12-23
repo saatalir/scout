@@ -122,6 +122,7 @@ def _landing(client: httpx.Client, ids: Ids) -> list[Location]:
             r = client.get(page)
         except Exception:  # noqa: BLE001 - one page failing must not stop the next
             continue
+        ids.memo.setdefault("answers", {})[page] = r.status_code      # N4: doi.org's 404 proves no such DOI
         if r.status_code == 200 and "html" in r.headers.get("content-type", ""):
             return [Location(u, "landing", False) for u in web._landing_pdf_links(r.text, str(r.url))]
     return []

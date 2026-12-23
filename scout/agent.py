@@ -35,6 +35,7 @@ from .subtasks import Part, PartStopped
 from .task import TaskRecord
 from .tools import academic, web
 from .tools import fetch as fetching, locations
+from . import leads
 
 MAX_STEPS = 40
 TOOL_RESULT_CHARS = 7000
@@ -560,13 +561,15 @@ class Scout:
         deadline = Deadline(budget)
         tried: list[dict] = []
         skipped: list[dict] = []
-        out: dict = {"tried": tried, "skipped": skipped}
+        seen: list[leads.Seen] = []                          # N4: each failure as it was, for the lead
+        out: dict = {"tried": tried, "skipped": skipped, "seen": seen, "answers": ids.memo.setdefault("answers", {})}
         for loc in locations.plan(client, ids, alternatives=bool(pdfish), first=progress.get(url)):
             if len(tried) >= locations.MAX_LOCATIONS:
                 break
             why = refusals.skip(loc.url)
             if why:
                 skipped.append({"url": loc.url, "why": why})
+                seen.append(leads.Seen(None, loc.url, loc.source, skipped=why))
                 continue
             if deadline.expired:
                 out["out_of_time"] = True
@@ -577,6 +580,7 @@ class Scout:
                 final = str(e.response.url) if isinstance(e, httpx.HTTPStatusError) else loc.url
                 tried.append({"url": loc.url, "source": loc.source,
                               "problem": f"{type(e).__name__}: {str(e)[:120]}"})
+                seen.append(leads.Seen(e, final, loc.source))
                 refusals.note(final, e)
                 continue
             if isinstance(d, fetching.Unfinished):
@@ -589,6 +593,7 @@ class Scout:
                 return out
             tried.append({"url": loc.url, "source": loc.source, "problem": "; ".join(d.problems)[:400],
                           **({"truncated": True} if d.truncated else {})})
+            seen.append(leads.Seen(d, d.url or loc.url, loc.source))
             refusals.note(d.url or loc.url, d)
             if d.path:
                 Path(d.path).unlink(missing_ok=True)       # unverified files are not kept
@@ -615,6 +620,34 @@ class Scout:
                            "site that failed.")
         return res
 
+    def _gave_up(self, tool: str, a: dict, res: dict, out: dict, fetched: dict | None = None) -> dict:
+        """N4: a download that gave up leaves a lead (scout/leads.py): why it is blocked, the evidence, when to try
+        again. Not when the step's time was up: the same call continues. The model is told the lead."""
+        if out.get("out_of_time"):
+            return res
+        try:
+            with self._files_lock:
+                ld = leads.from_fetch(self.rec, {**a, **{k: v for k, v in (fetched or {}).items() if v}}, out,
+                                      tool=tool)
+        except Exception:  # noqa: BLE001 - a lead that cannot be written never fails the tool
+            return res
+        if ld is not None:
+            res["lead"] = {"id": ld["id"], "reason": ld["reason"], "status": ld["status"],
+                           **({"negative": leads.negative(ld)} if leads.negative(ld) else {}),
+                           **({"retry_after": time.strftime("%Y-%m-%d %H:%M", time.localtime(ld["retry_at"]))}
+                              if ld.get("retry_at") else {})}
+        return res
+
+    def _leads_filed(self, a: dict, md: Path, d: "web.Download | None") -> None:
+        """N4: what was just filed closes the open leads on it."""
+        try:
+            with self._files_lock:
+                asked = self.__dict__.get("_asked_for", {}).get(a.get("download_path"))
+            leads.filed(self.rec, urls=[a.get("url"), a.get("source_url"), d.url if d else None, asked],
+                            doi=a.get("doi"), arxiv=a.get("arxiv"), item=md.name)
+        except Exception:  # noqa: BLE001
+            pass
+
     @staticmethod
     def _with_attempts(res: dict, out: dict, d: Any) -> dict:
         if out["tried"]:
@@ -633,7 +666,7 @@ class Scout:
             return {**out["unfinished"].for_model(), **({"skipped": out["skipped"]} if out["skipped"] else {})}
         d = out.get("download")
         if d is None:
-            return self._not_fetched(a, out)
+            return self._gave_up("download_file", a, self._not_fetched(a, out), out)
         if d.sha256:
             dup = find_existing(sha256=d.sha256)
             if dup:
@@ -641,6 +674,7 @@ class Scout:
                 return {"already_in_library": True, "item": dup["path"], "title": dup.get("title"),
                         "has_file": True, "note": DONE_NOTE}
         self.downloads[d.path] = d
+        self.__dict__.setdefault("_asked_for", {})[d.path] = a["url"]      # N4: the lead on it closes when filed
         return self._with_attempts(d.for_model(), out, d)
 
     def _file_from_url(self, client: httpx.Client, a: dict) -> Any:
@@ -663,8 +697,9 @@ class Scout:
                     **({"skipped": out["skipped"]} if out["skipped"] else {})}
         d = out.get("download")
         if d is None:
-            return {"saved": False, **self._not_fetched(fa, out)}
+            return self._gave_up("save_to_library", a, {"saved": False, **self._not_fetched(fa, out)}, out, fa)
         self.downloads[d.path] = d
+        self.__dict__.setdefault("_asked_for", {})[d.path] = a["url"]      # N4: the lead on it closes when filed
         try:
             meta = {k: v for k, v in a.items() if k not in ("url", "expected_kind", "sha256", "expected_title")}
             meta.setdefault("source_url", a["url"] if out.get("source") in (None, "asked", "asked-free", "in progress") else d.url)
@@ -710,13 +745,15 @@ class Scout:
         md, created = save_item(item, task_id=self.save_task_id, body=a.get("notes") or "", file=file)
         if created:
             self.rec.files.append(str(md))
+            self._leads_filed(a, md, self.downloads.get(dp) if dp else None)
             self.rec.save()          # at once: a part given up (Q7) right after this still has the item in its record
             return {"saved": True, "item": md.name, **self._proof(md, a, file, self.downloads.get(dp))}
         meta = read_front_matter(md)
         if file is not None and not dup_file and meta.get("sha256") == self.downloads[dp].sha256:
             if str(md) not in self.rec.files:
                 self.rec.files.append(str(md))
-                self.rec.save()
+            self._leads_filed(a, md, self.downloads[dp])
+            self.rec.save()
             return {"saved": True, "file_attached": True, "item": md.name,
                     "note": "This item was already saved without a file; the verified file is now attached to it.",
                     **self._proof(md, a, file, self.downloads[dp])}
@@ -1467,6 +1504,7 @@ class Scout:
         here in the agent, and through _denied_by_tool by the browser's and the vision tools' own gates."""
         with self._files_lock:
             hints.record(self.rec, tool=tool or self._tool_now or "?", gate=gate, refused=refused, url=url, why=why)
+            leads.from_denial(self.rec, gate, refused, url, tool=tool or self._tool_now)   # N4: a CAPTCHA, a sign-in
         self.notify(f"denied by a gate ({gate}): {refused[:120]}")
 
     def _denied_by_tool(self, gate: str, refused: str, url: str | None = None) -> None:
@@ -2650,6 +2688,7 @@ class Scout:
         reason = str(args.get("reason", "")).strip()
         live = self._browser.live_view if self._browser is not None else None
         h = handoffs.make(rec, args, browser_url=st.get("browser_url"))     # S6: structured, with an id
+        leads.from_handoff(rec, h)                                           # N4: a lead until the person is done
         desk = self._desktop
         if desk is not None and getattr(desk, "live_view", None):
             # V2 C6: the person works on the desktop through its live view; it stays until the hand-off is closed

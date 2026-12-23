@@ -667,6 +667,25 @@ def _fetch(a: argparse.Namespace) -> int:
     return 0 if isinstance(d, web.Download) and d.verified else 1
 
 
+def _ledger_parsers(sub: Any) -> None:
+    """V2 N4, N5: the lead ledger's commands (scout/leads.py) and `complete` (scout/complete.py)."""
+    led = sub.add_parser("leads", help="what tasks wanted and did not get yet: why, the evidence, when to retry (N4)")
+    led.add_argument("task_id", nargs="?")
+    led.add_argument("--open", action="store_true", help="only the open leads")
+    rl = sub.add_parser("retry-leads", help="replay a task's leads that a later time can fix (outages, rate limits)")
+    rl.add_argument("task_id")
+    rl.add_argument("--automatable", action="store_true", required=True,
+                    help="required: only leads a later time can fix are replayed (never a CAPTCHA, a sign-in, a "
+                         "paywall, a hand-off or a proven absence)")
+    rl.add_argument("--early", action="store_true", help="also the leads whose retry time has not come yet")
+
+
+def _ledger(a: Any) -> int | None:
+    """The commands of _ledger_parsers; None for any other command."""
+    from . import leads
+    return {"leads": leads.cmd_leads, "retry-leads": leads.cmd_retry}.get(a.cmd, lambda a: None)(a)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="scout", description="Online Scout: a local-first web research agent.")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -811,11 +830,16 @@ def main(argv: list[str] | None = None) -> int:
                           "monitor; on macOS the PyObjC extra and the three permissions")
     pro = sub.add_parser("promote", help="propose playbooks from flows that succeeded at least --min times (D4)")
     pro.add_argument("--min", type=int, default=2, dest="min_runs")
+    _ledger_parsers(sub)
     a = ap.parse_args(argv)
 
     # Set right after parsing: everything below may load the browser config.
     if getattr(a, "where", None):
         os.environ["SCOUT_WHERE"] = a.where
+
+    done = _ledger(a)                                  # V2 N4, N5
+    if done is not None:
+        return done
 
     if a.cmd == "promote":
         from . import promote
