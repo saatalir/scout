@@ -763,8 +763,8 @@ def test_the_docs_name_the_mac_backend():
     assert "scout/computer/local_mac.py" in agents and "Add a desktop platform" in agents
     setup = (ROOT / "docs" / "SETUP.md").read_text()
     assert "scripts/mac_desktop_check.py" in setup and "Input Monitoring" in setup and lm.INSTALL in setup
-    assert "| C12 |" in (ROOT / "docs" / "V2.md").read_text() and "**Built**" in next(
-        line for line in (ROOT / "docs" / "V2.md").read_text().splitlines() if line.startswith("| C12 |"))
+    row = next(line for line in (ROOT / "docs" / "V2.md").read_text().splitlines() if line.startswith("| C12 |"))
+    assert "**Built**" in row or "**Merged**" in row          # built on its branch, then merged into v2
 
 
 def test_the_live_check_says_what_it_will_do_and_does_nothing_without_a_yes(monkeypatch, capsys):

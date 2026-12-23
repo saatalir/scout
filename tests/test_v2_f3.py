@@ -15,7 +15,7 @@ import pytest
 
 from scout import filecheck, handoffs, proof
 from scout.agent import Scout
-from scout.library import Item, find_existing, library_dir, read_front_matter, record_proof, save_item
+from scout.library import Item, read_front_matter, record_proof, save_item
 from scout.task import TaskRecord
 from scout.tools import web
 from test_phase1 import FakeLLM, call
@@ -481,3 +481,17 @@ def test_a_dropped_file_is_proved_as_a_person_s_drop(tmp_path):
     assert p["source_class"] == "person" and p["checks"] == {"title": "confirmed", "edition": "confirmed",
                                                                "isbn": "confirmed"}
     assert p["confidence"] == "high"                                   # the ISBN identifies the book
+
+
+def test_the_proof_is_scrubbed_of_the_task_s_secrets(tmp_path):
+    """A page that echoed a secret into the link's text: the proof keeps none of it (S3), its hash stays."""
+    from scout import redact
+    rec = TaskRecord.create("Get the book.", tor=False)
+    redact.for_task(rec.dir).add("Hunter2-Secret!", "password")
+    f = write(tmp_path, "b.pdf", ninth())
+    md, _ = save_item(Item(title="Campbell Biology"), task_id=rec.id, file=f)
+    p = proof.build(f, ASK_9, url="https://www.pearson.com/b.pdf", label="Campbell Biology Hunter2-Secret! 9e")
+    assert record_proof(md, p, task_id=rec.id)
+    text = md.read_text()
+    assert "Hunter2-Secret!" not in text and read_front_matter(md)["proof"]["sha256"] == p["sha256"]
+    assert read_front_matter(md)["proof"]["confidence"] == "high"
