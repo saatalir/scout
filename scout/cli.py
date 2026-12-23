@@ -1209,6 +1209,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nRefused by safety gates ({len(r.denial_hints)}):")
             print("\n".join(for_show(r.denial_hints)))
         _show_ledger(r)                                    # V2 N4, N6
+        from .progress import for_show as progress_lines
+        guard = progress_lines(r.state)                    # V2 N12: stale steps and the guard's actions
+        if guard:
+            print("\n" + "\n".join(guard))
         from . import trace
         t = trace.summary(trace.read(r.dir))
         if t["model_turns"] or t["tool_calls"]:

@@ -1199,6 +1199,7 @@ record, except while another run of it is live: that run owns the record). Only 
 | `step-cap` / `wall` | `partial` or `failed` | The step or time budget ran out; the report says what is done | `resume` for more steps |
 | `approval` | `paused` | Stopped (Ctrl-C) while an action waited at the approval gate | `resume` asks again |
 | `session-end` | `paused` | A campaign session's time box ended | The next session: `resume --session …` |
+| `no-progress` | `partial` or `failed` | V2 N12: the no-progress guard asked for the finish because the last steps found nothing new, and the report says a part is short (or no finish came) | Give it a source to read, or rephrase, in a new task; `complete` refuses it (the same sources would give the same) |
 
 The reason is cleared when the task runs again.
 
@@ -1313,6 +1314,28 @@ for a slot, planner turns slower than 45 s, the waits after a timed-out turn) is
 to twice the budget; `--task-minutes N` on `run` or `resume` is your own budget for that run and never stretches,
 and a campaign session's length (`--session`) is its box. Sub-agents run as many at once as keep the slots busy
 while parts work their tools (from the measured turn latency and tool time; 2 before anything is measured, at most 4).
+
+**The no-progress guard (V2 N12).** A model that trusts its memory over its sources can keep searching for an
+answer the sources do not give (narrower and narrower phrases, guessed URLs, the same page again). After each step
+Scout records in code what it added that the task had not seen (`scout/progress.py`, `NOVELTY`): a page read (by
+final URL and text), search results (by URL), papers (DOI, arXiv id, else title), a verified file, a library item, a
+changed desktop screen; a download that resumes counts. A page read again, a search with no results or only seen
+results, a 404, a refused call or the same answer again add nothing: a *stale step*. Typing, a step that waits for a
+person and a sign-in are not counted. Then (`GUARD_RULES`, thresholds as named constants there):
+
+| When | What Scout does |
+| --- | --- |
+| 4 stale steps in a row, or 8 of the last 10 | Once: tells the model what it has found, that the last steps found nothing new, and to report what the sources say (and where it differs from what it expected) or try a clearly different source |
+| After that nudge and 3 more steps: 8 stale in a row (fewer if every step since the nudge was stale), or 9 of the last 12 | "Finish now": the next turns offer only `finish`, `save_to_library` (to file what was found) and `hand_to_human`; a finish whose report marks a part `[partial]` or `[not done]` ends `partial` (pause reason `no-progress`), the targets without an outcome become leads; no finish within 3 turns: Scout writes the closing report as at the step cap |
+| Rigor `thorough` | Where the finish would come, the thoroughness rules not met are named instead (RG3 first); a finish they send back lifts "finish now" |
+| A campaign session | "Finish now" ends the session (notes, then paused); each session starts its counts afresh and keeps what was seen |
+| Two URLs on a host that no page, search result or redirect of the task showed answered 404 or 410 | Further unseen URLs on that host are refused for the task ("use the site's links or its search"); the dead paths go into the route notes (N3) |
+| A host answered 429 | No call goes there for its Retry-After (N1's verdict, else the answer's own words, else 60 s; at most an hour); the task goes on with other sources, nothing waits in a tool; the spacing goes into the route notes |
+| A search that is a near copy of an earlier one that found nothing new | It counts as stale before it runs, and its answer says so |
+
+Each stale step is marked in the step log (`[no progress: why]`) and the trace (`progress` events), each guard
+action too (`[guard]` lines, `guard` events); `scout show` counts them. A sub-agent counts its own steps. No safety
+gate reads the guard.
 
 **A log to follow.** `run` and `resume` take `--log FILE`: one line per step (time, task id, step, tool, ok/ERR,
 seconds, arguments, result), appended and flushed to disk as each step is recorded, so `tail -f FILE` follows the

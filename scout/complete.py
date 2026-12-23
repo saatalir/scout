@@ -46,6 +46,8 @@ NOT_COMPLETABLE: dict[str, str] = {           # a status or pause reason -> what
     "needs_human": "it waits for a person (a hand-off): `python -m scout handoffs {id}`, then resume it",
     "paused": "it is paused: `python -m scout resume {id}` continues it",
     "stopped": "it was stopped: `python -m scout resume {id}` continues it",
+    "no-progress": ("its last steps found nothing new (V2 N12): the sources it found do not say more; start a new "
+                    "task with a source to read, or rephrase what to look for"),
     "handoff": "it waits for a person (a hand-off): `python -m scout handoffs {id}`, then resume it",
     "model-timeout": "it waits for the model server: `python -m scout resume {id}` continues it",
 }

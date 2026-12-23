@@ -245,6 +245,9 @@ def learn(rec: Any) -> list[Note]:
         if isinstance(d, dict) and d.get("host") and d.get("path"):
             add(d["host"], "dead-path", str(d["path"])[:120], f"{str(d['path'])[:100]} was not there "
                 f"(HTTP {d.get('status')})", d.get("at"))
+    for host, w in dict((state.get("progress") or {}).get("paused") or {}).items():    # N12: a 429 the guard waited out
+        if isinstance(w, dict) and w.get("seconds"):
+            add(host, "spacing", "", f"it asked for {w['seconds']:g} s between requests (HTTP 429)", w.get("at"))
     for host, h in dict(state.get("refusing_hosts") or {}).items():
         if isinstance(h, dict) and h.get("count"):
             why = ", ".join(str(w) for w in (h.get("why") or [])[:3])
