@@ -503,6 +503,58 @@ reads its empty inbox and deletes it; one OK / FAIL line per layer):
 python scripts/mailbox_check.py            # --tor: through Tor
 ```
 
+### 4.8 Your own Linux desktop (V2 C11)
+
+By default a task's desktop is the disposable container on the VM. `python -m scout run --desktop local --app gedit
+"…"` (or `SCOUT_DESKTOP=local` in `.env` for new tasks) lets the task use **your own X11 session on this machine**
+instead, for a step that needs one of your apps. Your files, accounts and other apps are there, so Scout is held
+much tighter than on the VM. The task keeps its choice: `resume --desktop` and `--app` must match the record.
+
+**What it can do.** Work in one app, the one it is bound to: `--app <name>` (the app's name as its windows give it,
+case and a trailing `.app` ignored: `gedit`, `firefox`), or, without `--app`, the window in front when the model
+opens the desktop, after you confirm it on the terminal ("Bind to it?"). The binding is to that app's process by
+its pid and its start time, so a later process that reuses the pid is never taken for it. Scout then:
+
+- sees only that app's windows: everything else in its screenshots is black (a window of another app on top of it
+  too), and only that app's windows and titles are reported to the model;
+- lists only that app's elements (over the accessibility bus), and only those you could see;
+- acts only while the app is running, shows a window and is the app in front; otherwise every acting line is
+  refused with the reason (bring the app to the front and Scout goes on; if it was closed, the model closes and
+  opens the desktop again, which binds again);
+- by default acts **through accessibility only** (pressing a button's action, focusing a field, inserting text
+  into it): no real mouse or keyboard events. `SCOUT_COMPUTER_DRIVE=yes` in `.env` lets it post real pointer and
+  keyboard events too (XTest), only at points inside the app's visible windows; a line that needs them without the
+  setting is refused with that fix.
+
+**What it never does there.** Open anything (`open` is refused: it would start another app), act in another app,
+use the vision tools, type a password, solve a CAPTCHA. Every gate of the VM desktop still applies (§12, "What the
+desktop gate asks"), and since this desktop is not disposable, Return on a terminal line Scout cannot fully know,
+or on a fully known line that destroys work or stops the machine (`rm -rf src`, `git reset --hard`, `shutdown`),
+asks you in every mode (deny mode: refused).
+
+**You come first.** Scout listens (only listens) to your keyboard and mouse through XInput2. Any key, click or
+scroll of yours, or a few pointer moves in a row, pauses it at once: what it holds is let go, the line it was on is
+refused, and it goes on once you have been idle for 5 seconds (`person.IDLE_SECONDS`); a turn that came while you
+worked runs none of its lines (they were written for the screen before you touched it) and the model gets the
+screen as it is. **Press Escape twice within a second to stop the run** (the same clean stop as `scout stop`:
+status `stopped`, "stopped by the person at the keyboard"; `resume` continues it). Scout's own events come from the
+X server's XTest device, so they never count as yours. Without the input monitor Scout does not use your desktop at
+all, and if the monitor dies mid-run the run stops.
+
+**Packages** (Debian/Ubuntu): `sudo apt install python3-xlib python3-gi gir1.2-atspi-2.0 at-spi2-core`. Scout's
+virtualenv sees them only when it was made with `--system-site-packages` (`python3 -m venv --system-site-packages
+.venv`); otherwise `pip install python-xlib PyGObject` in it (PyGObject builds against the system's
+`libgirepository1.0-dev` and `libcairo2-dev`). The session must be **X11** (Xorg): on a Wayland session Scout says
+so and stops (Wayland, through the desktop portals, is C13, later); at the login screen choose an "Xorg" or "X11"
+session. Accessibility must be on: GNOME, KDE, Xfce and MATE run at-spi2; on GNOME `gsettings set
+org.gnome.desktop.interface toolkit-accessibility true` makes every app expose its tree.
+
+**Checks.** `python -m scout doctor --desktop local` checks the session (X11, not Wayland), the X display, the
+accessibility bus, the input monitor and `SCOUT_COMPUTER_DRIVE`, without binding or posting anything; a task with
+`--desktop local` runs the same check at startup (a note). The live check, in your session (it starts the GTK
+fixture, `deploy/desktop/fixture_app.py`, and asks you to move the mouse, bring another window to the front and
+press Escape twice): `python scripts/local_desktop_check.py` (add `--drive` to check real events too).
+
 ## 5. The browser VM
 
 ### 5.1 Create the VM
