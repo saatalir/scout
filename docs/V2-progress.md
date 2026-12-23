@@ -127,7 +127,7 @@ Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md]
 
 **Left for the user:** the engine check (the vision suite over 3 repeats under `grid`); the orchestrator runs nothing against the model server.
 
-## If the session stops (updated 2026-12-23, 19:40: everything left needs the engine host, the VM, or the user's decision)
+## If the session stops (updated 2026-12-23, 19:50: **paused by the user until the GPU host is fixed**; the 20 remaining auto-resume alarms are paused, not deleted; resume when the user says so)
 
 **What went wrong at 18:21, so it is not repeated.** The alarm fired on time, but a scheduled prompt runs on whatever provider the orchestrator's thread is set to at that moment. The thread had been switched to Antigravity's Opus, whose own quota had run out at about 16:10 (it resets the next morning), so the run failed at once. The Claude limit had refreshed; nothing used it. **The thread must be on the Claude provider when an alarm fires.** Alarms are set every 5 hours until Sunday 2026-12-27, 23:21.
 
