@@ -139,7 +139,9 @@ def make(old_id: str, *, now: float | None = None) -> TaskRecord:
         raise CompleteError(f"task {old.id}: nothing is known to be missing (every target has an outcome, no lead is "
                             f"open and its report marks no part not done). `python -m scout resume {old.id}` "
                             "continues it as it is")
-    new = TaskRecord.create(objective(old, m), tor=old.tor)
+    new = TaskRecord.create(objective(old, m), routes=list(old.routes) if old.routes else None,
+                            tor=None if old.routes else old.tor)          # N1: the same routes, in order
+    new.route_verdicts = copy.deepcopy(old.route_verdicts)                 # N1: they expire on their own
     new.approvals, new.slot, new.desktop, new.app = old.approvals, old.slot, old.desktop, old.app
     for k in ("rigor",):
         if old.state.get(k):

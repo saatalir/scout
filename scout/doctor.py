@@ -1124,26 +1124,26 @@ def _p_local_desktop(ctx: Context) -> Result:
 
 
 def _tor_choice(ctx: Context, cfg) -> tuple[bool | None, str]:
+    """Whether Tor is among the routes to check (V2 N1: SCOUT_ROUTES, else SCOUT_TOR's short form)."""
+    from . import routes
     if ctx.tor is not None:
         return ctx.tor, "as asked"
-    mode = cfg.search.tor
-    return {"on": (True, "SCOUT_TOR=on"), "off": (False, "SCOUT_TOR=off")}.get(mode, (None, "SCOUT_TOR=ask"))
+    try:
+        chosen = routes.setting(cfg.search.tor)
+    except routes.RouteError as e:
+        return None, str(e)[:120]
+    if chosen is None:
+        return None, "SCOUT_TOR=ask"
+    where = (f"SCOUT_ROUTES={','.join(chosen)}" if os.environ.get("SCOUT_ROUTES", "").strip()
+             else f"SCOUT_TOR={cfg.search.tor}")
+    return routes.TOR in chosen, where
 
 
 def _socks_greets(url: str) -> str | None:
     """None when a SOCKS5 server answers the greeting (no authentication); else what happened. Nothing is sent
     through it: no request leaves through Tor here."""
-    u = urlparse(url)
-    try:
-        with socket.create_connection((u.hostname, u.port), timeout=TOR_SECONDS) as s:
-            s.settimeout(TOR_SECONDS)
-            s.sendall(b"\x05\x01\x00")
-            reply = s.recv(2)
-    except OSError as e:
-        return f"{type(e).__name__}: {e}"
-    if reply == b"\x05\x00":
-        return None
-    return "it answered nothing" if not reply else f"it did not answer as SOCKS5 ({reply!r})"
+    from .routes import socks_greets
+    return socks_greets(url, TOR_SECONDS)
 
 
 LOCAL_TOR_FIX = ("start tor on this machine (`brew services start tor` on macOS, `sudo systemctl start tor` on Linux) "

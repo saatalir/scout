@@ -91,6 +91,16 @@ def _no_known_ceilings():
 
 
 @pytest.fixture(autouse=True)
+def _routes_answer(monkeypatch):
+    """V2 N1: a run's start checks each listed route (Tor's opens an ssh tunnel); offline tests assume every built
+    route answers and the vpn route (N2) does not. Tests of the check itself call scout.routes.real_start_check."""
+    from scout import routes
+    monkeypatch.setattr(routes, "real_start_check", routes.start_check, raising=False)
+    monkeypatch.setattr(routes, "start_check", lambda rec: routes.choose(
+        rec, {n: (None if routes.ROUTES[n].built else routes.VPN_NOT_BUILT) for n in rec.routes or ()}))
+
+
+@pytest.fixture(autouse=True)
 def _model_server_answers(monkeypatch):
     """Q1: the CLI's startup check asks the model server; offline tests assume it answers. Tests of the check
     itself call scout.startup.model_server_problem directly, or put it back with monkeypatch."""

@@ -139,3 +139,20 @@ def test_the_tables_are_well_formed():
     assert {c.pause_reason for c in complete.COMPLETABLE} <= set(PAUSE_REASONS)
     assert "refusing_hosts" in complete.CARRIED_STATE
     assert leads.reason("not-tried") and not leads.reason("not-tried").automatable
+
+
+def test_complete_keeps_the_tasks_routes_in_order_and_their_verdicts():
+    # The orchestrator's link between N1 and N5 (2026-12-23): the new task gets the old one's routes, never only its
+    # Tor choice (tor,direct must not become tor alone), and the verdicts it learnt (they expire on their own).
+    from scout import complete as cmp
+    from scout import leads as ledger
+    old = TaskRecord.create("Find the dataset", routes=["tor", "direct"])
+    old.route_verdicts = [{"host": "example.org", "route": "tor", "ok": False, "evidence": "403", "at": 1.0}]
+    old.leads = [{"id": "l1", "what": "the dataset", "url": "https://example.org/d.zip", "reason": "outage",
+                  "status": "open", "attempts": 1, "retry_at": 0}]
+    old.status, old.pause_reason = "partial", "step-cap"
+    old.save()
+    assert ledger.route_of(old) == "tor,direct"
+    new = cmp.make(old.id)
+    assert new.routes == ["tor", "direct"]
+    assert new.route_verdicts == old.route_verdicts

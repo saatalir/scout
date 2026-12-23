@@ -30,12 +30,13 @@ STATUSES = ("running", "paused", "done", "partial", "failed", "needs_human", "wa
 # partial: budget ran out or parts could not be done; the report says which. waiting: the model was
 # unreachable; `scout resume <id>` continues where it stopped. stopped (C10): ended from outside by `scout stop <id>`;
 # not finished: `scout resume <id>` continues it.
-PAUSE_REASONS = ("model-timeout", "handoff", "step-cap", "wall", "approval", "session-end", "stopped")
+PAUSE_REASONS = ("model-timeout", "handoff", "step-cap", "wall", "approval", "session-end", "stopped", "route-down")
 # Q2: why a task stopped short of finishing. model-timeout: the model did not answer (status waiting); handoff: a
 # person must act (needs_human); step-cap / wall: the step or time budget ran out (partial or failed, with an honest
 # report); approval: stopped while an action waited at the approval gate (paused); session-end: a campaign session's
 # time box ended (paused); stopped: `scout stop <id>` ended the run (status stopped; `state["stopped"]` says who, when
-# and why). None while running and after a normal finish.
+# and why); route-down (V2 N1): no route the task lists could be used (Tor alone: Tor is down; status waiting; resume
+# when it is back, never on another route). None while running and after a normal finish.
 
 
 _TMP_COUNTER = itertools.count(1)
@@ -86,7 +87,8 @@ class Step:
 class TaskRecord:
     id: str
     objective: str
-    tor: bool | None = None        # the user's Tor answer for this task
+    routes: list[str] | None = None    # V2 N1: the routes the task may use, in order (scout/routes.py); fixed per
+                                       # task; None: not decided yet. An older record's `tor` loads as tor / direct.
     status: str = "running"
     plan: list[str] = field(default_factory=list)
     steps: list[Step] = field(default_factory=list)
@@ -105,6 +107,8 @@ class TaskRecord:
                                                              # and when to retry (scout/leads.py)
     targets: list[dict] = field(default_factory=list)        # V2 N6: the target list (`run --targets`), each target
                                                              # one outcome in the report (scout/targets.py)
+    route_verdicts: list[dict] = field(default_factory=list)  # N1: per host and route, worked or failed, with the
+                                                              # evidence and a time limit (routes.Verdicts)
     report: str = ""
     messages: list[dict] = field(default_factory=list)   # model conversation, for resuming
     state: dict = field(default_factory=dict)            # loop bookkeeping (call counts, challenges), survives resume
@@ -112,6 +116,23 @@ class TaskRecord:
     updated: float = field(default_factory=time.time)
     # Q4: called with (record, step) after each logged step (the CLI's --log). Not a field: never saved.
     on_step: ClassVar[Callable[[Any, Step], None] | None] = None
+
+    # -- the Tor choice, read from the routes (V2 N1) ---------------------------------------------------------
+    @property
+    def tor(self) -> bool | None:
+        """Whether the task's browser goes through Tor (its browser route, scout/routes.py), as every gate that
+        asked "Tor on?" before V2 N1 reads it. None: no routes chosen. With no browser route, True unless the task
+        lists direct (the stricter reading: nothing that can only go directly is used)."""
+        if self.routes is None:
+            return None
+        from .routes import DIRECT, TOR, browser_route
+        route = browser_route(self)
+        return route == TOR if route else DIRECT not in self.routes
+
+    @tor.setter
+    def tor(self, value: bool | None) -> None:
+        """The old Tor answer as routes: True = tor, False = direct, None = not decided."""
+        self.routes = None if value is None else (["tor"] if value else ["direct"])
 
     # -- paths ---------------------------------------------------------------
     @property
@@ -133,8 +154,11 @@ class TaskRecord:
 
     # -- lifecycle -------------------------------------------------------------
     @classmethod
-    def create(cls, objective: str, tor: bool | None = None) -> "TaskRecord":
-        rec = cls(id=new_task_id(objective), objective=objective.strip(), tor=tor)
+    def create(cls, objective: str, tor: bool | None = None, routes: list[str] | None = None) -> "TaskRecord":
+        rec = cls(id=new_task_id(objective), objective=objective.strip(),
+                  routes=list(routes) if routes is not None else None)
+        if routes is None and tor is not None:
+            rec.tor = tor
         rec.save()
         return rec
 
@@ -187,7 +211,11 @@ class TaskRecord:
     def load(cls, task_id: str) -> "TaskRecord":
         raw = json.loads((tasks_dir() / task_id / "task.json").read_text())
         raw["steps"] = [Step(**s) for s in raw.get("steps", [])]
-        return cls(**raw)
+        tor = raw.pop("tor", None)                 # V2 N1: a record made before routes: its Tor choice
+        rec = cls(**raw)
+        if rec.routes is None and tor is not None:
+            rec.tor = bool(tor)
+        return rec
 
     @staticmethod
     def list_ids() -> list[str]:

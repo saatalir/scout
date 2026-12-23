@@ -255,7 +255,11 @@ def proven_absent(seen: list[Seen], want: Want, answers: dict) -> list[str]:
 # -- the ledger --------------------------------------------------------------------------------------------
 
 def route_of(rec: Any) -> str:
-    """The route the task's requests left by: the one place this is read (N1 makes it per request and host)."""
+    """The routes the task's requests may leave by, in order (N1: `TaskRecord.routes`; each request takes the first
+    listed route not known to be bad for its host); an older record without routes: its Tor choice."""
+    routes = list(getattr(rec, "routes", None) or ())
+    if routes:
+        return ",".join(routes)
     return "tor" if getattr(rec, "tor", None) else "direct"
 
 
@@ -532,7 +536,7 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
         return []
     scout = Scout(rec, llm=NoModel(), client_factory=client_factory or http_client)
     results = []
-    with scout.client_factory(bool(rec.tor)) as client:
+    with scout.client_factory(scout._task_routes()) as client:     # N1: the task's routes and verdicts
         for ld in todo:
             tool, args = ld["replay"]["tool"], dict(ld["replay"]["args"])
             t0 = time.perf_counter()

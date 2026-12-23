@@ -362,7 +362,7 @@ def test_agent_step_limit_and_bad_arguments():
 
 def test_agent_requires_tor_decision():
     from scout.agent import Scout
-    with pytest.raises(ValueError, match="tor must be decided"):
+    with pytest.raises(ValueError, match="routes must be decided"):     # V2 N1: the routes (the Tor choice)
         Scout(TaskRecord.create("x", tor=None), llm=FakeLLM([]))
 
 

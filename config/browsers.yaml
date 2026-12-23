@@ -105,9 +105,10 @@ search:
   local_tor_profile: local-research-tor
   profile: research            # used when Tor is off
   tor_profile: research-tor    # used when Tor is on
-  # Tor mode for searches that do not choose for themselves:
-  #   ask = Scout asks the user (on or off) before searching; the default
-  #   on  = always through Tor;  off = always direct
+  # vpn_profile: research-vpn  # V2 N1: reserved for the vpn route (N2, PIA on the VM); not configured yet
+  # The routes of a task (V2 N1): SCOUT_ROUTES, an ordered list from tor, vpn, direct, else this short form:
+  #   ask = Scout asks the user which routes before the task starts; the default
+  #   on  = tor only (never direct);  off = direct only;  prefer = tor, then direct
   tor: ${SCOUT_TOR:-ask}
   # Tried in order. The next engine is used only when the ones before it are
   # blocked or have not produced enough results.

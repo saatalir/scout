@@ -2,6 +2,7 @@
 
     python -m scout run "Find 5 recent papers on hydrogen blending and download 2 PDFs"
     python -m scout run --tor "…"        # Tor on for this task (--no-tor: off)
+    python -m scout run --routes tor,direct "…"   # the routes this task may use, in order (V2 N1)
     python -m scout run --where local "…"  # browsers on this machine, not the VM
     python -m scout list
     python -m scout show <task id>
@@ -28,10 +29,13 @@
     python -m scout leads [<task id>] [--open]       # what tasks wanted and did not get yet, and why (V2 N4)
     python -m scout retry-leads <task id> --automatable [--early]   # replay outages and rate limits (V2 N4)
     python -m scout complete <task id> [--create-only]   # a task that ran out of steps or time continues (V2 N5)
+    python -m scout routes show [host] | forget <host>       # what earlier tasks learned about hosts (V2 N3)
 
-Tor (SCOUT_TOR): "ask" asks once at the start of the task; "on"/"off" decide;
---tor/--no-tor override. The Tor choice and the approval mode are stored in the record: on `resume`,
---tor/--no-tor/--approvals equal to the record are ignored with a note, a different value exits with status 2.
+Routes (V2 N1, scout/routes.py): SCOUT_ROUTES lists the routes a task may use, in order (tor, vpn, direct); else
+SCOUT_TOR's short form: "on" = tor, "off" = direct, "prefer" = tor,direct, "ask" asks once at the start of the task
+which routes. --routes LIST (or --tor = tor, --no-tor = direct) overrides. The routes and the approval mode are
+stored in the record: on `resume`, --routes/--tor/--no-tor/--approvals equal to the record are ignored with a note,
+a different value exits with status 2.
 A task's approval mode decides from its first run to its last (S4): SCOUT_APPROVALS (default auto) is only the
 default for a new task; a resumed run uses the record's mode.
 Before the first step, run and resume check that the model server answers and lists STRATA_MODEL (Q1), and run
@@ -66,15 +70,48 @@ def _yes(prompt: str) -> bool:
     return input(prompt).strip().lower() in ("y", "yes", "on")
 
 
-def decide_tor(flag: bool | None) -> bool:
+ROUTES_QUESTION = ("Routes for this task, in the order to try them (tor, vpn, direct; on = tor, off = direct, "
+                   "prefer = tor,direct) [off]: ")
+
+
+def decide_tor(flag: Any) -> Any:
+    """V2 N1 (rule 3): the routes of a task: the flag (--routes, --tor, --no-tor) when given, else the setting
+    (SCOUT_ROUTES, else SCOUT_TOR's short form), else asked once on the terminal ("which routes"). Returns the
+    route list (callers read the answer through routes.normalise, so the old Tor bool still reads)."""
+    from . import routes as routing
     if flag is not None:
-        return flag
-    mode = load_browser_config().search.tor
-    if mode in ("on", "off"):
-        return mode == "on"
+        return routing.normalise(flag)
+    chosen = routing.setting()
+    if chosen is not None:
+        return chosen
     if not sys.stdin.isatty():
-        raise SystemExit("SCOUT_TOR=ask: pass --tor or --no-tor (no terminal to ask on).")
-    return _yes("Use Tor for this task (searches and downloads)? [y/N] ")
+        raise SystemExit("SCOUT_TOR=ask: pass --routes, --tor or --no-tor (no terminal to ask on).")
+    while True:
+        answer = input(ROUTES_QUESTION).strip().lower()
+        if answer in ("", "n", "no"):
+            return [routing.DIRECT]
+        if answer in ("y", "yes"):
+            return [routing.TOR]
+        try:
+            got = routing.parse(answer, source="the answer")
+        except routing.RouteError as e:
+            print(f"  {e}")
+            continue
+        if got:
+            return got
+
+
+def _routes_of(answer: Any) -> list[str]:
+    from . import routes as routing
+    return routing.normalise(answer) or []
+
+
+def _browser_goes_tor(routes: list[str]) -> bool:
+    """For --slot before a record exists: whether the task's browser would go through Tor (its first listed route
+    with a browser; none: the stricter reading)."""
+    from . import routes as routing
+    first = next((n for n in routes if routing.ROUTES[n].browser), None)
+    return first == routing.TOR if first else routing.DIRECT not in routes
 
 
 def startup_check() -> str | None:
@@ -109,8 +146,8 @@ class FixedPerTask:
 
 
 FIXED_PER_TASK: tuple[FixedPerTask, ...] = (
-    FixedPerTask("tor", lambda v: "--tor" if v else "--no-tor", lambda v: f"Tor {'on' if v else 'off'}",
-                 "Tor choice", "The Tor choice is made once per task"),
+    FixedPerTask("routes", lambda v: _routes_mod().flag(v), lambda v: _routes_mod().shown(v),
+                 "route choice (Tor)", "The routes (the Tor choice) are chosen once per task"),
     FixedPerTask("approvals", lambda v: f"--approvals {v}", lambda v: f"approvals {v}",
                  "stored approval mode", "The approval mode is fixed per task"),
     FixedPerTask("slot", lambda v: f"--slot {v}", lambda v: f"the site profile {v}",
@@ -122,6 +159,23 @@ FIXED_PER_TASK: tuple[FixedPerTask, ...] = (
 )
 
 DESKTOPS = ("vm", "local")
+
+
+def _routes_mod():
+    from . import routes
+    return routes
+
+
+def _route_flags(a) -> str | None:
+    """V2 N1: --routes and its short forms --tor/--no-tor become `a.routes` (a list, or None). An error message
+    when they disagree or a name is unknown."""
+    if not hasattr(a, "routes"):
+        return None
+    try:
+        a.routes = _routes_mod().from_flags(a.routes, getattr(a, "tor", None))
+    except _routes_mod().RouteError as e:
+        return f"error: {e}"
+    return None
 
 
 def desktop_setting() -> str:
@@ -188,7 +242,8 @@ def _approve(summary: str) -> bool:
 
 def _print_result(rec: TaskRecord) -> None:
     why = f" (pause reason: {rec.pause_reason})" if rec.pause_reason else ""
-    print(f"\nTask {rec.id}: {rec.status}{why} after {len(rec.steps)} steps. Tor: {'on' if rec.tor else 'off'}.")
+    print(f"\nTask {rec.id}: {rec.status}{why} after {len(rec.steps)} steps. Routes: "
+          f"{', '.join(rec.routes or ()) or 'none chosen'}.")
     if rec.files:
         print(f"Saved to {library_dir()}:")
         for f in rec.files:
@@ -312,6 +367,36 @@ def _notes(a) -> int:
         return 2
 
 
+def _routes_cmd(a) -> int:
+    """V2 N3: `routes show [host]` / `routes forget <host>`: the route notes in SCOUT_HOME (scout/route_notes.py)."""
+    from . import route_notes
+    from .config import HomeError
+    try:
+        if a.routes_cmd == "forget":
+            gone = route_notes.forget(a.host)
+            if not gone:
+                print(f"No route notes for {route_notes.host_key(a.host) or a.host}.")
+                return 1
+            print(f"Forgot {len(gone)} route note(s) for {gone[0].host}.")
+            return 0
+        notes = route_notes.load()
+        if a.host:
+            want = route_notes.host_key(a.host)
+            notes = [n for n in notes if n.host == want]
+        by_host: dict[str, list] = {}
+        for n in sorted(notes, key=lambda n: n.at, reverse=True):
+            by_host.setdefault(n.host, []).append(n)
+        for host, mine in sorted(by_host.items()):
+            print(host)
+            for n in mine:
+                print(f"  {route_notes.describe(n)}")
+        print(f"{sum(map(len, by_host.values()))} route note(s) for {len(by_host)} host(s) in {route_notes.path()}.")
+        return 0
+    except (route_notes.RouteNotesError, HomeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+
 def _doctor(a) -> int:
     """V2 N9: every drift probe (scout/doctor.py), one line each (or --json); exit 0 when none fails. Nothing is
     changed: not .env, not known_hosts, not the Tor choice."""
@@ -324,11 +409,12 @@ def _doctor(a) -> int:
         except FileNotFoundError:
             print(f"error: no task {a.task!r}", file=sys.stderr)
             return 2
-        if tor is not None and rec.tor is not None and tor != rec.tor:
+        listed = (_routes_mod().TOR in rec.routes) if rec.routes is not None else None   # N1: Tor among them
+        if tor is not None and listed is not None and tor != listed:
             print(f"error: --{'' if tor else 'no-'}tor conflicts with task {rec.id}: its Tor choice is "
                   f"{'on' if rec.tor else 'off'}", file=sys.stderr)
             return 2
-        tor = rec.tor if tor is None else tor
+        tor = listed if tor is None else tor
         if a.desktop is None and rec.desktop:
             a.desktop = rec.desktop
     results = doctor.run(doctor.Context(tor=tor, desktop=a.desktop))
@@ -482,8 +568,8 @@ def _schedule(a) -> int:
             print("error: --daily HH:MM and --session LENGTH are required", file=sys.stderr)
             return 2
         rec = TaskRecord.load(a.task_id)
-        if rec.tor is None:
-            print("error: the task has no Tor choice; run it once by hand first", file=sys.stderr)
+        if rec.routes is None:
+            print("error: the task has no Tor choice (no routes); run it once by hand first", file=sys.stderr)
             return 2
         hour, minute = parse_time(a.daily)
         campaign.configure(rec.state, minutes=campaign.parse_duration(a.session), until=a.until,
@@ -653,16 +739,20 @@ def _fetch(a: argparse.Namespace) -> int:
     except ValueError as e:
         print(f"error: --sha256: {e}", file=sys.stderr)
         return 2
-    tor = decide_tor(a.tor)
+    try:
+        routes = _routes_of(decide_tor(a.routes))
+    except net.routes_mod.RouteError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     out = Path(a.out).expanduser()
     try:
-        with net.http_client(tor) as c:
+        with net.http_client(routes) as c:
             d = fetch.fetch(c, a.url, out, state_dir=out / ".scout-fetch", sha256=a.sha256,
                             expected_kind=a.kind, expected_title=a.title)
     except KeyboardInterrupt:
         print("\nInterrupted: the bytes so far are kept; run the same command again to continue.", file=sys.stderr)
         return 130
-    except (httpx.HTTPError, net.TorUnavailable) as e:
+    except (httpx.HTTPError, net.TorUnavailable, net.routes_mod.RouteUnavailable) as e:
         print(f"FAIL {type(e).__name__}: {e}")
         return 1
     print(fetch.summary(d))
@@ -738,6 +828,9 @@ def main(argv: list[str] | None = None) -> int:
     g = run.add_mutually_exclusive_group()
     g.add_argument("--tor", dest="tor", action="store_true", default=None)
     g.add_argument("--no-tor", dest="tor", action="store_false")
+    routes_help = ("the routes this task may use, in order (tor, vpn, direct; or on, off, prefer); fixed per task; "
+                   "--tor = tor, --no-tor = direct (default: SCOUT_ROUTES, else SCOUT_TOR; ask: asked)")
+    run.add_argument("--routes", metavar="LIST", default=None, help=routes_help)
     run.add_argument("--max-steps", type=int, default=40)
     run.add_argument("--approvals", choices=["ask", "auto", "deny"],
                      help="who approves irreversible actions, for this task's every run (default: SCOUT_APPROVALS, "
@@ -762,6 +855,8 @@ def main(argv: list[str] | None = None) -> int:
     rg.add_argument("--tor", dest="tor", action="store_true", default=None,
                     help="must match the task's record (the Tor choice is made once per task)")
     rg.add_argument("--no-tor", dest="tor", action="store_false")
+    res.add_argument("--routes", metavar="LIST", default=None,
+                     help="must match the task's record (the routes are chosen once per task)")
     res.add_argument("--approvals", choices=["ask", "auto", "deny"],
                      help="must match the task's record (the approval mode is fixed when the task starts)")
     res.add_argument("--where", choices=["vm", "local"], default=None, help=where_help)
@@ -817,6 +912,7 @@ def main(argv: list[str] | None = None) -> int:
     fg = fch.add_mutually_exclusive_group()
     fg.add_argument("--tor", dest="tor", action="store_true", default=None)
     fg.add_argument("--no-tor", dest="tor", action="store_false")
+    fch.add_argument("--routes", metavar="LIST", default=None, help="the routes to use, in order (V2 N1)")
     hof = sub.add_parser("handoffs", help="check the drop folders of open hand-offs, then list them (S6)")
     hof.add_argument("task_id", nargs="?", help="a task id, or a hand-off id (<task id>-h<n>)")
     show = sub.add_parser("show", help="print a task record")
@@ -870,6 +966,12 @@ def main(argv: list[str] | None = None) -> int:
     doc.add_argument("--desktop", choices=list(DESKTOPS), default=None,
                      help="also check your own desktop (local): on Linux the X11 session, accessibility, the input "
                           "monitor; on macOS the PyObjC extra and the three permissions")
+    rts = sub.add_parser("routes", help="route notes: what Scout learned about hosts in earlier tasks (V2 N3)")
+    rsub = rts.add_subparsers(dest="routes_cmd", required=True)
+    rsh = rsub.add_parser("show", help="the notes, by host, with their confidence and age")
+    rsh.add_argument("host", nargs="?", help="only this host (or a URL on it)")
+    rfg = rsub.add_parser("forget", help="remove a host's notes")
+    rfg.add_argument("host")
     pro = sub.add_parser("promote", help="propose playbooks from flows that succeeded at least --min times (D4)")
     pro.add_argument("--min", type=int, default=2, dest="min_runs")
     _ledger_parsers(sub)
@@ -878,6 +980,10 @@ def main(argv: list[str] | None = None) -> int:
     # Set right after parsing: everything below may load the browser config.
     if getattr(a, "where", None):
         os.environ["SCOUT_WHERE"] = a.where
+    bad_routes = _route_flags(a)                       # V2 N1: --routes, --tor, --no-tor as one list
+    if bad_routes:
+        print(bad_routes, file=sys.stderr)
+        return 2
 
     done = _ledger(a)                                  # V2 N4, N5
     if done is not None:
@@ -909,6 +1015,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "doctor":
         return _doctor(a)
+
+    if a.cmd == "routes":
+        return _routes_cmd(a)
 
     if a.cmd == "stop":
         return _stop(a)
@@ -1093,10 +1202,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"error: cannot open the log file {a.log}: {e}", file=sys.stderr)
                 return 2
         if rec is None:
-            tor = decide_tor(a.tor)
-            if _slot_refused(a.slot, tor):                # S1: before the record exists
+            try:
+                routes = _routes_of(decide_tor(a.routes))
+            except _routes_mod().RouteError as e:
+                print(f"error: {e}", file=sys.stderr)
                 return 2
-            rec = TaskRecord.create(a.objective, tor=tor)
+            if _slot_refused(a.slot, _browser_goes_tor(routes)):   # S1: before the record exists
+                return 2
+            rec = TaskRecord.create(a.objective, routes=routes)
             rec.slot = a.slot
             rec.desktop, rec.app = desktop, app
             rec.targets = targets or []
@@ -1118,8 +1231,12 @@ def main(argv: list[str] | None = None) -> int:
         # An older record with no Tor choice and no flag is asked now (rule 3): a question on the terminal, so before
         # the task's lock is taken; the answer is applied to the record read again under it.
         tor_asked = None
-        if flags is not None and rec.tor is None and "tor" not in flags.takes:
-            tor_asked = decide_tor(None)
+        if flags is not None and rec.routes is None and "routes" not in flags.takes:
+            try:
+                tor_asked = _routes_of(decide_tor(None))
+            except _routes_mod().RouteError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
         with ExitStack() as live:
             # R4: the move to live holds the task's lock, the lock `scout handoffs` holds for its whole check. Inside
             # it: liveness asked again, the record read again from disk (a hand-off another process closed while this
@@ -1165,8 +1282,8 @@ def main(argv: list[str] | None = None) -> int:
                     for name, value in flags.takes.items():
                         if getattr(fresh, name, None) is None:
                             setattr(fresh, name, value)
-                    if fresh.tor is None and tor_asked is not None:
-                        fresh.tor = tor_asked
+                    if fresh.routes is None and tor_asked is not None:
+                        fresh.routes = tor_asked
                     if _slot_refused(fresh.slot, fresh.tor):   # S1: the slot exists and matches the Tor choice;
                         return 2                               # nothing written, no note says it was taken
                     for n in flags.take_notes:
@@ -1175,7 +1292,7 @@ def main(argv: list[str] | None = None) -> int:
                 rec.approvals = task_mode
                 rec.save()
                 live.enter_context(liveness.running(rec.dir, steps=len(rec.steps)))   # Q3: run.json while it runs
-            print(f"Task {rec.id} (Tor {'on' if rec.tor else 'off'}, rigor {rec.state.get('rigor', 'quick')})")
+            print(f"Task {rec.id} ({_routes_mod().shown(rec.routes)}, rigor {rec.state.get('rigor', 'quick')})")
             print(f"Approvals: {policy.mode}" + {
                 "auto": " (Scout approves; payments and identity documents still ask the person)",
                 "ask": " (the person approves)", "deny": " (dry run)"}[policy.mode])
