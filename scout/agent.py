@@ -30,6 +30,7 @@ from .net import http_client
 from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_watched, run_with_time_limit
 from . import budgets, campaign, evidence, handoffs, hints, liveness, redact, signin, signup, subtasks, sufficiency, trace
 from . import notes
+from . import route_notes
 from . import routes as routing
 from . import stop as stopping
 from .subtasks import Part, PartStopped
@@ -1892,6 +1893,7 @@ class Scout:
         line each saying what they showed (V2 C6). The record keeps only the frames' files and descriptions."""
         msgs = self.rec.messages
         noted = self._notes_message()                 # V2 C9: the person's notes for the app or site in front
+        noted += self._route_notes_message()          # V2 N3: what earlier tasks learned about this run's hosts
         frames = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("scout_frame")]
         if not frames and self._computer is None:
             return msgs + noted
@@ -2394,6 +2396,7 @@ class Scout:
         finally:
             if self.stop is None or not self.stop.is_set():     # a part given up: its parent wrote its end
                 trace.event(rec.dir, "end", status=rec.status, pause_reason=rec.pause_reason, steps=len(rec.steps), files=len(rec.files))
+                self._learn_routes()                   # N3: what this run learned about its hosts, for later tasks
             if rec.status == "done" and rec.state.get("desktop_turns"):
                 try:                                   # V2 C9: the desktop flows that worked, for routines
                     computer_routines.write_trace(rec.dir / computer_routines.TRACE_FILE, rec.state["desktop_turns"])
@@ -2444,6 +2447,51 @@ class Scout:
             if problem:
                 self.notify(f"the {name} route is not used in this run: {problem[:200]}")
         self.rec.save()
+
+    # -- V2 N3: route notes ------------------------------------------------------------------------------------------
+    def _saw_hosts(self, tool: str, args: dict, result: Any) -> None:
+        """N3: the hosts a call brought up (its URL, a search's results, a page's final URL), newest last. Never the
+        desktop's typed lines; never raises."""
+        if tool in ("computer_act", "sign_in", "sign_up", "hand_to_human"):
+            return
+        try:
+            urls = [args.get("url")]
+            if isinstance(result, dict):
+                urls += [result.get("url"), result.get("final_url")]
+                urls += [r.get("url") for r in result.get("results") or [] if isinstance(r, dict)]
+            seen = self.__dict__.setdefault("_hosts_seen", [])
+            for u in urls:
+                h = route_notes.host_key(u) if isinstance(u, str) and "://" in u else ""
+                if h:
+                    if h in seen:
+                        seen.remove(h)
+                    seen.append(h)
+            del seen[:-50]
+        except Exception:  # noqa: BLE001 - notes never fail a call
+            pass
+
+    def _route_notes_message(self) -> list[dict]:
+        """N3: one message (never saved in the record) with the route notes of the hosts this run met, the most
+        recent first; none when there are none. Prompt text only: the routes and the gates stay as they are."""
+        seen = self.__dict__.get("_hosts_seen") or []
+        if not seen:
+            return []
+        found = route_notes.for_hosts(list(reversed(seen))[:route_notes.MAX_HOSTS_SHOWN])
+        text = route_notes.message(found, self.rec.routes)
+        if text is None:
+            return []
+        if tuple(found) != self.__dict__.get("_route_notes_sent"):         # traced when the hosts change
+            self.__dict__["_route_notes_sent"] = tuple(found)
+            trace.event(self.rec.dir, "note", text=f"route notes sent for: {', '.join(found)}"[:500])
+        return [{"role": "user", "content": text}]
+
+    def _learn_routes(self) -> None:
+        """N3: at the run's end, what the record says about its hosts goes into the route notes (scout/route_notes.py).
+        Never fails the run."""
+        try:
+            route_notes.remember(route_notes.learn(self.rec))
+        except Exception as e:  # noqa: BLE001
+            self.notify(f"the route notes were not written: {type(e).__name__}: {str(e)[:160]}")
 
     def _share_routes(self, child: TaskRecord) -> None:
         """N1: a sub-agent's record starts with its parent's verdicts and browser route."""
@@ -2636,6 +2684,7 @@ class Scout:
                     result, ok = {"error": f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"}, False
                 finally:
                     self._tool_now = None       # a timed-out tool still running must not name the next one
+                self._saw_hosts(name, args, result)       # N3: the hosts this call brought up
                 if sig is not None and _partial_progress(result):
                     st["calls"][sig] = 1        # F1: a download that moved on is called again, as it asks
                 self._guard_hints(name)

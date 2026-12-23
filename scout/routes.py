@@ -41,6 +41,8 @@ ANY_HOST = "*"                       # a verdict on the route as a whole (its st
 WORKED_SECONDS = 6 * 3600            # a route that worked for a host is trusted this long
 FAILED_SECONDS = 30 * 60             # a route that failed for a host is passed over this long, then tried again
 MAX_VERDICTS = 400                   # the table keeps at most this many (the oldest go first)
+MAX_DEAD_PATHS = 100                 # N3: paths that answered 404 or 410, kept per task for the route notes
+DEAD_STATUS = frozenset({404, 410})
 EVIDENCE_CHARS = 200
 CHECK_SECONDS = 8.0                  # a start check's own time limit
 REFUSAL_STATUS = frozenset({403, 429, 451})   # an answer that says "not from here": the next listed route may do
@@ -223,10 +225,22 @@ class Verdicts:
     of dicts (the task record's `route_verdicts`), one entry per host and route; an entry is replaced, never changed
     in place, so saving the record while another thread records is safe. Thread-safe."""
 
-    def __init__(self, rows: list[dict] | None = None, clock: Callable[[], float] = time.time):
+    def __init__(self, rows: list[dict] | None = None, clock: Callable[[], float] = time.time,
+                 paths: list[dict] | None = None):
         self.rows = rows if rows is not None else []
+        self.paths = paths if paths is not None else []      # N3: dead paths (404, 410), for the route notes
         self.clock = clock
         self._lock = threading.Lock()
+
+    def dead_path(self, host: str, path: str, status: int) -> None:
+        """N3: a GET that found nothing there (no query kept: only the path)."""
+        row = {"host": (host or "").lower(), "path": (path or "/")[:200], "status": int(status),
+               "at": round(self.clock(), 3)}
+        with self._lock:
+            if any(r.get("host") == row["host"] and r.get("path") == row["path"] for r in self.paths):
+                return
+            if len(self.paths) < MAX_DEAD_PATHS:
+                self.paths.append(row)
 
     def record(self, host: str, route: str, ok: bool, evidence: str, seconds: float | None = None) -> dict:
         now = self.clock()
@@ -341,7 +355,7 @@ def verdicts_of(rec: Any) -> Verdicts:
     """The task's verdict table, one object per record (kept on it, never saved)."""
     v = rec.__dict__.get("_verdicts")
     if v is None or v.rows is not rec.route_verdicts:
-        v = Verdicts(rec.route_verdicts)
+        v = Verdicts(rec.route_verdicts, paths=rec.state.setdefault("route_dead_paths", []))
         rec.__dict__["_verdicts"] = v
     return v
 

@@ -24,7 +24,7 @@ import httpx
 from .browser.config import load_browser_config
 from .browser.hosts import SSH_OPTS, free_port
 from . import routes as routes_mod
-from .resilience import Breakers, CircuitOpen, RetryPolicy, RetryTransport
+from .resilience import Breakers, CircuitOpen, RetryPolicy, RetryTransport, retry_after_seconds
 
 USER_AGENT = "OnlineScout/0.1 (research agent; +https://github.com/saatalir/scout)"
 TIMEOUT = httpx.Timeout(30.0, connect=15.0)
@@ -113,12 +113,16 @@ class RouteTransport(httpx.BaseTransport):
                 raise
             status = response.status_code
             if status in routes_mod.REFUSAL_STATUS:
-                self.verdicts.record(host, name, False, f"HTTP {status}")
+                wait = retry_after_seconds(response.headers) if status == 429 else None
+                self.verdicts.record(host, name, False, f"HTTP {status}"
+                                     + (f" (Retry-After {wait:g} s)" if wait is not None else ""))
                 if more:
                     response.close()
                     continue
             elif status < 500:
                 self.verdicts.record(host, name, True, f"HTTP {status}")
+                if status in routes_mod.DEAD_STATUS and request.method == "GET":     # N3: a dead path
+                    self.verdicts.dead_path(host, request.url.path, status)
             return response
         raise routes_mod.RouteUnavailable(f"no listed route is open for {host}")   # pragma: no cover - never empty
 

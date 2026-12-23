@@ -25,6 +25,7 @@
     python -m scout run --slot <name> "…"     # the task uses that site profile (fixed per task)
     python -m scout handoffs [<task id>]     # check the drop folders, then list the open hand-offs (S6)
     python -m scout doctor [--json] [--tor | --task <id>]   # what moved, with the exact fix (V2 N9)
+    python -m scout routes show [host] | forget <host>       # what earlier tasks learned about hosts (V2 N3)
 
 Routes (V2 N1, scout/routes.py): SCOUT_ROUTES lists the routes a task may use, in order (tor, vpn, direct); else
 SCOUT_TOR's short form: "on" = tor, "off" = direct, "prefer" = tor,direct, "ask" asks once at the start of the task
@@ -358,6 +359,36 @@ def _notes(a) -> int:
         print(f"Removed {len(gone)} note(s) for {gone[0].kind} {gone[0].name}.")
         return 0
     except (notes.NotesError, HomeError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+
+
+def _routes_cmd(a) -> int:
+    """V2 N3: `routes show [host]` / `routes forget <host>`: the route notes in SCOUT_HOME (scout/route_notes.py)."""
+    from . import route_notes
+    from .config import HomeError
+    try:
+        if a.routes_cmd == "forget":
+            gone = route_notes.forget(a.host)
+            if not gone:
+                print(f"No route notes for {route_notes.host_key(a.host) or a.host}.")
+                return 1
+            print(f"Forgot {len(gone)} route note(s) for {gone[0].host}.")
+            return 0
+        notes = route_notes.load()
+        if a.host:
+            want = route_notes.host_key(a.host)
+            notes = [n for n in notes if n.host == want]
+        by_host: dict[str, list] = {}
+        for n in sorted(notes, key=lambda n: n.at, reverse=True):
+            by_host.setdefault(n.host, []).append(n)
+        for host, mine in sorted(by_host.items()):
+            print(host)
+            for n in mine:
+                print(f"  {route_notes.describe(n)}")
+        print(f"{sum(map(len, by_host.values()))} route note(s) for {len(by_host)} host(s) in {route_notes.path()}.")
+        return 0
+    except (route_notes.RouteNotesError, HomeError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 
@@ -874,6 +905,12 @@ def main(argv: list[str] | None = None) -> int:
     doc.add_argument("--desktop", choices=list(DESKTOPS), default=None,
                      help="also check your own desktop (local): on Linux the X11 session, accessibility, the input "
                           "monitor; on macOS the PyObjC extra and the three permissions")
+    rts = sub.add_parser("routes", help="route notes: what Scout learned about hosts in earlier tasks (V2 N3)")
+    rsub = rts.add_subparsers(dest="routes_cmd", required=True)
+    rsh = rsub.add_parser("show", help="the notes, by host, with their confidence and age")
+    rsh.add_argument("host", nargs="?", help="only this host (or a URL on it)")
+    rfg = rsub.add_parser("forget", help="remove a host's notes")
+    rfg.add_argument("host")
     pro = sub.add_parser("promote", help="propose playbooks from flows that succeeded at least --min times (D4)")
     pro.add_argument("--min", type=int, default=2, dest="min_runs")
     a = ap.parse_args(argv)
@@ -912,6 +949,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "doctor":
         return _doctor(a)
+
+    if a.cmd == "routes":
+        return _routes_cmd(a)
 
     if a.cmd == "stop":
         return _stop(a)
