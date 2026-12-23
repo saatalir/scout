@@ -95,14 +95,35 @@ def _no_known_ceilings():
     budgets.forget()
 
 
+VPN_OFFLINE = "offline tests: the vpn route's container is on no VM here (tests/conftest.py; tests/test_v2_n2.py fakes one)"
+
+
 @pytest.fixture(autouse=True)
 def _routes_answer(monkeypatch):
-    """V2 N1: a run's start checks each listed route (Tor's opens an ssh tunnel); offline tests assume every built
-    route answers and the vpn route (N2) does not. Tests of the check itself call scout.routes.real_start_check."""
+    """V2 N1: a run's start checks each listed route (Tor's opens an ssh tunnel); offline tests assume tor and direct
+    answer and the vpn route (N2: its container on the VM, over ssh) does not: its open and its check give
+    VPN_OFFLINE and never call ssh. Tests of the check itself call scout.routes.real_start_check; tests of the vpn
+    route put its real entry back (`routes.real_vpn_route`)."""
+    from dataclasses import replace
     from scout import routes
+    real_vpn = routes.ROUTES["vpn"]
+
+    def offline(stack):
+        raise routes.VpnUnavailable(VPN_OFFLINE)
+    monkeypatch.setattr(routes, "real_vpn_route", real_vpn, raising=False)
+    monkeypatch.setitem(routes.ROUTES, "vpn", replace(real_vpn, open=offline, check=lambda: VPN_OFFLINE))
     monkeypatch.setattr(routes, "real_start_check", routes.start_check, raising=False)
     monkeypatch.setattr(routes, "start_check", lambda rec: routes.choose(
-        rec, {n: (None if routes.ROUTES[n].built else routes.VPN_NOT_BUILT) for n in rec.routes or ()}))
+        rec, {n: (VPN_OFFLINE if n == routes.VPN else None) for n in rec.routes or ()}))
+
+
+@pytest.fixture(autouse=True)
+def _vpn_not_remembered():
+    """V2 N2: scout/vpn.py remembers a passed ensure in this process: never from one test to the next."""
+    from scout import vpn
+    vpn.forget()
+    yield
+    vpn.forget()
 
 
 @pytest.fixture(autouse=True)

@@ -10,6 +10,15 @@ V2 C4: `image inspect --format …` prints the label; `build --label scout.deskt
 holds the Containerfile and every file it COPYs, then writes H into `image` and one line into `builds.log`
 ($FAKE_PODMAN_BUILD_FAIL: the build prints that text on stderr and fails); `exec -i <container> desk-helper` runs
 tests/fake_desk_helper.py (the real helper on a fake screen and bus) in the container.
+
+V2 N2, the VPN container: `secret ls --format {{.Name}}` lists `secrets/` (each file holds a fake value, never read
+by Scout), `secret create NAME -` writes stdin there; `image exists REF` / `pull REF` for any other image than the
+desktop's use `pulled.txt` ($FAKE_PODMAN_PULL_FAIL: the pull prints that and fails); `container inspect --format …
+NAME` prints `<status>|<label>` (status: the container's `status` file, default running; label: its `--label`);
+`healthcheck run NAME` and `logs --tail N NAME` follow $FAKE_VPN_SAYS: ok (healthy; the log says the tunnel is up),
+auth (AUTH_FAILED), region (the region is not valid; the container exits), notun (`run` fails on /dev/net/tun),
+slow (never up), nohealth (no health check defined; the log decides), late (healthy from the 3rd check on).
+Every log names a fake public address, which Scout must never show. `calls.log` gets one line per command.
 """
 import json
 import os
@@ -39,6 +48,68 @@ def name_filter() -> str | None:
 
 
 cmd = args[0]
+ROOT.mkdir(parents=True, exist_ok=True)
+with (ROOT / "calls.log").open("a") as _log:
+    _log.write(json.dumps(args) + "\n")
+VPN_SAYS = os.environ.get("FAKE_VPN_SAYS", "ok")
+COUNTRY = os.environ.get("FAKE_VPN_COUNTRY", "Atlantis")      # the country gluetun's public-address line names
+VPN_LOGS = {
+    "ok": ["[openvpn] TUN/TAP device tun0 opened", "[openvpn] Initialization Sequence Completed",
+           f"[ip getter] Public IP address is 203.0.113.77 ({COUNTRY}, Somewhere)", "[healthcheck] healthy!"],
+    "late": ["[openvpn] TUN/TAP device tun0 opened", "[openvpn] Initialization Sequence Completed",
+             f"[ip getter] Public IP address is 203.0.113.77 ({COUNTRY}, Somewhere)"],
+    "auth": [f"[ip getter] Public IP address is 203.0.113.77 ({COUNTRY})",
+             "ERROR [openvpn] AUTH: Received control message: AUTH_FAILED", "INFO [openvpn] retrying in 10s"],
+    "region": ['ERROR VPN settings: provider settings: server selection: filter choices: region value "Atlantis" is '
+               "not valid, choices available are DE Frankfurt, UK London"],
+    "slow": ["[openvpn] TCP/UDP: Preparing socket", "[openvpn] Attempting to establish TCP connection with "
+             "198.51.100.9:443"],
+    "nohealth": ["[openvpn] Initialization Sequence Completed",
+                 f"[ip getter] Public IP address is 203.0.113.77 ({COUNTRY})"],
+}
+if cmd == "secret" and args[1:2] == ["ls"]:
+    d = ROOT / "secrets"
+    print("\n".join(sorted(p.name for p in d.iterdir())) if d.is_dir() else "")
+    sys.exit(0)
+if cmd == "secret" and args[1:2] == ["create"]:
+    (ROOT / "secrets").mkdir(exist_ok=True)
+    (ROOT / "secrets" / args[2]).write_bytes(sys.stdin.buffer.read())
+    sys.exit(0)
+if cmd == "image" and args[1:2] == ["exists"] and "gluetun" in args[2]:
+    pulled = (ROOT / "pulled.txt").read_text().split() if (ROOT / "pulled.txt").exists() else []
+    sys.exit(0 if args[2] in pulled else 1)
+if cmd == "pull":
+    if os.environ.get("FAKE_PODMAN_PULL_FAIL"):
+        print(os.environ["FAKE_PODMAN_PULL_FAIL"], file=sys.stderr)
+        sys.exit(125)
+    with (ROOT / "pulled.txt").open("a") as f:
+        f.write(args[-1] + "\n")
+    print("Writing manifest to image destination")
+    sys.exit(0)
+if cmd == "container" and args[1:2] == ["inspect"]:
+    d = CONTAINERS / args[-1]
+    if not d.is_dir():
+        print(f"Error: no such container {args[-1]}", file=sys.stderr)
+        sys.exit(125)
+    run = json.loads((d / "run.json").read_text())
+    label = next((run[i + 1].split("=", 1)[1] for i, a in enumerate(run) if a == "--label"), "")
+    status = (d / "status").read_text().strip() if (d / "status").exists() else "running"
+    print(f"{status}|{label}")
+    sys.exit(0)
+if cmd == "healthcheck":
+    d = CONTAINERS / args[-1]
+    if VPN_SAYS == "nohealth":
+        print(f"Error: container {args[-1]} has no defined healthcheck", file=sys.stderr)
+        sys.exit(125)
+    n = int((d / "checks").read_text()) + 1 if (d / "checks").exists() else 1
+    (d / "checks").write_text(str(n))
+    healthy = VPN_SAYS == "ok" or (VPN_SAYS == "late" and n >= 3)
+    print("healthy" if healthy else "unhealthy")
+    sys.exit(0 if healthy else 1)
+if cmd == "logs":
+    for line in VPN_LOGS.get(VPN_SAYS, []):
+        print(f"2026-12-23T10:00:00Z INFO {line}")
+    sys.exit(0)
 if cmd == "image" and args[1:2] == ["inspect"]:
     if not (ROOT / "image").exists():
         print(f"Error: {args[-1]}: image not known", file=sys.stderr)
@@ -69,13 +140,26 @@ if cmd == "ps":
     names = sorted(p.name for p in CONTAINERS.iterdir()) if CONTAINERS.exists() else []
     want = name_filter()
     names = [n for n in names if want is None or n == want]
-    print("\n".join(names if "--format" in args else [f"id-{n}" for n in names]))
+    fmt = args[args.index("--format") + 1] if "--format" in args else ""
+    if "{{.State}}" in fmt:                       # V2 N2: name|state, each container's `status` file (running)
+        def status(n):
+            f = CONTAINERS / n / "status"
+            return f.read_text().strip() if f.exists() else "running"
+        print("\n".join(f"{n}|{status(n)}" for n in names))
+        sys.exit(0)
+    print("\n".join(names if fmt else [f"id-{n}" for n in names]))
     sys.exit(0)
 if cmd == "run":
     name = args[args.index("--name") + 1]
+    if name.startswith("scout-vpn") and VPN_SAYS == "notun":
+        print('Error: crun: error gathering device information while adding custom device "/dev/net/tun": no such '
+              "file or directory: OCI runtime attempted to invoke a command that was not found", file=sys.stderr)
+        sys.exit(126)
     d = CONTAINERS / name
     (d / "Downloads").mkdir(parents=True)
     (d / "run.json").write_text(json.dumps(args))
+    if name.startswith("scout-vpn") and VPN_SAYS == "region":
+        (d / "status").write_text("exited")
     print(f"id-{name}")
     sys.exit(0)
 if cmd == "rm":

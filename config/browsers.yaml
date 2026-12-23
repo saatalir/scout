@@ -62,6 +62,26 @@ profiles:
       - "--webrtc-ip-handling-policy=disable_non_proxied_udp"
       - "--disable-quic"
 
+  # V2 N2: the vpn route. Every request leaves through PIA, from a VPN container
+  # on the VM (scout/vpn.py: gluetun, one container per region, each an HTTP
+  # proxy on the VM's 127.0.0.1 only). This profile is the automatic region's
+  # (port 9110); Scout derives one per region from it (research-vpn-<region>,
+  # their own ports, their region's proxy) and picks the region per task
+  # (docs/SETUP.md §7.4). The browser runs on the VM, so it uses the proxy
+  # directly; Scout starts the container first.
+  research-vpn:
+    host: browser-vm
+    port: 9303
+    proxy: http://127.0.0.1:9110
+    timezone: UTC          # the Tor profile's convention: a time zone off the exit's country would stand out
+    flags:
+      # No DNS outside the proxy: every hostname is resolved behind the VPN.
+      - "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"
+      # WebRTC must not reveal the VM's real address with UDP around the proxy.
+      - "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+      - "--webrtc-ip-handling-policy=disable_non_proxied_udp"
+      - "--disable-quic"
+
   # The same two roles on this machine, used when search.where is local
   # (SCOUT_WHERE=local). Visible Brave windows; stop_on_exit is false, so their
   # data persists under ~/.scout/profiles/<name>.
@@ -86,7 +106,7 @@ profiles:
   # One profile per site you sign in to keeps sessions apart. Example:
   # jobs:
   #   host: browser-vm
-  #   port: 9303
+  #   port: 9304
   #   locale: de-DE
 
   # Local throwaway profile for tests: Playwright's bundled Chromium, headless.
@@ -105,7 +125,7 @@ search:
   local_tor_profile: local-research-tor
   profile: research            # used when Tor is off
   tor_profile: research-tor    # used when Tor is on
-  # vpn_profile: research-vpn  # V2 N1: reserved for the vpn route (N2, PIA on the VM); not configured yet
+  vpn_profile: research-vpn    # used on the vpn route (V2 N2, PIA on the VM; none when where is local)
   # The routes of a task (V2 N1): SCOUT_ROUTES, an ordered list from tor, vpn, direct, else this short form:
   #   ask = Scout asks the user which routes before the task starts; the default
   #   on  = tor only (never direct);  off = direct only;  prefer = tor, then direct

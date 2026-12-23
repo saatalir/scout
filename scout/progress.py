@@ -347,7 +347,7 @@ NOVELTY: tuple[Novelty, ...] = (
     Novelty("person", ("request_approval", "hand_to_human", "sign_in", "sign_up"),
             "a step that waits for a person or signs in: never counted", _neutral, counted=False),
     Novelty("input", ("browser_type", "browser_select", "browser_screenshot", "vision_look", "vision_click",
-                      "vision_type", "vision_key", "vision_scroll", "desktop_open", "desktop_close"),
+                      "vision_type", "vision_key", "vision_scroll", "desktop_open", "desktop_close", "vpn_region"),
             "typing, choosing, looking: not counted either way", _neutral, counted=False),
 )
 _BY_TOOL = {t: n for n in NOVELTY for t in n.tools}

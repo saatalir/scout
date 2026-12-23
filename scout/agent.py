@@ -540,6 +540,15 @@ class Scout:
         if route is None:
             return {"error": f"no route of this task ({', '.join(self.rec.routes or ())}) has a browser yet, so "
                              "web_search cannot run; use search_papers and fetch_page (they use the task's routes)"}
+        if route == routing.VPN:                         # N2: the region's vpn profile, its container ensured first
+            from .browser.config import load_browser_config
+            try:
+                cfg = load_browser_config()
+                scratch["profile"] = self._vpn_profile(cfg, ready=fn is web_search)
+                if fn is web_search:
+                    self._vpn_ready(scratch["profile"])
+            except (ValueError, routing.RouteUnavailable) as e:
+                return {"error": f"web_search cannot run on this task's vpn route: {str(e)[:300]}"}
         out = asyncio.run(fn(a["query"], want=max(1, min(int(a.get("max_results") or 8), 10)),
                              tor=route == routing.TOR, **scratch))
         res = {"results": [{"title": r.title, "url": r.url, "snippet": r.snippet[:300]} for r in out.results],
@@ -809,7 +818,7 @@ class Scout:
             if self.rec.slot:                         # S1: the task's own site profile (--slot), checked again here
                 from . import site_profiles
                 from .browser.config import load_browser_config
-                problem = site_profiles.slot_problem(load_browser_config(), self.rec.slot, bool(self.rec.tor))
+                problem = site_profiles.slot_problem(load_browser_config(), self.rec.slot, self._browser_way())
                 if problem:
                     raise ValueError(f"the task's slot cannot be used: {problem}")
                 profile = self.rec.slot
@@ -818,6 +827,7 @@ class Scout:
                 cfg = load_browser_config()
                 profile = self._route_profile(cfg)
                 profile = self._resumed_profile(cfg, profile)
+            self._vpn_ready(profile)                  # N2: a browser on the vpn route starts after the container
             self._browser = BrowserRunner(profile, setup=self.browser_setup)
             self._browser.downloads_dir = self.rec.downloads
             self._browser.screens_dir = self.rec.dir / "screenshots"
@@ -829,14 +839,82 @@ class Scout:
                 self._browser.add_guard(g)
         return self._browser
 
+    def _browser_way(self) -> str:
+        """N2: where the task's browser goes (routes.browser_route; for the vpn, with the task's region:
+        "vpn:<region slug>"), for the site-profile rules; a record with no routes reads as its Tor choice."""
+        route = routing.browser_route(self.rec) or (routing.TOR if self.rec.tor else routing.DIRECT)
+        if route != routing.VPN:
+            return route
+        from . import vpn
+        try:
+            region = vpn.setting() or self.rec.vpn_region
+        except routing.RouteUnavailable:
+            region = self.rec.vpn_region
+        return f"vpn:{vpn.slug(region)}"
+
+    def _vpn_profile(self, cfg, *, ready: bool = True) -> str:
+        """N2: the browser profile of the task's vpn region (derived from research-vpn; the automatic one when the
+        task has no region yet). `ready`: the region chosen and fixed first (scout/vpn.py `ready`, its container
+        ensured, cached). A VpnError is the browser refused (ValueError)."""
+        from . import vpn
+        try:
+            if ready:
+                vpn.ready(self.rec, vpn.vpn_host(cfg), self.notify)
+            return vpn.profile_for(cfg, vpn.setting() or self.rec.vpn_region)
+        except routing.RouteUnavailable as e:
+            raise ValueError(f"the browser's vpn route cannot be used: {e}") from None
+
+    def _vpn_ready(self, profile: str | None) -> None:
+        """N2: before a browser on the vpn route starts (its profile's proxy is the VPN container's, on the VM), the
+        container runs and its tunnel is up (scout/vpn.py, cached for a few minutes). Not for a test's browser setup.
+        A VpnError is the browser refused (ValueError): never another route."""
+        if self.browser_setup is not None or not profile:
+            return
+        from . import site_profiles
+        from .browser.config import load_browser_config
+        cfg = load_browser_config()
+        if profile not in cfg.profiles or site_profiles.profile_route(cfg, profile) != routing.VPN:
+            return
+        from . import vpn
+        try:
+            vpn.ensure_cached(vpn.vpn_host(cfg), cfg.profiles[profile].vpn_region, self.notify)
+        except routing.RouteUnavailable as e:
+            raise ValueError(f"the browser's vpn route cannot be used: {e}") from None
+
+    def _vpn_region(self, a: dict) -> Any:
+        """N2: the model asks for another vpn region for its task (scout/vpn.py `request_region`: recorded with its
+        reason, at most MAX_REGION_CHANGES, the person's SCOUT_VPN_REGION wins). A browser open on the vpn route moves
+        to the new region's profile (its container ensured first); the task's HTTP client takes the new region at its
+        next request. The routes and every gate stay."""
+        from . import vpn
+        out = vpn.request_region(self.rec, str(a.get("region") or ""), str(a.get("reason") or ""))
+        if out.get("changed"):
+            trace.event(self.rec.dir, "note", text=f"vpn region: {out.get('was')} -> {out['region']} (asked by the "
+                                                   f"model: {str(a.get('reason') or '')[:200]})")
+            self.notify(f"the vpn region of this task is now {out['region']} (asked: {str(a.get('reason'))[:120]})")
+            if self._browser is not None and self.rec.vpn_region and not self.rec.slot:
+                from . import site_profiles
+                from .browser.config import load_browser_config
+                cfg = load_browser_config()
+                if site_profiles.profile_route(cfg, self._browser.profile) == routing.VPN:
+                    try:
+                        to = self._vpn_profile(cfg)
+                        self._vpn_ready(to)
+                        self._browser.switch(to)
+                        out["browser"] = f"the browser moved to {to}"
+                    except ValueError as e:
+                        out["browser"] = f"the browser stays where it is: {str(e)[:200]}"
+        return out
+
     def _route_profile(self, cfg) -> str:
         """V2 N1: the browser profile of the task's browser route (scout/routes.py): the first listed route with a
         browser that passed its start check. No listed route has one: the browser is refused (ValueError), never
         opened on another route."""
         try:
-            return routing.browser_profile(cfg, self.rec)[0]
+            name, route = routing.browser_profile(cfg, self.rec)
         except routing.RouteUnavailable as e:
             raise ValueError(str(e)) from None
+        return self._vpn_profile(cfg, ready=self.browser_setup is None) if route == routing.VPN else name
 
     def _resumed_profile(self, cfg, default: str) -> str:
         """S1: a resumed task opens its browser where it last moved to (state.browser_profile), so a sign-in made
@@ -849,8 +927,8 @@ class Scout:
         p, here = cfg.profiles.get(saved), cfg.profiles.get(default)
         if p is None or not p.base:
             why = "it no longer exists"
-        elif site_profiles.routes_through_tor(cfg, saved) != bool(self.rec.tor):
-            why = f"it does not go the way of this task's Tor choice ({'on' if self.rec.tor else 'off'})"
+        elif site_profiles.profile_route(cfg, saved) != self._browser_way():
+            why = f"it does not go the way of this task's browser ({routing.shown([self._browser_way()])})"
         elif here is not None and p.host.name != here.host.name:
             why = f"it runs on {p.host.name}, and this task's browser runs on {here.host.name}"
         else:
@@ -867,7 +945,7 @@ class Scout:
             return None
         from . import site_profiles
         from .browser.config import load_browser_config
-        m = site_profiles.move_for(load_browser_config(), url, current=self.browser.profile, tor=bool(self.rec.tor))
+        m = site_profiles.move_for(load_browser_config(), url, current=self.browser.profile, tor=self._browser_way())
         if m is None:
             return None
         if m.to is None:
@@ -1021,12 +1099,12 @@ class Scout:
         if not known:
             here = cfg.profiles.get(current)
             base = (here.base if here is not None and here.base else current)
-            if site_profiles.routes_through_tor(cfg, base) != bool(self.rec.tor):
+            way = site_profiles.profile_route(cfg, base)
+            if way != self._browser_way():
                 return signin.refused(f"the task's browser profile {base} does not go the way of this task's Tor "
                                       "choice, so no site profile is made from it", gate="site-profile-tor")
             # only the entry's domains no site profile of this route has yet (one site profile per site and route)
-            tor = site_profiles.routes_through_tor(cfg, base)
-            owned = {d for p in site_profiles.site_profiles(cfg) if site_profiles.routes_through_tor(cfg, p.name) == tor
+            owned = {d for p in site_profiles.site_profiles(cfg) if site_profiles.profile_route(cfg, p.name) == way
                      for d in p.sites}
             free = [d for d in entry.domains if d not in owned]
             name = _profile_name(entry.site, cfg)
@@ -1043,7 +1121,7 @@ class Scout:
                 self.notify(f"made the site profile {sp.name} for {entry.site} (based on {base}), so the sign-in "
                             "is kept for later tasks")
         moved = self._site_move(url)
-        m = site_profiles.move_for(load_browser_config(), url, current=self.browser.profile, tor=bool(self.rec.tor))
+        m = site_profiles.move_for(load_browser_config(), url, current=self.browser.profile, tor=self._browser_way())
         if m is not None:
             return signin.refused(m.why or "the browser could not move to the site's own profile",
                                   "hand_to_human, or run the task with --slot for the site profile", gate=None)
@@ -1679,6 +1757,8 @@ class Scout:
             return self._playbook(a)
         if name == "api_query":
             return self._api_query(client, a)
+        if name == "vpn_region":
+            return self._vpn_region(a)
         raise ValueError(f"unknown tool {name!r}; tools: {', '.join(TOOL_NAMES)}")
 
     def _run_sub(self, part: Part) -> Any:
@@ -2066,6 +2146,9 @@ class Scout:
                      for t in tools]
         if self._api_offered():                      # V2 N11: only when it can do something
             tools = tools + [api_recipes.TOOL]
+        if routing.VPN in (self.rec.routes or ()) and not self.rec.state.get("parent"):   # V2 N2: the task's region
+            from .vpn import VPN_REGION_TOOL
+            tools = tools + [VPN_REGION_TOOL]
         return self._guard_offer(tools + [COMPUTER_TOOL] if self._computer is not None else tools)   # N12
 
     def _prompt_messages(self) -> list[dict]:
@@ -2645,7 +2728,7 @@ class Scout:
         """What the client factory gets: the task's routes and its verdict table (scout.net.TaskRoutes; an old
         factory reads it as the Tor bool)."""
         from .net import TaskRoutes
-        return TaskRoutes(list(self.rec.routes or ()), routing.verdicts_of(self.rec))
+        return TaskRoutes(list(self.rec.routes or ()), routing.verdicts_of(self.rec), self.rec)
 
     def _signup_client(self, _tor: Any = None) -> Any:
         """N1: sign_up's mailbox HTTP goes the task's routes (scout.net.http_client, looked up when called)."""
@@ -2689,6 +2772,12 @@ class Scout:
         for name, problem in problems.items():
             if problem:
                 self.notify(f"the {name} route is not used in this run: {problem[:200]}")
+        if routing.VPN in problems and problems[routing.VPN] is None:      # N2: the region, its rule and why
+            from . import vpn
+            note = vpn.region_note(self.rec)
+            if note:
+                self.notify(note)
+                trace.event(self.rec.dir, "note", text=note[:500])
         self.rec.save()
 
     # -- V2 N3: route notes ------------------------------------------------------------------------------------------
@@ -2739,6 +2828,7 @@ class Scout:
     def _share_routes(self, child: TaskRecord) -> None:
         """N1: a sub-agent's record starts with its parent's verdicts and browser route."""
         child.route_verdicts.extend(routing.verdicts_of(self.rec).current())
+        child.vpn_region = self.rec.vpn_region                # N2: the parent's vpn region
         if self.rec.state.get("browser_route"):
             child.state["browser_route"] = self.rec.state["browser_route"]
 

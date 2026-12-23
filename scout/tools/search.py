@@ -334,7 +334,9 @@ async def web_search(query: str, want: int | None = None, *, tor: bool | None = 
     """
     cfg = load_browser_config()
     if profile:
-        used_tor = bool(cfg.profile(profile).proxy)
+        from ..site_profiles import routes_through_tor      # N2: a vpn profile has a proxy and is not Tor
+        cfg.profile(profile)
+        used_tor = routes_through_tor(cfg, profile)
     else:
         try:
             profile, used_tor = resolve_tor(cfg, tor)

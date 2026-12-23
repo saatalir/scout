@@ -266,6 +266,9 @@ def explain(text: str, kind: str, **values: Any) -> Hint | None:
 @dataclass
 class Context:
     tor: bool | None = None                       # the Tor choice to check (--tor/--no-tor, a task's); None: SCOUT_TOR
+    routes: list[str] | None = None               # V2 N2: a task's routes (--task); None: SCOUT_ROUTES / SCOUT_TOR
+    task: Any = None                              # V2 N2: the task's record (its vpn region), read only
+    vpn_region: str | None = None                 # V2 N2: --region: the vpn region to check; None: the rules
     http_seconds: float = HTTP_SECONDS
     answer_seconds: float = ANSWER_SECONDS
     pin_seconds: float = HTTP_SECONDS             # the fingerprint (/props, /health): short, at startup too
@@ -1262,6 +1265,95 @@ def _p_tor(ctx: Context) -> Result:
                   "falls back to direct", tor_fix)
 
 
+def _vpn_choice(ctx: Context, cfg) -> tuple[bool | None, str]:
+    """Whether the vpn is among the routes to check (V2 N2): a task's routes, else SCOUT_ROUTES / SCOUT_TOR."""
+    from . import routes
+    if ctx.routes is not None:
+        return routes.VPN in ctx.routes, f"the task's routes {','.join(ctx.routes)}"
+    try:
+        chosen = routes.setting(cfg.search.tor)
+    except routes.RouteError as e:
+        return None, str(e)[:120]
+    if chosen is None:
+        return None, "SCOUT_TOR=ask"
+    where = (f"SCOUT_ROUTES={','.join(chosen)}" if os.environ.get("SCOUT_ROUTES", "").strip()
+             else f"SCOUT_TOR={cfg.search.tor}")
+    return routes.VPN in chosen, where
+
+
+def _p_vpn(ctx: Context) -> Result:
+    """V2 N2: the vpn route, only when it is among the routes: the two podman secrets by name (never their values),
+    the pinned image, the container's state, configuration and tunnel, and the proxy answering one CONNECT through
+    the SSH tunnel (to its own loopback: nothing reaches a third-party site). Nothing is started, pulled or changed:
+    a run's start check does that by itself."""
+    from . import vpn
+    cfg = browser_config(ctx)
+    on, why = _vpn_choice(ctx, cfg)
+    if on is False:
+        return Result(SKIP, f"skipped: the vpn is not among the routes ({why}): nothing to check")
+    if on is None:
+        return Result(SKIP, f"skipped: {why}: the routes are chosen per task; `python -m scout doctor --task <id>` "
+                            "checks a task's vpn route")
+    try:
+        host = vpn.vpn_host(cfg)
+    except vpn.VpnUnavailable as e:
+        return Result(FAIL, f"the vpn is among the routes ({why}), but {_first_line(str(e)).split('; fix: ')[0]}",
+                      str(e).split("; fix: ", 1)[-1])
+    v = vm(ctx)
+    t = v.try_for(host.name) if v.applies and not v.bad else None
+    if v.stopped or t is None or not t.ssh.connected:
+        return Result(SKIP, "skipped: the browser host does not answer (vm-ssh): the VPN container runs there")
+    use = {"SCOUT_VM_HOST": v.chosen} if v.passed and v.chosen else {}
+
+    def failed(e: Exception) -> Result:
+        text = str(e)
+        cause, _, fix = text.partition("; fix: ")
+        return Result(FAIL, f"the vpn route cannot be used ({cause[:400]}). A task with the vpn alone stops "
+                            "(route-down); it never goes another route", fix or "run `python scripts/vpn_check.py`")
+    try:
+        with _env(use):
+            host = vpn.vpn_host(load_cfg_again(ctx, use))
+            if ctx.vpn_region:
+                if not (vpn.known(ctx.vpn_region) or vpn.REGION_RE.fullmatch(ctx.vpn_region)):
+                    return Result(FAIL, f"--region {ctx.vpn_region[:40]!r} is not a region name",
+                                  f"one of: {', '.join(vpn.closest(ctx.vpn_region))}")
+                choice = vpn.Choice(ctx.vpn_region, "asked", "--region")
+            else:
+                choice = vpn.choose(ctx.task, host, learn=False)      # never a request from the VM here
+            region = choice.region
+            st = vpn.state(host, region=region, with_log=True)
+            if st.missing_secrets:
+                return Result(FAIL, f"the VPN's credentials are not on the VM (no podman secret "
+                                    f"{' or '.join(st.missing_secrets)}; only their names were read)",
+                              vpn.secret_fix(host, st.missing_secrets))
+            if not st.running or not st.image:
+                return Result(WARN, f"{st.shown()}: a task's start check pulls and starts it by itself (about a "
+                                    "minute)", "nothing to do; or `python scripts/vpn_check.py` to start it now")
+            if not st.up:
+                f = st.failure()
+                if f is not None:
+                    return Result(FAIL, f"the VPN container runs but did not connect: {f.cause}", vpn._fix(f, host))
+                return Result(FAIL, f"{st.shown()} (PIA did not connect yet, or it is reconnecting)",
+                              "run `python scripts/vpn_check.py`, or read `podman logs scout-vpn` on the VM")
+            with vpn.proxy_url(host, vpn.port_for(region)) as url:
+                problem = vpn.connect_check(url)
+    except vpn.VpnUnavailable as e:
+        return failed(e)
+    if problem is not None:
+        return Result(FAIL, f"the VPN proxy does not answer through the tunnel ({problem})",
+                      f"run `python scripts/vpn_check.py`; on the VM `podman ps` shows whether "
+                      f"{vpn.container_name(region)} publishes 127.0.0.1:{vpn.port_for(region)}")
+    note = "" if st.current else " (with an older configuration: the next task's start check starts it again)"
+    return Result(OK if st.current else WARN, f"the vpn route answers: {st.shown()}{note}; the proxy answered one "
+                                              f"CONNECT through the tunnel ({why}; {choice.said()}; no secret was "
+                                              "read, nothing was sent to another site)")
+
+
+def load_cfg_again(ctx: Context, use: dict[str, str]):
+    """The browser config as a run with these values (an alternate VM host) reads it."""
+    return browser_config(ctx, use.get("SCOUT_VM_HOST"))
+
+
 def _p_local_browser(ctx: Context) -> Result:
     import httpx
     from .browser.hosts import BrowserHostError, local_binary
@@ -1403,6 +1495,7 @@ PROBES: tuple[Probe, ...] = (
     Probe("vm-helper", "ssh to the browser host", _p_vm_helper, startup="note", after=("vm-ssh",)),
     Probe("desktop", "the helper's version answer", _p_desktop, after=("vm-helper",)),
     Probe("tor", "the Tor choice on (--tor, --task, SCOUT_TOR=on)", _p_tor, after=("browser-config",)),
+    Probe("vpn", "the vpn among the routes (--task, SCOUT_ROUTES)", _p_vpn, after=("browser-config",)),
     Probe("local-browser", "SCOUT_WHERE=local", _p_local_browser, startup="note", after=("browser-config",)),
     Probe("local-desktop", "--desktop local (or SCOUT_DESKTOP=local, a task's); this machine's own desktop (X11 "
                            "on Linux; the three permissions on macOS)",
