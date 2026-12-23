@@ -651,3 +651,12 @@ def test_the_doctor_shows_the_picked_model_and_its_abilities(server_env, pin, pr
     scout.cli.main(["doctor"])
     out = capsys.readouterr().out
     assert "this run uses hot" in out and "abilities" in out and "hot: tools yes" in out
+
+
+def test_the_image_probe_picture_is_large_enough_for_an_image_encoder():
+    # The orchestrator's fix (2026-12-23): a 16x16 picture reached a model that reads images well as white (its
+    # encoder pads tiny images), so Scout sent it text instead of screenshots. The probe's picture is at least 64 px.
+    from scout import models
+    from scout.computer.capture import decode
+    img = decode(models._red_png()).image
+    assert img.width >= 64 and img.height >= 64

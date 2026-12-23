@@ -275,13 +275,18 @@ def _probe_tools(p: Probing) -> bool:
     return False
 
 
+# The image probe's picture: plain red, large enough for any image encoder (a 16x16 one reached a model that reads
+# images well as white: its encoder pads tiny images; measured 2026-12-23).
+PROBE_SIDE = 128
+
+
 def _red_png() -> bytes:
     from .computer.capture import Image, encode
-    return encode(Image(16, 16, 3, tuple(b"\xd0\x10\x10" * 16 for _ in range(16))))
+    return encode(Image(PROBE_SIDE, PROBE_SIDE, 3, tuple(b"\xd0\x10\x10" * PROBE_SIDE for _ in range(PROBE_SIDE))))
 
 
 def _sees_red(llm: Any, role: str, replies: list | None = None) -> bool:
-    """One tiny image (16×16, red) and a one-word question: an answer that sees the colour is yes. Raises what the
+    """One small image (`PROBE_SIDE` square, red) and a one-word question: an answer that sees the colour is yes. Raises what the
     call raises. `replies` gets the reply's message (the reasoning probe reads it)."""
     import base64
     from . import budgets
