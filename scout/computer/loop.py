@@ -36,7 +36,6 @@ not found in the table, and a question when one is due.
 
 from __future__ import annotations
 
-import base64
 import dataclasses
 import hashlib
 from collections import Counter
@@ -50,7 +49,7 @@ from . import commands as c
 from . import gate as g
 from . import person, questions, target
 from .backend import Element, LineResult
-from .capture import CaptureError, Capturer, CaptureSettings, Image, Refused, Shot, encode
+from .capture import CaptureError, Capturer, CaptureSettings, Refused, Shot
 from .driver import Driver
 from .prompt import SCREEN_BEGIN, SCREEN_END, plain
 from .recording import Recorder, masked
@@ -72,22 +71,9 @@ class DesktopLost(Exception):
     """The desktop's backend is gone (the container stopped, the connection cannot be made again)."""
 
 
-def _red_png() -> bytes:
-    return encode(Image(16, 16, 3, tuple(b"\xd0\x10\x10" * 16 for _ in range(16))))
-
-
-def reads_images(llm: Any, role: str = "planner") -> bool:
-    """Whether the model behind `role` reads images: one tiny image (16×16, red) and a one-word question. Never a
-    model's name. A refusal or an answer that does not see the colour is no."""
-    msgs = [{"role": "user", "content": [
-        {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(_red_png()).decode()}},
-        {"type": "text", "text": "What colour is this image? Answer with one word."}]}]
-    try:
-        r = llm.chat(role, msgs, max_tokens=budgets.tokens("image-probe", llm))
-    except Exception:  # noqa: BLE001 - a server that refuses images: no
-        return False
-    text = getattr(r, "text", None) or getattr(getattr(r, "message", None), "content", "") or ""
-    return "red" in str(text).lower()
+# Whether a role's model reads images: one tiny image call. V2 N10 moved it to scout/models.py (an ability, probed
+# once per model); the name stays here for the callers of C6.
+from ..models import reads_images  # noqa: E402,F401
 
 
 @dataclass

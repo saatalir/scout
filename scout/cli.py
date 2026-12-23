@@ -30,6 +30,7 @@
     python -m scout retry-leads <task id> --automatable [--early]   # replay outages and rate limits (V2 N4)
     python -m scout complete <task id> [--create-only]   # a task that ran out of steps or time continues (V2 N5)
     python -m scout routes show [host] | forget <host>       # what earlier tasks learned about hosts (V2 N3)
+    python -m scout models [--json] | --forget <id>          # what the server serves, what Scout knows of each (N10)
 
 Routes (V2 N1, scout/routes.py): SCOUT_ROUTES lists the routes a task may use, in order (tor, vpn, direct); else
 SCOUT_TOR's short form: "on" = tor, "off" = direct, "prefer" = tor,direct, "ask" asks once at the start of the task
@@ -38,8 +39,10 @@ stored in the record: on `resume`, --routes/--tor/--no-tor/--approvals equal to 
 a different value exits with status 2.
 A task's approval mode decides from its first run to its last (S4): SCOUT_APPROVALS (default auto) is only the
 default for a new task; a resumed run uses the record's mode.
-Before the first step, run and resume check that the model server answers and lists STRATA_MODEL (Q1), and run
-the other startup probes of scout/doctor.py (N9: the pin, the browser host), whose problems are notes. --where overrides SCOUT_WHERE for this task. Approval
+Before the first step, run and resume check that the model server answers and lists a model (Q1): STRATA_MODEL
+when it serves it, else the one scout/models.py picks for this run, with a note (V2 N10); its abilities are probed
+once per model. Then the other startup probes of scout/doctor.py (N9: the pin, the browser host), whose problems are
+notes. --where overrides SCOUT_WHERE for this task. Approval
 gates ask on the terminal; without a terminal every approval that needs the person is denied.
 
 A schedule is only ever installed by the user's own `schedule` command; Scout never
@@ -117,8 +120,9 @@ def _browser_goes_tor(routes: list[str]) -> bool:
 
 def startup_check() -> str | None:
     """Q1 and V2 N9: the drift probes marked for startup (scout/doctor.py): the settings, the model server (an
-    alternate the user listed in STRATA_BASE_URL_ALTERNATES when it moved), its key and the pinned model stop the
-    run when they fail; the pin, the browser host (SCOUT_VM_HOST_ALTERNATES likewise) and its helper are notes.
+    alternate the user listed in STRATA_BASE_URL_ALTERNATES when it moved), its key, a model it serves (V2 N10: the
+    pick of scout/models.py when STRATA_MODEL is not served, set for this process) and that model's abilities stop
+    the run when they fail; the pin, the browser host (SCOUT_VM_HOST_ALTERNATES likewise) and its helper are notes.
     Then the answer budget (scout/budgets.py: the value that works is printed, once). None when fine. Tests replace
     this function; the eval runner builds Scout directly and does not go through it."""
     from . import doctor
@@ -1089,6 +1093,11 @@ def build_parser() -> argparse.ArgumentParser:
     doc.add_argument("--desktop", choices=list(DESKTOPS), default=None,
                      help="also check your own desktop (local): on Linux the X11 session, accessibility, the input "
                           "monitor; on macOS the PyObjC extra and the three permissions")
+    mdl = sub.add_parser("models", help="what the model server serves (active marked), the model a run would use "
+                                        "and why, and what Scout knows each can do (V2 N10)")
+    mdl.add_argument("--json", action="store_true", help="the same as JSON, for agents")
+    mdl.add_argument("--forget", metavar="ID", help="forget what Scout knows of this model (it is probed again "
+                                                    "before its next run); asks the server nothing")
     rts = sub.add_parser("routes", help="route notes: what Scout learned about hosts in earlier tasks (V2 N3)")
     rsub = rts.add_subparsers(dest="routes_cmd", required=True)
     rsh = rsub.add_parser("show", help="the notes, by host, with their confidence and age")
@@ -1155,6 +1164,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "routes":
         return _routes_cmd(a)
+
+    if a.cmd == "models":                              # V2 N10
+        from .models import cmd_models
+        return cmd_models(a)
 
     if a.cmd == "stop":
         return _stop(a)

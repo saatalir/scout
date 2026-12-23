@@ -39,6 +39,7 @@ from .tools import academic, web
 from .tools import fetch as fetching, locations
 from . import leads
 from . import engine as engines
+from . import models as model_picking
 
 MAX_STEPS = 40
 TOOL_RESULT_CHARS = 7000
@@ -1313,10 +1314,15 @@ class Scout:
 
     # -- V2 C6: computer use on the open desktop ------------------------------------------------------------------
     def _sees_images(self, role: str) -> bool:
-        """Whether the model behind `role` reads images: asked once per run (one tiny image call), never read
-        from a model's name."""
+        """Whether the model behind `role` reads images: what its abilities say (V2 N10, scout/models.py: probed once
+        per model), else asked once per run (one tiny image call); never read from a model's name."""
         if role not in self._sees:
-            self._sees[role] = computer_loop.reads_images(self.llm, role)
+            ab = model_picking.known_for(self.llm, role)
+            if ab is not None and isinstance(ab.get("images"), bool) and ab.sources.get("images") in ("probed",
+                                                                                                      "cached"):
+                self._sees[role] = ab.get("images")
+            else:
+                self._sees[role] = model_picking.reads_images(self.llm, role)
             trace.event(self.rec.dir, "note", text=f"the {role} role's model reads images: {self._sees[role]}")
         return self._sees[role]
 
@@ -2466,6 +2472,7 @@ class Scout:
         idle = 0
         try:
             self._check_routes()                       # N1: one cheap check per listed route
+            self._prepare_model()                      # N10: the model's abilities, before its first turn
             with self.client_factory(self._task_routes()) as client:
                 while True:
                     if self._used() >= self.max_steps:
@@ -2505,6 +2512,12 @@ class Scout:
             self._stopped(e)
         except routing.RouteUnavailable as e:         # N1: no listed route can be used (Tor alone: Tor is down)
             self._route_down(e)
+        except model_picking.NoModel as e:            # V2 N10: nothing served, or a model that calls no tools
+            self._close_session("no model")
+            rec.status, rec.pause_reason = "waiting", "model-timeout"
+            rec.report = (f"Paused: no model this run can use ({e}). Run `python -m scout resume {rec.id}` once the "
+                          "engine serves one (`python -m scout models` lists what it serves).")
+            self.notify(rec.report)
         except engines.EngineBusy as e:               # V2 N8: no engine slot within SCOUT_ENGINE_WAIT
             self._close_session("engine busy")
             rec.status, rec.pause_reason = "waiting", "model-timeout"
@@ -2566,6 +2579,33 @@ class Scout:
         """N1: sign_up's mailbox HTTP goes the task's routes (scout.net.http_client, looked up when called)."""
         from . import net
         return net.http_client(self._task_routes())
+
+    def _prepare_model(self) -> None:
+        """V2 N10: the model this run uses and what it can do (scout/models.py: cached per model, else probed now),
+        said once in the trace; told when the model is picked again mid-run (`_model_changed`). Nothing for a test
+        double (no real client underneath)."""
+        inner = model_picking.real_llm(self.llm)
+        if inner is None:
+            return
+        if inner.on_model_change is None:              # a sub-agent shares its parent's client: the parent is told
+            inner.on_model_change = self._model_changed
+        if self.rec.state.get("parent"):
+            return                                     # the parent prepared the client its parts share
+        ab = model_picking.prepare(self.llm)
+        for note in inner.take_notes():
+            self.notify(note)
+        trace.event(self.rec.dir, "note", text=f"model: {ab.model if ab else inner.model_for('planner')}"
+                    + (f" ({ab.summary()})" if ab else ""))
+
+    def _model_changed(self, old: str, new: str, note: str) -> None:
+        """The model went away mid-run and the client picked another (scout/llm.py): every role now uses it, its
+        abilities were probed, and what the run read of the old one is forgotten."""
+        self._sees.clear()
+        inner = model_picking.real_llm(self.llm)
+        for said in (inner.take_notes() if inner is not None else [note]):
+            self.notify(said)
+        ab = model_picking.known_for(self.llm)
+        trace.event(self.rec.dir, "note", text=f"model: {new} (was {old})" + (f" ({ab.summary()})" if ab else ""))
 
     def _check_routes(self) -> None:
         """N1: at the run's start, one cheap check per listed route (routes.start_check, which tests replace). A route

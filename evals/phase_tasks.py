@@ -48,6 +48,7 @@ class Outcome:
     record: str | None = None
     repeat: int = 1
     rigor: str = "quick"
+    model: str = ""                        # V2 N10: the model the run used (the gate report and the pin name it)
 
 
 # -- checks ------------------------------------------------------------------------
@@ -287,6 +288,10 @@ def main(argv: list[str] | None = None) -> int:
         tasks = [t for t in tasks if t["id"] in wanted]
     skip = {s for s in a.skip_needs.split(",") if s}
     llm = LLM()
+    pick_model = getattr(llm, "pick_model", None)      # V2 N10: the model the engine serves (STRATA_MODEL first)
+    note = pick_model() if callable(pick_model) else None
+    if note:
+        print(f"note: {note}")
     print(f"Model {llm.model_for('planner')}; {len(tasks)} task(s); writing to {out_dir}")
     outcomes: list[Outcome] = []
     for rep in range(1, a.repeats + 1):
@@ -313,6 +318,7 @@ def run_set(tasks: list[dict], llm, skip: set[str], out_dir: Path, rep: int, rig
             continue
         o = run_one(t, llm, rigor)
         o.repeat = rep
+        o.model = _model_of(llm)
         done.add(t["id"])
         outcomes.append(o)
         failed = [k for k, v in o.checks.items() if not v]
@@ -321,6 +327,19 @@ def run_set(tasks: list[dict], llm, skip: set[str], out_dir: Path, rep: int, rig
         with open(out_dir / "results.jsonl", "a") as f:
             f.write(json.dumps(o.__dict__, ensure_ascii=False) + "\n")
     return outcomes
+
+
+def _model_of(llm) -> str:
+    try:
+        return llm.model_for("planner")
+    except Exception as e:  # noqa: BLE001 - bookkeeping only
+        return f"unknown ({type(e).__name__})"
+
+
+def gate_models(outcomes: list[Outcome]) -> list[str]:
+    """V2 N10: the models the runs used, in order. A gate measured on more than one (the engine swapped its model
+    during the eval) pins none: its results belong to no one model."""
+    return list(dict.fromkeys(o.model for o in outcomes if o.model and o.status != "skipped"))
 
 
 def _strata() -> tuple[dict | None, str]:
@@ -338,8 +357,11 @@ def summarise(outcomes: list[Outcome], a, llm, out_dir: Path) -> int:
     th = (yaml.safe_load(THRESHOLDS.read_text()) or {}).get(f"phase{a.phase}_tasks", {}).get("pass_rate", 0.75)
     fp, fp_id = _strata()
     passed = bool(ran) and rate >= th
+    used = gate_models(outcomes) or [_model_of(llm)]
+    named = ", ".join(f"`{m}`" for m in used)
     lines = [f"# Task eval — phase {a.phase} — {time.strftime('%Y-%m-%d %H:%M')}", "",
-             f"Model `{llm.model_for('planner')}`, Strata fingerprint `{fp_id}`. Pass rate **{rate:.0%}** of "
+             f"Model {named}{' (the engine changed its model during the eval: no pin)' if len(used) > 1 else ''}, "
+             f"Strata fingerprint `{fp_id}`. Pass rate **{rate:.0%}** of "
              f"{len(ran)} run (threshold {th:.0%}): **{'PASS' if passed else 'FAIL'}**.", "",
              "| Task | Result | Status | Steps | Time | Failed checks |", "| --- | --- | --- | --- | --- | --- |"]
     for o in outcomes:
@@ -364,9 +386,10 @@ def summarise(outcomes: list[Outcome], a, llm, out_dir: Path) -> int:
     if fp:
         from scout import strata_info
         (out_dir / "strata.json").write_text(json.dumps({"id": fp_id, **fp}, indent=1) + "\n")
-        if passed and a.repeats >= 3:            # a passed gate pins the Strata it passed on (X4)
-            strata_info.save_pin(fp, gate=f"phase {a.phase} tasks, {time.strftime('%Y-%m-%d')}")
-            print(f"Strata pinned: {strata_info.PIN} ({fp_id}); commit it with the results.")
+        if passed and a.repeats >= 3 and len(used) == 1:   # a passed gate pins the Strata it passed on (X4), under
+            strata_info.save_pin(fp, gate=f"phase {a.phase} tasks, {time.strftime('%Y-%m-%d')}",   # its model (N10)
+                                 model=used[0])
+            print(f"Strata pinned for {used[0]}: {strata_info.PIN} ({fp_id}); commit it with the results.")
     print(f"\nPass rate {rate:.0%} ({sum(o.passed for o in ran)}/{len(ran)}); threshold {th:.0%}. {out_dir / 'summary.md'}")
     return 0 if ran and rate >= th else 1
 

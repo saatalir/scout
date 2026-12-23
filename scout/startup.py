@@ -1,6 +1,7 @@
-"""Q1: the startup check. Before the first step of `run` or `resume`, the model server must answer and list the
-model Scout is configured to use, so a wrong `.env` fails at once with its fix instead of after a task record
-was made and the first model turn timed out.
+"""Q1: the startup check. Before the first step of `run` or `resume`, the model server must answer and list a model,
+so a wrong `.env` fails at once with its fix instead of after a task record was made and the first model turn timed
+out. V2 N10: the model is the one the server serves (scout/models.py's PICK_RULES): a STRATA_MODEL that is not
+served is no stop, the run uses the pick and says so (kind "picked"); a server that lists nothing is.
 
     problem = model_server_problem()      # None when the server is fine, else the cause and the fix
     answer = ask_models(settings)         # the same, by kind (scout doctor, V2 N9, reads it)
@@ -43,7 +44,7 @@ def settings_problem(e: ValueError) -> str:
 
 
 # What a model server's /v1/models answer was (ask_models). A new kind is one name here and its message below.
-ANSWER_KINDS = ("ok", "unreachable", "timeout", "key", "error", "no-planner", "empty", "not-listed")
+ANSWER_KINDS = ("ok", "picked", "unreachable", "timeout", "key", "error", "no-planner", "empty")
 
 
 @dataclass(frozen=True)
@@ -56,6 +57,12 @@ class ModelsAnswer:
     listing: list | None = None     # the entries as the server sent them (token_budget reuses them)
     cause: str = ""                 # the error's text (with what it wraps), the keys removed: read by doctor.CAUSES
     status: int | None = None       # the HTTP status of a refused answer
+    pick: Any = None                # V2 N10: the models.Pick a run uses (directly, when the server lists any)
+
+    @property
+    def usable(self) -> bool:
+        """A run can start on it: the server serves STRATA_MODEL (ok) or another model it picks (picked)."""
+        return self.kind in ("ok", "picked")
 
     @property
     def answered(self) -> bool:
@@ -76,26 +83,10 @@ def error_text(e: BaseException) -> str:
     return "\n".join(parts)
 
 
-def served_hint(models: list[str] | tuple[str, ...]) -> str:
-    """What STRATA_MODEL would use the model served now, and whether the last passed gate was measured on it
-    (evals/strata_pin.json). Scout never switches by itself (AGENTS.md rule 1: the model is pinned in .env)."""
-    if not models:
-        return ""
-    served = models[0]
-    text = f" STRATA_MODEL={served} would use the model it serves now; Scout never switches by itself."
-    from . import strata_info
-    pin = strata_info.load_pin() or {}
-    pinned = (pin.get("fingerprint") or {}).get("model")
-    if pinned and pinned != served:
-        text += (f" The last passed gate ({pin.get('gate') or 'evals/strata_pin.json'}) was measured on {pinned!r}, "
-                 f"not {served!r}: rerun the gates (python -m evals.run --repeats 3) before trusting results on it.")
-    return text
-
-
 def ask_models(settings: Settings, *, timeout: float = CHECK_SECONDS, http_client: Any = None) -> ModelsAnswer:
     """The model server's model list, judged: does it answer, accept the key, list what Scout asks for? Respects
     SCOUT_ROUTER: through LiteLLM the proxy must list the role `planner` (Scout's main loop asks for it); directly,
-    Strata must list STRATA_MODEL, or only answer when STRATA_MODEL=auto."""
+    Strata must list a model: STRATA_MODEL (ok), else the one scout/models.py picks (picked, with its note)."""
     from openai import OpenAI
     url = f"{settings.base_url}/models"
     litellm = settings.router == "litellm"
@@ -141,19 +132,13 @@ def ask_models(settings: Settings, *, timeout: float = CHECK_SECONDS, http_clien
                 f"{', '.join(models[:8]) or 'nothing'}). Fix: render and load config/litellm.template.yaml, "
                 "or set SCOUT_ROUTER=direct in .env."), **found)
         return ModelsAnswer("ok", **found)
-    wanted = settings.strata_model
-    if not wanted or wanted == "auto":
-        if not models:
-            return ModelsAnswer("empty", message=(
-                f"the model server at {url} lists no models. Fix: load a model in Strata, or check {url_var} in "
-                ".env."), **found)
-        return ModelsAnswer("ok", **found)
-    if wanted not in models:
-        return ModelsAnswer("not-listed", message=(
-            f"the model server at {url} does not list STRATA_MODEL={wanted!r} (it lists: "
-            f"{', '.join(models[:8]) or 'nothing'}). Fix: set STRATA_MODEL in .env to a listed model, or load "
-            f"{wanted!r} in Strata.{served_hint(models)}"), **found)
-    return ModelsAnswer("ok", **found)
+    from . import models as picking
+    if not models:
+        return ModelsAnswer("empty", message=(
+            f"the model server at {url} lists no models. Fix: load a model in Strata, or check {url_var} in "
+            ".env."), **found)
+    chosen = picking.pick(settings.strata_model, listing) or picking.pick(settings.strata_model, models)
+    return ModelsAnswer("picked" if chosen.switched else "ok", pick=chosen, **found)
 
 
 def model_server_problem(settings: Settings | None = None, *, timeout: float = CHECK_SECONDS,

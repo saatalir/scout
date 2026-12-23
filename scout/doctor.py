@@ -19,7 +19,8 @@ Safe fallbacks only. The user may list alternatives: STRATA_BASE_URL_ALTERNATES 
 SCOUT_VM_HOST_ALTERNATES (the browser host). The first that answers and passes the same checks is used for that run
 (`startup` sets it in this process's environment, never in .env), and the run says which one. A changed host key is
 never an alternative: it stops. Nothing here changes routing, the Tor choice, keys or known_hosts, and nothing
-switches the pinned model: a served model that is not STRATA_MODEL is named with the setting that would use it.
+writes .env: V2 N10, a STRATA_MODEL the server does not serve is no failure, the run uses the model scout/models.py
+picks (in this process only) and the model probe says which, why, and the setting that makes it permanent.
 """
 
 from __future__ import annotations
@@ -408,6 +409,14 @@ class ModelCheck:
     refused: list[str]               # alternates refused as malformed
     unused: bool = False             # alternates are set, but SCOUT_ROUTER=litellm does not use them
 
+    @property
+    def run_settings(self) -> Any:
+        """The settings a run uses: the candidate's, with the model scout/models.py picked (V2 N10)."""
+        p = getattr(self.answer, "pick", None)
+        if p is not None and p.switched and self.settings.router == "direct":
+            return dataclasses.replace(self.settings, strata_model=p.model)
+        return self.settings
+
 
 def model(ctx: Context) -> ModelCheck:
     def make() -> ModelCheck:
@@ -418,12 +427,18 @@ def model(ctx: Context) -> ModelCheck:
         unused = bool(alts or refused) and not direct      # said whenever they are set: LiteLLM does not use them
         urls: list[str | None] = [None] + ([a for a in alts if a != s.strata_base_url] if direct else [])
         tried = []
+        picked = None                     # V2 N10: the first that serves another model, when none serves STRATA_MODEL
         for url in urls:
             cand = s if url is None else dataclasses.replace(s, strata_base_url=url)
             answer = startup.ask_models(cand, timeout=ctx.http_seconds, http_client=ctx.http_client)
             tried.append((cand.base_url, answer))
             if answer.kind == "ok":
                 return ModelCheck(cand, answer, True, url, tried, refused, unused)
+            if answer.kind == "picked" and picked is None:
+                picked = (cand, answer, url)
+        if picked is not None:
+            cand, answer, url = picked
+            return ModelCheck(cand, answer, True, url, tried, refused, unused)
         # none passed: report on the first that answered as a model server (it is there; its key or model is the
         # problem). An alternate that answered with an error (a 404, a 500) is no model server: the configured URL's
         # own failure is what is reported, the alternates listed with it.
@@ -500,8 +515,10 @@ def _p_model_server(ctx: Context) -> Result:
     if c.chosen and c.alternate:
         primary_url, primary = c.tried[0]
         why = primary.message.partition(" Fix: ")[0] if primary.message else primary.kind
+        serves = (f"serves STRATA_MODEL={s.strata_model}" if c.answer.kind == "ok"
+                  else f"serves {c.run_settings.strata_model}")
         return Result(WARN, f"{var} ({primary_url}) failed the checks: {why}. The alternate {c.alternate} answers, "
-                            f"accepts the key and serves STRATA_MODEL={s.strata_model}: it is used for this run "
+                            f"accepts the key and {serves}: it is used for this run "
                             f"(STRATA_BASE_URL_ALTERNATES).{note}",
                       f"if the server moved for good, set {var}={c.alternate} in .env",
                       use={"STRATA_BASE_URL": c.alternate})
@@ -543,33 +560,36 @@ def _p_api_key(ctx: Context) -> Result:
 
 
 def _p_model(ctx: Context) -> Result:
-    from .startup import served_hint
+    """V2 N10: the model a run uses. STRATA_MODEL served: OK. Not served (or STRATA_MODEL=auto): the pick of
+    scout/models.py, a note (WARN) with why and the setting that makes it permanent, used for this run (`use`, in
+    this process only). Nothing listed: FAIL. The pin says which model the gates were measured on, as a note."""
+    from . import strata_info
     c = model(ctx)
     s, a = c.settings, c.answer
     if s.router == "litellm":
         if a.kind == "no-planner":
             detail, _, fix = (a.message or "").partition(" Fix: ")
             return Result(FAIL, detail.rstrip("."), fix.rstrip("."))
-        return Result(OK, "the proxy lists the role 'planner'")
+        return Result(OK, "the proxy lists the role 'planner' (its template maps the roles to models)")
     if a.kind == "empty":
         return Result(FAIL, f"{s.base_url} lists no models", "load a model in Strata, or check STRATA_BASE_URL in .env")
-    if a.kind == "not-listed":
-        served = list(a.models)
-        return Result(FAIL, f"{s.base_url} does not serve STRATA_MODEL={s.strata_model!r}: it serves "
-                            f"{', '.join(served[:8])}.{served_hint(served)}",
-                      f"set STRATA_MODEL={served[0]} in .env to use it (then rerun the gates), or load "
-                      f"{s.strata_model!r} in Strata")
-    if s.strata_model in ("", "auto"):
-        first = a.models[0] if a.models else "?"
-        return Result(WARN, f"STRATA_MODEL=auto: Scout takes the first listed model ({first}), so a swapped model "
-                            "goes unnoticed", f"pin it: set STRATA_MODEL={first} in .env")
-    return Result(OK, f"STRATA_MODEL={s.strata_model} is served")
+    p = a.pick
+    running = p.model if p is not None else s.strata_model
+    measured, said = strata_info.measured_note(running)
+    if p is not None and p.switched:
+        served = ", ".join(a.models[:8]) + (" …" if len(a.models) > 8 else "")
+        return Result(WARN, f"{p.note(s.base_url)} It serves {served}. {said[:1].upper()}{said[1:]}.",
+                      f"set STRATA_MODEL={p.model} in .env to keep it", use={"STRATA_MODEL": p.model})
+    if not measured and said and strata_info.latest_model():     # gates measured on another model: a note
+        return Result(WARN, f"STRATA_MODEL={running} is served. {said[:1].upper()}{said[1:]}.",
+                      "rerun the gates on it before trusting results (a passed gate pins it)")
+    return Result(OK, f"STRATA_MODEL={running} is served" + (f"; {said}" if said else ""))
 
 
 def _p_answer_budget(ctx: Context) -> Result:
     from . import startup
     c = model(ctx)
-    b = startup.token_budget(c.settings, timeout=ctx.answer_seconds, http_client=ctx.http_client,
+    b = startup.token_budget(c.run_settings, timeout=ctx.answer_seconds, http_client=ctx.http_client,
                              listing=c.answer.listing)
     if b.problem:
         detail, _, fix = b.problem.partition(" Fix: ")
@@ -611,14 +631,54 @@ def _p_strata_pin(ctx: Context) -> Result:
     ctx.cache["fingerprint"] = fp         # V2 N8: its slots are the engine's (StartupReport.slots)
     if not any(fp.get(k) for k in strata_info.FIELDS if k != "version"):
         return dataclasses.replace(none, detail=none.detail.format(why="nothing Scout knows in them"))
-    diff = strata_info.differences(fp, pin)
+    running = c.run_settings.strata_model
+    own = strata_info.pin_for(running)
+    if own is None:                       # V2 N10: the model probe says which model the gates were measured on
+        return Result(OK, f"fingerprint {strata_info.fingerprint_id(fp)}; no gate was measured on {running} to "
+                          "compare it with")
+    diff = strata_info.differences(fp, own)
     if not diff:
-        return Result(OK, f"matches the last passed gate ({strata_info.fingerprint_id(fp)})")
-    gate = (pin or {}).get("gate") or "none yet"
-    return Result(WARN, f"not the Strata the last gate passed on (gate: {gate}): {'; '.join(diff)[:300]}. A run "
-                        "works; the eval runner does not call a gate passed on another Strata",
+        return Result(OK, f"matches the last passed gate on {running} ({strata_info.fingerprint_id(fp)})")
+    gate = own.get("gate") or "none yet"
+    return Result(WARN, f"not the Strata the last gate on {running} passed on (gate: {gate}): "
+                        f"{'; '.join(diff)[:300]}. A run works; this is a note, never a gate",
                   "rerun `python -m evals.run --repeats 3` and the task gates before trusting results; a passed gate "
                   "writes the new pin")
+
+
+ABILITY_SECONDS = 60.0          # each call of the abilities probe (a reasoning model takes a while), once per model
+
+
+def _p_abilities(ctx: Context) -> Result:
+    """V2 N10: what the model a run uses can do (scout/models.py's ABILITIES): from $SCOUT_HOME/models.json, the
+    missing ones probed now (a few short calls, once per model and engine fingerprint). A model that calls no tools
+    is a FAIL (Scout's planner needs them); a probe that failed is a WARN (its fallback holds for this run)."""
+    from . import models
+    from .engine import engine
+    from .llm import LLM
+    c = model(ctx)
+    s = c.run_settings
+    seconds = max(ctx.answer_seconds, ABILITY_SECONDS)
+    llm = LLM(s, timeout=seconds, http_client=ctx.http_client)
+    try:
+        llm.use_listing(c.answer.listing)
+        key = models.key_for(llm)
+        with engine().slot("startup check", wait=seconds):     # V2 N8: as every model call
+            ab = models.probe(llm, key, fingerprint=ctx.cache.get("fingerprint"))
+    except models.NoModel as e:
+        return Result(FAIL, str(e), "load a model in Strata, or set STRATA_MODEL in .env to one it serves")
+    finally:
+        if ctx.http_client is None:
+            llm.client.close()
+    ctx.cache["abilities"] = ab
+    if ab.problem:
+        return Result(FAIL, ab.problem, "load a model that calls tools, or set STRATA_MODEL in .env to one; "
+                                        f"`python -m scout models --forget {key}` probes it again")
+    failed = [n for n, src in ab.sources.items() if src.startswith("fallback")]
+    if failed:
+        return Result(WARN, f"{key}: {ab.summary()}", "run `python -m scout doctor` again once the model answers "
+                                                      "quickly (the failed probes are asked again)")
+    return Result(OK, f"{key}: {ab.summary()}")
 
 
 # -- the browser host -----------------------------------------------------------------------------------------------
@@ -1332,9 +1392,11 @@ PROBES: tuple[Probe, ...] = (
           startup="stop", after=("settings",)),
     Probe("api-key", "the model server answering", _p_api_key, startup="stop", after=("model-server",)),
     Probe("model", "the model server accepting the key", _p_model, startup="stop", after=("api-key",)),
-    Probe("answer-budget", "the pinned model served (one short call)", _p_answer_budget, after=("model",)),
+    Probe("answer-budget", "the model a run uses (one short call)", _p_answer_budget, after=("model",)),
     Probe("strata-pin", "Strata's /props and /health; evals/strata_pin.json", _p_strata_pin, startup="note",
           after=("api-key",)),
+    Probe("abilities", "the model a run uses (a few short calls, once per model: $SCOUT_HOME/models.json)",
+          _p_abilities, startup="stop", after=("model",)),
     Probe("browser-config", "config/browsers.yaml and the site profiles", _p_browser_config, startup="note"),
     Probe("vm-name", "SCOUT_WHERE=vm; a name lookup", _p_vm_name, startup="note", after=("browser-config",)),
     Probe("vm-ssh", "SCOUT_WHERE=vm; ssh and Scout's key", _p_vm_ssh, startup="note", after=("browser-config",)),
@@ -1353,6 +1415,10 @@ PROBES: tuple[Probe, ...] = (
 
 # -- the startup subset and the output ------------------------------------------------------------------------------
 
+# Why a run uses a value other than .env's, by variable (StartupReport's note); anything else is an alternate listed.
+USE_WHY = {"STRATA_MODEL": "the model the server serves, picked by scout/models.py"}
+
+
 @dataclass
 class StartupReport:
     problem: str | None = None                       # a probe marked "stop" failed: the run does not start
@@ -1360,6 +1426,7 @@ class StartupReport:
     use: dict[str, str] = field(default_factory=dict)   # the alternates in use for this run
     listing: list | None = None                      # the model list, for the token-budget probe
     slots: int | None = None                         # V2 N8: the engine's slots, from the Strata fingerprint
+    abilities: Any = None                            # V2 N10: the models.Abilities of the model the run uses
 
 
 def startup(ctx: Context | None = None) -> StartupReport:
@@ -1381,9 +1448,11 @@ def startup(ctx: Context | None = None) -> StartupReport:
         report.use.update(r.use)
     for var, value in report.use.items():
         os.environ[var] = value
-        report.notes.append(f"this run uses {var}={value} (an alternate you listed; .env is unchanged).")
+        why = USE_WHY.get(var, "an alternate you listed")
+        report.notes.append(f"this run uses {var}={value} ({why}; .env is unchanged).")
     if "model" in ctx.cache:
         report.listing = ctx.cache["model"].answer.listing
+    report.abilities = ctx.cache.get("abilities")
     slots = (ctx.cache.get("fingerprint") or {}).get("slots")
     if isinstance(slots, int) and not isinstance(slots, bool) and slots > 0:
         report.slots = slots

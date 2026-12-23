@@ -159,10 +159,15 @@ def test_check_passes_when_the_model_is_listed():
     assert startup.model_server_problem(settings(strata_model="auto"), http_client=models_client(["x"])) is None
 
 
-def test_check_names_a_wrong_model_and_the_fix():
-    p = startup.model_server_problem(settings(), http_client=models_client(["other"]))
-    assert "STRATA_MODEL='the-model'" in p and "other" in p and ".env" in p
-    assert "http://model.invalid/v1/models" in p
+def test_a_model_that_is_not_served_is_no_stop_and_an_empty_server_is():
+    """V2 N10: a STRATA_MODEL the server does not serve is no longer a problem (the run uses the pick); a server
+    that lists nothing still is, with the URL and the fix."""
+    assert startup.model_server_problem(settings(), http_client=models_client(["other"])) is None
+    a = startup.ask_models(settings(), http_client=models_client(["other"]))
+    assert a.kind == "picked" and a.pick.model == "other" and a.pick.rule == "only"
+    assert "STRATA_MODEL=other" in a.pick.note()
+    p = startup.model_server_problem(settings(), http_client=models_client([]))
+    assert "lists no models" in p and "http://model.invalid/v1/models" in p and "STRATA_BASE_URL" in p
 
 
 def test_check_through_litellm_wants_the_planner_role():
@@ -218,12 +223,20 @@ def test_run_with_a_dead_url_exits_and_leaves_no_record(stub_scout, monkeypatch,
     assert TaskRecord.list_ids() == [] and stub_scout.made == []
 
 
-def test_run_with_a_wrong_model_exits_and_leaves_no_record(stub_scout, monkeypatch, capsys):
+def test_run_on_a_server_that_lists_no_model_exits_and_leaves_no_record(stub_scout, monkeypatch, capsys):
+    monkeypatch.setattr(scout.cli, "startup_check", lambda: startup.model_server_problem(
+        settings(strata_model="wrong"), http_client=models_client([])))
+    assert scout.cli.main(["run", "--no-tor", "find something"]) == 1
+    assert "lists no models" in capsys.readouterr().err
+    assert TaskRecord.list_ids() == []
+
+
+def test_run_with_a_model_that_is_not_served_starts(stub_scout, monkeypatch):
+    """V2 N10: plug and play: another model served is used, the run starts."""
     monkeypatch.setattr(scout.cli, "startup_check", lambda: startup.model_server_problem(
         settings(strata_model="wrong"), http_client=models_client(["the-model"])))
-    assert scout.cli.main(["run", "--no-tor", "find something"]) == 1
-    assert "STRATA_MODEL='wrong'" in capsys.readouterr().err
-    assert TaskRecord.list_ids() == []
+    assert scout.cli.main(["run", "--no-tor", "find something"]) == 0
+    assert len(TaskRecord.list_ids()) == 1
 
 
 @pytest.mark.parametrize("extra", [[], ["--unattended"]])

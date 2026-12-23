@@ -230,20 +230,25 @@ def test_a_closed_port_names_the_cause_and_the_variable(env):
     assert time.monotonic() - t0 < 15                       # short timeouts: seconds, not minutes
 
 
-def test_another_model_served_is_named_with_the_setting_and_never_taken(env, servers, monkeypatch):
+def test_another_model_served_is_used_for_the_run_with_the_setting_and_the_measured_note(env, servers, monkeypatch,
+                                                                                          tmp_path):
+    """V2 N10 (was: never taken): the run uses the model the server serves, says why and the setting that keeps
+    it, and says which model the gates were measured on; .env is not written, only this process's environment."""
     s = servers(models=("other-model",))
     monkeypatch.setenv("STRATA_BASE_URL", s.url)
-    monkeypatch.setattr(strata_info, "load_pin", lambda path=None: {"gate": "phase 3", "fingerprint": {
-        "model": "the-model"}})
+    pin = tmp_path / "pin.json"
+    strata_info.save_pin({"model": "the-model"}, "phase 3", pin)
+    monkeypatch.setattr(strata_info, "PIN", pin)
     r = results()
     assert r["model-server"].status == "OK" and r["api-key"].status == "OK"
     m = r["model"]
-    assert m.status == "FAIL" and "other-model" in m.detail and "STRATA_MODEL=other-model" in m.fix
-    assert "never switches" in m.detail and "measured on 'the-model'" in m.detail and "phase 3" in m.detail
-    report = doctor.startup(ctx())                          # a run does not start, and keeps the pinned model
-    assert report.problem and "STRATA_MODEL=other-model" in report.problem
-    assert os.environ["STRATA_MODEL"] == "the-model"
-    assert not any(h.startswith("/v1/chat") for h in s.hits)
+    assert m.status == "WARN" and m.use == {"STRATA_MODEL": "other-model"}
+    assert "STRATA_MODEL=the-model is not served" in m.detail and "this run uses other-model" in m.detail
+    assert "only model" in m.detail and "STRATA_MODEL=other-model" in m.fix
+    assert "measured on the-model (phase 3), running other-model" in m.detail.lower()
+    report = doctor.startup(ctx())                          # the run starts, on the model served
+    assert report.problem is None and os.environ["STRATA_MODEL"] == "other-model"
+    assert any("STRATA_MODEL=other-model" in n and ".env is unchanged" in n for n in report.notes)
 
 
 def test_a_401_names_the_key_variable_and_never_shows_the_key(env, servers, monkeypatch):
@@ -257,22 +262,23 @@ def test_a_401_names_the_key_variable_and_never_shows_the_key(env, servers, monk
     assert doctor.startup(ctx()).problem.count("STRATA_API_KEY") >= 1
 
 
-def test_the_model_server_and_the_pin_pass(env, servers, monkeypatch):
+def test_the_model_server_and_the_pin_pass(env, servers, monkeypatch, tmp_path):
     props = {"/props": {"model_alias": "the-model", "total_slots": 1, "default_generation_settings": {"n_ctx": 4096}},
              "/health": {"service": "strata"}}
     s = servers(props=props)
     monkeypatch.setenv("STRATA_BASE_URL", s.url)
     fp = strata_info.fingerprint(s.url, KEY)
-    monkeypatch.setattr(strata_info, "load_pin", lambda path=None: {"gate": "g", "fingerprint": fp})
+    pin = tmp_path / "pin.json"
+    monkeypatch.setattr(strata_info, "PIN", pin)
+    strata_info.save_pin(fp, "g", pin)
     r = results()
     assert [r[n].status for n in ("settings", "model-server", "api-key", "model", "answer-budget", "strata-pin")] == \
         ["OK"] * 6
-    monkeypatch.setattr(strata_info, "load_pin", lambda path=None: {"gate": "g", "fingerprint": {
-        **fp, "model": "older-model", "n_ctx": 1048576, "slots": 4, "template_sha256": "abc"}})
-    pin = results()["strata-pin"]
-    assert pin.status == "WARN"                                   # a run works; the gate is for another Strata
-    assert "model: 'older-model' -> 'the-model'" in pin.detail and "n_ctx" in pin.detail and "slots" in pin.detail
-    assert "template_sha256" in pin.detail and "evals.run" in pin.fix
+    strata_info.save_pin({**fp, "n_ctx": 1048576, "slots": 4, "template_sha256": "abc"}, "g", pin, model="the-model")
+    pin_r = results()["strata-pin"]
+    assert pin_r.status == "WARN"                                 # a run works; a note, never a gate
+    assert "n_ctx" in pin_r.detail and "slots" in pin_r.detail
+    assert "template_sha256" in pin_r.detail and "evals.run" in pin_r.fix and "never a gate" in pin_r.detail
 
 
 def test_a_model_that_is_not_loaded_fails_the_answer_probe_with_its_cause(env, servers, monkeypatch):
@@ -297,15 +303,30 @@ def test_the_alternates_are_tried_in_order_and_the_first_that_passes_is_used(env
     assert any(f"STRATA_BASE_URL={good.url}" in n and ".env is unchanged" in n for n in report.notes)
 
 
-def test_no_alternate_passing_reports_each_and_the_run_does_not_start(env, servers, monkeypatch):
+def test_an_alternate_serving_another_model_is_used_when_none_serves_strata_model(env, servers, monkeypatch):
+    """V2 N10 (was: the run does not start): the alternate answers with another model; it is used, with the model
+    it serves, both for this run only."""
     wrong = servers(models=("other",))
     monkeypatch.setenv("STRATA_BASE_URL_ALTERNATES", wrong.url)
     primary = os.environ["STRATA_BASE_URL"]
     r = results()
+    ms = r["model-server"]
+    assert ms.status == "WARN" and wrong.url in ms.detail and ms.use == {"STRATA_BASE_URL": wrong.url}
+    assert primary in ms.detail and "serves other" in ms.detail
+    assert r["model"].status == "WARN" and r["model"].use == {"STRATA_MODEL": "other"}
+    report = doctor.startup(ctx())
+    assert report.problem is None
+    assert os.environ["STRATA_BASE_URL"] == wrong.url and os.environ["STRATA_MODEL"] == "other"
+
+
+def test_no_alternate_answering_reports_each_and_the_run_does_not_start(env, servers, monkeypatch):
+    empty = servers(models=())
+    monkeypatch.setenv("STRATA_BASE_URL_ALTERNATES", empty.url)
+    primary = os.environ["STRATA_BASE_URL"]
+    r = results()
     ms = r["model-server"]                                        # the one that answered, named, and not used
-    assert ms.status == "WARN" and wrong.url in ms.detail and "not used" in ms.detail and not ms.use
-    assert primary in ms.detail and "STRATA_BASE_URL" in ms.fix
-    assert r["model"].status == "FAIL" and "STRATA_MODEL=other" in r["model"].fix
+    assert ms.status == "WARN" and empty.url in ms.detail and "not used" in ms.detail and not ms.use
+    assert r["model"].status == "FAIL" and "lists no models" in r["model"].detail
     assert doctor.startup(ctx()).problem
     assert os.environ["STRATA_BASE_URL"] == primary
 
