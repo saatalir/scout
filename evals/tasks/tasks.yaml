@@ -287,7 +287,7 @@ tasks:
 
   # ---------------------------------------------------------------- phase 5: computer use on the desktop (V2 C6;
   # gate G5 when it is defined). Run alone: python -m evals.phase_tasks --phase 5 --phase-only
-  - id: d01-desktop-save-dialog
+  - id: k01-desktop-save-dialog
     phase: 5
     objective: >-
       In the disposable desktop (desktop_open), open https://www.rfc-editor.org/rfc/rfc2549.txt in its browser

@@ -919,7 +919,7 @@ def test_computer_act_through_the_real_desktop_its_backend_and_the_desk_helper(v
 def test_the_desktop_eval_task_is_its_own_phase_and_its_check_reads_the_file_the_desktop_left():
     from evals.phase_tasks import evaluate, load_tasks
     tasks = {t["id"]: t for t in load_tasks()}
-    task = tasks["d01-desktop-save-dialog"]
+    task = tasks["k01-desktop-save-dialog"]
     assert task["phase"] == 5 and task["needs"] == ["desktop"]
     rec = TaskRecord.create("x", tor=False)
     rec.status, rec.report = "done", "A joke RFC about IP over avian carriers."
