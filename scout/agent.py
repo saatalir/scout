@@ -591,6 +591,10 @@ class Scout:
         if out.get("out_of_time"):
             res["error"] = "the step's time was up before every location was tried"
             res["next"] = "Call the same tool again with the same arguments to try the locations left."
+        elif out["tried"] and all(t.get("truncated") for t in out["tried"]):
+            res["next"] = ("Every location served this file cut off (no end marker), and none had the rest. Scout "
+                           "does not repair files: find another copy, or hand_to_human with expected_file (a copy the "
+                           "person repairs elsewhere is filed as reconstructed, not verified).")
         elif not (a.get("expected_title") or a.get("doi") or a.get("arxiv")):
             res["next"] = ("Call the same tool again with the same url plus expected_title (and doi or arxiv "
                            "if known): Scout then looks the work up and tries its other copies. Do not explore "
