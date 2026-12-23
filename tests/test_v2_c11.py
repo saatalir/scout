@@ -616,7 +616,6 @@ def test_the_agent_opens_your_own_desktop_bound_to_the_app_and_acts_there(monkey
     assert "Send to Bob" not in json.dumps(results) and "Secret chat" not in json.dumps(results)
     assert made["bus"].log["acted"] == [["new", "click"]]
     assert results[2].get("closed") is True and made["source"].stopped
-    tools = model.seen[0][1]                                         # the planner's first request
     assert out.desktop == "local" and out.app == "gedit"
     saved = json.loads((out.dir / "task.json").read_text())
     assert saved["desktop"] == "local" and saved["app"] == "gedit"

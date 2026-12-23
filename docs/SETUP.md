@@ -527,7 +527,8 @@ its pid and its start time, so a later process that reuses the pid is never take
   setting is refused with that fix.
 
 **What it never does there.** Open anything (`open` is refused: it would start another app), act in another app,
-use the vision tools, type a password, solve a CAPTCHA. Every gate of the VM desktop still applies (§12, "What the
+use the vision tools, type a password, solve a CAPTCHA. With the task's Tor choice on it is not opened at all (as on
+the VM: what the app sends would not go through Tor). Every gate of the VM desktop still applies (§12, "What the
 desktop gate asks"), and since this desktop is not disposable, Return on a terminal line Scout cannot fully know,
 or on a fully known line that destroys work or stops the machine (`rm -rf src`, `git reset --hard`, `shutdown`),
 asks you in every mode (deny mode: refused).
