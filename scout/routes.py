@@ -5,8 +5,9 @@ The person lists the routes a task may use, in order (`SCOUT_ROUTES=tor,direct`;
 (`TaskRecord.routes`, `run/resume --routes`), like the Tor choice was. Scout never uses a route that is not listed.
 
 - `ROUTES`, one table: each route's name, how a request leaves, how its cheap check works, its browser profile (the
-  `search` key of config/browsers.yaml naming it) and whether it is built yet (`vpn` is declared and unavailable until
-  N2; its check says so).
+  `search` key of config/browsers.yaml naming it) and whether it is built. V2 N2: `vpn` is PIA on the browser VM
+  (scout/vpn.py: gluetun in its own network namespace, an HTTP proxy on the VM's 127.0.0.1 only, reached through
+  an SSH tunnel; the browser profile `research-vpn` on the VM uses it directly).
 - `scout.net.http_client(routes)` opens every listed route that can be opened and picks, per request, the first
   listed route not known to be bad for that host (`Verdicts.order`). With `tor` alone every guarantee of rule 10
   stays: nothing ever goes direct, and a Tor route that cannot be opened is `TorUnavailable`, which stops the task.
@@ -14,11 +15,12 @@ The person lists the routes a task may use, in order (`SCOUT_ROUTES=tor,direct`;
   verdict (`WORKED_SECONDS`, `FAILED_SECONDS`), kept in the task record (`TaskRecord.route_verdicts`). The host `*`
   is the route as a whole (its start check).
 - `start_check(rec)`: one cheap check per listed route when a run starts (Tor: the SOCKS5 greeting through the
-  tunnel, as `scout doctor` does; direct: nothing to open; vpn: not built yet). A route that fails it is not used in
-  that run; with none left the run stops (`RouteUnavailable`, `TorUnavailable` when Tor was the one asked for).
+  tunnel, as `scout doctor` does; direct: nothing to open; vpn: the container ensured and one CONNECT through the
+  tunnel). A route that fails it is not used in that run; with none left the run stops (`RouteUnavailable`;
+  `TorUnavailable` when Tor was listed, `VpnUnavailable` when the vpn was).
 - The browser follows the same choice: a run's browser goes the first listed route that has a browser profile and
   passed its check (`browser_route`, kept in `state["browser_route"]` for the run); `research` (direct),
-  `research-tor` (tor) today, the profile name `research-vpn` reserved for N2 (`search.vpn_profile`).
+  `research-tor` (tor), `research-vpn` (vpn, `search.vpn_profile`).
 """
 
 from __future__ import annotations
@@ -47,7 +49,7 @@ EVIDENCE_CHARS = 200
 CHECK_SECONDS = 8.0                  # a start check's own time limit
 REFUSAL_STATUS = frozenset({403, 429, 451})   # an answer that says "not from here": the next listed route may do
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})   # requests sent again on the next route within one call
-VPN_PROFILE = "research-vpn"         # reserved for N2's browser profile
+VPN_PROFILE = "research-vpn"         # N2: the vpn route's browser profile (search.vpn_profile)
 
 
 class RouteError(ValueError):
@@ -56,6 +58,11 @@ class RouteError(ValueError):
 
 class RouteUnavailable(RuntimeError):
     """No listed route could be used. Scout never takes a route that is not listed."""
+
+
+class VpnUnavailable(RouteUnavailable):
+    """V2 N2: the vpn route cannot be used (the container, its tunnel or the SSH tunnel to its proxy). Never another
+    route instead, unless the task lists it."""
 
 
 # -- the table --------------------------------------------------------------------------------------------------------
@@ -93,12 +100,14 @@ def _check_tor() -> str | None:
         return str(e)
 
 
-VPN_NOT_BUILT = ("the vpn route is declared but not built yet (V2 N2, the PIA route on the VM): list tor or direct "
-                 "instead (SCOUT_ROUTES or --routes)")
-
-
 def _open_vpn(stack: ExitStack) -> str:
-    raise RouteUnavailable(VPN_NOT_BUILT)
+    from . import vpn
+    return vpn.open_route(stack)
+
+
+def _check_vpn() -> str | None:
+    from . import vpn
+    return vpn.check_route()
 
 
 def _open_direct(stack: ExitStack) -> None:
@@ -111,9 +120,12 @@ ROUTES: dict[str, Route] = {r.name: r for r in (
           "the SOCKS5 greeting through the tunnel, as `scout doctor` does; nothing is sent through it",
           "tor_profile", True, _open_tor, _check_tor, httpx.Timeout(60.0, connect=30.0), attempts=5,
           max_elapsed=180.0),
-    Route(VPN, "through a VPN (PIA on the VM)", "not built yet: N2 adds a proxy on the VM's 127.0.0.1 reached through "
-          "the SSH tunnel", "none yet: always unavailable until N2", "vpn_profile", False, _open_vpn,
-          lambda: VPN_NOT_BUILT),
+    Route(VPN, "through a VPN (PIA on the browser VM)", "an HTTP proxy (CONNECT carries the host name: no DNS here) "
+          "on the VM's 127.0.0.1, reached through an SSH tunnel; the container (scout/vpn.py) leaves through PIA only",
+          "the container ensured (secrets by name, the pinned image, the configuration label, the tunnel up), then "
+          "one CONNECT through the SSH tunnel that the proxy accepts or refuses; nothing reaches a third-party site",
+          "vpn_profile", True, _open_vpn, _check_vpn, httpx.Timeout(45.0, connect=20.0), attempts=4,
+          max_elapsed=120.0),
     Route(DIRECT, "directly", "from this machine, with its own address", "nothing to open: always available",
           "profile", True, _open_direct, lambda: None),
 )}
@@ -325,13 +337,16 @@ def unavailable_error(routes: Sequence[str], problems: dict[str, str | None]) ->
     why = "; ".join(f"{n}: {problems.get(n) or 'not usable'}" for n in routes)
     if TOR in routes:
         return TorUnavailable(f"no listed route can be used ({why}); Scout never takes a route that is not listed")
+    if VPN in routes:
+        return VpnUnavailable(f"no listed route can be used ({why}); Scout never takes a route that is not listed")
     return RouteUnavailable(f"no listed route can be used ({why}); Scout never takes a route that is not listed")
 
 
 def start_check(rec: Any) -> dict[str, str | None]:
     """The run's start: every listed route checked once (route-wide verdicts in the record), then the browser's route
     for this run (`state["browser_route"]`). Raises RouteUnavailable (TorUnavailable when tor is listed) when no
-    listed route passed. Tests replace this function (tests/conftest.py) unless they test it."""
+    listed route passed (TorUnavailable when tor is listed, else VpnUnavailable when vpn is). Tests replace this
+    function (tests/conftest.py) unless they test it."""
     return choose(rec, check_routes(list(rec.routes or ()), verdicts_of(rec)))
 
 
@@ -342,12 +357,24 @@ def choose(rec: Any, problems: dict[str, str | None]) -> dict[str, str | None]:
     usable = [n for n in routes if problems.get(n) is None]
     if not usable:
         raise unavailable_error(routes, problems)
-    browser = next((n for n in usable if ROUTES[n].browser), None)
+    browser = next((n for n in usable if ROUTES[n].browser and _profile_configured(n)), None)
     if browser is None:
         rec.state.pop("browser_route", None)
     else:
         rec.state["browser_route"] = browser
     return problems
+
+
+def _profile_configured(route: str) -> bool:
+    """Whether config/browsers.yaml names this route's browser profile for the current SCOUT_WHERE (N2: no vpn
+    profile in local mode, so the run's browser takes the next listed route). A config that cannot be read: True
+    (the browser itself then says what is wrong)."""
+    try:
+        from .browser.config import load_browser_config
+        cfg = load_browser_config()
+    except Exception:  # noqa: BLE001
+        return True
+    return bool(getattr(cfg.search, ROUTES[route].profile_key or "", None))
 
 
 def verdicts_of(rec: Any) -> Verdicts:
@@ -377,8 +404,8 @@ def browser_profile(cfg: Any, rec: Any) -> tuple[str, str]:
     route = browser_route(rec)
     if route is None:
         raise RouteUnavailable(f"none of this task's routes ({', '.join(rec.routes or ()) or 'none'}) has a browser "
-                               "profile yet (vpn comes with N2): the browser is not used. Fix: start a task that "
-                               "lists tor or direct")
+                               "profile yet: the browser is not used. Fix: start a task that lists tor, vpn or "
+                               "direct")
     name = getattr(cfg.search, ROUTES[route].profile_key or "", None)
     if not name:
         raise RouteUnavailable(f"the task's browser goes {route}, and config/browsers.yaml names no "

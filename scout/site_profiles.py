@@ -16,10 +16,11 @@ personal (the sites a person signs in to), so they live in `$SCOUT_HOME/site-pro
 A site profile's sites are stored domains as the vault keeps them (scout/sitematch.py): a page belongs to a site
 profile when its host is one of its sites or a subdomain of one (http or https only); the most specific site wins.
 
-A site profile based on a Tor profile routes through Tor. A task never uses a site profile whose route differs from
-its Tor choice: it does not move there (the tool result says why), and a `--slot` that contradicts it is refused at
-start. The same site may belong to two site profiles when their routes differ (one through Tor, one not), so a
-task of either Tor choice has one to move to. `move_for` is the one rule for when a task's browser moves.
+A site profile goes the route of its base (`profile_route`): through Tor when its base is a Tor profile, through the
+VPN when its base is the vpn profile (V2 N2), else directly. A task never uses a site profile whose route differs
+from its browser's route: it does not move there (the tool result says why), and a `--slot` that contradicts it is
+refused at start. The same site may belong to several site profiles when their routes differ (one per route), so a
+task of any route has one to move to. `move_for` is the one rule for when a task's browser moves.
 """
 
 from __future__ import annotations
@@ -169,7 +170,7 @@ def merge(cfg, profiles: dict[str, SiteProfile] | None = None, source: Path | No
         return cfg
     merged = dict(cfg.profiles)
     used = {(p.host.name, p.port): p.name for p in cfg.profiles.values() if p.port}
-    owner: dict[tuple[str, bool], str] = {}          # (site, through Tor) -> site profile: one per site and route
+    owner: dict[tuple[str, str], str] = {}           # (site, route) -> site profile: one per site and route
     for sp in profiles.values():
         def err(msg: str) -> ConfigError:
             return ConfigError(f"{source}: site profile {sp.name}: {msg}")
@@ -184,12 +185,12 @@ def merge(cfg, profiles: dict[str, SiteProfile] | None = None, source: Path | No
         if clash:
             raise err(f"port {sp.port} is also used by {clash} on {base.host.name}")
         used[(base.host.name, sp.port)] = sp.name
-        tor = sp.base in cfg.search.tor_profiles
+        route = profile_route(cfg, sp.base)
         for s in sp.sites:
-            if (s, tor) in owner:
-                raise err(f"the site {s} also belongs to {owner[(s, tor)]}, which goes the same way "
-                          f"({'through Tor' if tor else 'not through Tor'})")
-            owner[(s, tor)] = sp.name
+            if (s, route) in owner:
+                raise err(f"the site {s} also belongs to {owner[(s, route)]}, which goes the same way "
+                          f"({_route(route) if route != 'direct' else 'not through Tor'})")
+            owner[(s, route)] = sp.name
         folder = None
         if base.host.kind == "local":
             try:
@@ -203,8 +204,26 @@ def merge(cfg, profiles: dict[str, SiteProfile] | None = None, source: Path | No
 
 def routes_through_tor(cfg, name: str) -> bool:
     """A profile routes through Tor when it is one of the config's Tor profiles, or a site profile based on one."""
+    return profile_route(cfg, name) == "tor"
+
+
+def profile_route(cfg, name: str) -> str:
+    """The route a profile goes (scout/routes.py's names): "tor" for a Tor profile, "vpn" for the vpn profile (V2 N2),
+    else "direct"; a site profile goes its base's."""
     p = cfg.profiles.get(name)
-    return ((p.base if p is not None and p.base else name) in cfg.search.tor_profiles)
+    base = p.base if p is not None and p.base else name
+    if base in cfg.search.tor_profiles:
+        return "tor"
+    if base in getattr(cfg.search, "vpn_profiles", ()):
+        return "vpn"
+    return "direct"
+
+
+def _want(route) -> str:
+    """A task's browser route: a route name, or the old Tor bool (True = tor, False = direct)."""
+    if isinstance(route, str):
+        return route
+    return "tor" if route else "direct"
 
 
 def site_of(value: str) -> str:
@@ -221,28 +240,42 @@ def site_profiles(cfg) -> list:
 
 # -- the rules a task follows ---------------------------------------------------------------------------------
 
-def _route(tor: bool) -> str:
-    return "through Tor" if tor else "directly (not through Tor)"
+def _route(route) -> str:
+    return {"tor": "through Tor", "vpn": "through the VPN"}.get(_want(route), "directly (not through Tor)")
 
 
-def move_for(cfg, url: str, *, current: str, tor: bool) -> Move | None:
-    """The one rule for moving a task's browser to a site profile. The site profiles the URL belongs to
+def _choice(route) -> str:
+    """How a message names the task's route: the old words for Tor on and off."""
+    return {"tor": "Tor choice is on", "direct": "Tor choice is off"}.get(_want(route), f"route is {_want(route)}")
+
+
+def _kept(route) -> str:
+    return {"tor": "with Tor on", "direct": "with Tor off"}.get(_want(route), f"on the {_want(route)} route")
+
+
+def _base_word(route) -> str:
+    return {"tor": "Tor", "direct": "non-Tor"}.get(_want(route), _want(route))
+
+
+def move_for(cfg, url: str, *, current: str, tor) -> Move | None:
+    """The one rule for moving a task's browser to a site profile. `tor` is the task's browser route (a route name;
+    the old Tor bool still reads: True = tor, False = direct). The site profiles the URL belongs to
     (sitematch.owners: its host is one of their sites or a subdomain of one, most specific first) that go the task's
     route are the candidates; the first one on the host of the task's browser is where the browser moves, unless it
     is already there. The task stays (Move.to is None, Move.why says why) when the only site profiles for the page
-    go the other route (a task never changes its route: a gate) or run on another host than the task's browser (a
+    go another route (a task never changes its route: a gate) or run on another host than the task's browser (a
     task never changes where its browser runs: SCOUT_WHERE). None: nothing to do."""
+    want = _want(tor)
     found = sitematch.owners(url, {p.name: p.sites for p in site_profiles(cfg)})
     if not found:
         return None
-    same = [(name, site) for name, site in found if routes_through_tor(cfg, name) == bool(tor)]
+    same = [(name, site) for name, site in found if profile_route(cfg, name) == want]
     if not same:
         name, site = found[0]
         return Move(site=site, gate="site-profile-tor", why=(
-            f"the site profile {name} for {site} goes {_route(not tor)}, and this task's Tor choice is "
-            f"{'on' if tor else 'off'}: Scout stays in {current} (a task never changes its route). For a sign-in "
-            f"kept across tasks with Tor {'on' if tor else 'off'}, the user adds a site profile for {site} based on "
-            f"the {'Tor' if tor else 'non-Tor'} profile"))
+            f"the site profile {name} for {site} goes {_route(profile_route(cfg, name))}, and this task's "
+            f"{_choice(want)}: Scout stays in {current} (a task never changes its route). For a sign-in kept across "
+            f"tasks {_kept(want)}, the user adds a site profile for {site} based on the {_base_word(want)} profile"))
     here = cfg.profiles.get(current)
     on_host = [(n, s) for n, s in same if here is None or cfg.profiles[n].host.name == here.host.name]
     if not on_host:
@@ -254,15 +287,16 @@ def move_for(cfg, url: str, *, current: str, tor: bool) -> Move | None:
     return None if name == current else Move(site=site, to=name)
 
 
-def slot_problem(cfg, slot: str, tor: bool) -> str | None:
-    """`--slot`: the site profile must exist and route as the task's Tor choice says. None when it may be used."""
+def slot_problem(cfg, slot: str, tor) -> str | None:
+    """`--slot`: the site profile must exist and go the task's browser route (`tor`: a route name, or the old Tor
+    bool). None when it may be used."""
     p = cfg.profiles.get(slot)
     if p is None or not p.base:
         have = ", ".join(sorted(x.name for x in site_profiles(cfg))) or "none"
         return f"no site profile {slot!r} (site profiles: {have}; see `python -m scout profile list`)"
-    if routes_through_tor(cfg, slot) != bool(tor):
-        return (f"the site profile {slot} goes {_route(not tor)}, and this task's Tor choice is "
-                f"{'on' if tor else 'off'}: a task never changes its route")
+    if profile_route(cfg, slot) != _want(tor):
+        return (f"the site profile {slot} goes {_route(profile_route(cfg, slot))}, and this task's {_choice(tor)}: a "
+                "task never changes its route")
     return None
 
 
@@ -308,12 +342,12 @@ def add(name: str, sites: list[str], base: str | None = None, cfg=None) -> SiteP
         if b.base:
             raise SiteProfileError(f"{base} is itself a site profile: base a site profile on a profile of "
                                    "config/browsers.yaml")
-        tor = base in cfg.search.tor_profiles          # one site profile per site and route (Tor or not)
+        route = profile_route(cfg, base)               # one site profile per site and route
         for p in site_profiles(cfg):
             taken = sorted(set(p.sites) & set(doms))
-            if taken and routes_through_tor(cfg, p.name) == tor:
+            if taken and profile_route(cfg, p.name) == route:
                 raise SiteProfileError(f"{', '.join(taken)} already belongs to the site profile {p.name}, which goes "
-                                       f"the same way ({_route(tor)}); a second one for a site must go the other way")
+                                       f"the same way ({_route(route)}); a second one for a site must go another way")
         sp = SiteProfile(name=name, sites=doms, base=base, port=next_port(cfg, b.host))
         profiles = read(path)
         profiles[name] = sp

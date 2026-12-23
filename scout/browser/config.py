@@ -72,7 +72,10 @@ class SearchConfig:
     pause_seconds: tuple[float, float] = (2.0, 5.0)
     where: str = "vm"                   # where the browsers run: vm | local
     tor_profiles: tuple[str, ...] = ()  # every profile configured as a Tor profile (vm and local pair)
-    vpn_profile: str | None = None      # V2 N1: the vpn route's browser profile, reserved (research-vpn) until N2
+    vpn_profile: str | None = None      # V2 N2: the vpn route's browser profile (research-vpn, on the VM); None in
+    #                                     local mode (the VPN runs on the VM only)
+    vpn_profiles: tuple[str, ...] = ()  # V2 N2: every profile configured for the vpn route (also in local mode: its
+    #                                     host is where the VPN container runs, scout/vpn.py's vpn_host)
 
 
 @dataclass(frozen=True)
@@ -176,9 +179,10 @@ def parse_browser_config(raw: dict, source: Path = DEFAULT_FILE) -> BrowserConfi
     tor_profile = s.get("tor_profile") or None
     if tor_profile and tor_profile not in profiles:
         raise err(f"search: unknown tor_profile {tor_profile!r}")
-    vpn_profile = s.get("vpn_profile") or None          # V2 N1: reserved for N2's research-vpn
+    vpn_profile = s.get("vpn_profile") or None          # V2 N2: research-vpn, on the VM
     if vpn_profile and vpn_profile not in profiles:
         raise err(f"search: unknown vpn_profile {vpn_profile!r}")
+    vpn_profiles = (vpn_profile,) if vpn_profile else ()
 
     # Where the browsers run: the VM over SSH (the default, isolated) or this
     # machine. Local mode is only a different pair of search profiles; every
@@ -206,6 +210,7 @@ def parse_browser_config(raw: dict, source: Path = DEFAULT_FILE) -> BrowserConfi
             raise err("search: local_profile is required when where is 'local'")
         search_profile = local_profile
         tor_profile = local_tor_profile
+        vpn_profile = None                               # N2: the VPN's browser runs on the VM only
 
     tor_mode = str(s.get("tor", "ask") or "ask").strip().lower()
     if tor_mode not in TOR_MODES:
@@ -218,5 +223,5 @@ def parse_browser_config(raw: dict, source: Path = DEFAULT_FILE) -> BrowserConfi
                           results_wanted=int(s.get("results_wanted", 10)),
                           max_pages_per_engine=int(s.get("max_pages_per_engine", 3)),
                           pause_seconds=(pause[0], pause[-1]), where=where_mode, tor_profiles=tor_profiles,
-                          vpn_profile=vpn_profile)
+                          vpn_profile=vpn_profile, vpn_profiles=vpn_profiles)
     return BrowserConfig(hosts=hosts, profiles=profiles, search=search, source=source)

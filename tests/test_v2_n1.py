@@ -20,6 +20,7 @@ from scout import routes
 from scout.browser.config import parse_browser_config
 from scout.task import TaskRecord
 
+from conftest import VPN_OFFLINE
 from test_phase1 import FakeLLM, call, mock_client
 
 FAKE_TOR = "socks5://127.0.0.1:1"              # never connected to: the transports below are mocks
@@ -65,7 +66,8 @@ def test_the_route_table_is_well_formed():
     assert list(routes.ROUTES) == ["tor", "vpn", "direct"]
     for r in routes.ROUTES.values():
         assert r.meaning and r.leaves and r.check_doc and callable(r.open) and callable(r.check)
-    assert not routes.ROUTES["vpn"].built and "N2" in (routes.ROUTES["vpn"].check() or "")
+    assert all(r.built and r.browser for r in routes.ROUTES.values())          # V2 N2 built the vpn route
+    assert routes.ROUTES["vpn"].check() == VPN_OFFLINE                            # offline: no VM (tests/conftest.py)
     assert routes.ROUTES["direct"].check() is None
     assert {k: v for k, v in routes.SHORT_FORMS.items()} == {"on": ("tor",), "off": ("direct",),
                                                              "prefer": ("tor", "direct")}
@@ -203,7 +205,7 @@ def test_a_route_that_cannot_be_opened_is_skipped_only_when_others_are_listed(wi
     with net.http_client(["tor", "direct"], verdicts=v, **FAST) as c:
         assert c.get("https://e.example/").json() == {"route": "direct"}
     assert v.unavailable("tor")["evidence"] == "tor is down"
-    with pytest.raises(routes.RouteUnavailable, match="not built yet"):        # vpn alone: nothing is opened
+    with pytest.raises(routes.VpnUnavailable, match="offline tests"):          # vpn alone, and it cannot open
         with net.http_client(["vpn"], **FAST):
             pass
     with net.http_client(["vpn", "direct"], **FAST) as c:
@@ -259,7 +261,7 @@ def test_the_start_check_records_each_route_and_picks_the_browser_route(monkeypa
     alone = record(["tor"])
     with pytest.raises(net.TorUnavailable, match="tor answered nothing"):
         routes.real_start_check(alone)
-    with pytest.raises(routes.RouteUnavailable, match="not built yet") as e:
+    with pytest.raises(routes.VpnUnavailable, match="offline tests") as e:
         routes.real_start_check(record(["vpn"]))
     assert not isinstance(e.value, net.TorUnavailable)
 
@@ -300,7 +302,7 @@ CFG = parse_browser_config({"hosts": {"h": {"kind": "local"}},
     (["direct"], {}, ("research", "direct")),
     (["tor", "direct"], {}, ("research-tor", "tor")),
     (["tor", "direct"], {"browser_route": "direct"}, ("research", "direct")),    # Tor failed its start check
-    (["vpn", "direct"], {}, ("research", "direct")),
+    (["vpn", "direct"], {"browser_route": "direct"}, ("research", "direct")),   # the vpn failed its start check
     (["direct"], {"browser_route": "tor"}, ("research", "direct")),              # a stale choice off the list
 ])
 def test_the_browser_follows_the_task_s_routes(listed, state, want):
@@ -309,11 +311,12 @@ def test_the_browser_follows_the_task_s_routes(listed, state, want):
 
 def test_a_route_off_the_list_is_never_used_by_the_browser():
     rec = record(["vpn"])
-    with pytest.raises(routes.RouteUnavailable, match="has a browser profile yet"):
+    with pytest.raises(routes.RouteUnavailable, match="names no search.vpn_profile"):   # no vpn profile configured
         routes.browser_profile(CFG, rec)
     s = scout.agent.Scout(rec, llm=FakeLLM([]), client_factory=mock_client)
-    with pytest.raises(ValueError, match="has a browser profile yet"):
+    with pytest.raises(ValueError, match="names no search.vpn_profile"):
         s._route_profile(CFG)
+    rec.routes = []                                         # no route at all: no browser, nothing searched
     asked = []
 
     async def search(query, **kw):
@@ -416,8 +419,9 @@ def test_an_old_record_with_a_tor_choice_loads_as_routes(tor, want):
 
 def test_the_tor_attribute_reads_the_browser_route():
     assert record(["tor", "direct"]).tor is True and record(["direct", "tor"]).tor is False
-    assert record(["vpn"]).tor is True                     # no browser route, no direct: the stricter reading
-    assert record(["vpn", "direct"]).tor is False
+    assert record([]).tor is True                          # no browser route, no direct: the stricter reading
+    assert record(["vpn"]).tor is False and record(["vpn", "tor"]).tor is False     # N2: the browser goes the vpn
+    assert record(["vpn", "tor"], browser_route="tor").tor is True
     rec = record(None)
     assert rec.tor is None
     rec.tor = True

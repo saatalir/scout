@@ -7,6 +7,11 @@ as well as from the sites the browser visits. The Tor service runs on the
 host of the search Tor profile (the browser VM): Scout opens an SSH tunnel to
 its SOCKS port and sends requests through it. Hostnames are resolved at the
 Tor exit (SOCKS5 with remote DNS), never locally.
+
+V2 N2: the vpn route is an HTTP proxy (PIA's container on the VM, scout/vpn.py) reached through an SSH tunnel to
+the VM's 127.0.0.1; `_inner` gives httpx the `http://` proxy URL, so an https request is a CONNECT that carries the
+host name and a plain http one is sent to the proxy whole: hostnames are resolved behind the VPN, never here. Its
+timeouts and retries are its `Route` entry's.
 """
 
 from __future__ import annotations
@@ -78,6 +83,7 @@ def tor_proxy_url() -> Iterator[str]:
 
 
 def _inner(proxy: str | None) -> httpx.HTTPTransport:
+    """A route's own transport: no proxy (direct), SOCKS5 (tor: remote DNS) or HTTP (vpn: the name in CONNECT)."""
     return httpx.HTTPTransport(proxy=proxy, retries=0) if proxy else httpx.HTTPTransport(retries=0)
 
 

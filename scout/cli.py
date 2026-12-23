@@ -112,12 +112,12 @@ def _routes_of(answer: Any) -> list[str]:
     return routing.normalise(answer) or []
 
 
-def _browser_goes_tor(routes: list[str]) -> bool:
-    """For --slot before a record exists: whether the task's browser would go through Tor (its first listed route
-    with a browser; none: the stricter reading)."""
+def _browser_goes_tor(routes: list[str]):
+    """For --slot before a record exists: the route the task's browser would go (its first listed route with a
+    browser, V2 N2: tor, vpn or direct); none: the old Tor bool's stricter reading."""
     from . import routes as routing
     first = next((n for n in routes if routing.ROUTES[n].browser), None)
-    return first == routing.TOR if first else routing.DIRECT not in routes
+    return first if first else routing.DIRECT not in routes
 
 
 def startup_check() -> str | None:
@@ -198,15 +198,15 @@ def desktop_setting() -> str:
     return raw
 
 
-def _slot_refused(slot: str | None, tor: bool | None) -> bool:
-    """V2 S1: a --slot must name a site profile whose route matches the task's Tor choice (rule 3). Prints the
-    error and returns True when it is refused."""
+def _slot_refused(slot: str | None, tor) -> bool:
+    """V2 S1: a --slot must name a site profile whose route matches the task's browser route (rule 3; `tor`: a route
+    name, or the old Tor bool). Prints the error and returns True when it is refused."""
     if not slot:
         return False
     from . import site_profiles
     from .config import HomeError
     try:
-        problem = site_profiles.slot_problem(load_browser_config(), slot, bool(tor))
+        problem = site_profiles.slot_problem(load_browser_config(), slot, tor if isinstance(tor, str) else bool(tor))
     except (ValueError, OSError, HomeError) as e:      # a broken site-profiles file, or one inside the repository
         problem = str(e)
     if problem:
@@ -753,7 +753,7 @@ def _profile(a) -> int:
             cfg = load_browser_config()
             rows = sp.site_profiles(cfg)
             for p in sorted(rows, key=lambda p: p.name):
-                route = "Tor" if sp.routes_through_tor(cfg, p.name) else "direct"
+                route = {"tor": "Tor", "vpn": "vpn"}.get(sp.profile_route(cfg, p.name), "direct")
                 print(f"{p.name}  {', '.join(p.sites)}  (base {p.base}, {route}, {p.host.name} port {p.port})")
             print(f"{len(rows)} site profile(s) in {sp.profiles_file()}.")
             return 0
@@ -764,7 +764,7 @@ def _profile(a) -> int:
             return 0
         made = sp.add(a.name, a.site, base=a.base)
         cfg = load_browser_config()
-        route = "through Tor" if sp.routes_through_tor(cfg, made.name) else "directly (not through Tor)"
+        route = sp._route(sp.profile_route(cfg, made.name))
         print(f"added the site profile {made.name} for {', '.join(made.sites)}: a copy of {made.base} on port "
               f"{made.port}, going {route}; its data: {sp.where_data_is(cfg, made)}. A task opening these sites "
               f"moves to it; `--slot {made.name}` picks it for a whole task.")
@@ -1503,7 +1503,7 @@ def main(argv: list[str] | None = None) -> int:
                             setattr(fresh, name, value)
                     if fresh.routes is None and tor_asked is not None:
                         fresh.routes = tor_asked
-                    if _slot_refused(fresh.slot, fresh.tor):   # S1: the slot exists and matches the Tor choice;
+                    if _slot_refused(fresh.slot, _routes_mod().browser_route(fresh) or fresh.tor):   # S1: the slot
                         return 2                               # nothing written, no note says it was taken
                     for n in flags.take_notes:
                         print(n)
