@@ -19,6 +19,13 @@ dependencies = [
 
 [project.optional-dependencies]
 router = ["litellm[proxy]>=1.50"]
+# V2 C12: your own Mac as a desktop (--desktop local on macOS); imported only when that backend connects
+mac = [
+    "pyobjc-framework-Quartz>=10; sys_platform == 'darwin'",
+    "pyobjc-framework-ApplicationServices>=10; sys_platform == 'darwin'",
+    "pyobjc-framework-Cocoa>=10; sys_platform == 'darwin'",
+    "pyobjc-framework-ScreenCaptureKit>=10; sys_platform == 'darwin'",
+]
 dev = ["pytest>=8", "fastapi>=0.110", "uvicorn>=0.29"]
 
 [tool.setuptools.packages.find]

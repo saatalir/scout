@@ -47,28 +47,14 @@ from typing import Any, Callable
 from . import binding as bnd
 from . import events as ev
 from . import person
-from .backend import Backend, Element, Frame, Result
-from .desktop_backend import _element, _wire_event, neutral_name
+from .backend import Element, Frame, Result
+from .desktop_backend import _element, _wire_event, neutral_name  # noqa: F401 (neutral_name: kept for importers)
+from .local import (DRIVE_OFF, LOCAL_DESKTOP_OPEN, OPEN_REFUSED, SETTING, VIEW_RECHECK, Check, Cut,  # noqa: F401
+                    LocalBackend, LocalDesktop, LocalError, Refused, ancestors, drive_enabled)
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER_PATH = ROOT / "deploy" / "desktop" / "desk-helper"
-SETTING = "SCOUT_COMPUTER_DRIVE"
-VIEW_RECHECK = 0.2              # seconds: during a long post the binding is checked again at least this often
 WINDOW_DEPTH = 3                # how deep under a top-level window its client (WM_STATE, _NET_WM_PID) is looked for
-
-DRIVE_OFF = ("real pointer and keyboard events are off on your own desktop: Scout acts through accessibility only "
-             "(press #N, focus #N, type #N \"…\"). Fix: the person sets SCOUT_COMPUTER_DRIVE=yes in .env to let Scout "
-             "drive the pointer and keyboard")
-OPEN_REFUSED = ("open is refused on your own desktop: it would start another app, and Scout works only in the app it "
-                "is bound to")
-
-
-class LocalError(Exception):
-    """The local desktop cannot be used: the cause and the fix."""
-
-    def __init__(self, cause: str, fix: str = ""):
-        super().__init__(cause + (f". Fix: {fix}" if fix else ""))
-        self.cause, self.fix = cause, fix
 
 
 # ------------------------------------------------------------------------------------------------ libraries
@@ -94,28 +80,14 @@ def missing_fix(lib: Library) -> str:
             f"made with --system-site-packages, otherwise `pip install {lib.pip}` in it")
 
 
-def drive_enabled(environ: dict | None = None) -> bool:
-    """SCOUT_COMPUTER_DRIVE=yes: real pointer and keyboard events on the person's own desktop; empty or no: elements
-    only. Anything else is a ValueError with the fix (`.env` read first when `environ` is not given)."""
-    if environ is None:
-        from dotenv import load_dotenv
-        from ..config import ROOT as root
-        load_dotenv(root / ".env", override=False)
-    raw = str((environ if environ is not None else os.environ).get(SETTING, "")).strip().lower()
-    if raw in ("", "no"):
-        return False
-    if raw == "yes":
-        return True
-    raise ValueError(f"{SETTING} is {raw[:20]!r}. Fix: set it to yes or no in .env (empty: no)")
-
-
 def session_problem(environ: dict | None = None, platform: str | None = None) -> LocalError | None:
     """Why this machine's session cannot be a local desktop now, or None: Linux, an X11 session, a DISPLAY."""
     env = os.environ if environ is None else environ
     plat = platform or sys.platform
     if not plat.startswith("linux"):
-        return LocalError(f"the local desktop is a Linux (X11) session; this machine is {plat}",
-                          "use the VM's disposable desktop (no --desktop local); macOS comes with V2 C12")
+        return LocalError(f"the X11 desktop is a Linux session; this machine is {plat}",
+                          "on a Mac, --desktop local uses your Mac's own backend (scout/computer/local_mac.py, V2 C12); "
+                          "elsewhere use the VM's disposable desktop (no --desktop local)")
     if env.get("WAYLAND_DISPLAY") or str(env.get("XDG_SESSION_TYPE", "")).lower() == "wayland":
         return LocalError("this is a Wayland session: Scout's local desktop needs X11 (Wayland, through the desktop "
                           "portals, is V2 C13, later)",
@@ -173,16 +145,6 @@ class ProcProbe:
             return int(fields[1]) if fields else None
         except (ValueError, IndexError):
             return None
-
-
-def ancestors(probe: Any, pid: int | None = None) -> frozenset[int]:
-    """This process and every process it descends from (the terminal Scout runs in is never bound)."""
-    out, cur = set(), pid if pid is not None else os.getpid()
-    while cur and cur > 1 and cur not in out and len(out) < 64:
-        out.add(cur)
-        parent = getattr(probe, "parent", None)
-        cur = parent(cur) if callable(parent) else None
-    return frozenset(out)
 
 
 # ------------------------------------------------------------------------------------------------ X11 (OS layer)
@@ -477,173 +439,92 @@ class XInputSource:
 
 
 # ------------------------------------------------------------------------------------------------ the backend
-class _Cut(Exception):
-    """A post or an action cut short: the reason (the person, the binding, an aim outside the app)."""
-
-
-class LocalX11Backend(Backend):
-    """A person's own X11 session, bound to one app. `ask(summary)` asks the person (the app in front);
-    `on_stop(reason)` is C10's stop for Esc twice; `app` is the task's --app. The OS layer (`screen`, `bus`,
-    `source`, `probe`) is made at `connect` unless given (tests give fakes)."""
+class LocalX11Backend(LocalBackend):
+    """A person's own X11 session, bound to one app (scout/computer/local.py's `LocalBackend` holds what every
+    platform shares). The OS layer (`screen`, `bus`, `source`, `probe`) is made at `connect` unless given (tests give
+    fakes)."""
     name = "local-x11"
     platform = "linux"
     disposable = False                    # a person's own desktop, never: C3's terminal rules ask the person
 
-    def __init__(self, *, app: str | None = None, ask: Callable[[str], bool] | None = None,
-                 on_stop: Callable[[str], Any] | None = None, drive: bool | None = None, screen: Any = None,
-                 bus: Any = None, source: Any = None, probe: Any = None, own_pids: frozenset[int] | None = None,
-                 environ: dict | None = None, platform: str | None = None, clock: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], Any] = time.sleep, idle_seconds: float = person.IDLE_SECONDS):
-        self.app = app
-        self.ask = ask or (lambda summary: False)
-        self.on_stop = on_stop
-        self.drive = drive
-        self.screen, self.bus, self.source = screen, bus, source
-        self.probe = probe
-        self.own_pids = own_pids
-        self.environ, self.os_platform = environ, platform
-        self.clock, self.sleep = clock, sleep
-        self.idle_seconds = idle_seconds
-        self.binding: bnd.Binding | None = None
-        self.monitor: person.PersonMonitor | None = None
+    def __init__(self, *, screen: Any = None, bus: Any = None, **kw: Any):
+        super().__init__(**kw)
+        self.screen, self.bus = screen, bus
         self.helper: Any = None
-        self.partial: str | None = None
-        self.asked: list[str] = []
-        self.last_view: bnd.View | None = None
-        self._keys: list[str] = []            # what Scout itself holds (key table names), in the order pressed
-        self._buttons: list[str] = []
-        self._pointer: tuple[float, float] | None = None
-        self._lock = threading.RLock()
 
-    # -- connecting
-    def connect(self, timeout: float | None = None) -> Result:
-        try:
-            self._connect()
-        except LocalError as e:
-            self.close()
-            return Result.fail(f"{self.name}: {e}", "unsupported")
-        except Exception as e:  # noqa: BLE001
-            self.close()
-            return Result.fail(f"{self.name}: could not connect ({type(e).__name__}: {e})")
-        b = self.binding
-        return Result({"app": b.app, "pid": b.process.pid, "bound_by": b.how, "drive": self.drive})
+    @property
+    def os_errors(self) -> tuple[type[BaseException], ...]:      # desk-helper's refusal of one event
+        return (Refused, helper().Refusal)
 
     def _connect(self) -> None:
         if self.screen is None:                  # a given (fake) screen means no real session is needed
             problem = session_problem(self.environ, self.os_platform)
             if problem is not None:
                 raise problem
-        if self.drive is None:
-            try:
-                self.drive = drive_enabled(self.environ)
-            except ValueError as e:
-                raise LocalError(str(e)) from None
+        self._drive_setting()
         self.probe = self.probe or ProcProbe()
         if self.own_pids is None:
             self.own_pids = ancestors(self.probe)
         self.screen = self.screen or X11Local.open()
         self.bus = self.bus or AtspiLocal.open()
         windows, front = self.screen.snapshot()
-        req = bnd.Request(self.app, windows, front, self.probe, frozenset(self.own_pids), self.ask)
-        chosen = bnd.choose(req)
-        self.asked = list(req.asked)
-        if isinstance(chosen, str):
-            raise LocalError(f"not bound to an app: {chosen}")
-        self.binding = chosen
-        self.monitor = person.PersonMonitor(idle_seconds=self.idle_seconds, clock=self.clock,
-                                            on_pause=self._person_took_over, on_stop=self._person_stopped)
-        source = self.source or XInputSource(clock=self.clock)
-        try:
-            source.start(self.monitor.feed, self.monitor.died)
-        except LocalError as e:
-            raise LocalError(f"the input monitor could not start ({e.cause}); Scout never acts on your own desktop "
-                             "without it (your input must be able to pause and stop it)", e.fix) from None
-        self.source = source
+        chosen = self._bind(windows, front)
+        self._start_monitor(lambda: XInputSource(clock=self.clock))
         self.helper = helper().Helper(screen=self.screen, bus=BoundBus(self.bus, chosen.process.pid),
                                       clock=self.clock, sleep=self.sleep)
 
-    def describe(self) -> str:
-        """What the model is told about this desktop when it opens."""
-        b = self.binding
-        if b is None:
-            return "not connected"
-        return (f"This is the person's own desktop, bound to {b.describe()}: you see only its windows (the rest is "
-                f"black) and act only while it is in front. "
-                + ("Real pointer and keyboard events are on (SCOUT_COMPUTER_DRIVE=yes). " if self.drive else
-                   "Elements only: act with press #N, focus #N and type #N \"…\" (real pointer and keyboard events "
-                   "are off). ")
-                + f"When the person uses their keyboard or mouse Scout pauses until they have been idle for "
-                  f"{self.idle_seconds:g} s; Escape twice stops the run. open is refused here.")
+    # -- the OS hooks
+    def _snapshot(self) -> tuple[list[bnd.Window], int | None]:
+        return self.screen.snapshot()
 
-    def close(self) -> None:
-        if self.monitor is not None:
-            self.monitor.close()
-        if self.source is not None and callable(getattr(self.source, "stop", None)):
-            try:
-                self.source.stop()
-            except Exception:  # noqa: BLE001
-                pass
-        if self.screen is not None:
-            try:
-                self._release_own()
-            except Exception:  # noqa: BLE001
-                pass
-
-    # -- the person
-    def _person_took_over(self) -> None:
-        """At once, from the monitor's thread: let go of what Scout holds (a post in flight lets go itself)."""
-        if self._lock.acquire(blocking=False):
-            try:
-                self._release_own()
-            except Exception:  # noqa: BLE001
-                pass
-            finally:
-                self._lock.release()
-
-    def _person_stopped(self, reason: str) -> None:
-        self._person_took_over()
-        if self.on_stop is not None:
-            self.on_stop(reason)
-
-    def pause_reason(self) -> str | None:
-        return self.monitor.pause_reason() if self.monitor is not None else "the desktop is not connected"
-
-    def wait_for_person(self, seconds: float = person.WAIT_SECONDS, stop: threading.Event | None = None) -> bool:
-        """Wait until the person has been idle long enough (at most `seconds`); True when Scout may go on."""
-        if self.monitor is None:
-            return False
-        real = self.sleep is time.sleep
-
-        def step(s: float) -> None:                 # a stop wakes a real wait at once
-            if real and stop is not None:
-                stop.wait(s)
-            else:
-                self.sleep(s)
-        return self.monitor.wait_idle(seconds, stop, sleep=step)
-
-    # -- the binding
-    def view(self) -> bnd.View:
-        if self.binding is None:
-            return bnd.View(bnd.GONE, app=self.app or "the app")
-        windows, front = self.screen.snapshot()
+    def _screen_rect(self) -> bnd.Rect:
         w, h = self.screen.size()
-        v = bnd.view(self.binding, windows, front, self.probe, (0, 0, int(w), int(h)))
-        self.last_view = v
-        return v
+        return (0, 0, int(w), int(h))
 
-    def _may_act(self) -> tuple[bnd.View | None, Result | None]:
-        if self.binding is None or self.monitor is None:
-            return None, Result.fail(f"{self.name}: not connected", "failed")
-        why = self.monitor.pause_reason()
-        if why:
-            return None, Result.fail(why, "refused")
-        v = self.view()
-        if not v.acting:
-            return v, Result.fail(f"{v.reason}; {v.fix}", "refused")
-        return v, None
+    def _can_send(self) -> bool:
+        return self.helper is not None and self.screen is not None
 
-    def _interrupted(self) -> str | None:
-        return self.monitor.pause_reason() if self.monitor is not None else "not connected"
+    def _pieces(self, e: ev.Event) -> list[dict]:
+        if isinstance(e, ev.Text):                      # one character at a time: a pause cuts typing at once
+            return [{"t": "text", "s": ch} for ch in e.text]
+        w = _wire_event(e, self.platform)
+        if isinstance(w, Result):
+            raise Cut(w.error or "this event cannot be posted here")
+        return [w]
+
+    def _send(self, piece: dict) -> None:
+        self.helper._post_one(piece)
+
+    def _flush(self) -> None:
+        self.screen.sync()
+
+    def _pointer(self) -> tuple[float, float]:
+        return self.screen.pointer()
+
+    def _lookup(self, element: Element) -> tuple[Any, dict] | Result:
+        mod = helper()
+        want = {"id": element.id, "role": element.role, "name": element.name, "rect": list(element.rect),
+                "enabled": element.enabled, "password": element.password}
+        try:
+            listed = self.helper._find(want)
+        except mod.Refusal as e:
+            return Result.fail(str(e), e.code)
+        return listed.obj, listed.entry
+
+    def _press(self, obj: Any) -> bool:
+        bus = self.helper.bus
+        index = helper().press_index(bus.action_names(obj))
+        return index is not None and bool(bus.do_action(obj, index))
+
+    def _focus(self, obj: Any) -> bool:
+        return bool(self.helper.bus.grab_focus(obj))
+
+    def _insert(self, obj: Any, text: str, entry: dict) -> str | None:
+        bus = self.helper.bus
+        n = bus.info(obj)
+        if "EditableText" in n.interfaces and bus.insert_text(obj, text):
+            return "ax-insert"
+        return None
 
     # -- the seam
     def _capture(self, timeout: float) -> Frame:
@@ -678,251 +559,8 @@ class LocalX11Backend(Backend):
         self.partial = "; ".join(n for n in notes if n) or None
         return [_element(d) for d in table]
 
-    def _post(self, events: list[ev.Event], timeout: float) -> Result | None:
-        view, bad = self._may_act()
-        if bad is not None:
-            return bad
-        if not self.drive:
-            return Result.fail(DRIVE_OFF, "refused")
-        return self._post_checked(events, view, timeout)
-
-    def _post_checked(self, events: list[ev.Event], view: bnd.View, timeout: float) -> Result | None:
-        mod = helper()
-        deadline = self.clock() + timeout
-        checked = self.clock()
-        with self._lock:
-            try:
-                for e in events:
-                    for wire in self._wired(e):
-                        why = self._interrupted()
-                        if why:
-                            raise _Cut(why)
-                        if self.clock() > deadline:
-                            raise _Cut(f"the events took longer than {timeout:g} s; what Scout held was let go")
-                        if self.clock() - checked >= VIEW_RECHECK:
-                            view, checked = self.view(), self.clock()
-                            if not view.acting:
-                                raise _Cut(f"{view.reason}; {view.fix}")
-                        self._aim(e, view)
-                        self.helper._post_one(wire)
-                        self._track(e)
-                self.screen.sync()
-            except _Cut as c:
-                self._release_own()
-                return Result.fail(str(c), "refused")
-            except mod.Refusal as r:
-                self._release_own()
-                return Result.fail(f"{self.name}: {r}", r.code)
-            except BaseException:
-                self._release_own()
-                raise
-        return None
-
-    def _wired(self, e: ev.Event) -> list[dict]:
-        if isinstance(e, ev.Text):                      # one character at a time: a pause cuts typing at once
-            return [{"t": "text", "s": ch} for ch in e.text]
-        w = _wire_event(e, self.platform)
-        if isinstance(w, Result):
-            raise _Cut(w.error or "this event cannot be posted here")
-        return [w]
-
-    def _aim(self, e: ev.Event, view: bnd.View) -> None:
-        """A pointer event lands on what the frame shows of the app; releases are always let through (letting go
-        never fails on the aim)."""
-        if isinstance(e, ev.MouseMove):
-            if not view.allows(e.x, e.y):
-                raise _Cut(f"the point {e.x:g},{e.y:g} is outside {view.app}'s windows (another app or the desktop "
-                           "is there): refused")
-            return
-        if isinstance(e, (ev.MouseDown, ev.Scroll)):
-            at = self._pointer if self._pointer is not None else self.screen.pointer()
-            if not view.allows(*at):
-                raise _Cut(f"the pointer is outside {view.app}'s windows: refused (move onto the app first)")
-
-    def _track(self, e: ev.Event) -> None:
-        if isinstance(e, ev.MouseMove):
-            self._pointer = (e.x, e.y)
-        elif isinstance(e, ev.MouseDown) and e.button not in self._buttons:
-            self._buttons.append(e.button)
-        elif isinstance(e, ev.MouseUp) and e.button in self._buttons:
-            self._buttons.remove(e.button)
-        elif isinstance(e, ev.KeyDown) and e.key not in self._keys:
-            self._keys.append(e.key)
-        elif isinstance(e, ev.KeyUp) and e.key in self._keys:
-            self._keys.remove(e.key)
-
-    def _release_own(self) -> list[str]:
-        """Let go of what Scout itself holds (never what the person holds), buttons first."""
-        gone: list[str] = []
-        if self.helper is None:
-            return gone
-        with self._lock:
-            for b in list(self._buttons):
-                try:
-                    self.helper._post_one({"t": "up", "b": b})
-                finally:
-                    self._buttons.remove(b)
-                gone.append(f"mouse_{b}")
-            for k in reversed(list(self._keys)):
-                w = _wire_event(ev.KeyUp(k), self.platform)
-                try:
-                    if isinstance(w, dict):
-                        self.helper._post_one(w)
-                finally:
-                    self._keys.remove(k)
-                gone.append(k)
-            if gone:
-                try:
-                    self.screen.sync()
-                except Exception:  # noqa: BLE001
-                    pass
-        return gone
-
-    def _act(self, element: Element, action: str, text: str | None, timeout: float) -> Result:
-        view, bad = self._may_act()
-        if bad is not None:
-            return bad
-        x, y, w, h = element.rect
-        cx, cy = x + w / 2, y + h / 2
-        if not bnd.contains(view.keep, cx, cy):
-            return Result.fail(f"element #{element.id} is not on what Scout may see of {view.app} (another window "
-                               "covers it, or it is off its windows); look again", "refused")
-        mod = helper()
-        want = {"id": element.id, "role": element.role, "name": element.name, "rect": list(element.rect),
-                "enabled": element.enabled, "password": element.password}
-        with self._lock:
-            try:
-                listed = self.helper._find(want)
-            except mod.Refusal as e:
-                return Result.fail(str(e), e.code)
-            entry, obj, bus = listed.entry, listed.obj, self.helper.bus
-            if action == "type" and entry.get("password"):
-                return Result.fail("typing into a password field is refused", "refused")
-            if action != "focus" and not entry.get("enabled"):
-                return Result.fail(f"element #{element.id} is disabled", "refused")
-            why = self._interrupted()
-            if why:
-                return Result.fail(why, "refused")
-            if action == "press":
-                try:
-                    index = mod.press_index(bus.action_names(obj))
-                    if index is not None and bus.do_action(obj, index):
-                        return Result("ax-press")
-                except Exception:  # noqa: BLE001 - no accessible press: the pointer, only when driving
-                    pass
-                if not self.drive:
-                    return Result.fail(f"element #{element.id} has no accessibility action to press, and {DRIVE_OFF}",
-                                       "unsupported")
-                return self._click(cx, cy, view, timeout) or Result("pointer-press")
-            focused = False
-            try:
-                focused = bool(bus.grab_focus(obj))
-            except Exception:  # noqa: BLE001
-                focused = False
-            if action == "focus":
-                if focused:
-                    return Result("ax-focus")
-                if not self.drive:
-                    return Result.fail(f"element #{element.id} cannot take the focus through accessibility, and "
-                                       f"{DRIVE_OFF}", "unsupported")
-                return self._click(cx, cy, view, timeout) or Result("pointer-focus")
-            try:
-                n = bus.info(obj)
-                if "EditableText" in n.interfaces and bus.insert_text(obj, text):
-                    return Result("ax-insert")
-            except Exception:  # noqa: BLE001
-                pass
-            if not self.drive:
-                return Result.fail(f"element #{element.id} takes no text through accessibility, and {DRIVE_OFF}",
-                                   "unsupported")
-            if not focused:
-                r = self._click(cx, cy, view, timeout)
-                if r is not None:
-                    return r
-            return self._post_checked([ev.Text(text or "")], view, timeout) or Result("keys-type")
-
-    def _click(self, x: float, y: float, view: bnd.View, timeout: float) -> Result | None:
-        return self._post_checked([ev.MouseMove(x, y), ev.MouseDown("left"), ev.MouseUp("left")], view, timeout)
-
-    def _open(self, target: str, what: str, timeout: float) -> Result:
-        return Result.fail(OPEN_REFUSED, "refused")
-
-    def _held(self, timeout: float) -> list[str]:
-        return [*self._keys, *(f"mouse_{b}" for b in self._buttons)]
-
-    def _release_all(self, timeout: float) -> list[str]:
-        return self._release_own()
-
-    # -- beyond the seam
-    def windows(self, timeout: float = 10.0) -> Result:
-        """The bound app's own windows only (never another app's name or title): title, app, focused, rectangle."""
-        try:
-            v = self.view()
-            windows, front = self.screen.snapshot()
-        except Exception as e:  # noqa: BLE001
-            return Result.fail(f"{self.name}: windows failed: {type(e).__name__}: {e}")
-        return Result([{"title": w.title, "app": w.app, "focused": v.front and w.id == front, "rect": list(w.rect)}
-                       for w in v.windows])
-
-
-# ------------------------------------------------------------------------------------------------ the desktop
-LOCAL_DESKTOP_OPEN = {"type": "function", "function": {
-    "name": "desktop_open",
-    "description": "Open the person's own desktop (this task's desktop is theirs, not a disposable one): Scout binds "
-                   "to one app (the task's --app, or the window in front, which the person confirms), sees only its "
-                   "windows and acts only there with computer_act; open is refused there and no URL is opened. Only "
-                   "when the step needs that app. desktop_close when done.",
-    "parameters": {"type": "object", "properties": {"url": {"type": "string", "description": "not used here"}},
-                   "required": []}}}
-
-
-class LocalDesktop:
-    """The person's own desktop as the agent opens it (the counterpart of scout/desktop.py's `Desktop`): nothing is
-    started or removed; `backend()` is the bound session; the vision tools never act here."""
-    local = True
-    live_view = None
-
-    def __init__(self, name: str, *, app: str | None = None, ask: Callable[[str], bool] | None = None,
-                 on_stop: Callable[[str], Any] | None = None, backend_factory: Callable[..., Any] | None = None):
-        self.name, self.app = name, app
-        self.ask, self.on_stop = ask, on_stop
-        self.backend_factory = backend_factory or LocalX11Backend
-        self._backend: Any = None
-
-    def start(self, url: str | None = None) -> dict:
-        out = {"desktop": "your own (local X11)"}
-        if url:
-            out["url_note"] = ("Scout opens nothing on the person's own desktop: it works in the app it is bound to "
-                               f"(the URL {url[:200]} was not opened)")
-        return out
-
-    def backend(self, **kw: Any) -> Any:
-        self._backend = self.backend_factory(app=self.app, ask=self.ask, on_stop=self.on_stop, **kw)
-        return self._backend
-
-    def screen(self) -> Any:
-        raise RuntimeError("the vision tools never act on the person's own desktop: computer_act does, bound to one app")
-
-    def files(self) -> list[dict]:
-        return []
-
-    def fetch(self, file: str) -> bytes:
-        raise FileNotFoundError(file)
-
-    def stop(self) -> None:
-        if self._backend is not None and callable(getattr(self._backend, "close", None)):
-            self._backend.close()
-
 
 # ------------------------------------------------------------------------------------------------ startup checks
-@dataclass(frozen=True)
-class Check:
-    name: str
-    ok: bool
-    detail: str
-    fix: str = ""
-
-
 def preflight(environ: dict | None = None, platform: str | None = None, *,
               open_screen: Callable[[], Any] | None = None, open_bus: Callable[[], Any] | None = None,
               open_source: Callable[[], Any] | None = None) -> list[Check]:

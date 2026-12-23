@@ -136,7 +136,7 @@ from .desktop import DESKTOP_TOOL_NAMES, DESKTOP_TOOLS, Desktop, desktop_name  #
 # V2 C6: computer use on the open desktop (scout/computer/loop.py); offered only while a desktop is open.
 from .computer import loop as computer_loop  # noqa: E402
 from .computer import person as computer_person  # noqa: E402
-from .computer.local_x11 import LOCAL_DESKTOP_OPEN, LocalDesktop  # noqa: E402
+from .computer.local import LOCAL_DESKTOP_OPEN, LocalDesktop  # noqa: E402
 from .computer import prompt as computer_prompt  # noqa: E402
 from .computer import recording as computer_recording  # noqa: E402
 from .computer import routines as computer_routines  # noqa: E402
@@ -1736,7 +1736,8 @@ class Scout:
                 shot = self._computer.last.shot if self._computer.last is not None else None
                 m = {**m, "content": f"{m['content']}\n\n" + computer_prompt.section(
                     getattr(self._computer.backend, "platform", "linux"), self._computer.coords,
-                    width=shot.width if shot else 0, height=shot.height if shot else 0)}
+                    width=shot.width if shot else 0, height=shot.height if shot else 0,
+                    disposable=bool(getattr(self._computer.backend, "disposable", True)))}
             frame = m.get("scout_frame") if isinstance(m, dict) else None
             if frame:
                 parts = []

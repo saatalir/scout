@@ -5,7 +5,7 @@ switch (`clients/core/src/safety.rs` `InputArbiter`, `src/freefall/safety/killsw
 (`src/freefall/act/interrupt.py`) and its Linux monitor (`clients/linux/src/monitor.rs`)
 (https://github.com/walidboulanouar/freefall at 67d3757, MIT licence; see LICENSES/freefall-MIT.txt).
 
-- **A source** (`SOURCES`, one table: X11's XInput2 raw events now, C12's macOS tap later) listens only: it never
+- **A source** (`SOURCES`, one table: X11's XInput2 raw events, C12's macOS listen-only tap) listens only: it never
   blocks or changes an event. It reports each key, button, scroll and pointer move as an `InputEvent`, marked `own`
   when the event is Scout's (X11: it came from an XTest device, through which Scout posts; macOS: Scout's tag). A
   source that cannot tell must not be used: the person's input would be lost among Scout's.
@@ -194,6 +194,9 @@ SOURCES: tuple[Source, ...] = (
     Source("x11-xinput2", "linux", "XInput2 raw key, button and motion events on the root window, listen only; events "
                                    "from an XTest device (through which Scout posts) are Scout's own",
            "scout.computer.local_x11:XInputSource"),
+    Source("quartz-tap", "macos", "a listen-only Quartz event tap on the session (kCGEventTapOptionListenOnly); events "
+                                  "carrying Scout's tag in kCGEventSourceUserData are Scout's own",
+           "scout.computer.local_mac:TapSource"),
 )
 
 
