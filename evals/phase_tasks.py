@@ -503,7 +503,8 @@ def run_set(tasks: list[dict], llm, skip: set[str], out_dir: Path, rep: int, rig
     done: set[str] = set()
     for t in tasks:
         if skip & set(t.get("needs", [])):
-            outcomes.append(Outcome(t["id"], t["phase"], status="skipped"))
+            outcomes.append(Outcome(t["id"], t["phase"], status="skipped",
+                                    error=f"needs {', '.join(sorted(skip & set(t['needs'])))}"))
             print(f"  SKIP  {t['id']}  (needs {sorted(skip & set(t['needs']))})")
             continue
         if any(dep not in done for dep in t.get("after", [])):

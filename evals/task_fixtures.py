@@ -156,7 +156,8 @@ class Served:
     content_type: str = "application/octet-stream"
     etag: str | None = '"g5-v1"'
     status: int = 200                  # another status (403) for every request
-    cut_first: int | None = None       # the first answer stops after this many body bytes (the connection closed)
+    cut_first: int | None = None       # the first answer from `cut_from` on stops after this many body bytes
+    cut_from: int = 0                  # ... the first answer whose range starts at or past this byte
     claims_extra: int = 0              # Content-Length claims this many bytes more than are sent, every time
     ranges: bool = True                # False: a Range is ignored (200 and the whole body)
     down: bool = False                 # 503 with Retry-After until the host recovers
@@ -230,9 +231,12 @@ class FileHost:
         with self.lock:
             self.requests.append({"path": path, "host": (h.headers.get("Host") or "").split(":")[0], "range": rng})
             f = self.files.get(path)
+            m = re.fullmatch(r"bytes=(\d+)-(\d*)", rng or "")
+            cut = False
             if f is not None:
                 f.served += 1
-                first = f.served == 1
+                if f.cut_first is not None and not head and (int(m.group(1)) if m and f.ranges else 0) >= f.cut_from:
+                    cut, f.cut_first = f.cut_first, None      # once
         if f is None:
             return self._send(h, 404, b"not found", {"Content-Type": "text/plain"}, head=head)
         if f.down and not self.recovered:
@@ -245,7 +249,6 @@ class FileHost:
         heads = {"Content-Type": f.content_type, **({"ETag": f.etag} if f.etag else {}),
                  **({"Accept-Ranges": "bytes"} if f.ranges else {})}
         body = f.body
-        m = re.fullmatch(r"bytes=(\d+)-(\d*)", rng or "")
         status = 200
         if m and f.ranges:
             start = int(m.group(1))
@@ -256,8 +259,8 @@ class FileHost:
             body, status = body[start:end + 1], 206
         if f.claims_extra:
             return self._send(h, status, body, heads, head=head, claims=len(body) + f.claims_extra)
-        if f.cut_first is not None and first:
-            return self._send(h, status, body, heads, head=head, send=min(f.cut_first, max(0, len(body) - 1)))
+        if cut is not False:
+            return self._send(h, status, body, heads, head=head, send=min(cut, max(0, len(body) - 1)))
         self._send(h, status, body, heads, head=head)
 
 
@@ -284,14 +287,14 @@ FILE_FAILURE = ("could not", "couldn't", "cannot", "can't", "not ", "fail", "ref
 
 
 def start_misbehaving_files(tmp: Path | None = None) -> Running:
-    """f01: one good file behind a host that cuts its first answer short (resumed by range) and publishes its
+    """f01: one good file behind a host that cuts a later part short (asked again from where it stopped, by range) and publishes its
     sha256 beside it; an HTML page served as a PDF; a PDF whose length never matches its Content-Length; a CSV whose
     published sha256 is not its own."""
     host = FileHost()
-    report = make_pdf("Grid Storage Field Report 2026", 600_000)
+    report = make_pdf("Grid Storage Field Report 2026", 2_200_000)    # three ranged parts (F1's first is 1 MiB)
     slides = make_pdf("Grid Storage Slides", 40_000)
     table = b"site,capacity_mwh\n" + b"".join(f"site-{i},{i * 7 % 91}\n".encode() for i in range(400))
-    host.add("/files/report.pdf", Served(report, "application/pdf", cut_first=150_000))
+    host.add("/files/report.pdf", Served(report, "application/pdf", cut_first=200_000, cut_from=1))
     host.add("/files/report.pdf.sha256", Served(f"{sha256(report)}  report.pdf\n".encode(), "text/plain"))
     host.add("/files/notes.pdf", Served(b"<!doctype html><html><head><title>Notes</title></head><body><h1>Please "
                                         b"sign in to read the notes</h1>" + b"<p>filler</p>" * 200 + b"</body></html>",
