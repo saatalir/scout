@@ -120,6 +120,11 @@ def _browser_goes_tor(routes: list[str]):
     return first if first else routing.DIRECT not in routes
 
 
+# What the startup check found beyond its problem (V2 N13): `unattended` is set by the run before it is called; a
+# `vm_pause` (the browser VM needs a rebuild, which a task's startup never does) pauses the task route-down.
+_startup: dict[str, Any] = {"unattended": False, "vm_pause": None}
+
+
 def startup_check() -> str | None:
     """Q1 and V2 N9: the drift probes marked for startup (scout/doctor.py): the settings, the model server (an
     alternate the user listed in STRATA_BASE_URL_ALTERNATES when it moved), its key, a model it serves (V2 N10: the
@@ -127,9 +132,13 @@ def startup_check() -> str | None:
     the run when they fail; the pin, the browser host (SCOUT_VM_HOST_ALTERNATES likewise) and its helper are notes.
     Then the answer budget (scout/budgets.py: the value that works is printed, once). None when fine. Tests replace
     this function; the eval runner builds Scout directly and does not go through it."""
-    from . import doctor
+    from . import doctor, vms
     from .startup import token_budget
     report = doctor.startup()
+    _startup["vm_pause"] = None
+    vm = vms.at_startup(report, unattended=_startup["unattended"])      # V2 N13: N9's VM probes failed: repairs
+    report.notes.extend(vm.notes)
+    _startup["vm_pause"] = vm.pause
     if report.slots is not None:                      # V2 N8: the engine's slots, for every run on this machine
         from . import engine
         engine.engine().report_slots(report.slots)
@@ -1138,6 +1147,20 @@ def build_parser() -> argparse.ArgumentParser:
     doc.add_argument("--desktop", choices=list(DESKTOPS), default=None,
                      help="also check your own desktop (local): on Linux the X11 session, accessibility, the input "
                           "monitor; on macOS the PyObjC extra and the three permissions")
+    vmp = sub.add_parser("vm", help="the VMs Scout manages itself (config/vms.yaml): drift, repairs, rebuilds (V2 N13)")
+    vsb = vmp.add_subparsers(dest="vm_cmd", required=True)
+    vst = vsb.add_parser("status", help="every check of a declared VM: OK, DRIFT or UNKNOWN, the evidence, the repair")
+    vst.add_argument("name", nargs="?", help="one VM of config/vms.yaml (default: every one)")
+    vst.add_argument("--json", action="store_true", help="the same as JSON, for agents")
+    vrp = vsb.add_parser("repair", help="repair the drift found, in order (each repair idempotent; never under a live "
+                                        "task: it waits)")
+    vrp.add_argument("name", nargs="?", help="one VM of config/vms.yaml (default: every one)")
+    vrp.add_argument("--dry-run", action="store_true", help="say what would be done, change nothing")
+    vrp.add_argument("--json", action="store_true", help="the same as JSON, for agents")
+    vrb = vsb.add_parser("rebuild", help="a fresh OS disk from the pinned image, the same data disk (never under a "
+                                         "live task)")
+    vrb.add_argument("name", help="one VM of config/vms.yaml")
+    vrb.add_argument("--json", action="store_true", help="the same as JSON, for agents")
     mdl = sub.add_parser("models", help="what the model server serves (active marked), the model a run would use "
                                         "and why, and what Scout knows each can do (V2 N10)")
     mdl.add_argument("--json", action="store_true", help="the same as JSON, for agents")
@@ -1219,6 +1242,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if a.cmd == "recipes":
         return _recipes_cmd(a)
+
+    if a.cmd == "vm":                                  # V2 N13
+        from .vms import cmd_vm
+        return cmd_vm(a)
 
     if a.cmd == "models":                              # V2 N10
         from .models import cmd_models
@@ -1402,6 +1429,7 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         os.environ["SCOUT_DESKTOP"] = desktop
         # Q1: the model server must answer before the first step; for `run` before the record exists.
+        _startup["unattended"], _startup["vm_pause"] = bool(unattended), None
         problem = startup_check()
         if problem:
             if rec is not None and unattended and _is_campaign(rec, session):
@@ -1521,6 +1549,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Approvals: {policy.mode}" + {
                 "auto": " (Scout approves; payments and identity documents still ask the person)",
                 "ask": " (the person approves)", "deny": " (dry run)"}[policy.mode])
+            if _startup.get("vm_pause"):                  # V2 N13: a rebuild is needed; never from a task's startup
+                rec.status, rec.pause_reason = "waiting", "route-down"
+                rec.report = (f"Paused: {_startup['vm_pause']}; then `python -m scout resume {rec.id}`.")
+                rec.save()
+                _print_result(rec)
+                return 1
             if steplog is not None:
                 rec.on_step = steplog                     # Q4: one flushed line per step
             from . import stop

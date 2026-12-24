@@ -10,6 +10,10 @@ changed-key case names FAKE_SSH_PRESENTED (the fingerprint the host "sent") and 
 FAKE_SSH_LOG: a file that gets one line per command call, the target it was for; FAKE_SSH_ARGV: one line per
 call (tunnels too), its whole argument list, the arguments joined by \x1f. "--" ends ssh's options, as in
 OpenSSH. The command runs with FAKE_SSH_HOST set to the host it was for.
+
+V2 N13: with FAKE_VIRSH_DIR set, a host tests/fake_virsh.py knows as a fake VM's address is let through only as its
+`ssh_gate` says (the domain runs, an ssh server, strict host-key checking against the known-hosts files the call
+names, Scout's key authorized); FAKE_SSH_HOME: the command runs with HOME=<that folder>/<host> (never the real home).
 """
 import asyncio
 import os
@@ -93,6 +97,13 @@ else:
     if os.environ.get("FAKE_SSH_LOG"):
         with open(os.environ["FAKE_SSH_LOG"], "a") as log:
             log.write(target + "\n")
+    if os.environ.get("FAKE_VIRSH_DIR"):
+        sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+        import fake_virsh
+        said = fake_virsh.ssh_gate(host, args)
+        if said:
+            print(said, file=sys.stderr)
+            sys.exit(255)
     script = dict(p.split("=", 1) for p in os.environ.get("FAKE_SSH_SAY", "").split(",") if "=" in p)
     if host in script and SAYS[script[host]] is None:
         import time
@@ -104,4 +115,8 @@ else:
                                         known_hosts=os.environ.get("FAKE_SSH_KNOWN_HOSTS", "known_hosts")),
               file=sys.stderr)
         sys.exit(255)
-    sys.exit(subprocess.call(["sh", "-c", command], env=dict(os.environ, FAKE_SSH_HOST=host)))
+    env = dict(os.environ, FAKE_SSH_HOST=host)
+    if os.environ.get("FAKE_SSH_HOME"):
+        env["HOME"] = os.path.join(os.environ["FAKE_SSH_HOME"], host)
+        os.makedirs(env["HOME"], exist_ok=True)
+    sys.exit(subprocess.call(["sh", "-c", command], env=env))

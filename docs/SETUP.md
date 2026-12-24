@@ -212,6 +212,8 @@ ssh-keyscan -t ed25519 -- <browser-vm> | ssh-keygen -lf -
 
 Only if they are the same, connect once by hand and answer `yes` (`ssh -i ~/.ssh/scout_ed25519 -- scout@<browser-vm> true`); that writes the key into `~/.ssh/known_hosts`, and Scout's runs use it from then on. After a reinstall (a changed key), remove the old one first with `ssh-keygen -R <browser-vm>`, only after the same comparison. `python -m scout doctor` prints these commands with the real names (§11.1).
 
+**A VM Scout manages (§5.7) needs none of this.** When no key at all is known for it, Scout reads its host key through the guest agent (the hypervisor's channel, which already controls the VM) and records it; when Scout rebuilds it, Scout generates the VM's host key itself and records it before the first boot. Both go into Scout's own `$SCOUT_HOME/known_hosts`, which Scout passes beside yours (`-o UserKnownHostsFile=~/.ssh/known_hosts ~/.ssh/known_hosts2 $SCOUT_HOME/known_hosts`); your `~/.ssh/known_hosts` is never changed. A key that changed in any other way still stops Scout, as above.
+
 ---
 
 ### 4.4 Local mode (no VM)
@@ -673,7 +675,7 @@ ssh -t -i ~/.ssh/scout_ed25519 <vm-admin>@<browser-vm> sudo bash /tmp/browser-vm
 | Packages | Installs `xvfb fluxbox x11vnc novnc websockify tor`, Noto and Liberation fonts. | A virtual screen, a window manager, the live view, Tor, and fonts so pages (including Greek and CJK) render correctly. |
 | Brave | Adds Brave's signed apt repository and installs `brave-browser`. Skipped if Brave is already installed. | Brave is the default browser. |
 | `scout` user | Creates the user with `~/profiles`, `~/run` and `~/logs`, and installs `authorized_keys`. | Browsers run unprivileged and separate from the admin account. |
-| Helper | Installs `/usr/local/bin/scout-browser`. | Starts, stops and reports profiles. Its output is JSON so Scout can parse it. |
+| Helper | Installs the helper into `scout`'s own `~/.local/bin/scout-browser` and makes `/usr/local/bin/scout-browser` a link to it. | Starts, stops and reports profiles; its output is JSON so Scout can parse it. It runs as `scout`, so Scout updates it over its everyday ssh, without root (§5.7). |
 | systemd | Adds `scout-xvfb` (`:99`, 1920×1080), `scout-wm`, `scout-vnc` (loopback `:5900`) and `scout-novnc` (loopback `:6080`), and enables `tor`. | Everything survives a reboot. Nothing listens beyond loopback. |
 | Tailscale | Runs `tailscale set --ssh=false` and `tailscale serve --bg --https=443 http://127.0.0.1:6080`. | Publishes the live view to the tailnet only, over HTTPS. |
 | Smoke test | Starts and stops a headless Brave as `scout`. | Proves Brave launches before Scout depends on it. |
@@ -706,6 +708,74 @@ When code calls `open_browser("research")`:
 2. Scout opens a tunnel: `ssh -N -L 127.0.0.1:<free local port>:127.0.0.1:<profile port>`.
 3. Playwright connects with `connect_over_cdp` and works in the profile's default context, so saved sign-ins apply.
 4. When the task ends, Scout closes **only the tabs it opened**, disconnects and closes the tunnel. The browser keeps running (`stop_on_exit: false`), so the next task starts warm.
+
+### 5.7 Scout manages the VM itself (V2 N13)
+
+Once the hypervisor is set up for it, Scout keeps the browser VM working by itself: nothing below needs you again.
+
+**What you do once: a user and a key on the hypervisor** (the machine the VM runs on, under libvirt).
+
+```bash
+# on this machine: Scout's own key for the hypervisor (apart from ~/.ssh/scout_ed25519)
+ssh-keygen -t ed25519 -N "" -C "scout-hypervisor" -f ~/.ssh/scout_hypervisor_ed25519
+# on the hypervisor, as an admin: a user in the libvirt group (no sudo needed), with that public key
+sudo useradd --create-home --groups libvirt <hv-user>
+sudo install -d -m 700 -o <hv-user> -g <hv-user> /home/<hv-user>/.ssh
+sudo tee -a /home/<hv-user>/.ssh/authorized_keys < scout_hypervisor_ed25519.pub   # the .pub copied there
+# on this machine: connect once by hand, after comparing the hypervisor's host key fingerprint (as in §4.3)
+ssh -i ~/.ssh/scout_hypervisor_ed25519 -- <hv-user>@<hypervisor> virsh -c qemu:///system list --all
+```
+
+Then in `.env`: `SCOUT_HYPERVISOR_HOST=<hypervisor>`, `SCOUT_HYPERVISOR_USER=<hv-user>`,
+`SCOUT_HYPERVISOR_KEY=~/.ssh/scout_hypervisor_ed25519`, and `SCOUT_VM_DOMAIN=<the VM's libvirt name>` when it is not
+`browser-vm` (`virsh list --all` shows it). If the hypervisor's own ssh is Tailscale SSH in check mode, switch it to
+plain key login: a browser approval would stop Scout. Optional, they widen what Scout can repair: `virt-customize`
+(package `guestfs-tools`) and a seed tool (`cloud-image-utils` or `genisoimage`) on the hypervisor; passwordless
+`sudo` for that user lets virt-customize open disks the libvirt group cannot. Scout finds out what is there and
+chooses its way; it assumes nothing.
+
+**What Scout does then, by itself** (`SCOUT_VM_MANAGE=auto`, the default; `report` = only say, `off` = nothing).
+The VM is declared in `config/vms.yaml` (memory, vCPUs, the pinned Ubuntu cloud image, a data disk for
+`/home/scout`); Scout touches no other domain. Each check below, in order, and its repair:
+
+| Check | Repair (each idempotent) |
+| --- | --- |
+| The domain exists and runs | Starts it. Gone: rebuilds it (below) |
+| Memory and vCPUs as declared | Shuts it down (2 minutes, then a hard stop), sets them, starts it |
+| QEMU's guest agent answers (root in the VM, with no password anywhere) | The first way that works: it already answers; `virt-customize` installs it into the shut-down disk (the agent's virtio channel added when missing); a rebuild |
+| The VM's host key | None known: read through the agent and recorded in Scout's own known_hosts (§4.3). A changed key stops: Scout never accepts it |
+| ssh as `scout` with Scout's key, the key in `authorized_keys` | Installs the key as root through the agent |
+| The helper's sha256 | Installs the repository's helper into `scout`'s `~/.local/bin` over Scout's everyday ssh (no root) |
+| `setup.sh`'s packages and services, from this repository's files | Copies `deploy/browser-vm/` and `deploy/desktop/` with Scout's public key as `authorized_keys` (the files of §5.4, checked by their sha256 there) and runs `setup.sh` as root through the agent |
+| `/home/scout` on the data disk | Once: makes and attaches the data disk, stops `scout`'s processes, copies `/home/scout` and the tailnet's state there, compares (paths, sizes, modes, owners), writes fstab, compares again, then removes the old copy |
+| Scout's ports on the VM's loopback only (rule 6) | Reported, never changed by itself |
+
+**Rebuild** (`python -m scout vm rebuild browser-vm`, or when the VM is gone or nothing else reaches root): a fresh OS
+disk cloned from the pinned image (downloaded once on the hypervisor and checked by its sha256), the **same data
+disk** (so the profiles and their sign-ins, the site profiles, podman's storage with the PIA secrets and the tailnet
+identity survive; Scout reads none of it), and cloud-init with the `scout` user, Scout's public key, the guest agent
+and a host key Scout generated (kept in `$SCOUT_HOME/vm-keys/`, recorded before the first boot); then `setup.sh` runs
+through the agent. The old OS disk is kept (Scout deletes only its own older ones). A VM without a data disk gets one
+first while it can still be reached; one that cannot be reached at all is rebuilt with an empty data disk, and Scout
+says what was lost: the PIA secrets (your one step again, §7.4) and the tailnet identity (`sudo tailscale up` on the
+new VM's console).
+
+**Limits.** Scout never stops, resizes, moves `/home` on, reruns `setup.sh` on or rebuilds a VM a live task uses (it waits, and says so; starting it, keys and the helper go ahead); never
+touches an undeclared domain; never reads, copies out or prints a secret's value or a private key; never opens a
+port beyond the VM's loopback. Every action is one line in `$SCOUT_HOME/vms.log` (what, why, how long, the outcome).
+
+**When it runs.** At a task's start, when `scout doctor`'s VM probes fail: the repairs run within 15 minutes
+(`vms.STARTUP_REPAIR_SECONDS`), then the probes again. A rebuild never runs from an interactive task's start: the task
+pauses `route-down` with the reason, and `python -m scout vm repair` (or the next unattended session) does it.
+
+```bash
+python -m scout vm status            # every check: OK, DRIFT or UNKNOWN, the evidence, the repair it calls for
+python -m scout vm repair --dry-run  # what it would do, in order; nothing changes
+python -m scout vm repair            # do it (each repair once, the checks again after each)
+python -m scout vm rebuild browser-vm
+```
+
+`python -m scout doctor` shows the drift (`vm-manage`) and the command.
 
 ---
 
@@ -1137,6 +1207,8 @@ all there (`doctor.STARTUP_VM_SECONDS`), so a VM that is down never holds up for
 | `vm-name`/`vm-ssh`: the address is not a host name | `SCOUT_VM_HOST` (or the host's address in the browser config) holds something ssh could read as an option or worse (a leading `-`, a space, `;`): ssh is not called; set it to the VM's name or address |
 | `scout-home`: not a folder, or its mode | FAIL when `SCOUT_HOME` is a file; WARN when Scout itself lacks read, write or enter on it, or others have any access: `chmod 700` as printed |
 | `scout-home`, `vault`: mode or key source | `chmod` as printed; set `SCOUT_VAULT_KEY` or unlock the keyring (§4.5) |
+| `vm-manage`: WARN, drift on a VM Scout manages | Nothing in `auto`: the next task's start repairs it. Now: `python -m scout vm repair` (`--dry-run` first to see the plan; §5.7) |
+| `vm-manage`: SKIP, no hypervisor | Scout cannot repair the VM itself until the one-time step of §5.7 |
 
 **Alternates (safe fallbacks only).** `STRATA_BASE_URL_ALTERNATES` (with `SCOUT_ROUTER=direct`) and
 `SCOUT_VM_HOST_ALTERNATES` are comma lists, empty by default. When the configured value fails, Scout tries them in
@@ -1168,7 +1240,8 @@ ssh $K scout@<browser-vm> 'scout-browser stop research-tor && rm -rf ~/profiles/
 # Start a profile and leave it running (for example, to sign in through the live view)
 python scripts/browser_check.py research
 
-# After changing deploy/browser-vm/*: copy and rerun setup (§5.4); it is idempotent
+# After changing deploy/browser-vm/*: with the hypervisor set up (§5.7) Scout reruns setup.sh by itself; else §5.4
+python -m scout vm status
 
 # VM lifecycle on the host (or use Cockpit → Virtual machines, or virt-manager)
 virsh -c qemu:///system list --all

@@ -33,7 +33,9 @@ class Host:
     def ssh_opts(self) -> list[str]:
         if not self.identity_file:
             return []
-        return ["-i", os.path.expanduser(self.identity_file), "-o", "IdentitiesOnly=yes"]
+        from ..vms import known_hosts_opts        # V2 N13: a host key Scout recorded for a VM it manages
+        return ["-i", os.path.expanduser(self.identity_file), "-o", "IdentitiesOnly=yes",
+                *known_hosts_opts(self.address if self.kind == "ssh" else None)]
 
     @property
     def target(self) -> str:
