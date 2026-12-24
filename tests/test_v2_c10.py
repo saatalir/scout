@@ -433,3 +433,73 @@ def test_a_request_written_while_a_stale_file_is_cleared_is_kept(tmp_path, monke
     monkeypatch.setattr(stop, "read", real_read)
     req, _ = stop.read(folder)
     assert req is not None and req.reason == "the current one"
+
+
+def test_a_stop_between_two_calls_of_a_turn_leaves_no_raw_routine_value_in_the_record(tmp_path, monkeypatch):
+    import yaml
+    from test_v2_c6_c8 import TYPED, everything_recorded
+    from test_v2_c9 import ROUTINE
+    monkeypatch.setenv("SCOUT_PLAYBOOKS_DIR", str(tmp_path))
+    (tmp_path / "save-notes.yaml").write_text(yaml.safe_dump(ROUTINE))
+    script = [[call("desktop_open", url="https://example.org/app"),
+               call("run_playbook", playbook="save-notes", params={"file_name": TYPED})],
+              [call("finish", report="never reached")]]
+    s, _, _ = scout(script, [Desk(NEW, NAME, SAVE)])
+    made = s.desktop_factory
+
+    def stops_when_started(name):                    # the stop arrives while the turn's first call runs
+        d = made(name)
+        start = d.start
+        d.start = lambda url: (stop.write(s.rec.dir, who="tester", reason="enough for today"), start(url))[1]
+        return d
+    s.desktop_factory = stops_when_started
+    rec = s.run()
+    _stopped_ok(rec)
+    assert TYPED not in (rec.dir / "task.json").read_text() and TYPED not in everything_recorded(rec)
+    [turn] = [m for m in rec.messages if m.get("role") == "assistant" and len(m.get("tool_calls") or []) == 2]
+    assert json.loads(turn["tool_calls"][1]["function"]["arguments"])["params"] == {"file_name": "(21 chars)"}
+
+
+def test_a_desktop_that_comes_up_after_the_run_stopped_waiting_for_it_is_removed(monkeypatch):
+    monkeypatch.setattr(stop, "STOP_WAIT_SECONDS", 0.2)
+    release = threading.Event()
+    script = [[call("desktop_open", url="https://example.org/app")], [call("finish", report="never reached")]]
+    s, _, _ = scout(script, [Desk(NEW, NAME, SAVE)])
+    made = s.desktop_factory
+    started: list = []
+
+    def blocks_in_start(name):                       # the stop comes while the desktop starts, and outlasts the wait
+        d = made(name)
+        start = d.start
+
+        def slow(url):
+            stop.write(s.rec.dir, who="tester", reason="enough for today")
+            started.append(d)
+            release.wait(30)
+            return start(url)
+        d.start = slow
+        return d
+    s.desktop_factory = blocks_in_start
+    rec = s.run()
+    _stopped_ok(rec)
+    assert not started[0].stopped                    # still starting when the task was saved stopped
+    release.set()                                    # the worker comes back with a desktop
+    wait_for(lambda: started[0].stopped, what="the late desktop to be removed")
+    assert s._desktop is None and s._computer is None
+    assert TaskRecord.load(rec.id).status == "stopped" and "desktop" not in TaskRecord.load(rec.id).state
+
+
+def test_a_call_still_queued_when_the_run_stops_never_starts(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from scout import resilience
+    pool = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(resilience, "_POOL", pool)
+    busy, ran = threading.Event(), []
+    pool.submit(busy.wait, 30)                       # the only worker is busy: the next call queues
+    with pytest.raises(resilience.StopWaiting, match="never ran"):
+        resilience.run_watched(lambda: ran.append(1), (), None, poll=0.01, stopped=lambda: True, linger=5)
+    with pytest.raises(resilience.DeadlineExceeded):
+        resilience.run_with_time_limit(lambda: ran.append(2), 0.05)
+    busy.set()
+    pool.shutdown(wait=True)
+    assert ran == []
