@@ -2365,6 +2365,16 @@ class Scout:
         rec.status = "partial" if found else "failed"
         rec.pause_reason = pause_reason
 
+    def _report_check_seconds(self) -> float:
+        """_check_report's time limit: REPORT_CHECK_SECONDS for the rigor, stretched as the engine is slow (V2 N8:
+        the run's measured planner turn against REFERENCE_TURN_SECONDS, at most STRETCH_MAX times). Live, G4 on
+        2026-12-24: on a model twice as slow, a thorough report over 46 items was never checked in 900 s."""
+        base = REPORT_CHECK_SECONDS[self.rigor]
+        latency = self._stretch.latency()
+        if not latency:
+            return float(base)
+        return base * min(engines.STRETCH_MAX, max(1.0, latency / engines.REFERENCE_TURN_SECONDS))
+
     def _check_report(self, report: str) -> Any:
         """VF at rigor quick (claims against the saved library items); RG2 at standard/thorough (every supporting
         source per claim, over library items and evidence pages, independence and confidence computed in code)."""
@@ -2376,9 +2386,9 @@ class Scout:
             return Corroboration(claims=cached["claims"], sources=cached["sources"], unchecked=cached.get("unchecked", 0))
         try:
             if self.rigor == "quick":
-                return run_with_time_limit(verify_report, REPORT_CHECK_SECONDS["quick"], self.llm, report,
+                return run_with_time_limit(verify_report, self._report_check_seconds(), self.llm, report,
                                            self.rec.files)
-            c = run_with_time_limit(corroborate_report, REPORT_CHECK_SECONDS[self.rigor], self.llm, report, self.rec.files,
+            c = run_with_time_limit(corroborate_report, self._report_check_seconds(), self.llm, report, self.rec.files,
                                     list(self.rec.state.get("evidence", [])))
         except Exception as e:  # noqa: BLE001 - verification never blocks finishing
             return (Verification if self.rigor == "quick" else Corroboration)(error=type(e).__name__)
@@ -2392,7 +2402,7 @@ class Scout:
         seconds. Never blocks finishing: a failure is recorded as not checked; the record's own flags (a file
         missing or changed) are kept even then."""
         from . import filecheck
-        seconds = max(SAVED_CHECK_MIN, REPORT_CHECK_SECONDS[self.rigor] - used)
+        seconds = max(SAVED_CHECK_MIN, self._report_check_seconds() - used)
         try:
             return run_with_time_limit(filecheck.check_report_files, seconds, self.llm, report, list(self.rec.files))
         except Exception as e:  # noqa: BLE001

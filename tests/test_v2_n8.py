@@ -488,3 +488,24 @@ def test_task_minutes_reaches_the_run_as_its_cap(monkeypatch):
     assert StubScout.made[-1]["task_cap_minutes"] == 25
     with pytest.raises(SystemExit):
         scout.cli.main(["run", "x", "--no-tor", "--task-minutes", "0"])
+
+
+def test_the_report_check_gets_more_time_on_a_slow_engine(monkeypatch):
+    """Live, G4 on 2026-12-24: on a model whose planner turns took twice the reference, a thorough report over 46
+    items ran past the fixed 900 s check and was never verified (no findings table). The limit now stretches with
+    the run's measured turn latency, as the task's own budget does, within STRETCH_MAX."""
+    s = Scout(TaskRecord.create("x", tor=False), llm=FakeLLM([]), client_factory=mock_client)
+    s.rigor = "thorough"
+    base = scout.agent.REPORT_CHECK_SECONDS["thorough"]
+    assert s._report_check_seconds() == base                              # nothing measured yet
+    s._stretch.turn_seconds = [engines.REFERENCE_TURN_SECONDS / 2] * 4     # a fast engine: never less
+    assert s._report_check_seconds() == base
+    s._stretch.turn_seconds = [engines.REFERENCE_TURN_SECONDS * 1.5] * 4
+    assert s._report_check_seconds() == pytest.approx(base * 1.5)
+    s._stretch.turn_seconds = [engines.REFERENCE_TURN_SECONDS * 10] * 4    # at most STRETCH_MAX
+    assert s._report_check_seconds() == pytest.approx(base * engines.STRETCH_MAX)
+    seen = []
+    monkeypatch.setattr(scout.agent, "run_with_time_limit", lambda fn, seconds, *a, **k: seen.append(seconds) or
+                        SimpleNamespace(claims=[], sources=[], unchecked=0, error=None))
+    s._check_report("A report.")
+    assert seen == [pytest.approx(base * engines.STRETCH_MAX)]
