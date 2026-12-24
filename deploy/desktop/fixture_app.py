@@ -6,15 +6,31 @@ What it shows, each with an accessible name: a user-name entry, a password entry
 proves that text never leaves the helper), a multi-line notes area, a check box, a "Log in" button and a "Count"
 button; the status label says how often a button was pressed and what the user-name entry holds. It never prints
 the password field's text.
+
+`--record FILE` (gate G5's desktop task, evals/task_fixtures.py `desktop-app`): one JSON line once the window is up,
+then one per button press, what the fixture was told: the button's name and what the user-name entry held then
+(`record`). Never the password field's text. Without it nothing is written, as before.
 """
 
-import gi
+from __future__ import annotations
 
-gi.require_version("Gtk", "3.0")
-from gi.repository import Gtk  # noqa: E402
+import argparse
+import json
+import time
 
 MARKER = "fixture-secret-7f3a"
 TITLE = "Scout fixture"
+
+
+def record(path, button: str | None, user: str = "") -> dict:
+    """One press, as the eval reads it back: the button and the user-name entry's text (never the password's).
+    With no button: the first line, written once the window is up (`ready`)."""
+    event = {"at": round(time.time(), 3), "button": button, "user": user} if button else \
+        {"at": round(time.time(), 3), "ready": True}
+    if path:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(event) + "\n")
+    return event
 
 
 def named(widget, name):
@@ -23,6 +39,12 @@ def named(widget, name):
 
 
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--record", help="append one JSON line per button press to this file")
+    a = ap.parse_args()
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk
     win = Gtk.Window(title=TITLE)
     win.set_default_size(600, 420)
     win.move(0, 0)
@@ -40,8 +62,9 @@ def main() -> None:
     count = named(Gtk.Button(label="Count"), "Count")
     pressed = [0]
 
-    def press(_button):
+    def press(button):
         pressed[0] += 1
+        record(a.record, button.get_label(), user.get_text())
         status.set_text(f"Pressed {pressed[0]}; user {user.get_text()}")
         status.get_accessible().set_name(status.get_text())
 
@@ -51,6 +74,7 @@ def main() -> None:
         box.pack_start(w, False, False, 0)
     win.connect("destroy", Gtk.main_quit)
     win.show_all()
+    record(a.record, None)
     Gtk.main()
 
 

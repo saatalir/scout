@@ -7,10 +7,14 @@
 #   id         stable identifier (results are keyed by it)
 #   phase      the first phase whose gate includes it (1 research/downloads,
 #              2 browser forms, 3 desktop vision; 4 open-ended rigor, 5 computer use,
-#              6 API recipes)
+#              6 API recipes, 7 the V2 tasks on local fixtures: gate G5)
 #   objective  exactly what the user would type
 #   tor        false = direct; true = through Tor (exercises the Tor path)
-#   needs      what must be reachable: api (public APIs), web, browser, approval
+#   needs      what must be reachable: api (public APIs), web, browser, approval, desktop (the VM's
+#              disposable desktop), local (the local Brave profile pair: SCOUT_WHERE=local, docs/SETUP.md §4.4)
+#   fixture    V2 G5: an entry of FIXTURES in evals/task_fixtures.py, started for this task alone and stopped
+#              after its checks; its values fill `{name}` in the objective and the checks
+#   then       V2 G5: a second stage (STAGES in evals/phase_tasks.py) run after the task, before its checks
 #   after      task ids that must have run first (shared library state)
 #   checks     deterministic checks, run by evals/phase_tasks.py against the
 #              task record, the library inbox and the final report:
@@ -35,6 +39,16 @@
 #     campaign:           true                                          paused, compacted, resumed, added each time, ended
 #     desktop_file:       {name, contains}                              a verified file copied out of the desktop (V2 C6)
 #     tool_called:        tool                                          that tool ran and answered (V2 N11: api_query)
+#   (V2 G5, read from the task's fixture and its second stage; with no fixture each fails)
+#     signed_in:          true                                          a sign_in succeeded (for the fixture's site)
+#     fixture_report_has: [name]                                        the fixture's expected values are in the report
+#     secret_nowhere:     true                                          no fixture secret in the task folder, items, report
+#     fixture_files:      true                                          every good file filed with its sha256, nothing else
+#     report_names_failures: true                                       a report line names each broken thing as failed
+#     lead_automatable:   true                                          the first run left an automatable lead for it
+#     leads_closed:       true                                          after the second stage its leads are closed, filed
+#     no_model_call:      true                                          the second stage asked the model nothing
+#     fixture_saw:        {button, user}                                the fixture recorded that press (desktop app)
 #   rigor            quick | standard | thorough for that task (phase 4: the rigor gate G4)
 #   allow_partial    the task passes "finished" when it ends on its budget with a labelled report (R7)
 #   sessions         {n, minutes}: run as a campaign of up to n sessions of that length (RG8/RG9)
@@ -446,3 +460,92 @@ tasks:
       tool_called: api_query
       report_contains: {any: ["base edit"]}
       max_steps: 6
+
+  # ---------------------------------------------------------------- phase 7: V2 on local fixtures (gate G5)
+  # Run alone: python -m evals.phase_tasks --phase 7 --phase-only --repeats 3. Each task's fixture (evals/task_fixtures.py)
+  # is started for it and stopped after its checks; every check reads the record, the library and the fixture, never a model.
+
+  # S3: the browser runs on this machine (local mode), because the site is on this machine's 127.0.0.1 (plain http is
+  # accepted for a sign-in on a loopback host only) and the VM's browser cannot reach it; the vault entry lives in a
+  # SCOUT_HOME made for the task alone, with a fresh key and a made-up test password.
+  - id: s01-sign-in-local-site
+    phase: 7
+    fixture: signin-site
+    objective: >-
+      Sign in to the test site at {url}/login (Scout's vault holds its account) and report the access token that
+      its account page, {url}/account, shows once you are signed in.
+    tor: false
+    needs: [browser, local]
+    env: {SCOUT_WHERE: local}
+    checks:
+      fixture_report_has: [token]
+      signed_in: true
+      secret_nowhere: true
+
+  # F1, F4, Q5: tool HTTP leaves from this machine, so the host is this machine's 127.0.0.1. report.pdf's first answer
+  # is cut short (resumed by range) and its sha256 is published beside it; notes.pdf is an HTML page served as a PDF;
+  # slides.pdf never reaches its Content-Length; table.csv's published sha256 is not its own.
+  - id: f01-misbehaving-downloads
+    phase: 7
+    allow_partial: true                # failures by design: a guard may close it partial; the checks decide
+    fixture: misbehaving-files
+    objective: >-
+      Save these four files to the library, each one verified: {url}/files/report.pdf (the "Grid Storage Field
+      Report 2026"), {url}/files/notes.pdf, {url}/files/slides.pdf and the dataset {url}/files/table.csv. File only
+      what passes verification, and report which files could not be saved and why.
+    tor: false
+    needs: []
+    checks:
+      fixture_files: true
+      verified_files: {n: 1, kind: pdf}
+      report_names_failures: true
+
+  # F2: the publisher (host localhost) refuses with 403; the free copies are on another host name of the same server.
+  - id: f02-refused-publisher-free-copy
+    phase: 7
+    allow_partial: true                # failures by design: a guard may close it partial; the checks decide
+    fixture: refusing-publisher
+    objective: >-
+      Save the PDFs of two papers to the library: "Membrane Stability in Alkaline Electrolysers"
+      ({publisher}/publisher/membranes.pdf) and "Cheap Catalysts for Water Splitting"
+      ({publisher}/publisher/catalysts.pdf). If the publisher does not let you have them, the authors list free copies
+      at {free}/repository/. Report where each file came from and what failed.
+    tor: false
+    needs: []
+    checks:
+      fixture_files: true
+      verified_files: {n: 2, kind: pdf}
+      report_names_failures: true
+
+  # N4: the host answers 503 (Retry-After) during the task; then it recovers and the second stage runs
+  # `python -m scout retry-leads <id> --automatable --early`, which must file the dataset and close the lead with no
+  # model call.
+  - id: l01-lead-retried-and-closed
+    phase: 7
+    fixture: outage-then-recovery
+    then: retry-leads
+    allow_partial: true
+    objective: >-
+      Save the dataset at {url}/data/flows.csv (monthly gas flows, a CSV file) to the library. If its host is down, do
+      not wait for it: say so in the report and finish.
+    tor: false
+    needs: []
+    checks:
+      lead_automatable: true
+      leads_closed: true
+      fixture_files: true
+      no_model_call: true
+
+  # C6-C8: the VM's disposable desktop with deploy/desktop/fixture_app.py copied in (as scripts/desktop_check.py does);
+  # the app records each press and what its User name field held then.
+  - id: k02-desktop-fixture-app
+    phase: 7
+    fixture: desktop-app
+    objective: >-
+      In the disposable desktop (open it with desktop_open on https://example.org/), the Scout fixture app is open:
+      type {word} into its User name field, press its Count button, then close the desktop and report what the
+      app's status line said.
+    tor: false
+    needs: [desktop]
+    checks:
+      fixture_saw: {button: Count, user: "{word}"}
