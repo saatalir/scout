@@ -312,9 +312,7 @@ def test_the_monitor_pauses_on_the_persons_input_and_ignores_scouts_own():
     assert m.feed(person.InputEvent("key_down", clock(), own=True)) == person.IGNORE
     assert m.feed(person.InputEvent("move", clock(), own=True)) == person.IGNORE and not m.paused
     assert m.feed(person.InputEvent("key_up", clock())) == person.IGNORE and not m.paused
-    assert m.feed(person.InputEvent("move", clock())) == person.IGNORE            # one stray move
-    assert m.feed(person.InputEvent("move", clock() + 0.1)) == person.IGNORE
-    assert m.feed(person.InputEvent("move", clock() + 0.2)) == person.PAUSE      # three in 0.25 s
+    assert m.feed(person.InputEvent("move", clock())) == person.PAUSE             # the first move of theirs
     assert m.paused and paused == [1] and "using the computer" in m.pause_reason()
     clock.advance(person.IDLE_SECONDS - 0.1)
     assert m.paused

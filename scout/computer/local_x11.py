@@ -49,7 +49,7 @@ from . import events as ev
 from . import person
 from .backend import Element, Frame, Result
 from .desktop_backend import _element, _wire_event, neutral_name  # noqa: F401 (neutral_name: kept for importers)
-from .local import (DRIVE_OFF, LOCAL_DESKTOP_OPEN, OPEN_REFUSED, SETTING, VIEW_RECHECK, Check, Cut,  # noqa: F401
+from .local import (DRIVE_OFF, LOCAL_DESKTOP_OPEN, OPEN_REFUSED, SETTING, UNKNOWN_FOCUS, Check, Cut,  # noqa: F401
                     LocalBackend, LocalDesktop, LocalError, Refused, ancestors, drive_enabled)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -438,6 +438,38 @@ class XInputSource:
             pass
 
 
+# ------------------------------------------------------------------------------------------------ desktop shortcuts
+@dataclass(frozen=True)
+class SystemShortcut:
+    """A chord the window manager or the X server takes (never the app in front), by the key table's names: the
+    chord holds these keys (and maybe more). Refused before its first key goes down."""
+    keys: frozenset[str]
+    what: str
+
+
+def _sys(what: str, *keys: str) -> SystemShortcut:
+    return SystemShortcut(frozenset(keys), what)
+
+
+SYSTEM_SHORTCUTS: tuple[SystemShortcut, ...] = (
+    _sys("is the window manager's (Super: the overview, the launcher, every Super shortcut)", "cmd"),
+    _sys("switches to another window or app", "alt", "tab"),
+    _sys("switches to another window of the app (the window manager's)", "alt", "`"),
+    _sys("switches to another window", "alt", "escape"),
+    _sys("opens the window menu", "alt", "space"),
+    _sys("opens the desktop's application menu", "ctrl", "escape"),
+    _sys("is the desktop's (a terminal, the lock screen, log out, workspaces, a virtual console, killing the X "
+         "server)", "ctrl", "alt"),
+    *(_sys("is the window manager's (its menu, the run dialog, closing, moving, resizing a window)", "alt", f"f{n}")
+      for n in range(1, 13)),
+)
+
+
+def system_shortcut(held: frozenset[str]) -> SystemShortcut | None:
+    """The first of SYSTEM_SHORTCUTS whose keys are all down."""
+    return next((sc for sc in SYSTEM_SHORTCUTS if sc.keys <= held), None)
+
+
 # ------------------------------------------------------------------------------------------------ the backend
 class LocalX11Backend(LocalBackend):
     """A person's own X11 session, bound to one app (scout/computer/local.py's `LocalBackend` holds what every
@@ -514,22 +546,59 @@ class LocalX11Backend(LocalBackend):
     def _press(self, obj: Any) -> bool:
         bus = self.helper.bus
         index = helper().press_index(bus.action_names(obj))
-        return index is not None and bool(bus.do_action(obj, index))
+        if index is None:
+            return False
+        self._check_now()                               # the person, the binding: just before the action
+        return bool(bus.do_action(obj, index))
 
     def _focus(self, obj: Any) -> bool:
+        self._check_now()
         return bool(self.helper.bus.grab_focus(obj))
 
     def _insert(self, obj: Any, text: str, entry: dict) -> str | None:
         bus = self.helper.bus
         n = bus.info(obj)
-        if "EditableText" in n.interfaces and bus.insert_text(obj, text):
-            return "ax-insert"
+        if helper().is_password(n):
+            raise Refused("typing into a password field is refused", "refused")
+        if "EditableText" not in n.interfaces:
+            return None
+        self._check_now()
+        return "ax-insert" if bus.insert_text(obj, text) else None
+
+    def _system_shortcut(self, held: frozenset[str]) -> str | None:
+        sc = system_shortcut(held)
+        return sc.what if sc is not None else None
+
+    def _keyboard_problem(self, view: bnd.View) -> str | None:
+        """X11's own input focus (where keys really go, whatever _NET_ACTIVE_WINDOW says) must be a window of the
+        bound process, by the X server's own account (X-Resource), never a client's word."""
+        reader = getattr(self.screen, "input_focus_pid", None)
+        try:
+            pid = reader() if callable(reader) else None
+        except Exception:  # noqa: BLE001
+            pid = None
+        if pid is None:
+            return "the X server cannot say which client has the keyboard focus: keys are refused"
+        if pid != self.binding.process.pid:
+            return (f"the keyboard focus is in another app's window, not {view.app}'s (keys would go there): refused; "
+                    f"the person brings {view.app} to the front")
         return None
+
+    def _focused_field(self) -> dict | str | None:
+        mod = helper()
+        try:
+            found, partial = self.helper.walk()
+        except mod.Refusal:
+            return UNKNOWN_FOCUS
+        focused = [e for _, e in found if e.get("focused")]
+        if focused:
+            return {"rect": focused[0]["rect"], "password": bool(focused[0].get("password"))}
+        return UNKNOWN_FOCUS if partial else None
 
     # -- the seam
     def _capture(self, timeout: float) -> Frame:
         mod = helper()
-        with self._lock:
+        with self._guard():
             before = self.view()
             data, w, h, fmt = self.screen.grab()
             after = self.view()
@@ -543,19 +612,22 @@ class LocalX11Backend(LocalBackend):
             self.partial = f"{v.reason}; {v.fix}"
             return []
         mod = helper()
-        with self._lock:
+        with self._guard():
             try:
                 got = self.helper.op_elements({})
             except mod.Refusal as e:
                 return Result.fail(f"{self.name}: {e}" + (f"; fix: {e.fix}" if e.fix else ""), e.code)
-            table = []
+            table, hidden_focus = [], False
             for d in got["elements"]:
                 x, y, w, h = d["rect"]
                 if bnd.contains(v.keep, x + w // 2, y + h // 2):
                     table.append(d)
                 else:                                  # covered by another window: not shown, not listed
                     self.helper.listed.pop(d["id"], None)
-        notes = [got.get("partial")] + ([f"{v.reason}: acting is refused until it is"] if not v.acting else [])
+                    hidden_focus = hidden_focus or bool(d.get("focused"))
+        notes = [got.get("partial")] + ([f"{v.reason}: acting is refused until it is"] if not v.acting else []) + \
+            (["the field with the focus is covered by another window: keys are refused until it is shown"]
+             if hidden_focus else [])
         self.partial = "; ".join(n for n in notes if n) or None
         return [_element(d) for d in table]
 

@@ -9,9 +9,9 @@ switch (`clients/core/src/safety.rs` `InputArbiter`, `src/freefall/safety/killsw
   blocks or changes an event. It reports each key, button, scroll and pointer move as an `InputEvent`, marked `own`
   when the event is Scout's (X11: it came from an XTest device, through which Scout posts; macOS: Scout's tag). A
   source that cannot tell must not be used: the person's input would be lost among Scout's.
-- **The monitor** (`PersonMonitor`) decides (`feed`): Scout's own events are ignored; a key, a button or a scroll of
-  the person pauses Scout at once, and so do `MOVES_TO_TAKE_OVER` pointer moves within `MOVE_SECONDS` (one stray
-  move does not); key and button releases are ignored. While paused, every acting line is refused with the reason
+- **The monitor** (`PersonMonitor`) decides (`feed`): Scout's own events are ignored; a key, a button, a scroll or
+  a pointer move of the person pauses Scout at once (`MOVES_TO_TAKE_OVER` is 1: the person's intent wins over
+  Freefall's "one stray move is not", the review of 2026-12-25); key and button releases are ignored. While paused, every acting line is refused with the reason
   (the backend asks `pause_reason`), what Scout holds is let go at once (`on_pause`), and Scout goes on once the
   person has been idle for `IDLE_SECONDS`. Escape pressed twice within `ESC_SECONDS` stops the run (`on_stop`: C10's
   stop, who is the person at the keyboard).
@@ -32,8 +32,8 @@ from typing import Any, Callable
 
 IDLE_SECONDS = 5.0             # the person idle this long after their last input: Scout goes on
 ESC_SECONDS = 1.0              # Escape twice within this: the run stops (Freefall's kill switch window)
-MOVES_TO_TAKE_OVER = 3         # pointer moves within MOVE_SECONDS that count as the person taking over …
-MOVE_SECONDS = 0.25            # … (Freefall's arbiter: one stray move is not)
+MOVES_TO_TAKE_OVER = 1         # pointer moves within MOVE_SECONDS that count as the person taking over: the first one
+MOVE_SECONDS = 0.25            # (Freefall's arbiter waits for three; on a person's own desktop their intent wins)
 WAIT_SECONDS = 60.0            # a computer_act turn waits at most this long for the person to be idle
 WAIT_POLL = 0.1
 

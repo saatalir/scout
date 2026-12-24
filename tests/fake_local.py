@@ -69,10 +69,16 @@ class FakeLocalScreen(FakeScreen):
         self.front_id = front
         self.source: FakeSource | None = None
         self.snapshots = 0
+        self.focus_pid: int | None | str = "front"     # X11's input focus, by the X server: "front" = the front's
 
     def snapshot(self):
         self.snapshots += 1
         return list(self.wins), self.front_id
+
+    def input_focus_pid(self):
+        if self.focus_pid == "front":
+            return next((w.pid for w in self.wins if w.id == self.front_id), None)
+        return self.focus_pid
 
     def pointer(self):
         return tuple(self.s["pointer"])
