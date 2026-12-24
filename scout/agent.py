@@ -2008,21 +2008,31 @@ class Scout:
                     p.done = True
                 changed.set()
 
+        try:
+            self._fan_out_loop(queue, active, results, parallel, poll, changed, work)
+        except stopping.Stopped as e:                 # C10: the stop file or SIGTERM: one unwind for both
+            if self._stop_watch is not None and self._stop_watch.request is None:
+                self._stop_watch.trigger(e.request, e.where)   # SIGTERM: the waits and a desktop turn end too
+            for p in list(active):                    # every part stops through its stop flag
+                self._stop_part(p, e.request)
+            for p in queue:
+                self.notify(f"  [sub {p.n}] not started: the task was stopped")
+            raise
+        return [results[p.n] for p in parts]
+
+    def _fan_out_loop(self, queue: list, active: list, results: dict, parallel: int, poll: float,
+                      changed: threading.Event, work: Callable[[Part], None]) -> None:
         while queue or active:
             while queue and len(active) < parallel:
                 p = queue.pop(0)
                 p.touch()
                 p.thread = threading.Thread(target=work, args=(p,), name=f"scout-sub-{p.n}", daemon=True)
+                active.append(p)                  # before it starts: a stop arriving now still reaches it
                 p.thread.start()
-                active.append(p)
             changed.wait(min(poll, stopping.POLL_SECONDS) if self._stop_watch is not None else poll)
             changed.clear()
             req = self._stop_watch.check("sub-agents") if self._stop_watch is not None else None
-            if req is not None:                       # C10: every part stops through its stop flag
-                for p in active:
-                    self._stop_part(p, req)
-                for p in queue:
-                    self.notify(f"  [sub {p.n}] not started: the task was stopped")
+            if req is not None:
                 raise stopping.Stopped(req, self._stop_watch.where or "sub-agents")
             for p in list(active):
                 if p.done:
@@ -2034,7 +2044,6 @@ class Scout:
                     given = self._give_up(p)
                     results[p.n] = given if given is not None else self._merge_part(p)
                     active.remove(p)
-        return [results[p.n] for p in parts]
 
     def _set_cap(self, cap_minutes: float | None, hard_minutes: float | None = None) -> None:
         """V2 N8: how far the time budget may stretch with the engine (`_engine_lost`). The person's cap
@@ -2723,16 +2732,17 @@ class Scout:
                             "done without it, or finish and say the file is still awaited; the hand-off stays open "
                             "and `python -m scout handoffs` checks the drop folder.")
             self.notify("resumed after the hand-off to a person")
-        self._reattach_desktop()                     # V2 C6: a desktop kept for a hand-off
-        news = handoffs.news_for_model(rec)          # S6: files a person dropped, told once
-        if news:
-            self._nudge(news)
-        self._show_hints()                                       # Q8: what the gates refused, once per run
-        self._show_targets()                                     # N6: the target list, once per task
-        rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
-        rec.save()
         idle = 0
         try:
+            self._reattach_desktop()                 # V2 C6: a desktop kept for a hand-off (a stop
+                                                     # meanwhile is handled below, as in the loop)
+            news = handoffs.news_for_model(rec)          # S6: files a person dropped, told once
+            if news:
+                self._nudge(news)
+            self._show_hints()                                       # Q8: what the gates refused, once per run
+            self._show_targets()                                     # N6: the target list, once per task
+            rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
+            rec.save()
             self._check_routes()                       # N1: one cheap check per listed route
             self._prepare_model()                      # N10: the model's abilities, before its first turn
             with self.client_factory(self._task_routes()) as client:
@@ -3286,6 +3296,7 @@ class Scout:
         if not kept.get("kept_for") or self._desktop is not None:
             return
         name = kept.get("name") or desktop_name(self.rec.id)
+        d = None
         try:
             if self.desktop_factory is not None:
                 d = self.desktop_factory(name)
@@ -3294,6 +3305,10 @@ class Scout:
                     adopt(kept)
             else:
                 d = Desktop.adopt(self._desktop_profile(), name, kept)
+        except stopping.Stopped:                      # C10 review: stopped while finding it: the run's end closes
+            if d is not None:                         # it (a stop closes a desktop kept for a hand-off too)
+                self._desktop = d
+            raise
         except Exception as e:  # noqa: BLE001
             self.rec.state.pop("desktop", None)
             self._nudge(f"[Scout] The desktop kept for the hand-off is gone ({str(e)[:200]}). Open one again with "

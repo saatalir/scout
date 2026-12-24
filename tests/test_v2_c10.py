@@ -503,3 +503,62 @@ def test_a_call_still_queued_when_the_run_stops_never_starts(monkeypatch):
     busy.set()
     pool.shutdown(wait=True)
     assert ran == []
+
+
+def test_sigterm_during_the_fan_out_stops_every_active_part():
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("signals reach the main thread only")
+    llm = Parts({"Survey": [[call("research_subtasks", subtasks=[Q1, Q2])], [call("finish", report="x")]],
+                 Q1: ["HANG"], Q2: ["HANG"]})
+    parent = TaskRecord.create("Survey hydrogen storage.", tor=False)
+    both = threading.Event()
+
+    def sigterm_when_both_run():
+        wait_for(lambda: len(llm.started) == 3, what="both parts to start")
+        both.set()
+        os.kill(os.getpid(), signal.SIGTERM)
+    threading.Thread(target=sigterm_when_both_run, daemon=True).start()
+    with stop.terminate_as_stop(parent.dir):
+        rec = Scout(parent, llm=llm, client_factory=mock, sub_stall_seconds=600,
+                    model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None)).run()
+    assert both.is_set()
+    assert rec.status == "stopped" and rec.state["stopped"]["where"] == "signal"
+    children = [TaskRecord.load(i) for i in TaskRecord.list_ids() if i != parent.id]
+    assert len(children) == 2
+    for child in children:
+        assert child.status == "stopped" and child.state["stopped"]["parent"] == parent.id
+        assert not (child.dir / liveness.FILE).exists()
+    wake_abandoned_parts(llm)
+    assert all(TaskRecord.load(c.id).status == "stopped" for c in children)
+
+
+def test_sigterm_while_a_kept_desktop_is_found_again_closes_it_and_records_the_stop():
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("signals reach the main thread only")
+    from test_v2_c6_c8 import FAST, _client
+    from scout.approvals import ApprovalPolicy
+    s, _, _ = scout([[call("desktop_open", url="https://example.org/app")],
+                     [call("hand_to_human", reason="Sign in on the desktop's app")]], [Desk(NEW)])
+    rec = s.run()
+    assert rec.status == "needs_human" and rec.state["desktop"]["kept_for"]
+    barrier = threading.Event()
+
+    class Killed(FakeDesktop):
+        def adopt_kept(self, kept):                 # SIGTERM arrives while the kept desktop is being found again
+            super().adopt_kept(kept)
+            os.kill(os.getpid(), signal.SIGTERM)
+            barrier.wait(5)                          # the signal interrupts this wait
+    FakeDesktop.made = []
+    s2 = Scout(TaskRecord.load(rec.id), llm=Model([[call("finish", report="never reached")]]), client_factory=_client,
+               ask_approval=lambda x: True, approvals=ApprovalPolicy("auto"), verify=False,
+               model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None),
+               desktop_factory=lambda name: Killed(name, Desk(NEW)), computer_backend=lambda d: d.backend,
+               computer_options=FAST)
+    t0 = time.monotonic()
+    with liveness.running(rec.dir), stop.terminate_as_stop(rec.dir):
+        out = s2.run()
+    assert time.monotonic() - t0 < 4 and not barrier.is_set()
+    assert out.status == "stopped" and out.state["stopped"]["where"] == "signal"
+    assert FakeDesktop.made[0].stopped                       # the kept desktop is removed: a stop closes it too
+    on_disk = TaskRecord.load(rec.id)
+    assert on_disk.status == "stopped" and not (rec.dir / liveness.FILE).exists()
