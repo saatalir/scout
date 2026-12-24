@@ -75,7 +75,8 @@ from .computer.prompt import plain
 
 MAX_CALLS_PER_PAGE = 24          # JSON calls kept for one page (the first ones)
 MAX_PAGES = 6                    # pages whose captures are kept (the most recent)
-MAX_RESPONSE_BYTES = 3_000_000   # a larger answer is not kept
+MAX_RESPONSE_BYTES = 16_000_000  # a larger answer is not kept (only a bounded sample of one is: SAMPLE_*); live, 2026-12-24:
+                                 # Zenodo's 10 search results with full metadata are 3.6 MB
 MAX_REQUEST_BODY = 20_000        # a request body larger than this is not kept
 MAX_FIELDS = 40                  # query or body fields kept per call
 SAMPLE_ITEMS = 6                 # items kept of each list in the sample

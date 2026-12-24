@@ -225,6 +225,23 @@ def captured(port: int = 8000, host: str = "open.localhost", query: str = "q=hyd
     return call
 
 
+def test_a_large_answer_with_a_vendor_json_type_is_kept_as_a_bounded_sample():
+    """Live, 2026-12-24: Zenodo's search answers 10 records with full metadata in 3.6 MB as
+    application/vnd.inveniordm.v1+json; the 3 MB cap dropped it, so api_query was never offered there."""
+    big = {"hits": {"hits": [{"id": i, "metadata": {"title": f"Record {i}", "description": "x" * 380_000}}
+                             for i in range(10)], "total": 10}}
+    payload = json.dumps(big).encode()
+    assert 3_000_000 < len(payload) < ar.MAX_RESPONSE_BYTES
+    call, why = ar.clean_call("GET", "http://open.localhost:1/api/records?q=x&sort=newest&page=1&size=10",
+                              {"accept": "application/vnd.inveniordm.v1+json"}, None, 200,
+                              "application/vnd.inveniordm.v1+json", payload, "http://open.localhost:1/search?q=x", None)
+    assert call is not None, why
+    assert len(json.dumps(call.sample)) <= ar.SAMPLE_CHARS and call.sample["hits"]["hits"][0]["metadata"]["title"] == "Record 0"
+    over, why = ar.clean_call("GET", "http://open.localhost:1/api/records?q=x", {}, None, 200, "application/json",
+                              b"[" + b"0," * (ar.MAX_RESPONSE_BYTES // 2) + b"0]", "http://open.localhost:1/s", None)
+    assert over is None and "MAX_RESPONSE_BYTES" in why
+
+
 def test_the_capture_keeps_json_calls_and_drops_cookies_authorization_and_token_like_fields():
     headers = {"cookie": f"sid={SESSION}", "authorization": f"Bearer {AUTH}", "x-csrf-token": CSRF,
                "accept": "application/json", "user-agent": "Mozilla", "referer": "http://open.localhost/list"}

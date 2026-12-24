@@ -108,6 +108,24 @@ SNAPSHOT_JS = r"""
     if (form) { const E = Element.prototype; if (!E.hasAttribute.call(form, 'data-scout-form')) E.setAttribute.call(form, 'data-scout-form', 'f' + (document.querySelectorAll('form[data-scout-form]').length + 1)); item.form = E.getAttribute.call(form, 'data-scout-form'); }
     elements.push(item);
   }
+  // N11 live (OpenAlex, 2026-12-24): a framework's click handler (Vue, React) leaves no attribute, so a menu entry
+  // that is a plain div was not listed. Elements the page shows as clickable (cursor: pointer) are listed too: the
+  // outermost one only, with a name, never inside or around an element listed above. At most POINTER_SCAN looked at.
+  const POINTER_SCAN = 4000;
+  let scanned = 0;
+  for (const el of document.querySelectorAll('div, span, li, td, label, p, img')) {
+    if (elements.length >= maxElements || scanned++ >= POINTER_SCAN) break;
+    if (el.closest(sel) || el.querySelector(sel)) continue;
+    const parent = el.parentElement;
+    if (getComputedStyle(el).cursor !== 'pointer' || (parent && getComputedStyle(parent).cursor === 'pointer')) continue;
+    if (!isVisible(el) || el.closest('[aria-hidden=true]')) continue;
+    const name = labelFor(el);
+    if (!name) continue;
+    let id = el.getAttribute('data-scout-id');
+    if (!id) { id = 'e' + next++; el.setAttribute('data-scout-id', id); }
+    elements.push({id, tag: el.tagName.toLowerCase(), role: el.getAttribute('role') || null, type: null, name,
+                   disabled: el.getAttribute('aria-disabled') === 'true'});
+  }
   document.documentElement.setAttribute('data-scout-next', String(next));
   const main = document.querySelector('main, article, [role=main]') || document.body;
   const bannerRe = /cookie|consent|gdpr|privacy choices|we use cookies/i;

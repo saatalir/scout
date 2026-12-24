@@ -48,6 +48,19 @@ def process_start(pid: int) -> str | None:
     return text if out.returncode == 0 and text else None
 
 
+def shown_start(recorded: str | None) -> str:
+    """A recorded start time (`ps`'s lstart, read in UTC by process_start) as this machine's local time, for people.
+    Comparisons always use the recorded text; only what is shown changes. Text that is not lstart's is shown as is."""
+    if not recorded:
+        return "?"
+    import calendar
+    try:
+        utc = calendar.timegm(time.strptime(" ".join(str(recorded).split()), "%a %b %d %H:%M:%S %Y"))
+    except (ValueError, OverflowError):
+        return str(recorded)
+    return time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(utc))
+
+
 def pid_exists(pid: int) -> bool:
     if not _is_pid(pid):
         return False
@@ -139,7 +152,7 @@ def classify(rec) -> tuple[str, str]:
         if live is None:
             return UNKNOWN, f"run.json was written on another host ({info.get('host')}); check there"
         if live:
-            return LIVE, f"pid {info.get('pid')} on this host, started {info.get('started') or '?'}"
+            return LIVE, f"pid {info.get('pid')} on this host, started {shown_start(info.get('started'))}"
     if rec.status != "running":
         return FINISHED, f"status {rec.status}" + (f", pause reason {rec.pause_reason}" if rec.pause_reason else "")
     try:

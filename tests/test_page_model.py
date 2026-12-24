@@ -98,3 +98,37 @@ def test_element_line_is_compact():
     v = run(with_page(go))
     line = next(e for e in v.elements if e.name == "Back to the job").line()
     assert line.startswith("e") and ' a "Back to the job" -> ' in line
+
+
+MENU = """<!doctype html><html><head><title>Works</title><style>.item{cursor:pointer;padding:4px}</style></head><body>
+<main><button id="sort">Order: Best matches. Change the order</button>
+<div class="menu" role="list">
+  <div class="item" role="listitem"><div class="title">Most cited</div></div>
+  <div class="item" role="listitem"><div class="title">Newest</div></div>
+</div>
+<div class="item card"><a href="/w/1">A paper</a> by someone</div>
+<div style="cursor:pointer"></div>
+<p id="picked">none</p>
+<script>for (const el of document.querySelectorAll('.menu .item'))
+  el.addEventListener('click', () => { document.getElementById('picked').textContent = el.innerText.trim(); });</script>
+</main></body></html>"""
+
+
+def test_a_framework_s_clickable_entries_are_listed_and_can_be_clicked():
+    """N11 live (OpenAlex, 2026-12-24): a sort menu of plain divs with Vue click handlers was not in the element
+    list, so the planner fell back to vision. Clickable-looking elements are listed: the outermost, named, never one
+    around a link already listed, never an empty one."""
+    async def go():
+        async with open_browser("local-test") as b:
+            page = await b.new_page()
+            await page.set_content(MENU)
+            v = await snapshot(page)
+            entry = next(e for e in v.elements if e.name == "Most cited")
+            await locator_for(page, entry.id).click()
+            return v, await page.inner_text("#picked")
+    v, picked = run(go())
+    names = [e.name for e in v.elements]
+    assert names.count("Most cited") == 1 and "Newest" in names and picked == "Most cited"
+    assert next(e for e in v.elements if e.name == "Most cited").role == "listitem"
+    assert "A paper" in names and not any(n.startswith("A paper by") for n in names)   # the card around the link
+    assert "" not in names

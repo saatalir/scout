@@ -493,6 +493,22 @@ def test_a_live_pid_is_live(capsys):
     assert capsys.readouterr().out.split() == [rec.id]
 
 
+def test_the_start_time_is_shown_in_local_time_and_compared_as_recorded(monkeypatch):
+    """The start is read in UTC (the same text from a shell, cron and launchd); `scout status` showed it as is,
+    two hours behind in UTC+2. It is now shown in local time; the comparison still uses the recorded text."""
+    import time as _t
+    from scout import liveness
+    monkeypatch.setenv("TZ", "Europe/Athens")
+    _t.tzset()
+    try:
+        assert liveness.shown_start("Thu Dec 24 16:43:05 2026") == "2026-12-24 18:43:05 EET"
+        assert liveness.shown_start("Thu  Dec 24 16:43:05 2026") == "2026-12-24 18:43:05 EET"   # ps pads days
+        assert liveness.shown_start("not a time") == "not a time" and liveness.shown_start(None) == "?"
+    finally:
+        monkeypatch.delenv("TZ")
+        _t.tzset()
+
+
 def test_a_dead_pid_with_steps_died_mid_step(capsys):
     rec = running_task(steps=2)
     put_run(rec, pid=dead_pid())
