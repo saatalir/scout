@@ -2030,3 +2030,66 @@ def test_a_scaled_frame_keeps_the_element_table_in_the_backends_pixels_end_to_en
     moves = [e for e in fake.posted if isinstance(e, ev.MouseMove)]
     assert moves and 200 <= moves[0].x < 400 and 200 <= moves[0].y < 300            # inside Continue on screen
     assert d.rulings[2].verdict.rule == "password"
+
+
+# ================================================================ C3/C5: the third review's findings (R1–R11, 2026-12-25)
+def _pointer_at_each_up(f: FakeBackend) -> list[tuple[float, float] | None]:
+    """Where the pointer was each time a button went up (from what the fake was sent)."""
+    at, out = None, []
+    for e in f.posted:
+        if isinstance(e, ev.MouseMove):
+            at = (e.x, e.y)
+        elif isinstance(e, ev.MouseUp):
+            out.append(at)
+    return out
+
+
+def _inside(e: Element, pos) -> bool:
+    return pos is not None and g._contains(e.rect, *pos)
+
+
+OK = el(31, "push button", "OK", (400, 400, 80, 30))
+
+
+@pytest.mark.parametrize("pay_id", [OK.id, 32])
+def test_a_refused_release_is_never_delivered_on_top_of_the_target(pay_id):
+    """R1: the button went down on an ordinary control, which then became "Pay now"; the person refused the release.
+    Letting go must not put the button up on Pay now: it moves off it to a spot where nothing can be pressed."""
+    pay = dataclasses.replace(PAY, id=pay_id, rect=OK.rect)
+    f = fake(OK, MESSAGE).then("post", lambda x: (x.drop(OK.id), x.put(pay)), after=1)
+    d = drive(f"move {centre(OK)}\nhold mouse\nrelease mouse", f, mode="ask")
+    assert d.statuses == ["done", "done", "refused"] and d.rules[-1] == "payment-identity" and d.asked
+    ups = _pointer_at_each_up(f)
+    assert ups and not any(_inside(pay, p) for p in ups), ups
+    assert all(g.Situation(tuple(f.table.values()), f.frame.mapping).at_screen(p) == [] for p in ups)
+
+
+def test_a_refused_release_on_the_control_it_went_down_on_is_not_delivered_there_either():
+    """R1: hold on Send (approved), then the release on Send is declined: the button goes up off Send."""
+    answers = iter([True, False])
+    f = fake(SEND, MESSAGE)
+    t = c.parse(f"move {centre(SEND)}\nhold mouse\nrelease mouse", coords="pixels", size=(W, H),
+                elements=table(SEND, MESSAGE))
+    r = Driver(f, ApprovalPolicy("ask"), ask_human=lambda s: next(answers), sleep=lambda s: None).run(
+        t.runnable, f.frame.mapping)
+    assert [x.status for x in r.turn.lines] == ["done", "done", "refused"]
+    ups = _pointer_at_each_up(f)
+    assert ups and not any(_inside(SEND, p) for p in ups)
+
+
+def test_an_unrefused_hold_still_lets_go_where_it_went_down():
+    """R1: with nothing refused and the control unchanged, letting go at the end of the turn moves back to where the
+    button went down, as before."""
+    f = fake(NEXT, SEND)
+    drive(f"move {centre(NEXT)}\nhold mouse\nmove {centre(SEND)}", f)
+    ups = _pointer_at_each_up(f)
+    assert len(ups) == 1 and _inside(NEXT, ups[0])
+
+
+def test_a_split_hold_is_refused_when_there_is_nowhere_to_let_go_without_pressing_something():
+    """R1: a hold is offered only when it can be cancelled: a spot where nothing can be pressed must be on screen."""
+    wall = el(40, "push button", "Big", (0, 0, W, H))
+    f = fake(wall)
+    d = drive("move 10 10\nhold mouse", f)
+    assert d.statuses == ["done", "refused"] and "let go" in d.result.turn.lines[-1].detail
+    assert not any(isinstance(e, ev.MouseDown) for e in f.posted)

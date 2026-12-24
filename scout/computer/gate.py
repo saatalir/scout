@@ -65,6 +65,7 @@ ALLOWED = "allowed"
 OUTCOMES = (DENIED, APPROVAL, ALLOWED)
 
 TYPED_LINE_CAP = 4000          # characters of a field's typed line kept and checked (Freefall's cap); more: unknown
+FREE_SPOT_GRID = 32            # spots per side looked at for a place to let go of a button (`Situation.free_spot`)
 
 
 # ============================================================================================ dangerous shell text
@@ -1075,6 +1076,28 @@ class Situation:
 
     def at_screen(self, pos: tuple[float, float] | None) -> list[Element] | Any:
         return self.hits(self.to_source(pos))
+
+    def free_spot(self, near: tuple[float, float] | None = None) -> tuple[float, float] | None:
+        """An event position where nothing but containers is (nothing a button can press, type into or tick), the
+        nearest to `near`: where a held button is let go when it must not go up on what it went down on (a refused
+        release). None without a table or a mapping, or when every spot holds something. A grid of at most
+        FREE_SPOT_GRID² spots of the table's pixels."""
+        m = self.source or self.mapping
+        if self.elements is None or m is None:
+            return None
+        origin = m.to_shot(*near) if near is not None else None
+        ox, oy = origin if origin is not None else (0, 0)
+        best, best_d = None, None
+        sx, sy = max(1, m.shot_w // FREE_SPOT_GRID), max(1, m.shot_h // FREE_SPOT_GRID)
+        for py in range(sy // 2, m.shot_h, sy):
+            for px in range(sx // 2, m.shot_w, sx):
+                d = (px - ox) ** 2 + (py - oy) ** 2
+                if (best_d is None or d < best_d) and self.hits((px, py)) == []:
+                    best, best_d = (px, py), d
+        if best is None:
+            return None
+        pos = m.to_screen(*best)
+        return pos if self.at_screen(pos) == [] else None
 
     def around(self, el: Element) -> list[str]:
         """The text around an element, for the cookie rule: the names of the smallest container that holds it and
