@@ -548,6 +548,36 @@ def test_a_stalled_part_is_given_up_while_the_others_finish(monkeypatch):
     assert TaskRecord.load(parent.id).files == before.files and not (child.dir / liveness.FILE).exists()
 
 
+def test_a_part_waiting_in_the_engine_s_queue_is_not_stalled(monkeypatch):
+    """Live, G4 on 2026-12-24: one engine slot, long reasoning turns; parts that waited for the slot longer than the
+    stall limit were given up with 0 steps. Waiting in the engine's queue is no stall; a hung call still is."""
+    from scout import engine as engines
+    monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "1")
+    stall = 2.0 * SLOW          # as the stalled-part test: a part merely slow to start on a loaded machine is not
+    held = threading.Event()    # taken for a stalled one; the queue wait below is three times as long
+
+    def hold():                                  # another run holds the only slot for longer than the stall limit
+        with engines.engine().slot("another-run"):
+            held.set()
+            _time.sleep(3 * stall)
+
+    class Busy(Parts):
+        def chat(self, role, messages, **kw):
+            out = super().chat(role, messages, **kw)
+            if messages[1]["content"].startswith("Survey") and not held.is_set():
+                threading.Thread(target=hold, daemon=True).start()
+            return out
+
+    llm = Busy({"Survey": [[call("research_subtasks", subtasks=[Q1, Q2])], [call("finish", report="both parts done")]],
+                Q1: [[call("finish", report="nothing found")]], Q2: [[call("finish", report="nothing found")]]})
+    rec = Scout(TaskRecord.create("Survey hydrogen storage.", tor=False), llm=llm, client_factory=mock,
+                sub_stall_seconds=stall, model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None)).run()
+    assert held.is_set()
+    result = _json.loads(next(m["content"] for m in rec.messages if m["role"] == "tool"))
+    assert [p["status"] for p in result["parts"]] == ["done", "done"], result["parts"]
+    assert engines.queued(threading.get_ident()) is None
+
+
 def test_a_part_that_hangs_on_its_first_turn_fails_as_stalled():
     llm = Parts({"Survey": [[call("research_subtasks", subtasks=[Q1, Q2])], [call("finish", report="[partial]")]],
                  Q1: ["HANG"], Q2: [[call("finish", report="nothing found")]]})

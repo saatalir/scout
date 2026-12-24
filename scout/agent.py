@@ -1952,6 +1952,8 @@ class Scout:
                 if p.done:
                     results[p.n] = self._merge_part(p)
                     active.remove(p)
+                elif p.idle() > self.sub_stall_seconds and engines.queued(p.thread.ident if p.thread else None):
+                    p.touch()                         # V2 N8: waiting in the engine's queue for a slot is no stall
                 elif p.idle() > self.sub_stall_seconds:
                     given = self._give_up(p)
                     results[p.n] = given if given is not None else self._merge_part(p)
