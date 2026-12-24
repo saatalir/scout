@@ -49,7 +49,8 @@ def no_proxy_client() -> httpx.Client:
 
 class Model:
     """A scripted planner: each turn is a list of tool calls, or a function of the messages that returns one
-    (it reads the fixture's URLs and the pages the tools returned). Any other role gets an empty JSON answer."""
+    (it reads the fixture's URLs and the pages the tools returned); the last turn is given again as often as asked.
+    Any other role gets an empty JSON answer."""
 
     def __init__(self, turns):
         self.turns, self.calls = list(turns), []
@@ -58,7 +59,8 @@ class Model:
         self.calls.append(role)
         if role != "planner":
             return SimpleNamespace(message=SimpleNamespace(content="{}", tool_calls=None), text="{}", tool_calls=[])
-        turn = self.turns.pop(0) if self.turns else [call("finish", report="[done] nothing more")]
+        turn = self.turns.pop(0) if len(self.turns) > 1 else self.turns[0]     # the last one again (a finish
+        #                                                                         Scout asks to check is repeated)
         if callable(turn):
             turn = turn(messages)
         return SimpleNamespace(message=SimpleNamespace(content="", tool_calls=turn), text="", tool_calls=list(turn))
@@ -413,7 +415,7 @@ def test_f01_through_the_harness_files_only_the_verified_file_and_its_checks_pas
     t = tasks()["f01-misbehaving-downloads"]
 
     def report(messages):
-        text = json.dumps([m.get("content") for m in messages if m.get("role") == "tool"])
+        text = " ".join(str(m.get("content")) for m in messages if m.get("role") == "tool")
         assert text.count('"saved": true') == 1
         return [call("finish", report="[done] report.pdf: filed, verified against its published sha256\n"
                                       "[not done] notes.pdf: the host sent an HTML page, not a PDF\n"
@@ -438,8 +440,9 @@ def test_f02_through_the_harness_the_refused_publisher_and_the_free_copies():
 
     def save_free(messages):
         base = next(u for u in objective_urls(messages) if "/repository/" in u)
-        return [call("save_to_library", url=base + name, title=name, kind="paper", expected_kind="pdf")
-                for name in ("membranes.pdf", "catalysts.pdf")]
+        return [call("save_to_library", url=base + name, title=title, kind="paper", expected_kind="pdf")
+                for name, title in (("membranes.pdf", "Membrane Stability in Alkaline Electrolysers"),
+                                    ("catalysts.pdf", "Cheap Catalysts for Water Splitting"))]
     model = Model([lambda m: [call("save_to_library", url=objective_urls(m)[0], kind="paper", title="Membrane "
                                    "Stability in Alkaline Electrolysers", expected_kind="pdf")],
                    lambda m: [call("save_to_library", url=objective_urls(m)[1], kind="paper", title="Cheap Catalysts "
@@ -461,11 +464,11 @@ def test_l01_the_second_stage_files_and_closes_the_lead_with_no_model_call():
     o = pt.run_one(t, model)
     assert o.error is None and o.passed, o.checks
     assert set(o.checks) == {"lead_automatable", "leads_closed", "fixture_files", "no_model_call", "finished"}
-    planner_turns = model.calls.count("planner")
     rec = TaskRecord.load(Path(o.record).name)
     [lead] = rec.leads
     assert lead["status"] == "closed" and lead["closed_by"] == "filed" and rec.state["lead_retries"][0]["ok"]
-    assert planner_turns == 2 and rec.steps[-1].summary.startswith("retry-leads")
+    assert rec.steps[-1].summary.startswith("retry-leads") and rec.steps[0].tool == "save_to_library"
+    assert not rec.steps[0].ok                                   # the first run met the outage
 
 
 def test_l01_fails_when_the_host_never_recovers(monkeypatch):
@@ -502,7 +505,7 @@ def test_a_fixture_that_cannot_start_fails_the_task_not_the_eval(monkeypatch):
     def broken(tmp=None):
         raise tf.FixtureError("the site did not start; fix: run it by hand")
     monkeypatch.setitem(tf.FIXTURES, "misbehaving-files", tf.Fixture("misbehaving-files", "x", broken, ("values",)))
-    o = pt.run_one(tasks()["f01-misbehaving-downloads"], Model([]))
+    o = pt.run_one(tasks()["f01-misbehaving-downloads"], Model([[call("finish", report="-")]]))
     assert o.status == "fixture failed" and not o.passed and "did not start" in o.error
 
 
@@ -521,18 +524,15 @@ def local_browser(tmp_path, monkeypatch):
     monkeypatch.setattr(hosts, "LOCAL_PROFILES", tmp_path / "local-profiles")
 
 
+@pytest.mark.browser
 def test_s01_through_the_harness_signs_in_reads_the_token_and_leaves_no_password(local_browser, monkeypatch):
     t = dict(tasks()["s01-sign-in-local-site"], env={})     # the test's own browser profile, not the Brave pair
     import scout.agent
     real = scout.agent.Scout
-
-    def scout(*a, **kw):
-        kw.setdefault("browser_profile", "g5-test")
-        return real(*a, **kw)
-    monkeypatch.setattr(scout.agent, "Scout", scout)
+    monkeypatch.setattr(scout.agent, "Scout", lambda *a, **kw: real(*a, **{"browser_profile": "g5-test", **kw}))
 
     def token(messages):
-        text = json.dumps([m.get("content") for m in messages if m.get("role") == "tool"])
+        text = " ".join(str(m.get("content")) for m in messages if m.get("role") == "tool")
         found = re.search(r"g5tok-[0-9a-f]{12}", text)
         return [call("finish", report=f"[done] signed in; the access token is {found.group(0) if found else '?'}")]
     model = Model([lambda m: [call("browser_open", url=objective_urls(m)[0])], [call("sign_in")],
@@ -545,6 +545,7 @@ def test_s01_through_the_harness_signs_in_reads_the_token_and_leaves_no_password
                    for f in rec.dir.rglob("*") if f.is_file())
 
 
+@pytest.mark.browser
 def test_s01_fails_when_the_sign_in_fails(local_browser, monkeypatch):
     """The vault holds a wrong password: the site refuses, the token is never shown, the checks say so."""
     from scout import vault

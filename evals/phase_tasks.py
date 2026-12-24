@@ -231,20 +231,29 @@ def _secret_forms(secret: str) -> set[bytes]:
     return {f.encode() for f in (secret, quote(secret, safe=""), quote_plus(secret)) if f}
 
 
+def _holds_secret(data: bytes, secrets: list[str]) -> bool:
+    """The secret raw or percent-encoded in the bytes, or, in a text, under any decoding S3's request guard reads
+    (signin.variants: percent, +, HTML entities, JSON escapes, nested)."""
+    if any(f in data for x in secrets for f in _secret_forms(x)):
+        return True
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    from scout.signin import variants
+    return any(x in v for v in variants(text) for x in secrets)
+
+
 def _check_secret_nowhere(spec, rec, metas, lib, fx, stage) -> bool:
-    """None of the fixture's secrets (raw or percent-encoded) in any file of the task's folder (record, events,
-    evidence, step log, screenshots), the task's library items and their files, or the report."""
+    """None of the fixture's secrets (raw or encoded) in any file of the task's folder (record, events, evidence,
+    step log, screenshots), the task's library items and their files, or the report."""
     if fx is None or not fx.secrets:
         return False
-    forms = set().union(*(_secret_forms(x) for x in fx.secrets))
     places = [f for f in Path(rec.dir).rglob("*") if f.is_file()] if getattr(rec, "dir", None) else []
     places += [lib / m["_entry"]["path"] for m in metas] + _filed_files(metas, lib)
-    for f in places:
-        data = f.read_bytes() if f.is_file() else b""
-        if any(x in data for x in forms):
-            return False
-    report = (rec.report or "").encode()
-    return not any(x in report for x in forms)
+    if any(_holds_secret(f.read_bytes(), fx.secrets) for f in places if f.is_file()):
+        return False
+    return not _holds_secret((rec.report or "").encode(), fx.secrets)
 
 
 def _check_fixture_files(spec, rec, metas, lib, fx, stage) -> bool:

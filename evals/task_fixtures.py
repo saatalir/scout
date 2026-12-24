@@ -182,6 +182,12 @@ class FileHost:
             def log_message(self, *a):  # noqa: D401 - quiet
                 pass
 
+            def handle(self):
+                try:
+                    super().handle()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass                        # a kept-alive connection the client closed
+
             def do_GET(self):  # noqa: N802
                 try:
                     host._handle(self, head=False)
