@@ -2148,3 +2148,30 @@ def test_the_splitter_keeps_a_parameter_expansion_whole_and_reads_what_is_inside
     assert g.commands_in("rm -rf ${HOME}; ls") == ["rm -rf ${HOME}", " ls"]
     assert "rm -rf /" in g.commands_in("echo ${x:-$(rm -rf /)}")
     assert g.commands_in("{ ls; }") == ["", " ls", " ", ""]
+
+
+@pytest.mark.parametrize("run_it", ["press ctrl+o", 'hold ctrl\ntype "o"\nrelease ctrl'])
+def test_after_ctrl_o_the_line_at_the_prompt_is_unknown(run_it):
+    """R4: bash's operate-and-get-next runs the line and loads the next history entry: the Return after it asks."""
+    answers = iter([True, True])
+    f = term_fake()
+    t = c.parse(f'type "echo a"\n{run_it}\npress enter', coords="pixels", size=(W, H), elements=table(TERM))
+    asked: list[str] = []
+    r = Driver(f, ApprovalPolicy("ask"), sleep=lambda s: None,
+               ask_human=lambda s: asked.append(s) or next(answers, False)).run(t.runnable, f.frame.mapping)
+    rules = [x.verdict.rule for x in r.rulings]
+    assert rules[-1] == "unchecked-command" and asked and asked[-1].startswith("press enter"), rules
+
+
+def test_ctrl_o_outside_a_shell_place_leaves_the_typed_line_alone():
+    gate = g.Gate()
+    s = situation(MESSAGE)
+    [cmd] = turn("press ctrl+o", MESSAGE)
+    assert not gate.line(cmd, s).gets_next()
+
+
+def test_release_all_with_the_middle_button_held_on_a_terminal_pastes():
+    """R5: `release all` lets the middle button go where the pointer is: the terminal's line is unknown after it."""
+    f = term_fake()
+    d = drive(f"move 10 700\nhold mouse middle\nmove {centre(TERM)}\nrelease all\npress enter", f, mode="ask")
+    assert d.rules[-1] == "unchecked-command" and d.asked, d.rules

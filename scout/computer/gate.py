@@ -1409,8 +1409,21 @@ class Line:
             return walk(self.typed, add)[0]
         return walk(self.typed, "\n")[0] if self.enters_line() else []
 
+    def gets_next(self) -> bool:
+        """ctrl+o in a shell place (bash's operate-and-get-next): it runs the line and puts the next history entry
+        at the prompt, whose text Scout never sees."""
+        if not self.shell_place():
+            return False
+        if self.text is not None:
+            return "ctrl" in self.keys and any(self.keys | {typed_key(ch)} >= ch_ for ch in self.text
+                                               for ch_ in SHELL_RETURN_CHORDS)
+        down = self.pressed() | (self.keys & {"ctrl"}) if self.pressed() else frozenset()
+        return any(ch <= down for ch in SHELL_RETURN_CHORDS)
+
     def line_after(self) -> TypedLine:
-        """The typed line of this line's target once it ran."""
+        """The typed line of this line's target once it ran (unknown after ctrl+o: `gets_next`)."""
+        if self.gets_next():
+            return TypedLine("", False)
         add = self.added()
         if add is not None:
             return self.typed.after(add)
@@ -1861,9 +1874,13 @@ class Gate:
 
     def ran(self, cmd: c.Command, situation: Situation, held: ev.Held | None = None, *, ok: bool = True) -> None:
         """A line ran (`ok`) or failed part way: the typed line of its target moves on, or becomes unknown. A middle
-        button that goes down or up on a field (a click, a hold, a release) pastes there."""
+        button that goes down or up on a field (a click, a hold, a release, `release all` while it is held: by the
+        held buttons before the line and where the pointer is) pastes there."""
         line = self.line(cmd, situation, held)
-        if getattr(cmd, "button", None) == "middle":
+        buttons = {getattr(cmd, "button", None)}
+        if isinstance(cmd, c.Release) and cmd.key == "all":
+            buttons = set(line.buttons)
+        if "middle" in buttons:
             for el in line.presses():
                 self._store(_focus_key(el, situation), el, TypedLine(self.typed_line(el, situation).text, False))
         target = line.keyboard_target()
