@@ -342,3 +342,188 @@ def test_the_bus_looks_children_up_one_at_a_time():
     bus.desktop = Wide()
     next(iter(bus.apps()))
     assert Wide.looked == 4
+
+
+# ============================================================ the backend (through fake ssh, podman and the helper)
+import os  # noqa: E402
+import subprocess  # noqa: E402
+import time  # noqa: E402
+
+import pytest  # noqa: E402
+
+from scout.approvals import ApprovalPolicy  # noqa: E402
+from scout.computer import backend as b  # noqa: E402
+from scout.computer import commands as c  # noqa: E402
+from scout.computer import desktop_backend as db  # noqa: E402
+from scout.computer import events as ev  # noqa: E402
+from scout.computer.driver import RECONNECTED, Driver  # noqa: E402
+from scout.computer.fake import FakeBackend  # noqa: E402
+from scout.computer.gate import UNKNOWN, Situation  # noqa: E402
+from test_v2_c4 import vm  # noqa: E402,F401: the fake VM fixture
+from timing import wait_for  # noqa: E402
+
+
+# ------------------------------------------------------------ 2: the gate on an incomplete table
+def _typing(table, partial):
+    f = FakeBackend(elements=table)
+    f.partial = partial
+    turn = c.parse('type "sample"', coords="pixels", size=(1280, 800), elements=b.table(table))
+    return f, Driver(f, ApprovalPolicy("auto"), sleep=lambda s: None).run(turn.runnable, ev.Mapping.identity(1280, 800))
+
+
+def test_typing_into_an_unknown_focus_on_an_incomplete_table_is_refused():
+    table = [b.Element(1, "push button", "Log in", rect=(10, 210, 80, 30))]
+    f, out = _typing(table, "an accessibility read failed: an element could not be read")
+    assert not out.ok and "incomplete" in out.text() and not f.posted
+    f, out = _typing(table, None)                                              # complete: nothing hidden
+    assert out.ok and f.posted
+
+
+def test_a_point_on_nothing_in_an_incomplete_table_is_unknown():
+    table = (b.Element(1, "push button", "Log in", rect=(10, 210, 80, 30)),)
+    assert Situation(table, partial="cut").hits((500, 500)) is UNKNOWN
+    assert Situation(table).hits((500, 500)) == []
+    assert [e.name for e in Situation(table, partial="cut").hits((20, 220))] == ["Log in"]
+
+
+def test_a_focused_password_field_that_could_not_be_read_is_never_typed_into(vm):
+    tree = fake_desk.login_tree()
+    tree["nodes"]["pw"]["states"].append("focused")
+    tree["nodes"]["pw"]["info_fails"] = True                                   # its read times out
+    (vm.desk / "tree.json").write_text(json.dumps(tree))
+    bk = vm.backend()
+    shot = bk.capture(10).value
+    table = b.table(bk.elements(10).value)
+    assert bk.partial and not any(e.password for e in table.values())
+    turn = c.parse('type "sample"', coords="pixels", size=(shot.width, shot.height), elements=table)
+    out = Driver(bk, ApprovalPolicy("auto"), sleep=lambda s: None).run(turn.runnable, shot.mapping)
+    assert not out.ok and "sample" not in vm.screen().get("typed", "")
+
+
+# ------------------------------------------------------------ 6: a reconnect inside a turn
+def test_a_reconnect_after_the_screen_read_never_sends_a_chord_without_its_modifier(vm):
+    class DiesAfterTheSecondRead(db.VMDesktopBackend):
+        reads = 0
+
+        def _elements(self, timeout):
+            r = super()._elements(timeout)
+            self.reads += 1
+            if self.reads == 2:                       # the helper exits right after answering this read
+                wire = self.wire
+                wait_for(lambda: not wire.alive(), what="the helper to be gone")
+            return r
+    bk = DiesAfterTheSecondRead(db.helper_command(vm.host, "scout-desk-t1"), connect_timeout=20)
+    try:
+        shot = bk.capture(10).value
+        table = b.table(bk.elements(10).value)
+        bk.reads = 0
+        (vm.desk / "exit_after").write_text("elements 3")                     # the second read of the turn
+        turn = c.parse("hold ctrl\npress a", coords="pixels", size=(shot.width, shot.height), elements=table)
+        assert not turn.refused
+        out = Driver(bk, ApprovalPolicy("auto"), sleep=lambda s: None).run(turn.runnable, shot.mapping)
+        assert not out.ok and bk.reconnects == 1
+        assert "renewed" in out.text()
+        s = vm.screen()
+        assert not [e for e in s["events"] if e[0] == "key" and e[1] == ord("a")]   # no plain "a"
+        assert s["keys"] == {}
+    finally:
+        bk.close()
+
+
+def test_the_driver_ends_the_turn_when_a_read_comes_from_another_connection():
+    f = FakeBackend(elements=[b.Element(1, "entry", "Box", rect=(0, 0, 100, 30), focused=True)])
+    f.generation = 1
+    pins: list = []
+    f.pin_generation = pins.append
+    reads = [0]
+    real = f.elements
+
+    def elements(timeout=10.0):
+        reads[0] += 1
+        if reads[0] == 2:
+            f.generation = 2                          # a reconnect during the second line's read
+        return real(timeout)
+    f.elements = elements
+    turn = c.parse('hold shift\ntype "x"', coords="pixels", size=(1280, 800), elements=b.table(list(f.table.values())))
+    out = Driver(f, ApprovalPolicy("auto"), sleep=lambda s: None).run(turn.runnable, ev.Mapping.identity(1280, 800))
+    assert not out.ok and RECONNECTED in out.text()
+    assert 1 in pins and 2 not in pins and pins[-1] is None
+    assert not [e for e in f.posted if isinstance(e, ev.Text)]
+
+
+def test_an_action_on_a_renewed_connection_is_refused_by_the_pin(vm):
+    bk = vm.backend()
+    assert bk.post([ev.KeyDown("shift")], 10).ok and bk.generation == 1
+    bk.pin_generation(1)
+    bk.wire.proc.kill()
+    bk.wire.proc.wait(10)
+    r = bk.post([ev.Text("abc")], 10)
+    assert not r.ok and "renewed" in r.error and "abc" not in vm.screen()["typed"]
+    assert bk.held(10).ok and bk.generation == 2                               # reads still go
+    bk.pin_generation(None)
+    assert bk.post([ev.Text("abc")], 10).ok
+
+
+# ------------------------------------------------------------ 7: one deadline, the write included
+def test_a_write_the_helper_does_not_read_is_bounded_and_closes_the_connection():
+    script = ("import sys, time, json\ntime.sleep(3)\nfor line in sys.stdin:\n"
+              "    print(json.dumps({'id': json.loads(line)['id'], 'ok': True}), flush=True)\n")
+    wire = db.Wire([sys.executable, "-c", script])
+    try:
+        began = time.monotonic()
+        with pytest.raises(TimeoutError, match="connection was closed"):
+            wire.call("post", {"events": [{"t": "text", "s": "x" * 500_000}]}, 0.15)
+        assert time.monotonic() - began < 1.0
+        wait_for(lambda: not wire.alive(), what="the connection to be closed")
+    finally:
+        wire.close()
+
+
+def test_a_reconnect_counts_against_the_calls_deadline(vm, monkeypatch):
+    bk = vm.backend()
+    assert bk.held(10).ok
+    bk.wire.proc.kill()
+    bk.wire.proc.wait(10)
+    slow = db.Wire.__init__
+
+    def slow_start(self, *a, **kw):
+        time.sleep(0.5)
+        slow(self, *a, **kw)
+    monkeypatch.setattr(db.Wire, "__init__", slow_start)
+    began = time.monotonic()
+    r = bk.held(0.3)
+    assert not r.ok and r.code == "timeout" and time.monotonic() - began < 3
+
+
+# ------------------------------------------------------------ 12: a capture sent again after a reconnect
+def test_a_capture_sent_again_on_a_new_connection_keeps_its_frame(vm):
+    bk = vm.backend()
+    first = bk.capture(10)
+    assert first.ok
+    (vm.desk / "die").write_text("capture")                                    # the helper dies on the next one
+    again = bk.capture(10)
+    assert again.ok and bk.reconnects == 1 and again.value.png == first.value.png
+
+
+def test_an_unchanged_answer_for_a_frame_the_backend_lacks_asks_for_the_pixels(vm, monkeypatch):
+    bk = vm.backend()
+    first = bk.capture(10).value
+    real, answers = bk.request, []
+
+    def request(op, args, timeout):
+        if op == "capture" and args.get("since"):
+            answers.append("unchanged")
+            return b.Result({"unchanged": True, "hash": "another", "width": 1280, "height": 800})
+        return real(op, args, timeout)
+    monkeypatch.setattr(bk, "request", request)
+    again = bk.capture(10)
+    assert again.ok and again.value.png == first.png and answers == ["unchanged"]
+
+
+# ------------------------------------------------------------ a lost reply after the action was applied
+def test_an_action_applied_before_a_lost_reply_is_never_run_twice(vm):
+    bk = vm.backend()
+    (vm.desk / "die_after").write_text("post")                                 # applied, then no answer
+    r = bk.post([ev.Text("once")], 10)
+    assert not r.ok and "not run again" in r.error and bk.reconnects == 1
+    assert vm.screen()["typed"].count("once") == 1

@@ -5,12 +5,16 @@ mode, strict host-key checking: `hosts.SSH_OPTS`, the target after `--`). The he
 inside the container's image) answers one JSON line per request; this class turns the `Backend` seam's calls
 (scout/computer/backend.py) into those requests.
 
-- **Timeouts per call.** Each request waits at most the seam's timeout; an answer that comes later, or whose id
-  matches no waiting request, is dropped.
+- **Timeouts per call.** Each request has one absolute deadline, the seam's timeout from its start: it covers
+  taking the connection, a reconnect, writing the request (a write the helper does not read is bounded too; one cut
+  short closes the connection, so half a request never reaches the next one) and waiting for the answer. An answer
+  that comes later, or whose id matches no waiting request, is dropped.
 - **A lost connection** (ssh ended, the helper died) is reconnected once. The new helper is asked to let go of
   everything first (`hello` with `release`), so afterwards every key and button is known to be up. A read (capture,
   elements, held, windows) or a release is then sent again; an action (post, act, open) is not: it fails with the
-  cause, so a line is never run twice.
+  cause, so a line is never run twice. Each connection has a `generation`; the driver pins the one its turn's
+  screen was read on (`pin_generation`), and an action is refused on any other (what was held went up with the old
+  helper: a chord would lose its modifier).
 - **Failures name the cause and the fix** (`FAILURES`, one table read over ssh's and podman's error text: no
   podman, the image missing, the container gone, an image without the helper, a helper of another version, the
   accessibility bus missing).
@@ -26,7 +30,9 @@ inside the container's image) answers one JSON line per request; this class turn
 from __future__ import annotations
 
 import json
+import os
 import re
+import select
 import shlex
 import subprocess
 import threading
@@ -121,6 +127,8 @@ class Wire:
         self.stderr: deque[str] = deque(maxlen=STDERR_LINES)
         self.next_id = 0
         self.lock = threading.Lock()             # one writer at a time
+        self.fd = self.proc.stdin.fileno()       # written directly, never blocking: a write has a deadline too
+        os.set_blocking(self.fd, False)
         threading.Thread(target=self._read, daemon=True, name="desk-wire-out").start()
         threading.Thread(target=self._read_err, daemon=True, name="desk-wire-err").start()
 
@@ -165,9 +173,39 @@ class Wire:
     def error_text(self) -> str:
         return "\n".join(self.stderr)
 
-    def call(self, op: str, args: dict, timeout: float) -> dict:
-        """Send one request; its answer, or TimeoutError, or WireLost."""
-        with self.lock:
+    def _write(self, data: bytes, deadline: float) -> None:
+        """All of `data` before `deadline`, or TimeoutError (the caller closes the connection: part of a line may
+        be in the pipe)."""
+        view, done = memoryview(data), 0
+        while done < len(data):
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise TimeoutError("the desktop helper did not take the request in time")
+            _, ready, _ = select.select([], [self.fd], [], min(left, 0.25))
+            if not ready:
+                continue
+            try:
+                done += os.write(self.fd, view[done:])
+            except BlockingIOError:
+                continue
+
+    def kill(self) -> None:
+        """End the connection at once (a request cut short in the middle)."""
+        try:
+            self.proc.kill()
+        except OSError:
+            pass
+        with self.cond:
+            self.closed = True
+            self.cond.notify_all()
+
+    def call(self, op: str, args: dict, timeout: float | None = None, *, deadline: float | None = None) -> dict:
+        """Send one request; its answer, or TimeoutError, or WireLost. One absolute deadline (`deadline`, else
+        `timeout` from now) covers waiting for the writer's turn, the write and the answer."""
+        deadline = deadline if deadline is not None else time.monotonic() + float(timeout or 0)
+        if not self.lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise TimeoutError(f"the desktop helper did not take {op} in time (another request was being sent)")
+        try:
             self.next_id += 1
             rid = self.next_id
             line = json.dumps({"id": rid, "op": op, "args": args}, separators=(",", ":"))
@@ -176,13 +214,21 @@ class Wire:
             try:
                 if self.tap is not None:
                     self.tap("out", line)
-                self.proc.stdin.write(line.encode() + b"\n")
-                self.proc.stdin.flush()
+                if self.closed:
+                    raise OSError("closed")
+                self._write(line.encode() + b"\n", deadline)
+            except TimeoutError:
+                with self.cond:
+                    self.waiting.discard(rid)
+                self.kill()                     # half a line must never reach the next request
+                raise TimeoutError(f"the desktop helper did not take {op} in time; the connection was closed") \
+                    from None
             except (OSError, ValueError):
                 with self.cond:
                     self.waiting.discard(rid)
                 raise WireLost("the connection to the desktop helper is closed") from None
-        deadline = time.monotonic() + timeout
+        finally:
+            self.lock.release()
         with self.cond:
             try:
                 while rid not in self.answers:
@@ -190,7 +236,7 @@ class Wire:
                         raise WireLost("the connection to the desktop helper ended")
                     left = deadline - time.monotonic()
                     if left <= 0:
-                        raise TimeoutError(f"the desktop helper did not answer {op} within {timeout:g} s")
+                        raise TimeoutError(f"the desktop helper did not answer {op} in time")
                     self.cond.wait(min(left, 0.25))
                     if rid not in self.answers and self.proc.poll() is not None:
                         self.closed = True
@@ -278,6 +324,8 @@ class VMDesktopBackend(Backend):
         self.hello: dict = {}
         self.partial: str | None = None          # why the last element table is incomplete, if it is
         self.reconnects = 0
+        self.generation = 0                      # one more for each connection made (the driver pins it)
+        self._pinned: int | None = None
         self._frame: Frame | None = None
         self._hash: str | None = None
         self._lock = threading.RLock()
@@ -327,7 +375,9 @@ class VMDesktopBackend(Backend):
                 return Result.fail(f"{self.name}: {answer.get('error')}; fix: {answer.get('fix') or 'open the '
                                    'desktop again'}", answer.get("code") or "failed")
             self.wire, self.hello = wire, answer.get("value") or {}
-            self._frame, self._hash = None, None
+            self.generation += 1
+            # The last frame stays: its hash is the screen's, whichever helper computed it (a capture sent again
+            # after a reconnect asks with it and may get "unchanged").
             return Result(self.hello)
 
     def _drop_wire(self) -> None:
@@ -344,38 +394,63 @@ class VMDesktopBackend(Backend):
     def accessibility(self) -> bool:
         return bool(self.hello.get("accessibility"))
 
-    def _wire_for(self, timeout: float, lost: "Wire | None" = None) -> tuple["Wire | None", Result | None]:
-        """The live connection, (re)connecting when there is none or `lost` is still the current one. Only this
-        part holds the lock: a call in flight never keeps another thread (a release, C10's stop) from sending."""
-        with self._lock:
+    def pin_generation(self, generation: int | None) -> None:
+        """The driver's pin: actions (post, act, open) run only on this connection (None: on any)."""
+        self._pinned = generation
+
+    def _wire_for(self, deadline: float, lost: "Wire | None" = None) -> tuple["Wire | None", Result | None]:
+        """The live connection, (re)connecting when there is none or `lost` is still the current one, within the
+        call's deadline. Only this part holds the lock: a call in flight never keeps another thread (a release,
+        C10's stop) from sending."""
+        left = deadline - time.monotonic()
+        if not self._lock.acquire(timeout=max(left, 0.0)):
+            return None, Result.fail(f"{self.name}: the connection is busy reconnecting; try again", "timeout")
+        try:
             if self.wire is not None and self.wire is not lost and self.wire.alive():
                 return self.wire, None
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None, Result.fail(f"{self.name}: no time was left to reconnect to the desktop helper",
+                                         "timeout")
             had = self.wire is not None
-            r = self.connect(max(timeout, self.connect_timeout))
+            r = self.connect(left)
             if not r.ok:
                 return None, r
             if had:
                 self.reconnects += 1
             return self.wire, None
+        finally:
+            self._lock.release()
+
+    def _renewed(self, op: str) -> Result | None:
+        """An action on a connection other than the pinned one: refused before it is sent."""
+        if op in REPEATABLE or self._pinned is None or self.generation == self._pinned:
+            return None
+        return Result.fail(f"{self.name}: the connection to the desktop was renewed since the screen was read: "
+                           f"everything held was let go, so {op} was not run (read the screen again)", "failed")
 
     def request(self, op: str, args: dict, timeout: float) -> Result:
-        """One request: its value, or a Result with the error. A lost connection is reconnected once (a reconnect
-        may take up to `connect_timeout` beyond the call's own timeout: ssh and the helper start again); only a
+        """One request: its value, or a Result with the error, within one deadline (`timeout` from now: the
+        connection, a reconnect, the write and the answer). A lost connection is reconnected once; only a
         repeatable request is sent again."""
-        wire, failed = self._wire_for(timeout)
+        deadline = time.monotonic() + timeout
+        wire, failed = self._wire_for(deadline)
         if failed is not None:
             return failed
         for attempt in (1, 2):
+            renewed = self._renewed(op)
+            if renewed is not None:
+                return renewed
             try:
-                answer = wire.call(op, args, timeout)
+                answer = wire.call(op, args, deadline=deadline)
             except TimeoutError as e:
-                return Result.fail(f"{self.name}: {e}", "timeout")
+                return Result.fail(f"{self.name}: {e} (within {timeout:g} s)", "timeout")
             except WireLost:
                 time.sleep(0.05)                     # let ssh's or podman's last words arrive
                 cause = self._failure(wire, "the connection to the desktop helper was lost")
                 if attempt == 2:
                     return cause
-                wire, failed = self._wire_for(timeout, lost=wire)
+                wire, failed = self._wire_for(deadline, lost=wire)
                 if failed is not None:
                     return Result.fail(f"{cause.error}; reconnecting failed: {failed.error}", failed.code)
                 if op not in REPEATABLE:
@@ -392,12 +467,22 @@ class VMDesktopBackend(Backend):
 
     # -- the seam
     def _capture(self, timeout: float) -> Frame | Result:
-        r = self.request("capture", {"since": self._hash} if self._frame is not None else {}, timeout)
+        deadline = time.monotonic() + timeout
+        frame, since = self._frame, self._hash
+        r = self.request("capture", {"since": since} if frame is not None and since else {}, timeout)
         if not r.ok:
             return r
         v = r.value
-        if v.get("unchanged") and self._frame is not None and v.get("hash") == self._hash:
-            return self._frame
+        if v.get("unchanged"):
+            if frame is not None and v.get("hash") == since:
+                return frame
+            # "Unchanged" against a frame this backend no longer has: ask once more for the pixels themselves.
+            r = self.request("capture", {}, max(deadline - time.monotonic(), 0.001))
+            if not r.ok:
+                return r
+            v = r.value
+            if "png_b64" not in v:
+                return Result.fail(f"{self.name}: the desktop helper sent no frame", "failed")
         import base64
         frame = Frame(base64.b64decode(v["png_b64"]), int(v["width"]), int(v["height"]))
         self._frame, self._hash = frame, v.get("hash")
