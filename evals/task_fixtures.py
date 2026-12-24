@@ -408,9 +408,12 @@ def start_signin_site(tmp: Path | None = None) -> Running:
     home = Path(tempfile.mkdtemp(prefix="scout-g5-home-", dir=tmp))
     os.chmod(home, 0o700)
     key = vault.encode_key(os.urandom(32))
-    env = {"SCOUT_HOME": str(home), "SCOUT_VAULT_KEY": key}
+    # every personal file the sign-in touches is the task's own: set explicitly, so a .env that names the person's
+    # real vault or site profiles (load_dotenv never overrides what is set) is not used by the task
+    env = {"SCOUT_HOME": str(home), "SCOUT_VAULT_KEY": key, "SCOUT_VAULT_FILE": str(home / "vault"),
+           "SCOUT_SITE_PROFILES_FILE": str(home / "site-profiles.yaml")}
     try:
-        with _env({**env, "SCOUT_VAULT_FILE": str(home / "vault")}):
+        with _env(env):
             vault.Vault().add(vault.make_entry(SIGNIN_SITE_NAME, domains=[SIGNIN_DOMAIN], username=SIGNIN_USER,
                                                password=SIGNIN_PASSWORD), replace=True)
     except Exception:

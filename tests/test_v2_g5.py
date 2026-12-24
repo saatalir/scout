@@ -184,6 +184,8 @@ def test_the_sign_in_site_shows_its_token_only_after_a_correct_sign_in_and_leave
     u, home, proc = fx.values["url"], fx.home, fx.proc
     try:
         assert Path(fx.env["SCOUT_HOME"]) == home and (home / "vault").is_file() and fx.secrets == [tf.SIGNIN_PASSWORD]
+        assert {fx.env["SCOUT_VAULT_FILE"], fx.env["SCOUT_SITE_PROFILES_FILE"]} == {str(home / "vault"),
+                                                                                   str(home / "site-profiles.yaml")}
         assert os.environ.get("SCOUT_HOME") != str(home)                       # set for the task's run only
         os.environ["SCOUT_HOME"], saved = str(home), os.environ.get("SCOUT_HOME")
         os.environ["SCOUT_VAULT_KEY"] = fx.env["SCOUT_VAULT_KEY"]
@@ -554,7 +556,7 @@ def test_s01_fails_when_the_sign_in_fails(local_browser, monkeypatch):
 
     def wrong_vault(tmp=None):
         r = real_start(tmp)
-        with tf._env({**r.env, "SCOUT_VAULT_FILE": str(r.home / "vault")}):
+        with tf._env(r.env):
             vault.Vault().add(vault.make_entry(tf.SIGNIN_SITE_NAME, domains=[tf.SIGNIN_DOMAIN],
                                                username=tf.SIGNIN_USER, password="G5-wrong-test-pw-1"), replace=True)
         return r
@@ -579,7 +581,7 @@ def test_phase_7_runs_against_the_mock_server_and_says_what_it_skipped(tmp_path)
         wait_for(lambda: not port_closed(port) or proc.poll() is not None, TEST_BROWSER_TIMEOUT,
                  what="the mock model server")
         r = subprocess.run([sys.executable, "-m", "evals.phase_tasks", "--phase", "7", "--phase-only",
-                            "--skip-needs", "browser,desktop", "--out", str(tmp_path)], cwd=ROOT,
+                            "--skip-needs", "browser,desktop", "--out", str(tmp_path / "out")], cwd=ROOT,
                            env=_env(f"http://127.0.0.1:{port}"), capture_output=True, text=True, timeout=600)
     finally:
         proc.terminate()
@@ -587,7 +589,7 @@ def test_phase_7_runs_against_the_mock_server_and_says_what_it_skipped(tmp_path)
     out = r.stdout + r.stderr
     assert "SKIP  s01-sign-in-local-site  (needs ['browser'])" in out
     assert "SKIP  k02-desktop-fixture-app  (needs ['desktop'])" in out
-    run_dir = next(tmp_path.iterdir())
+    run_dir = next((tmp_path / "out").iterdir())
     rows = {row["task_id"]: row for row in map(json.loads, (run_dir / "results.jsonl").read_text().splitlines())}
     assert set(rows) == {"f01-misbehaving-downloads", "f02-refused-publisher-free-copy", "l01-lead-retried-and-closed"}
     assert all(row["error"] is None for row in rows.values()), rows
