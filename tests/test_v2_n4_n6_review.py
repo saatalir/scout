@@ -97,3 +97,202 @@ def test_1_the_authorities_own_404_still_proves_it():
                                                  "GET", "https://h.example/new/f.csv"))),
                        "https://h.example/new/f.csv", "asked")]
     assert leads.proven_absent(seen, leads.Want(url="https://h.example/f.csv"), {}) == []
+
+
+def _status(code: int, url: str = "https://h.example/f") -> httpx.HTTPStatusError:
+    req = httpx.Request("GET", url)
+    return httpx.HTTPStatusError("x", request=req, response=httpx.Response(code, request=req))
+
+
+def _rec_with(tmp_path, text: str, **kw) -> TaskRecord:
+    rec = TaskRecord.create("x", **({"tor": False} | kw))
+    rec.targets = _targets(tmp_path, text)
+    rec.save()
+    return rec
+
+
+# -- 2: a DOI-only absence does not close a target that also has an arXiv id --------------------------------------
+
+def test_2_every_identifier_of_the_target_must_be_disproved(tmp_path):
+    rec = _rec_with(tmp_path, "- {id: t, citation: {doi: '10.1234/stale', arxiv: '2401.11111'}}\n")
+    ld = leads.from_fetch(rec, {"url": "https://pub.example/x.pdf", "doi": "10.1234/stale"},
+                          {"seen": [leads.Seen(_status(404), "https://pub.example/x.pdf", "asked")],
+                           "answers": {"https://doi.org/10.1234/stale": 404}}, tool="download_file")
+    assert ld["closed_by"] == "absent" and ld["absent_ids"] == {"doi": "10.1234/stale"}
+    [o] = targets.outcomes(rec)
+    assert o["outcome"] == "lead" and o.get("negative") != "absent", o
+    assert "arxiv 2401.11111" in o["detail"]
+    rec.status, rec.pause_reason = "partial", "step-cap"
+    rec.save()
+    m = complete.missing(TaskRecord.load(rec.id))
+    assert [t["id"] for t in m["targets"]] == ["t"]                    # carried: the arXiv id was never disproved
+    # the arXiv id disproved too: now the target is a proven absence
+    leads.from_fetch(rec, {"url": "https://arxiv.org/abs/2401.11111", "arxiv": "2401.11111"},
+                     {"seen": [leads.Seen(_status(404, "https://arxiv.org/pdf/2401.11111"),
+                                          "https://arxiv.org/pdf/2401.11111", "arxiv")]}, tool="download_file")
+    [o] = targets.outcomes(rec)
+    assert o["outcome"] == "negative" and o["negative"] == "absent"
+
+
+def test_2_an_isbn_target_is_never_proven_absent(tmp_path):
+    rec = _rec_with(tmp_path, "- {id: b, citation: {doi: '10.1234/book', isbn: '978-0-306-40615-7'}}\n")
+    leads.from_fetch(rec, {"url": "https://pub.example/b.pdf", "doi": "10.1234/book"},
+                     {"seen": [], "answers": {"https://doi.org/10.1234/book": 404}}, tool="download_file")
+    assert targets.outcomes(rec)[0]["outcome"] == "lead"
+
+
+# -- 4: an explicit bibliographic conflict says no ------------------------------------------------------------------
+
+@pytest.mark.parametrize("c, other", [
+    ({"title": "Annual Outlook", "authors": ["Smith, Jane"], "year": 2025},
+     {"title": "Annual Outlook", "authors": ["Other, A."], "year": 2025}),
+    ({"title": "Annual Outlook", "year": 2025}, {"title": "Annual Outlook", "year": 2020}),
+    ({"doi": "10.1111/book", "edition": "2nd", "isbn": "9780306406157"},
+     {"doi": "10.1111/book", "edition": "1st", "isbn": "9781861972712"}),
+    ({"doi": "10.1111/book", "isbn": "9780306406157"}, {"doi": "10.1111/book", "isbn": "9781861972712"}),
+    ({"doi": "10.1111/book", "edition": "2nd"}, {"doi": "10.1111/book", "edition": "first edition"}),
+])
+def test_4_a_conflict_is_no_match(c, other):
+    assert not targets.matches(c, other)
+
+
+@pytest.mark.parametrize("c, other", [
+    ({"title": "Annual Outlook", "authors": ["Jane Smith"], "year": 2025},
+     {"title": "Annual outlook", "authors": ["Smith, J.", "Doe, A."], "year": 2024}),     # a year apart: a preprint
+    ({"doi": "10.1111/book", "edition": "2nd"}, {"doi": "10.1111/book", "edition": "second edition"}),
+])
+def test_4_what_agrees_still_matches(c, other):
+    assert targets.matches(c, other)
+
+
+def test_4_the_library_is_judged_by_the_same_matcher(tmp_path):
+    save_item(Item(title="Annual Outlook", authors=["Other, A."], year=2020, kind="other",
+                   source_url="https://reports.example/outlook-2020"), task_id="other-task")
+    save_item(Item(title="A Book", doi="10.1111/book", kind="other", extra={"edition": "1st", "isbn": "9781861972712"}),
+              task_id="other-task")
+    rec = _rec_with(tmp_path, "- {id: o, citation: {title: Annual Outlook, authors: Smith, year: 2025}}\n"
+                              "- {id: b, citation: {doi: '10.1111/book', edition: 2nd, isbn: '978-0-306-40615-7'}}\n")
+    assert [o["outcome"] for o in targets.outcomes(rec)] == ["lead", "lead"]
+    # in the task's own files too
+    md, _ = save_item(Item(title="Annual Outlook", authors=["Other, A."], year=2020), task_id=rec.id)
+    rec.files.append(str(md))
+    assert targets.outcomes(rec)[0]["outcome"] == "lead"
+
+
+# -- 5: equivalent citations are recognised --------------------------------------------------------------------
+
+def test_5_an_arxiv_link_and_a_title_only_free_text_find_the_item(tmp_path):
+    rec = _rec_with(tmp_path, "- {id: ax, citation: {arxiv: '2401.99999'}}\n- {id: tx, citation: 'Yearly values'}\n"
+                              "- {id: d, citation: {doi: '10.5555/abc'}}\n")
+    for item in (Item(title="Some preprint", source_url="https://arxiv.org/pdf/2401.99999v2"),
+                 Item(title="Yearly values", source_url="https://files.example/data.csv", kind="dataset"),
+                 Item(title="Via a resolver", source_url="https://doi.org/10.5555/ABC")):
+        md, _ = save_item(item, task_id=rec.id)
+        rec.files.append(str(md))
+    assert [o["outcome"] for o in targets.outcomes(rec)] == ["filed", "filed", "filed"]
+    # a free-text citation with an identifier is never matched by its text alone
+    assert not targets.matches({"text": "Yearly values doi:10.1/zz", "doi": "10.1/zz"}, {"title": "Yearly values"})
+
+
+# -- 6: settling never erases a retryable outage -----------------------------------------------------------------
+
+def test_6_two_targets_of_one_doi_keep_the_outage_after_settling(tmp_path):
+    rec = _rec_with(tmp_path, "- {id: p1, citation: {doi: '10.9999/x'}, pages: 'p. 1'}\n"
+                              "- {id: p2, citation: {doi: '10.9999/x'}, pages: 'p. 9'}\n")
+    targets.settle(rec)
+    [ld] = rec.leads
+    assert ld["reason"] == "not-tried" and leads.targets_of(ld) == ["p1", "p2"] and ld["attempts"] == 0
+    leads.from_fetch(rec, {"url": "https://pub.example/x.pdf", "doi": "10.9999/x"},
+                     {"seen": [leads.Seen(httpx.ReadTimeout("slow"), "https://pub.example/x.pdf", "asked")]},
+                     tool="download_file")
+    assert ld["reason"] == "outage" and ld["attempts"] == 1 and leads.automatable(ld)
+    retry_at = ld["retry_at"]
+    out = targets.settle(rec)
+    assert len(rec.leads) == 1 and ld["reason"] == "outage" and ld["attempts"] == 1 and ld["retry_at"] == retry_at
+    assert leads.automatable(ld)
+    assert [(o["outcome"], o.get("negative")) for o in out] == [("negative", "outage"), ("negative", "outage")]
+
+
+# -- 12: the route used, not the routes allowed --------------------------------------------------------------------
+
+def test_12_the_outcome_names_the_route_the_file_came_by(tmp_path, capsys):
+    from contextlib import contextmanager
+
+    import scout.cli
+    from scout import routes
+    from scout.net import RouteTransport
+    from test_v2_n4 import CSV
+
+    def tor(request):
+        return httpx.Response(403, text="no Tor exits")
+
+    def direct(request):
+        return httpx.Response(200, content=CSV, headers={"content-type": "text/csv"})
+
+    rec = TaskRecord.create("get the data", routes=["tor", "direct"])
+    rec.targets = _targets(tmp_path, "- {id: data, citation: {url: 'https://files.example/data.csv'}}\n")
+    rec.save()
+
+    @contextmanager
+    def factory(task_routes):
+        t = RouteTransport(["tor", "direct"], {"tor": httpx.MockTransport(tor), "direct": httpx.MockTransport(direct)},
+                           routes.verdicts_of(rec))
+        with httpx.Client(transport=t, follow_redirects=True) as c:
+            yield c
+    save = call("save_to_library", url="https://files.example/data.csv", title="Data", kind="dataset",
+                expected_kind="csv")
+    done = Scout(rec, llm=FakeLLM([[save], [call("finish", report="r")], [call("finish", report="r")]]),
+                 client_factory=factory).run()
+    [o] = targets.outcomes(done)
+    assert o["outcome"] == "filed" and o["route"] == "direct", o
+    assert "(route direct)" in done.report
+    capsys.readouterr()
+    assert scout.cli.main(["show", done.id]) == 0
+    assert "(route direct)" in capsys.readouterr().out
+
+
+def test_12_a_lead_names_the_route_its_failure_came_by():
+    rec = TaskRecord.create("x", routes=["tor", "direct"])
+    rec.route_verdicts = [{"host": "h.example", "route": "tor", "ok": False, "evidence": "HTTP 403", "at": 1.0,
+                           "until": 9e12},
+                          {"host": "h.example", "route": "direct", "ok": True, "evidence": "HTTP 503", "at": 2.0,
+                           "until": 9e12}]
+    ld = leads.from_fetch(rec, {"url": "https://h.example/f.csv"},
+                          {"seen": [leads.Seen(_status(503, "https://h.example/f.csv"), "https://h.example/f.csv",
+                                               "asked")]}, tool="download_file")
+    assert ld["route_used"] == "direct" and ld["route"] == "tor,direct"
+    assert "route direct (allowed tor,direct)" in leads.describe(ld)
+
+
+# -- 13: a replay keeps the lead's own identity ---------------------------------------------------------------
+
+def test_13_a_url_only_retry_can_prove_its_absence():
+    state = {"gone": False}
+
+    def host(request):
+        if state["gone"]:
+            return httpx.Response(410, text="gone for good")
+        raise httpx.ReadTimeout("slow", request=request)
+    rec = _run([[call("download_file", url="https://files.example/old.csv", expected_kind="csv")], [FINISH]], host)
+    [ld] = rec.leads
+    assert ld["reason"] == "outage" and ld["replay"]["args"]["title"] == "old.csv"
+    assert ld["replay"]["identity"] == {"url": "https://files.example/old.csv"}
+    state["gone"] = True
+    leads.retry(rec, early=True, client_factory=mock(host))
+    assert ld["status"] == "closed" and ld["closed_by"] == "absent", ld
+
+
+# -- 14: a sub-agent's outage keeps its replay when merged --------------------------------------------------------
+
+def test_14_merging_an_outage_into_a_captcha_lead_brings_its_replay():
+    parent, child = TaskRecord.create("p", tor=False), TaskRecord.create("c", tor=False)
+    leads.from_denial(parent, "captcha", "click the grid", "https://files.example/data.csv")
+    assert not leads.automatable(parent.leads[0])
+    import time
+    leads.from_fetch(child, {"url": "https://files.example/data.csv"},
+                     {"seen": [leads.Seen(httpx.ConnectError("down"), "https://files.example/data.csv", "asked")]},
+                     tool="download_file", now=time.time() + 5)
+    leads.merge(child, parent)
+    [ld] = parent.leads
+    assert ld["reason"] == "outage" and ld["replay"]["args"]["url"] == "https://files.example/data.csv"
+    assert leads.automatable(ld) and ld["retry_at"]
