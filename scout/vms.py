@@ -342,7 +342,7 @@ def built_by_scout(vm: str) -> dict | None:
 
 # -- the log -------------------------------------------------------------------------------------------------------
 
-_ADDRESS = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\b(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}\b", re.I)
+_ADDRESS = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}\b|\b[0-9a-f]{1,4}(?::[0-9a-f]{0,4}){2,7}\b", re.I)
 _PRIVATE = re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\Z)", re.S)
 _BLOB = re.compile(r"[A-Za-z0-9+/=]{200,}")
 
@@ -358,7 +358,7 @@ def scrub(text: Any, limit: int = 600) -> str:
 
 def log_action(vm: str, action: str, why: str, seconds: float, outcome: str, detail: str = "") -> dict:
     entry = {"at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "vm": vm, "action": action, "why": scrub(why, 300),
-             "seconds": round(seconds, 1), "outcome": outcome, "detail": scrub(detail)}
+             "seconds": round(seconds, 1), "outcome": outcome, "detail": scrub(detail, 900)}
     try:
         p = home_path(LOG_FILE)
         with _locked(p):
@@ -1491,14 +1491,14 @@ def rebuild(c: Context, why: str) -> str:
         m = mine.match(v)
         if m and int(m.group(1)) < gen - 1:
             lv.vol_delete(s.pool, v)
-    kept = [d for d in old_disks if not mine.match(d.rpartition("/")[2])]
+    kept = [d.rpartition("/")[2] for d in old_disks if not mine.match(d.rpartition("/")[2])]
     said = (f"rebuilt as generation {gen} from {s.image.name} ({s.image.sha256[:12]}), data disk {s.data_volume} "
             f"{'new' if data_new else 'kept'}, host key {fingerprint(public)} recorded before the first boot")
-    if kept:
-        said += f"; the old OS disk is kept ({', '.join(kept)})"
     if lost:
         c.flags["lost"] = lost
         said += f"; lost (no data disk could be kept): {lost}"
+    if kept:
+        said += f"; the old OS disk is kept ({', '.join(kept)})"
     return said
 
 
@@ -1654,13 +1654,13 @@ def _run_repair(c: Context, r: Repair, why: str) -> Action:
         detail = r.run(c, why)
         outcome = "ok"
     except (HypervisorError, VmError, OSError) as e:
-        detail, outcome = scrub(e, 400), "failed"
+        detail, outcome = scrub(e, 900), "failed"
         if r.name == "bootstrap-agent" and not c.allow_rebuild and "rebuild:" in str(e):
             outcome = "needs-rebuild"
     took = c.clock() - began
     log_action(vm, r.name, why, took, outcome, detail)
     c.notify(f"vm {vm}: {r.name}: {outcome}: {scrub(detail, 300)}")
-    return Action(r.name, why, outcome, scrub(detail, 400), took)
+    return Action(r.name, why, outcome, scrub(detail, 900), took)
 
 
 # -- a task's startup and the doctor ---------------------------------------------------------------------------------

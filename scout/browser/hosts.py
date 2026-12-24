@@ -224,6 +224,20 @@ async def start_local(profile: Profile, chromium_path: str | None = None, temp_r
 
 # -- ssh ---------------------------------------------------------------------
 
+# V2 N13: the helper runs as the Scout user, so Scout updates it in that user's own ~/.local/bin over its everyday ssh
+# (no root). A host whose helper is the standard one calls that copy when it is there, else the one configured
+# (setup.sh makes /usr/local/bin/scout-browser a link to it).
+STANDARD_HELPERS = ("/usr/local/bin/scout-browser", "scout-browser")
+PREFER_USER_HELPER = 'h="$HOME/.local/bin/scout-browser"; [ -x "$h" ] || h="$0"; exec "$h" "$@"'
+
+
+def helper_remote(host, *args: str) -> str:
+    """The remote command line that runs the host's helper with these arguments."""
+    if host.helper in STANDARD_HELPERS:
+        return shlex.join(["sh", "-c", PREFER_USER_HELPER, host.helper, *args])
+    return shlex.join([host.helper, *args])
+
+
 async def run_helper(profile: Profile, *args: str, timeout: float = 60.0) -> dict:
     """Run `scout-browser <args>` on the profile's host over SSH; return its JSON."""
     host = profile.host
