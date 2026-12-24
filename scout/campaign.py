@@ -244,6 +244,8 @@ def blocked_reason(rec) -> str | None:
         return f"the task was stopped by {who} (scout stop); resume it by hand to continue"
     if rec.status == "needs_human" or getattr(rec, "pause_reason", None) == "handoff":
         return "the task waits for a person (a hand-off); run it by hand after doing what it asked"
+    if getattr(rec, "pause_reason", None) == "approval":   # an action waits for the person's yes or no
+        return "the task waits for a person's approval; resume it by hand to answer it"
     ended = rec.state.get("campaign", {}).get("ended")      # read only: a plain task gets no campaign entry
     if ended:
         return f"the campaign has ended ({ended})"

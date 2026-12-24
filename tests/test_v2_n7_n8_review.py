@@ -94,3 +94,101 @@ def test_a_job_s_run_refuses_the_person_s_own_desktop_itself(monkeypatch, stub_s
     assert cli.main(["run", "x", "--no-tor", "--desktop", "local", "--app", "gedit"]) == 2
     assert "your own desktop" in capsys.readouterr().err
     assert not stub_scout.made and TaskRecord.list_ids() == []
+
+
+# -- 3: job stop never touches another host's processes -------------------------------------------------------------
+
+def test_job_stop_refuses_a_job_of_another_host_before_it_writes_or_signals(monkeypatch):
+    signalled, killed = [], []
+    monkeypatch.setattr(jobs, "_signal", lambda pid, sig: signalled.append(pid))
+    monkeypatch.setattr(jobs.Tree, "kill", lambda self, **k: killed.append(self.root) or [])
+    me = liveness.own_start()
+    job = a_job(host="another-machine", supervisor={"pid": os.getpid(), "started": me, "host": "another-machine"},
+                attempts=[{"n": 1, "pid": os.getpid(), "started": me, "ended_at": None, "tree": [[os.getpid(), me]]}])
+    with pytest.raises(jobs.JobError, match="another host"):
+        jobs.stop_job(job["id"], reason="x", who="tester", wait=0.1)
+    assert jobs.load(job["id"])["stop"] is None and not signalled and not killed
+    jobs.end_run(jobs.load(job["id"]), job["attempts"][0], reason="x", who="t", grace=0)   # the shared path too
+    assert not signalled and not killed
+
+
+# -- 4: a crashed attempt's processes never outlive it ---------------------------------------------------------------
+
+def test_a_crashed_attempt_s_children_are_ended_before_the_next_attempt_and_the_job_s_end(plan):
+    plan({"status": "running", "exit": 1, "sleep": 0.5, "children": ["child"]})
+    job = final(start(["run", "x", "--no-tor"], attempts=2.0)["id"])
+    assert job["state"] == "gave-up" and len(plan.pids()) == 2, job
+    for pid in plan.pids():
+        wait_for(lambda pid=pid: gone(pid), 10 * SLOW, what=f"the crashed attempt's child {pid} to be ended")
+    assert "died; ended what was left of its process tree" in jobs.log_path(job["id"]).read_text()
+
+
+def test_a_tree_takes_the_dead_root_s_group_only_once_the_root_is_gone():
+    procs = {50: jobs.Proc(50, 1, 40, "a"), 51: jobs.Proc(51, 1, 41, "b"), 40: jobs.Proc(40, 1, 40, "r")}
+    t = jobs.Tree(40, "r")
+    assert t.look_group(procs) is False and t.seen == {}     # the root is still there: its look decides
+    del procs[40]
+    assert t.look_group(procs) is True and t.seen == {50: "a"}
+
+
+# -- 5: a job's stop is bound to the run it is for ------------------------------------------------------------------
+
+def test_a_job_s_stop_never_reaches_a_run_started_since(monkeypatch):
+    rec = TaskRecord.create("x", routes=["direct"])
+    sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        wait_for(lambda: liveness.process_start(sleeper.pid), 10 * SLOW, what="the sleeper's start time")
+        started = liveness.process_start(sleeper.pid)
+        attempt = {"pid": sleeper.pid, "started": started, "tree": [[sleeper.pid, started]], "ended_at": None}
+        job = a_job(task=rec.id, attempts=[attempt])
+        theirs = {"pid": sleeper.pid, "started": started, "host": liveness.host()}
+        replacement = {"pid": os.getpid(), "started": liveness.own_start(), "host": liveness.host(),
+                       "written": time.time()}
+        reads = []
+
+        def read(folder):                 # the attempt's run.json once, then a person's resume has replaced it
+            reads.append(folder)
+            return dict(theirs) if len(reads) == 1 else dict(replacement)
+        monkeypatch.setattr(liveness, "read", read)
+        jobs.end_run(job, attempt, reason="the deadline", who="the job", grace=0)
+        req, _ = stop.read(rec.dir)
+        assert req is None or req.run_pid == sleeper.pid      # never one naming the replacement
+        assert len(reads) >= 2
+    finally:
+        sleeper.kill()
+        sleeper.wait()
+
+
+def test_request_stop_with_an_expected_run_refuses_another(monkeypatch):
+    rec = TaskRecord.create("x", routes=["direct"])
+    with liveness.running(rec.dir):
+        with pytest.raises(stop.StopError, match="no longer the task's run"):
+            stop.request_stop(rec, wait=False, expect={"pid": os.getpid(), "started": "Mon Jan  1 00:00:00 2001"})
+        assert stop.read(rec.dir) == (None, None)
+        stop.request_stop(rec, wait=False, expect=jobs.run_identity(liveness.read(rec.dir)))
+        assert stop.read(rec.dir)[0].run_pid == os.getpid()
+
+
+# -- 6: an unattended resume never answers a pending approval --------------------------------------------------------
+
+def test_an_approval_pause_waits_for_a_person(stub_scout, capsys):
+    rec = TaskRecord.create("apply", routes=["direct"])
+    rec.status, rec.pause_reason, rec.approvals = "paused", "approval", "ask"
+    rec.save()
+    assert "approval" in campaign.blocked_reason(rec)
+    assert cli.main(["resume", rec.id, "--unattended"]) == 0      # skipped, tried next time
+    assert not stub_scout.made
+
+
+# -- 7: an option before the task id ---------------------------------------------------------------------------------
+
+def test_a_resume_job_records_the_task_id_even_after_an_option(plan):
+    rec = TaskRecord.create("an old task", routes=["direct"])
+    rec.status, rec.pause_reason = "waiting", "model-timeout"
+    rec.save()
+    plan({"status": "done"})
+    job = start(["resume", "--max-steps", "7", rec.id])
+    assert job["task"] == rec.id
+    job = final(job["id"])
+    assert job["state"] == "done" and len(job["attempts"]) == 1, job
+    assert TaskRecord.load(rec.id).status == "done"
