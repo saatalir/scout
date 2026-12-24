@@ -36,7 +36,6 @@ import json
 import math
 import re
 import struct
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
@@ -274,19 +273,27 @@ def labels_agree(said: str, seen: str) -> bool:
     return sum(1 for word in short if word in longer) * 2 >= len(short)
 
 
-@dataclass
 class VisionTools:
-    """The vision tools on whichever screen is current (`screen()`)."""
-    llm: Any
-    screen: Callable[[], Screen]
-    approve: Callable[[Action], bool]        # S4: the approval gate, given what is known of the action
-    shots_dir: Path | None = None
-    actions: list[dict] | None = None
-    coords: str | None = None           # the position convention; None = the setting (`coords_for(llm)`)
-    on_denial: Callable[..., None] | None = None     # Q8: told when a gate here refuses (the agent keeps a hint)
+    """The vision tools on whichever screen is current (`screen()`). `approve`: S4's approval gate, given what is
+    known of the action; `coords`: the position convention (None: the client's, read at each lookup); `on_denial`:
+    told when a gate here refuses (Q8: the agent keeps a hint)."""
 
-    def __post_init__(self) -> None:
-        self.coords = vision_coords.convention(self.coords or coords_for(self.llm)).name
+    def __init__(self, llm: Any, screen: Callable[[], Screen], approve: Callable[[Action], bool],
+                 shots_dir: Path | None = None, actions: list[dict] | None = None, coords: str | None = None,
+                 on_denial: Callable[..., None] | None = None) -> None:
+        self.llm, self.screen, self.approve = llm, screen, approve
+        self.shots_dir, self.actions, self.on_denial = shots_dir, actions, on_denial
+        self._coords = vision_coords.convention(coords).name if coords is not None else None
+
+    @property
+    def coords(self) -> str:
+        """The convention a lookup asks in: the one given, else the client's now (`coords_for`: after a model switch
+        the new model's, V2 N10), never the one read when the tools were made."""
+        return self._coords or vision_coords.convention(coords_for(self.llm)).name
+
+    @coords.setter
+    def coords(self, value: str | None) -> None:
+        self._coords = vision_coords.convention(value).name if value is not None else None
 
     def _denied(self, gate: str, refused: str, scr: "Screen | None" = None) -> None:
         """Q8: a gate here refused: the agent keeps a denial hint (never the text that was to be typed)."""

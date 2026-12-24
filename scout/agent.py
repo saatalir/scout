@@ -25,6 +25,7 @@ import httpx
 from . import playbooks
 from .approvals import Action, ApprovalPolicy
 from .library import Item, find_existing, read_front_matter, save_item
+from . import llm as llm_module
 from .llm import LLM
 from .net import http_client
 from . import resilience
@@ -445,7 +446,7 @@ class Scout:
         self.computer_backend = computer_backend or (lambda d: d.backend())
         self.computer_options = dict(computer_options or {})
         self._computer: computer_loop.ComputerSession | None = None
-        self._sees: dict[str, bool] = {}               # whether a role's model reads images (asked once a run)
+        self._sees: dict[tuple, bool] = {}             # (role, model): whether it reads images (once a run each)
         self._pending_frames: list[dict] = []           # frame messages to add after this turn's tool results
         self._desktop_losses = 0
         self._desktop_kept = False                      # left running for a person (a hand-off)
@@ -1467,16 +1468,19 @@ class Scout:
     # -- V2 C6: computer use on the open desktop ------------------------------------------------------------------
     def _sees_images(self, role: str) -> bool:
         """Whether the model behind `role` reads images: what its abilities say (V2 N10, scout/models.py: probed once
-        per model), else asked once per run (one tiny image call); never read from a model's name."""
-        if role not in self._sees:
+        per model), else asked once per run and model (one tiny image call); never read from a model's name. Kept per
+        model: after a switch (scout/llm.py) the new model's answer is read, never the old one's."""
+        inner = model_picking.real_llm(self.llm)
+        key = (role, inner.current_model() if inner is not None else None)
+        if key not in self._sees:
             ab = model_picking.known_for(self.llm, role)
             if ab is not None and isinstance(ab.get("images"), bool) and ab.sources.get("images") in ("probed",
                                                                                                       "cached"):
-                self._sees[role] = ab.get("images")
+                self._sees[key] = ab.get("images")
             else:
-                self._sees[role] = model_picking.reads_images(self.llm, role)
-            trace.event(self.rec.dir, "note", text=f"the {role} role's model reads images: {self._sees[role]}")
-        return self._sees[role]
+                self._sees[key] = model_picking.reads_images(self.llm, role)
+            trace.event(self.rec.dir, "note", text=f"the {role} role's model reads images: {self._sees[key]}")
+        return self._sees[key]
 
     def _computer_ask(self, summary: str) -> bool:
         """The person, asked about a desktop line (C3's gate, through S4's policy); recorded like every approval."""
@@ -2075,23 +2079,36 @@ class Scout:
             if fit < budget:
                 budget = fits = fit
         timed_out_at: int | None = None         # the budget of this turn's last try that timed out
-        cuts = timeouts = 0
+        cuts = timeouts = switches = 0
         while True:
             self._check_stop("model-call")
             t0 = time.perf_counter()
             self._engine.note_call(engines.CallStats())
             try:
-                r = self.model_policy.call(
-                    self.llm.chat, "planner", self._prompt_messages(),
-                    tools=tools if tools is not None else self._offered(),
-                    max_tokens=budget, max_retries=0, **({"tool_choice": tool_choice} if tool_choice else {}),
-                    classify=_outage,
-                    on_retry=self._on_outage_retry)
+                with model_picking.rebuilt_on_switch(self.llm):     # N10: a switch rebuilds the turn (below)
+                    r = self.model_policy.call(
+                        self.llm.chat, "planner", self._prompt_messages(),
+                        tools=tools if tools is not None else self._offered(),
+                        max_tokens=budget, max_retries=0, **({"tool_choice": tool_choice} if tool_choice else {}),
+                        classify=_outage,
+                        on_retry=self._on_outage_retry)
             except Exception as e:  # noqa: BLE001
                 self._check_stop("model-call")   # a part given up while its turn hung writes nothing more, its trace
                                                  # included; a run asked to stop never retries it
                 if isinstance(e, engines.EngineBusy):
                     raise                        # V2 N8: no slot came in time: the run pauses (model-timeout)
+                if isinstance(e, model_picking.ModelSwitched) and switches < llm_module.SWITCH_CANDIDATES:
+                    # V2 N10: the model went away and another was published: the turn is built again for it (its
+                    # messages: images only if it reads them, its desktop convention; its budget: its ceiling)
+                    switches += 1
+                    top = budgets.ceiling(self.llm, "planner")
+                    budget = budgets.tokens("final-turn" if final else "planner-turn", self.llm, top=top)
+                    if fits is not None:
+                        budget = min(budget, fits)
+                    continue
+                if isinstance(e, model_picking.ModelSwitched):        # the models keep going away: a pause
+                    raise model_picking.NoModelServed(f"the model changed {switches + 1} times in one turn "
+                                                      f"({e})") from e
                 self._engine_lost(self._stretch.turn(self._engine.last_call(), time.perf_counter() - t0),
                                   "a model turn that failed")
                 allowed = MODEL_TIMEOUT_RETRIES if not self.deadline.expired else (1 if final else 0)
@@ -2727,6 +2744,7 @@ class Scout:
                 rec.save()
             raise
         finally:
+            self._release_model_change()               # N10: switch notices go to the task running then
             if self.stop is None or not self.stop.is_set():     # a part given up: its parent wrote its end
                 trace.event(rec.dir, "end", status=rec.status, pause_reason=rec.pause_reason, steps=len(rec.steps), files=len(rec.files))
                 self._learn_routes()                   # N3: what this run learned about its hosts, for later tasks
@@ -2776,15 +2794,22 @@ class Scout:
         inner = model_picking.real_llm(self.llm)
         if inner is None:
             return
-        if inner.on_model_change is None:              # a sub-agent shares its parent's client: the parent is told
-            inner.on_model_change = self._model_changed
         if self.rec.state.get("parent"):
-            return                                     # the parent prepared the client its parts share
+            return                                     # the parent prepared the client its parts share, and is told
+        inner.on_model_change = self._model_changed    # this task is told (a client reused by the next task: that
+                                                       # one, from its own start; cleared at this run's end)
         ab = model_picking.prepare(self.llm)
         for note in inner.take_notes():
             self.notify(note)
         trace.event(self.rec.dir, "note", text=f"model: {ab.model if ab else inner.model_for('planner')}"
                     + (f" ({ab.summary()})" if ab else ""))
+
+    def _release_model_change(self) -> None:
+        """At a top-level run's end: the client is no longer this task's to be told about (the eval runner reuses
+        one client for its tasks)."""
+        inner = model_picking.real_llm(self.llm)
+        if inner is not None and not self.rec.state.get("parent") and inner.on_model_change == self._model_changed:
+            inner.on_model_change = None
 
     def _model_changed(self, old: str, new: str, note: str) -> None:
         """The model went away mid-run and the client picked another (scout/llm.py): every role now uses it, its
