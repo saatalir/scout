@@ -170,7 +170,7 @@ Then Stage 3 group 3 (C4, the desktop helper on the VM) and on in the order of t
 
 ## Review backlog (merged without the second model's review)
 
-Reviewed later by Gemini Neon, oldest first; each review is a fresh `delegate_task` with the range and the package's brief. A finding is fixed on a new branch from `v2` and merged as usual.
+Reviewed later by Gemini Neon, oldest first; each review is a fresh `delegate_task` with the range and the package's brief. **The user, 2026-12-25: the backlog reviews run on GPT Sol (`gpt-6.2-sol`, reasoning effort high).** Started 2026-12-25 about 00:05: 16 reviewers at once, read-only, each package grouped with the orchestrator's later fixes to it. A finding is fixed on a new branch from `v2` and merged as usual.
 
 | Package | Range to review | Brief | Merged | Reviewed |
 | --- | --- | --- | --- | --- |
