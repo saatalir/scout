@@ -115,9 +115,11 @@ class Driver:
     def read(self, mapping: ev.Mapping | None, source: ev.Mapping | None) -> Situation:
         return Situation.read(self.backend, mapping, source, self.facts(), self.timeout)
 
-    def run(self, commands: Iterable[c.Command], frame: Any) -> DriveResult:
+    def run(self, commands: Iterable[c.Command], frame: Any,
+            expect: Callable[[c.Command, Situation], "str | None"] | None = None) -> DriveResult:
         """Run a turn's commands (`Turn.runnable`) written for `frame` (a C5 `Shot` or `Crop`, or a `Mapping` when
-        the model's frame is the backend's capture)."""
+        the model's frame is the backend's capture). `expect` (C9's replay): asked on a fresh read just before each
+        line; a reason refuses the line (the gate still judges every line that passes)."""
         mapping, source = mappings(frame)
         rulings: list[Ruling] = []
         state: dict[str, Any] = {"situation": None, "previous": None, "held": None}
@@ -142,6 +144,12 @@ class Driver:
             elif cmd.described is not None:
                 return LineResult(cmd.line, cmd.shown(), "refused", "a described target needs the vision role, "
                                   "which this desktop does not have here; give X Y or an element (#N)")
+            if expect is not None:
+                if isinstance(previous, REUSES_TABLE) and replaced is None:
+                    state["situation"] = self.read(mapping, source)      # the screen as it is now
+                why = expect(cmd, state["situation"])
+                if why:
+                    return LineResult(cmd.line, cmd.shown(), "refused", why)
             held = self.executor.held
             state["held"] = dataclasses.replace(held, keys=list(held.keys), buttons=list(held.buttons))
             asked: list[bool] = []

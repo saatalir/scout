@@ -344,3 +344,48 @@ def test_a_broken_notes_file_means_no_notes_not_a_failed_task():
     assert notes.for_run(notes.Where(app="editor")) == []
     with pytest.raises(notes.NotesError, match="cannot read"):
         notes.add("Text Editor", "x")
+
+
+# =============================================================================================== C10 review: 4 and 9
+
+def test_a_typed_value_echoed_into_a_label_never_becomes_a_selector_or_reaches_a_trace(tmp_path):
+    import dataclasses
+
+    def echoing_run():
+        desk = Desk(NEW, NAME, SAVE)
+        # the app echoes the typed text as the label of the next control
+        desk.then("act", lambda b: b.put(dataclasses.replace(SAVE, name=f"Save as {TYPED}")))
+        script = [[call("desktop_open", url="https://example.org/app")],
+                  act(f'type #{NAME.id} "{TYPED}"'), act("press #3"), act("press ctrl+s"),
+                  [call("desktop_close")], [call("finish", report="[done] saved")]]
+        s, _, _ = scout(script, [desk])
+        rec = s.run()
+        assert rec.status == "done", rec.report
+        assert ("press", SAVE.id, None) in desk.acted
+        return rec
+    first, second = echoing_run(), echoing_run()
+    for rec in (first, second):
+        assert TYPED not in (rec.dir / rt.TRACE_FILE).read_text()
+        # the turn records keep no name holding it (the model still sees the screen as it is, as screen text)
+        assert TYPED not in json.dumps(rec.state["desktop_turns"])
+        assert any(a.get("typed_label") for t in rec.state["desktop_turns"] for a in t.get("acted") or [])
+    [path] = _proposals(tmp_path)
+    text = path.read_text()
+    assert TYPED not in text
+    steps = yaml.safe_load(text)["steps"]
+    assert steps[1] == {"model": "press #N"}                     # the selector depended on the typed value
+    assert steps[0]["type"]["name"] == "File name"
+
+
+def test_a_key_step_hands_back_when_the_focus_moved_before_the_keys_are_posted(routine_dir):
+    key_only = dict(ROUTINE, name="key-only", params={},
+                    steps=[{"key": {"keys": "ctrl+s", "role": "entry", "name": "File name"}}])
+    (routine_dir / "key-only.yaml").write_text(yaml.safe_dump(key_only))
+    desk = Desk(NEW, NAME, SAVE)
+    desk.focus(NAME.id)
+    desk.then("elements", lambda b: b.focus(NEW.id))             # after the screen was read: the focus moves
+    rec, _, _ = _replay(key_only, desk, {})
+    out = tool_results(rec)[1]
+    assert not out.get("done"), out
+    assert "the focus moved" in json.dumps(out) and 'push button \\"New\\"' in json.dumps(out)
+    assert not any(getattr(e, "key", None) == "s" for e in desk.posted)          # no ctrl+s went anywhere

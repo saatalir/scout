@@ -22,7 +22,12 @@ Replaying (`run_routine`): each step is one `computer_act` turn on the open desk
 parser, the driver, every gate, the approval policy), built from the element found by role and name in the table as
 it is now; a step whose element is missing, ambiguous, disabled or not where the focus is, a `model` step, a
 missing value or a line that did not run ends the replay with the screen and the steps left, for the model to
-continue by hand.
+continue by hand. A key step's focus is checked on the live screen, read just before the keys are posted
+(`focus_expected`, the driver's `expect`): focus that moved hands back.
+
+An element whose name holds a value typed in the session (an app that echoes typed text into a label; the values
+are kept in memory from before they are typed, `loop._TracingGate`) is recorded without its name and never becomes
+a selector: that line is a `model` step.
 """
 
 from __future__ import annotations
@@ -71,7 +76,10 @@ class LineSeen:
         return verb_of(self.raw)
 
     def element(self) -> dict | None:
-        """The one element it acted on, or None (none, or more than one: ambiguous)."""
+        """The one element it acted on, or None (none, more than one: ambiguous, or one whose name held a typed
+        value: `loop._TracingGate`; a selector that depends on what was typed is the model's step)."""
+        if any(a.get("typed_label") for a in self.acted):
+            return None
         named = [a for a in self.acted if a.get("role") and a.get("name")]
         if len(self.acted) != 1 or len(named) != 1:
             return None
@@ -437,10 +445,26 @@ def line_for(kind: str, spec: Any, el: Any, obs: Any, values: dict, coords: str)
     if kind == "key":
         if not el.focused:
             raise RoutineError(f'the focus is not on the {spec["role"]} "{spec["name"]}"')
-        return f"press {spec['keys']}"
+        return f"press {spec['keys']}"          # the focus is checked again on the live screen: focus_expected
     if kind == "open":
         return f"open {c.quote(str(spec['target']))}"
     raise RoutineError(f"a {kind} step is not replayed")
+
+
+def focus_expected(role: str, name: str) -> Callable[[Any, Any], "str | None"]:
+    """For a key step: on the screen read just before the keys are posted (the driver's fresh table), the focus must
+    be on exactly the element the step names; else the line is refused and the replay hands back."""
+    def check(cmd: Any, situation: Any) -> str | None:
+        if situation is None or situation.elements is None:
+            return "the element table could not be read: the focus is not known"
+        focused = [e for e in situation.elements if e.focused]
+        if len(focused) == 1 and plain(focused[0].role, ROLE_CHARS) == role \
+                and plain(focused[0].name, NAME_CHARS) == name:
+            return None
+        now = (f'the {plain(focused[0].role, ROLE_CHARS)} "{plain(focused[0].name, NAME_CHARS)}"' if len(focused) == 1
+               else "not known" if not focused else "on several elements")
+        return f'the focus moved: it is {now}, not on the {role} "{name}"'
+    return check
 
 
 def run_routine(pb: Any, params: dict, session: Any, *, remember: Callable[[Any], Any] = lambda t: None) -> dict:
@@ -483,7 +507,8 @@ def run_routine(pb: Any, params: dict, session: Any, *, remember: Callable[[Any]
             line = line_for(kind, spec, el, obs, params, session.coords)
         except RoutineError as e:
             return hand_back(n, step, str(e))
-        t = session.act(line)
+        t = (session.act(line, expect=focus_expected(str(spec["role"]), str(spec["name"]))) if kind == "key"
+             else session.act(line))
         remember(t)
         if not t.ok:
             return hand_back(n, step, "its line did not run (see last_turn)", t.result)
