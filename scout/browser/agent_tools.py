@@ -57,7 +57,10 @@ from .page import PageView, locator_for, snapshot
 from .session import open_browser
 
 SUBMIT_WORDS = re.compile(
-    r"\b(submit|send|pay|purchase|buy|order|checkout|check out|confirm|apply|sign up|register|delete|remove|"
+    r"\b(submit|send|pay|purchase|buy|checkout|check out|confirm|apply|sign up|register|delete|remove|"
+    # "order", but not a sort control: "Order: newest", "order by", "sort order", "change the order"
+    r"(?<!change the )(?<!change )(?<!sort )(?<!sorting )(?<!reverse )(?<!ascending )(?<!descending )"
+    r"order(?!\s*(?:by\b|:|\(|-\s*(?:asc|desc)))|"
     r"publish|post|book|reserve|subscribe|place order|transfer|accept terms)\b", re.I)
 NAV_TIMEOUT_MS = 45000
 DOWNLOAD_WAIT_S = 60          # a download can take a while to start (generated reports)

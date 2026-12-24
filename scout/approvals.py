@@ -130,14 +130,18 @@ PAYMENT_PLAIN: dict[str, tuple[str, ...]] = {
 }
 # "order" means something else in these: they are taken out before PAYMENT is matched. "order by" stays a payment
 # after a committing verb ("place your order by Friday": `ORDER_VERB_BEFORE`).
-NOT_PAYMENT = re.compile(r"(?<!\w)(sort order|order by|in order to)(?!\w)")
+NOT_PAYMENT = re.compile(r"(?<!\w)(sort order|order by|in order to"
+                         # a sort control: "Order: Best matches. Change the order", "Reverse order", "Order: newest"
+                         r"|change the order|reverse order|(?:ascending|descending) order"
+                         r"|order (?:best|most|least|newest|oldest|latest|relevance|date|ascending|descending|asc|desc)"
+                         r")(?!\w)")
 ORDER_VERB_BEFORE = re.compile(r"(?<!\w)(place|confirm|submit|complete|finali[sz]e)( (the|your|my))? $")
 
 
 def _without_other_orders(n: str) -> str:
     """Normalised text with the uses of "order" that are no payment taken out (NOT_PAYMENT)."""
     def drop(m: re.Match) -> str:
-        if m.group(0) == "order by" and ORDER_VERB_BEFORE.search(n[:m.start()]):
+        if m.group(0).startswith("order ") and ORDER_VERB_BEFORE.search(n[:m.start()]):
             return m.group(0)
         return " "
     return NOT_PAYMENT.sub(drop, n)

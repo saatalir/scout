@@ -324,6 +324,17 @@ def test_an_unreachable_model_pauses_with_model_timeout():
     assert rec.status == "waiting" and rec.pause_reason == "model-timeout"
 
 
+def test_an_engine_with_no_model_loaded_409_pauses_with_model_timeout_and_never_crashes():
+    """The live OpenAlex run of 2026-12-24: the gateway's lease on the model ran out and every call answered 409."""
+    resp = httpx.Response(409, request=httpx.Request("POST", "http://model.invalid/v1/chat/completions"))
+    err = openai.ConflictError("Error code: 409", response=resp, body=None)
+    rec = agent([err] * 50)[0].run()
+    assert rec.status == "waiting" and rec.pause_reason == "model-timeout" and "resume" in rec.report
+    from scout import agent as ag
+    from scout.resilience import is_transient
+    assert ag._outage(err) and not is_transient(err)          # an outage for the model only, not for websites
+
+
 def test_handoff_step_cap_and_wall_are_written():
     rec = agent([[call("hand_to_human", reason="A sign-in is needed.")]])[0].run()
     assert (rec.status, rec.pause_reason) == ("needs_human", "handoff")

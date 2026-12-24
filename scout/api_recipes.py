@@ -84,6 +84,7 @@ SAMPLE_KEYS = 50                 # keys kept of each object in the sample
 SAMPLE_DEPTH = 8
 SAMPLE_CHARS = 12_000            # the sample of one call, serialised, at most
 PROPOSAL_CALLS = 8               # calls the extractor is shown
+PROPOSAL_RICH_FIELDS = 12        # fields per item beyond which a call does not rank higher (offered_calls)
 PAGE_TEXT_CHARS = 1500           # the visible page text the extractor is shown
 MAX_RESULTS = 25                 # results returned per api_query
 RESULT_TEXT = 300                # characters per result field
@@ -264,22 +265,32 @@ def origin_of(url: str | None) -> str:
         return ""
 
 
-def sample(obj: Any, depth: int = 0, items: int = SAMPLE_ITEMS) -> Any:
-    """A bounded copy of a JSON value: lists cut to `items`, strings to SAMPLE_STRING, objects to SAMPLE_KEYS."""
+def sample(obj: Any, depth: int = 0, items: int = SAMPLE_ITEMS, inner: int | None = None,
+           string: int = SAMPLE_STRING, _in_item: bool = False) -> Any:
+    """A bounded copy of a JSON value: lists cut to `items` (a list inside an item of a list: to `inner`), strings to
+    `string`, objects to SAMPLE_KEYS."""
     if depth >= SAMPLE_DEPTH:
         return None
     if isinstance(obj, dict):
-        return {str(k)[:80]: sample(v, depth + 1, items) for k, v in list(obj.items())[:SAMPLE_KEYS]}
+        return {str(k)[:80]: sample(v, depth + 1, items, inner, string, _in_item)
+                for k, v in list(obj.items())[:SAMPLE_KEYS]}
     if isinstance(obj, list):
-        return [sample(v, depth + 1, items) for v in obj[:items]]
+        n = inner if _in_item and inner is not None else items
+        return [sample(v, depth + 1, items, inner, string, True) for v in obj[:n]]
     if isinstance(obj, str):
-        return obj[:SAMPLE_STRING]
+        return obj[:string]
     return obj
 
 
+# (items, items of a list inside an item, characters of a string), tried in order until the sample fits SAMPLE_CHARS:
+# the detail inside each item goes before the items themselves, so a list of large records still shows several
+SAMPLE_STEPS = ((SAMPLE_ITEMS, None, SAMPLE_STRING), (SAMPLE_ITEMS, 2, SAMPLE_STRING), (SAMPLE_ITEMS, 1, 120),
+                (3, 1, 120), (3, 0, 80), (2, 0, 80), (1, 0, 80))
+
+
 def _bounded_sample(obj: Any) -> Any:
-    for items in (SAMPLE_ITEMS, 3, 2, 1):
-        s = sample(obj, items=items)
+    for items, inner, string in SAMPLE_STEPS:
+        s = sample(obj, items=items, inner=inner, string=string)
         if len(json.dumps(s, ensure_ascii=False)) <= SAMPLE_CHARS:
             return s
     return None
@@ -620,15 +631,61 @@ PROMPT = (
     "(scheme://host/path), its method, every parameter of that call that changes what comes back, each with its "
     "kind ({kinds}) and for a sort the other values you know it takes, where the list of items is (a path such as "
     "results[*] or data.items[*]; [*] means every item of a list) and the path of each field inside one item "
-    "({fields}; count and next are paths in the whole answer). If no call holds such a list, answer "
+    "({fields}; count and next are paths in the whole answer). The call may list the items in another order, "
+    "page or page size than the goal asks: Scout changes those through the parameters you name, so choose the call "
+    "that lists the items the page shows and name its sort, order, page and page-size parameters. "
+    "If no call holds such a list, answer "
     '{{"recipe": null, "why": "..."}}.')
 SHAPE = ('{"endpoint": "scheme://host/path", "method": "GET", "params": [{"name": "q", "kind": "query", '
          '"meaning": "...", "choices": []}], "results": "results[*]", "fields": {"title": "title", "url": "link"}}')
 
 
+def _item_lists(obj: Any, depth: int = 0) -> list[list]:
+    """The lists of objects in a sample (at most four levels down)."""
+    if depth > 4:
+        return []
+    if isinstance(obj, list):
+        if obj and all(isinstance(i, dict) for i in obj):
+            return [obj]
+        return [l for v in obj[:3] for l in _item_lists(v, depth + 1)]
+    if isinstance(obj, dict):
+        return [l for v in obj.values() for l in _item_lists(v, depth + 1)]
+    return []
+
+
+def _page_words(page_url: str) -> set[str]:
+    """The words of the page's own query (its search terms): a call that carries them is about what the page shows."""
+    try:
+        q = parse_qsl(urlsplit(page_url).query)
+    except ValueError:
+        return set()
+    return {w for _, v in q for w in re.findall(r"[^\W_]{3,}", v.lower())}
+
+
+def call_score(call: Captured, words: set[str]) -> tuple:
+    """How likely a call is to hold the page's results: a list of objects in its answer, the page's search words in
+    its fields, then how much each item says (a facet or a count has a few fields, a record has many)."""
+    lists = _item_lists(call.sample)
+    richness = max((len(l[0]) for l in lists), default=0)
+    sent = " ".join(str(v) for v in [*call.query.values(), *call.body.values()] if not isinstance(v, (dict, list)))
+    carries = bool(words) and words <= set(re.findall(r"[^\W_]{3,}", sent.lower()))
+    return (bool(lists), carries, min(richness, PROPOSAL_RICH_FIELDS))
+
+
+def offered_calls(calls: list[Captured], page_url: str) -> list[Captured]:
+    """The calls shown to the extractor (at most PROPOSAL_CALLS): the likeliest by `call_score`, in the page's order.
+    A page makes many JSON calls (analytics, help widgets, settings, facet counts) and its results are often late."""
+    if len(calls) <= PROPOSAL_CALLS:
+        return list(calls)
+    words = _page_words(page_url)
+    ranked = sorted(range(len(calls)), key=lambda i: (call_score(calls[i], words), i), reverse=True)
+    keep = set(ranked[:PROPOSAL_CALLS])
+    return [c for i, c in enumerate(calls) if i in keep]
+
+
 def proposal_messages(calls: list[Captured], goal: str, page_url: str, page_text: str) -> list[dict]:
     text = PROMPT.format(goal=plain(goal, 600), page=plain(page_url, 300), text=plain(page_text, PAGE_TEXT_CHARS),
-                         calls="\n".join(c.line(i + 1) for i, c in enumerate(calls[:PROPOSAL_CALLS])),
+                         calls="\n".join(c.line(i + 1) for i, c in enumerate(offered_calls(calls, page_url))),
                          kinds=", ".join(PARAM_KINDS), fields=", ".join(RESULT_FIELDS))
     return [{"role": "system", "content": SYSTEM},
             {"role": "user", "content": f"{text}\n\nReply with only this JSON: {SHAPE}"}]
@@ -739,6 +796,27 @@ def matching_calls(method: str, endpoint: str, calls: list[Captured]) -> list[Ca
             and rx.fullmatch(c.path)]
 
 
+# the parameter kinds a page sets with its own controls (an order, a page, a filter): one the page's call did not send
+# is refused with that advice, never guessed (a recipe holds only what was seen)
+SET_ON_PAGE = ("sort", "order", "page", "offset", "cursor", "page_size", "filter")
+
+
+def _fitting(proposal: dict, seen: list[Captured]) -> Captured:
+    """Of the captured calls to the proposal's endpoint, the latest that holds every parameter it names and whose
+    answer has items at its results path (a page may call one endpoint for its results and again for its facets or
+    counts); else the latest, whose check then says what does not hold."""
+    names = [p["name"] for p in proposal.get("params") or [] if not re.search(r"\{" + re.escape(p["name"]) + r"\}",
+                                                                              urlsplit(proposal["endpoint"]).path)]
+    for c in reversed(seen):
+        if all(n in c.query or n in c.body for n in names):
+            try:
+                if any(isinstance(i, dict) for i in resolve(c.sample, proposal.get("results") or "")):
+                    return c
+            except ValueError:
+                break
+    return seen[-1]
+
+
 def check(proposal: dict, calls: list[Captured]) -> Recipe:
     """The proposal against the capture, every field (Refused with the reason when one does not hold)."""
     return check_call(proposal, calls)[0]
@@ -755,7 +833,7 @@ def check_call(proposal: dict, calls: list[Captured]) -> tuple[Recipe, Captured]
     seen = matching_calls(proposal["method"], proposal["endpoint"], calls)
     if not seen:
         raise Refused("invented", f"no captured {proposal['method']} call to {host}{path}")
-    call = seen[-1]                                   # the latest: what the page shows now
+    call = _fitting(proposal, seen)                   # the latest that fits: what the page shows now
     path_names = re.findall(r"\{([A-Za-z_][\w-]{0,40})\}", path)
     params, named = [], set()
     for p in proposal["params"]:
@@ -771,6 +849,11 @@ def check_call(proposal: dict, calls: list[Captured]) -> tuple[Recipe, Captured]
         elif name in call.body:
             where, value = "body", call.body[name]
         else:
+            if p["kind"] in SET_ON_PAGE:
+                raise Refused("invented", f"the parameter {name} ({p['kind']}) is not in the captured call: the page "
+                                          f"did not send it. To get another {p['kind']} than the page shows, choose "
+                                          "it with the page's own control first (the page then calls its API with "
+                                          "it), then call api_query again")
             raise Refused("invented", f"the parameter {name} is not in the captured call")
         if credential_name(name):
             raise Refused("invented", f"the parameter {name} is named like a credential")

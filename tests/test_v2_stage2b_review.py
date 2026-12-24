@@ -208,9 +208,18 @@ def test_identity_wordings_and_languages(text):
 
 
 @pytest.mark.parametrize("text", ["Sort order: newest first", "Submit the form in order to continue",
-                                  "Order by date", "Search"])
+                                  "Order by date", "Search",
+                                  # a sort control (the live OpenAlex run of 2026-12-24)
+                                  "Order: Best matches. Change the order", "Order: Most cited", "Reverse order",
+                                  "Descending order"])
 def test_other_uses_of_order_are_not_payments(text):
     assert classify(Action(text, names=(text,))).name == "irreversible"
+
+
+@pytest.mark.parametrize("text", ["Place order", "Order now", "Complete your order", "Order",
+                                  "Place order by phone", "Place the order most popular"])
+def test_an_order_that_is_bought_still_is_a_payment(text):
+    assert classify(Action(text, names=(text,))).name == "payment"
 
 
 def test_an_amount_in_a_search_forms_fields_is_not_a_payment():

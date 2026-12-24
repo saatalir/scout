@@ -958,3 +958,73 @@ def test_a_stored_recipe_names_every_missing_value_at_once_and_takes_true_false_
     assert ar.values_for(r, {"syn": True, "q": "x"})["q"] == "x"
     with pytest.raises(ar.Refused):
         ar.values_for(r, {"page": True})                            # still not a page number
+
+
+# -- the live OpenAlex run of 2026-12-24: 17 JSON calls, the results 12th, large records, facets after them ---------
+
+def other_call(path: str, data: dict, query: str = "", host: str = "open.localhost", port: int = 8000) -> ar.Captured:
+    call, why = ar.clean_call("GET", f"http://{host}:{port}{path}?{query}", {"accept": "*/*"}, None, 200,
+                              "application/json", json.dumps(data).encode(), f"http://{host}:{port}/list?q=hydrogen")
+    assert call is not None, why
+    return call
+
+
+def busy_page() -> list:
+    """Analytics, a help widget, settings and counts before the results; facet counts on the same endpoint after."""
+    noise = [other_call(f"/widget/{n}", {"products": [{"id": n}], "ok": True}) for n in range(9)]
+    noise += [other_call("/settings", {"theme": "dark"}), other_call("/plans", {"results": [{"name": "free"}]})]
+    facets = [captured(query=f"q=hydrogen&group_by=year{n}&size=0",
+                       data={"total": 40, "group_by": [{"key": "2020", "count": 3}, {"key": "2021", "count": 4}]})
+              for n in range(5)]
+    return noise + [captured()] + facets
+
+
+def test_the_extractor_is_shown_the_calls_likeliest_to_hold_the_page_s_results():
+    calls = busy_page()
+    assert len(calls) > ar.PROPOSAL_CALLS and calls.index(next(c for c in calls if "page" in c.query)) >= 8
+    shown = ar.offered_calls(calls, "http://open.localhost:8000/list?q=hydrogen")
+    assert len(shown) == ar.PROPOSAL_CALLS and any("page" in c.query for c in shown)    # the results call is shown
+    assert shown == [c for c in calls if c in shown]                                       # in the page's order
+    text = json.dumps(ar.proposal_messages(calls, "the 5 most cited", "http://open.localhost:8000/list?q=hydrogen",
+                                           "Hydrogen storage study 01"))
+    assert "page=1" in text or '\\"page\\"' in text or "page" in text
+    assert "another order" in text                   # the page's own order need not be the goal's
+    few = busy_page()[-3:]
+    assert ar.offered_calls(few, "http://x/") == few  # a few calls: all of them, as they came
+
+
+def test_a_list_of_large_records_keeps_several_items_in_its_sample():
+    big = {"meta": {"count": 9}, "results": [{"title": f"Work {n}", "cited_by_count": 100 - n,
+                                              **{f"field{k}": "x" * 400 for k in range(30)},
+                                              "authorships": [{"author": {"name": "A" * 200}}] * 40,
+                                              "locations": [{"url": "u" * 250}] * 30} for n in range(10)]}
+    assert len(json.dumps(ar.sample(big, items=2))) > ar.SAMPLE_CHARS   # cutting the items alone keeps one record
+    s = ar._bounded_sample(big)
+    assert s is not None and len(s["results"]) >= 3 and all("cited_by_count" in r for r in s["results"])
+    assert len(json.dumps(s)) <= ar.SAMPLE_CHARS
+
+
+def test_the_call_checked_is_the_latest_that_fits_the_proposal_not_a_later_facet_count():
+    calls = busy_page()
+    r, call = ar.check_call(ar.read_proposal(proposal(8000)), calls)
+    assert "group_by" not in call.query and r.param("page").value == 1
+
+
+def test_a_parameter_the_page_did_not_send_is_refused_with_how_to_get_it():
+    seen = captured(query="q=hydrogen&size=5")                       # the page's default order: no sort sent
+    with pytest.raises(ar.Refused) as e:
+        ar.check(ar.read_proposal(proposal(8000, params=[{"name": "q", "kind": "query"},
+                                                         {"name": "sort", "kind": "sort"}])), [seen])
+    assert e.value.reason == "invented" and "page's own control" in str(e.value)
+    with pytest.raises(ar.Refused) as e:
+        ar.check(ar.read_proposal(proposal(8000, params=[{"name": "lang", "kind": "query"}])), [seen])
+    assert "page's own control" not in str(e.value)
+
+
+@pytest.mark.parametrize("name, submits", [
+    ("Order: Best matches. Change the order", False), ("Order by date", False), ("Sort order", False),
+    ("order (desc)", False), ("Order - asc", False), ("Reverse order", False),
+    ("Order now", True), ("Place order", True), ("Complete your order", True), ("Order", True), ("Submit", True)])
+def test_a_sort_control_is_not_submit_like_and_an_order_button_still_is(name, submits):
+    from scout.browser.agent_tools import SUBMIT_WORDS
+    assert bool(SUBMIT_WORDS.search(name)) is submits

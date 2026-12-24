@@ -338,10 +338,17 @@ def _request_timeout(llm: Any) -> float:
     return float(t) if isinstance(t, (int, float)) and t > 0 else float(os.getenv("SCOUT_REQUEST_TIMEOUT", "300"))
 
 
+def _engine_conflict(e: BaseException) -> bool:
+    """A 409 from the model server: a gateway with no model loaded (a lease that ran out, another model being
+    swapped in; the live OpenAlex run of 2026-12-24) answers so, often with no body. For a model call that is an
+    outage (the engine may come back), never a crash; a website's 409 stays what it is (resilience.TRANSIENT_STATUS)."""
+    return getattr(e, "status_code", None) == 409 or getattr(getattr(e, "response", None), "status_code", None) == 409
+
+
 def _outage(e: BaseException) -> bool:
-    """What the outage policy retries: transient errors other than a timeout. A timed-out turn has its own
-    schedule in Scout._model_turn; were the policy to retry it too, the two would multiply."""
-    return is_transient(e) and not _timed_out(e)
+    """What the outage policy retries: transient errors other than a timeout, and the engine's 409. A timed-out
+    turn has its own schedule in Scout._model_turn; were the policy to retry it too, the two would multiply."""
+    return (is_transient(e) or _engine_conflict(e)) and not _timed_out(e)
 
 
 def _partial_progress(result: Any) -> bool:
@@ -2103,7 +2110,7 @@ class Scout:
                     self._model_sleep(wait)
                     self._check_stop("model-call")
                     continue
-                if is_transient(e):
+                if is_transient(e) or _engine_conflict(e):
                     raise ModelUnavailable(f"{type(e).__name__}: {e}") from e
                 raise
             self._check_stop("model-call")   # the same when the hung turn answers after all
