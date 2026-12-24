@@ -294,12 +294,15 @@ def parse_vms(raw: dict, source: Path = DEFAULT_FILE) -> Declaration:
 # -- what Scout keeps in SCOUT_HOME ------------------------------------------------------------------------------
 
 def home_path(name: str) -> Path:
+    """A file of Scout's in SCOUT_HOME. Reading makes nothing: the folder is made by the first write (_locked)."""
     from .config import outside_repository, scout_home
-    return outside_repository(scout_home() / name, "Scout's VM files")
+    return outside_repository(scout_home(create=False) / name, "Scout's VM files")
 
 
 @contextmanager
 def _locked(p: Path) -> Iterator[None]:
+    from .config import scout_home
+    scout_home()                                          # made with mode 0700 when it is not there yet
     p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd = os.open(p.with_name(p.name + ".lock"), os.O_CREAT | os.O_RDWR, 0o600)
     try:
@@ -453,6 +456,8 @@ def known_hosts_opts(address: str | None) -> list[str]:
 def generate_host_key(vm: str) -> tuple[str, str]:
     """A new ed25519 host key pair for a VM Scout builds, kept in $SCOUT_HOME/vm-keys/<vm>/ (0600); (private, public).
     The private half is read only to put it into the VM's cloud-init seed (sent on ssh's standard input)."""
+    from .config import scout_home
+    scout_home()
     folder = home_path(KEYS_DIR) / vm
     folder.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(folder.parent, 0o700)
@@ -1358,7 +1363,7 @@ echo fetched
 SEED_SCRIPT = r"""set -eu
 uri=$1; pool=$2; vol=$3; shift 3
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; chmod 0700 "$d"
-tar -x -C "$d"
+tar -x -f - -C "$d"
 cd "$d"
 "$@" >/dev/null
 virsh -c "$uri" vol-delete --pool "$pool" "$vol" >/dev/null 2>&1 || true
@@ -1585,7 +1590,40 @@ def repair(name: str | None = None, *, dry_run: bool = False, allow_rebuild: boo
     return reports
 
 
+@contextmanager
+def repair_lock(vm: str, seconds: float | None) -> Iterator[None]:
+    """One repair of a VM at a time on this machine (two runs starting together): the second waits for the first,
+    within its own time limit, then checks again."""
+    from .config import scout_home
+    scout_home()
+    fd = os.open(home_path(f"vm-{vm}.repair.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+    end = time.monotonic() + (3600.0 if seconds is None else max(0.0, seconds))
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise VmError(f"another repair of {vm} runs on this machine; this one waited for it and stops "
+                                  "here (the next check goes on)") from None
+                time.sleep(1.0)
+        yield
+    finally:
+        os.close(fd)
+
+
 def _repair_one(c: Context, force_rebuild: bool) -> VmReport:
+    if c.dry_run:
+        return _repair_locked(c, force_rebuild)
+    try:
+        with repair_lock(c.spec.name, c.left()):
+            return _repair_locked(c, force_rebuild)
+    except VmError as e:
+        return VmReport(c.spec.name, problem=str(e))
+
+
+def _repair_locked(c: Context, force_rebuild: bool) -> VmReport:
     rep = VmReport(c.spec.name)
     tried: set[str] = set()
     findings = rep.before = check(c)
@@ -1692,6 +1730,9 @@ def at_startup(report: Any, *, unattended: bool = False, seconds: float | None =
             return out
         decl = load_vms()
         if not decl.configured:
+            out.notes.append("vm: Scout could repair the browser VM itself with a hypervisor to reach it; fix: the "
+                             "one-time step of docs/SETUP.md §5.7 (SCOUT_HYPERVISOR_HOST, SCOUT_HYPERVISOR_USER, "
+                             "SCOUT_HYPERVISOR_KEY)")
             return out
         browser = [s.name for s in decl.vms.values() if s.role == "browser"]
         if not browser:

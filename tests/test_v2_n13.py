@@ -959,3 +959,25 @@ def test_old_records_and_the_old_browser_config_still_load():
     from scout.browser import load_browser_config
     cfg = load_browser_config(ROOT / "config" / "browsers.yaml")
     assert cfg.hosts["browser-vm"].helper == "/usr/local/bin/scout-browser"
+
+
+def test_reading_scouts_vm_files_makes_nothing(tmp_path, monkeypatch):
+    home = tmp_path / "not-yet"
+    monkeypatch.setenv("SCOUT_HOME", str(home))
+    assert vms.known_key("vm-a") is None and vms.known_hosts_opts("vm-a") == [] and vms.read_log() == []
+    assert vms.built_by_scout("browser-vm") is None and not home.exists()
+    vms.record_host_key("vm-a", HOSTKEY_A, "browser-vm", "test")
+    assert (home.stat().st_mode & 0o777) == 0o700
+
+
+def test_two_repairs_of_one_vm_never_run_at_once(lab):
+    healthy(lab)
+    with vms.repair_lock("browser-vm", 0):
+        r = vms.repair(seconds=0.0)
+    assert "another repair of browser-vm runs" in r[0].problem and r[0].actions == []
+
+
+def test_without_a_hypervisor_the_startup_says_the_one_time_step(lab, monkeypatch):
+    monkeypatch.setenv("SCOUT_HYPERVISOR_HOST", "")
+    out = vms.at_startup(_startup_report(lab, ("vm-ssh",)))
+    assert out.pause is None and any("SETUP.md §5.7" in n for n in out.notes) and lab.calls() == []
