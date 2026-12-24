@@ -38,8 +38,10 @@ LINUX_BINARIES = {
 LOCAL_PROFILES = Path(os.getenv("SCOUT_LOCAL_PROFILES", Path.home() / ".scout" / "profiles"))
 # Every ssh call Scout makes (AGENTS.md rule 8): batch mode (no prompt of any kind) and strict host-key checking, so
 # no ssh_config setting (StrictHostKeyChecking=no or accept-new) can make a run accept a new or changed host key. A
-# new VM's key is added by the person, after comparing fingerprints (docs/SETUP.md §11.1). The target always comes
-# after "--", so a host or user that begins with "-" can never be read as an option.
+# new VM's key is added by the person, after comparing fingerprints (docs/SETUP.md §11.1), or (V2 N13) by Scout for a
+# VM it manages: a key it generated before the VM's first boot, or one read through the guest agent when none is known
+# (Scout's own known_hosts in SCOUT_HOME, passed by Host.ssh_opts). The target always comes after "--", so a host or
+# user that begins with "-" can never be read as an option.
 SSH_OPTS = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=10",
             "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]
 
@@ -225,7 +227,7 @@ async def start_local(profile: Profile, chromium_path: str | None = None, temp_r
 async def run_helper(profile: Profile, *args: str, timeout: float = 60.0) -> dict:
     """Run `scout-browser <args>` on the profile's host over SSH; return its JSON."""
     host = profile.host
-    remote = shlex.join([host.helper, *args])
+    remote = helper_remote(host, *args)
     proc = await asyncio.create_subprocess_exec(
         "ssh", *SSH_OPTS, *host.ssh_opts, "--", host.target, remote,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)

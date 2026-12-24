@@ -24,7 +24,7 @@ say() { printf '\n== %s\n' "$*"; }
 say "Packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q
-apt-get install -y -q curl gnupg ca-certificates python3 \
+apt-get install -y -q curl gnupg ca-certificates python3 openssh-server \
   xvfb fluxbox x11vnc novnc websockify tor \
   fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji fonts-liberation
 
@@ -55,7 +55,12 @@ if [[ -f "$HERE/authorized_keys" ]]; then
 fi
 
 say "scout-browser helper"
-install -m 0755 "$HERE/scout-browser" /usr/local/bin/scout-browser
+# V2 N13: the helper runs as $SCOUT_USER, so it lives in that user's own ~/.local/bin: Scout updates it there over its
+# everyday ssh, with no privilege. /usr/local/bin/scout-browser is a link to it (an older install's copy is replaced).
+HELPER_DIR="/home/$SCOUT_USER/.local/bin"
+install -d -m 0755 -o "$SCOUT_USER" -g "$SCOUT_USER" "/home/$SCOUT_USER/.local" "$HELPER_DIR"
+install -m 0755 -o "$SCOUT_USER" -g "$SCOUT_USER" "$HERE/scout-browser" "$HELPER_DIR/scout-browser"
+ln -sfn "$HELPER_DIR/scout-browser" /usr/local/bin/scout-browser
 
 say "Virtual screen and live view (systemd)"
 cat > /etc/systemd/system/scout-xvfb.service <<EOF

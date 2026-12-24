@@ -40,6 +40,10 @@ def _neutral_policy_env(monkeypatch):
     monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "8")
     monkeypatch.setenv("SCOUT_ENGINE_WAIT", "")
     monkeypatch.setenv("SCOUT_ENGINE_QUEUE", "")
+    # V2 N13: no hypervisor, the shipped declarations, management at its default: set, so .env cannot fill them in
+    for var in ("SCOUT_HYPERVISOR_HOST", "SCOUT_HYPERVISOR_USER", "SCOUT_HYPERVISOR_KEY", "SCOUT_VMS_FILE",
+                "SCOUT_VM_MANAGE", "SCOUT_VM_DOMAIN", "SCOUT_LIBVIRT_URI", "SCOUT_LIBVIRT_POOL"):
+        monkeypatch.setenv(var, "")
 
 
 @pytest.fixture(autouse=True)

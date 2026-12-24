@@ -809,8 +809,9 @@ def _ssh_version(ctx: Context, host, seconds: float = SSH_SECONDS) -> SshAnswer:
     if not ssh:
         return SshAnswer("no-ssh")
     connect = max(1, min(SSH_CONNECT_SECONDS, int(seconds)))
+    from .browser.hosts import helper_remote
     argv = [ssh, "-o", f"ConnectTimeout={connect}", *SSH_OPTS, *host.ssh_opts, "--", host.target,
-            shlex.join([host.helper, "version"])]
+            helper_remote(host, "version")]
     try:
         r = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, timeout=seconds)
     except subprocess.TimeoutExpired:
@@ -1187,6 +1188,14 @@ def _p_local_desktop(ctx: Context) -> Result:
     return Result(OK, "; ".join(c.detail for c in checks))
 
 
+def _p_vm_manage(ctx: Context) -> Result:
+    """V2 N13: the drift scout/vms.py finds on the VMs it manages (every check of its DRIFT table, read only, N9's own
+    ssh answer reused), and the command that repairs it. Nothing is repaired here."""
+    from . import vms
+    status, detail, fix = vms.doctor_result(ctx)
+    return Result(status, detail, fix)
+
+
 def _tor_choice(ctx: Context, cfg) -> tuple[bool | None, str]:
     """Whether Tor is among the routes to check (V2 N1: SCOUT_ROUTES, else SCOUT_TOR's short form)."""
     from . import routes
@@ -1494,6 +1503,8 @@ PROBES: tuple[Probe, ...] = (
     Probe("vm-ssh", "SCOUT_WHERE=vm; ssh and Scout's key", _p_vm_ssh, startup="note", after=("browser-config",)),
     Probe("vm-helper", "ssh to the browser host", _p_vm_helper, startup="note", after=("vm-ssh",)),
     Probe("desktop", "the helper's version answer", _p_desktop, after=("vm-helper",)),
+    Probe("vm-manage", "config/vms.yaml and the hypervisor (SCOUT_HYPERVISOR_HOST); read only", _p_vm_manage,
+          after=("browser-config",)),
     Probe("tor", "the Tor choice on (--tor, --task, SCOUT_TOR=on)", _p_tor, after=("browser-config",)),
     Probe("vpn", "the vpn among the routes (--task, SCOUT_ROUTES)", _p_vpn, after=("browser-config",)),
     Probe("local-browser", "SCOUT_WHERE=local", _p_local_browser, startup="note", after=("browser-config",)),
@@ -1520,6 +1531,7 @@ class StartupReport:
     listing: list | None = None                      # the model list, for the token-budget probe
     slots: int | None = None                         # V2 N8: the engine's slots, from the Strata fingerprint
     abilities: Any = None                            # V2 N10: the models.Abilities of the model the run uses
+    ctx: Any = field(default=None, repr=False)       # V2 N13: the probes' context (its VM answers are reused)
 
 
 def startup(ctx: Context | None = None) -> StartupReport:
@@ -1530,7 +1542,7 @@ def startup(ctx: Context | None = None) -> StartupReport:
     ctx = ctx or Context(http_seconds=CHECK_SECONDS)
     if ctx.vm_seconds is None:            # a VM that is down never holds up a run that needs no browser for long
         ctx.vm_seconds = STARTUP_VM_SECONDS
-    report = StartupReport()
+    report = StartupReport(ctx=ctx)
     chosen = tuple(p for p in PROBES if p.startup)
     for p, r in run(ctx, chosen):
         if r.status == FAIL and p.startup == "stop":

@@ -1,0 +1,46 @@
+# The VMs Scout manages itself (V2 N13; scout/vms.py, docs/SETUP.md §5.7).
+#
+# Scout checks each VM declared here for drift and repairs it by itself (SCOUT_VM_MANAGE=auto, the default): it
+# starts a stopped domain, sets its memory and vCPUs, reaches root inside it through QEMU's guest agent, installs its
+# key and the helper, runs deploy/browser-vm/setup.sh as root, moves /home/scout to a data disk once, and, when
+# nothing else works, rebuilds the VM from the pinned image with the same data disk. A domain that is not declared
+# here is never touched.
+#
+# Machine-specific values come from .env (${VAR:-default}, as in config/browsers.yaml): nothing here names a real
+# machine, user or key. SCOUT_VMS_FILE names another file.
+
+hypervisor:
+  # The machine the VMs run on: Scout logs in with its own key for it, as a user in its libvirt group (no sudo
+  # needed). Empty host: Scout cannot manage its VMs, and says so.
+  host: ${SCOUT_HYPERVISOR_HOST:-}
+  user: ${SCOUT_HYPERVISOR_USER:-}
+  identity_file: ${SCOUT_HYPERVISOR_KEY:-~/.ssh/scout_hypervisor_ed25519}
+
+images:
+  # A rebuild starts from this image, checked by its sha256 on the hypervisor before it is used. To move to a newer
+  # release: its URL and the sha256 from that release's SHA256SUMS file.
+  ubuntu-24.04:
+    url: https://cloud-images.ubuntu.com/releases/noble/release-20261213/ubuntu-24.04-server-cloudimg-amd64.img
+    sha256: ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2
+
+vms:
+  browser-vm:
+    role: browser                          # Scout's browsers, its disposable desktop, its VPN containers
+    backend: libvirt
+    uri: ${SCOUT_LIBVIRT_URI:-qemu:///system}
+    domain: ${SCOUT_VM_DOMAIN:-browser-vm}  # the libvirt domain's name on the hypervisor
+    browser_host: browser-vm               # its host in config/browsers.yaml (how Scout reaches it every day)
+    memory_mb: 8192
+    vcpus: 2
+    os_disk_gb: 20
+    arch: x86_64
+    image: ubuntu-24.04
+    pool: ${SCOUT_LIBVIRT_POOL:-default}
+    network: default                       # libvirt's NAT network; the VM reaches the tailnet with its own Tailscale
+    data_disk:
+      # /home/scout lives here (profiles and sign-ins, site profiles, podman storage with its secrets), with the
+      # tailnet's state: a rebuild keeps this volume, so all of that survives it.
+      volume: ${SCOUT_VM_DOMAIN:-browser-vm}-data.qcow2
+      size_gb: 40
+    user: ${SCOUT_VM_USER:-scout}
+    packages: [qemu-guest-agent, openssh-server, curl]   # cloud-init installs these first; setup.sh does the rest
