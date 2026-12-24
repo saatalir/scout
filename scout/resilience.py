@@ -21,7 +21,7 @@ import os
 import random
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from typing import Any, Callable, TypeVar
@@ -283,6 +283,20 @@ def run_with_time_limit(fn: Callable[..., T], seconds: float | None, *args: Any,
     if seconds is None:
         return fn(*args, **kwargs)
     future = _POOL.submit(fn, *args, **kwargs)
+    try:
+        return future.result(timeout=seconds)
+    except FutureTimeout:
+        raise DeadlineExceeded(f"step did not finish within {seconds:.0f}s") from None
+
+
+def start(fn: Callable[..., T], *args: Any, **kwargs: Any) -> Future:
+    """fn in the time-limit pool, for a caller that may wait for it in more than one go (`wait_for`)."""
+    return _POOL.submit(fn, *args, **kwargs)
+
+
+def wait_for(future: Future, seconds: float) -> Any:
+    """The result of a call `start` began, waiting at most `seconds` now; DeadlineExceeded leaves it running, so a
+    later wait_for can take its result."""
     try:
         return future.result(timeout=seconds)
     except FutureTimeout:

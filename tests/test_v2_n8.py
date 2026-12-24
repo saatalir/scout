@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 import scout.agent
+import scout.resilience
 import scout.cli
 from scout import doctor, engine as engines
 from scout.agent import Scout
@@ -488,3 +489,51 @@ def test_task_minutes_reaches_the_run_as_its_cap(monkeypatch):
     assert StubScout.made[-1]["task_cap_minutes"] == 25
     with pytest.raises(SystemExit):
         scout.cli.main(["run", "x", "--no-tor", "--task-minutes", "0"])
+
+
+def test_the_report_check_gets_more_time_on_a_slow_engine(monkeypatch):
+    """Live, G4 on 2026-12-24: on a model whose planner turns took twice the reference, a thorough report over 46
+    items ran past the fixed 900 s check and was never verified (no findings table). The limit now stretches with
+    the run's measured turn latency, as the task's own budget does, within STRETCH_MAX."""
+    s = Scout(TaskRecord.create("x", tor=False), llm=FakeLLM([]), client_factory=mock_client)
+    s.rigor = "thorough"
+    base = scout.agent.REPORT_CHECK_SECONDS["thorough"]
+    assert s._report_check_seconds() == base                              # nothing measured yet
+    s._stretch.turn_seconds = [engines.REFERENCE_TURN_SECONDS / 2] * 4     # a fast engine: never less
+    assert s._report_check_seconds() == base
+    s._stretch.turn_seconds = [engines.REFERENCE_TURN_SECONDS * 1.5] * 4
+    assert s._report_check_seconds() == pytest.approx(base * 1.5)
+    s._stretch.turn_seconds = [engines.REFERENCE_TURN_SECONDS * 10] * 4    # at most STRETCH_MAX
+    assert s._report_check_seconds() == pytest.approx(base * engines.STRETCH_MAX)
+    seen = []
+    real = scout.resilience.wait_for
+    monkeypatch.setattr(scout.resilience, "wait_for", lambda fut, seconds: seen.append(seconds) or real(fut, 30))
+    monkeypatch.setattr("scout.verify.corroborate_report", lambda *a, **k: SimpleNamespace(
+        claims=[], sources=[], unchecked=0, error=None))
+    s._check_report("A report.")
+    assert seen == [pytest.approx(base * engines.STRETCH_MAX)]
+
+
+def test_a_report_check_that_ran_out_of_time_is_waited_for_again_never_run_twice(monkeypatch):
+    """Live, G4 on 2026-12-24: at thorough the report is checked before the finish (RG3) and again for the
+    verification; the second check started from zero while the first still ran. Now it waits for the first."""
+    s = Scout(TaskRecord.create("x", tor=False), llm=FakeLLM([]), client_factory=mock_client)
+    s.rigor = "thorough"
+    release, runs = threading.Event(), []
+
+    def slow(*a, **k):
+        runs.append(1)
+        release.wait(30)
+        return SimpleNamespace(claims=[{"claim": "c"}], sources=[], unchecked=0, error=None)
+    monkeypatch.setattr("scout.verify.corroborate_report", slow)
+    monkeypatch.setattr(s, "_report_check_seconds", lambda: 0.2)
+    first = s._check_report("The report.")
+    assert first.error == "DeadlineExceeded" and s._pending_check is not None
+    release.set()
+    second = s._check_report("The report.")
+    assert len(runs) == 1 and not getattr(second, "error", None) and second.claims == [{"claim": "c"}]
+    assert s._pending_check is None and s.rec.state["corroboration"]["claims"] == [{"claim": "c"}]
+    # another report is checked afresh
+    monkeypatch.setattr("scout.verify.corroborate_report", lambda *a, **k: SimpleNamespace(
+        claims=[], sources=[], unchecked=0, error=None))
+    assert not getattr(s._check_report("Another report."), "error", None)

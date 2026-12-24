@@ -27,6 +27,7 @@ from .approvals import Action, ApprovalPolicy
 from .library import Item, find_existing, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
+from . import resilience
 from .resilience import DeadlineExceeded, Deadline, RetryPolicy, is_transient, run_watched, run_with_time_limit
 from . import budgets, campaign, evidence, handoffs, hints, liveness, redact, signin, signup, subtasks, sufficiency, trace
 from . import notes
@@ -406,6 +407,7 @@ class Scout:
                                    self._secrets)
         self._engine = engines.find(self.llm).engine
         self._stretch = engines.Stretch()
+        self._pending_check: tuple[str, Any] | None = None   # a report check still running: (report sha, future)
         self.ask_approval = ask_approval or (lambda summary: False)       # no human attached: deny
         user_notify = notify or (lambda msg: None)
 
@@ -2365,6 +2367,16 @@ class Scout:
         rec.status = "partial" if found else "failed"
         rec.pause_reason = pause_reason
 
+    def _report_check_seconds(self) -> float:
+        """_check_report's time limit: REPORT_CHECK_SECONDS for the rigor, stretched as the engine is slow (V2 N8:
+        the run's measured planner turn against REFERENCE_TURN_SECONDS, at most STRETCH_MAX times). Live, G4 on
+        2026-12-24: on a model twice as slow, a thorough report over 46 items was never checked in 900 s."""
+        base = REPORT_CHECK_SECONDS[self.rigor]
+        latency = self._stretch.latency()
+        if not latency:
+            return float(base)
+        return base * min(engines.STRETCH_MAX, max(1.0, latency / engines.REFERENCE_TURN_SECONDS))
+
     def _check_report(self, report: str) -> Any:
         """VF at rigor quick (claims against the saved library items); RG2 at standard/thorough (every supporting
         source per claim, over library items and evidence pages, independence and confidence computed in code)."""
@@ -2376,11 +2388,24 @@ class Scout:
             return Corroboration(claims=cached["claims"], sources=cached["sources"], unchecked=cached.get("unchecked", 0))
         try:
             if self.rigor == "quick":
-                return run_with_time_limit(verify_report, REPORT_CHECK_SECONDS["quick"], self.llm, report,
+                return run_with_time_limit(verify_report, self._report_check_seconds(), self.llm, report,
                                            self.rec.files)
-            c = run_with_time_limit(corroborate_report, REPORT_CHECK_SECONDS[self.rigor], self.llm, report, self.rec.files,
-                                    list(self.rec.state.get("evidence", [])))
+            # RG3 asks before the finish and the verification after it, for the same report: a check that ran out
+            # of time the first time is waited for again, never started a second time (live, G4 2026-12-24: the
+            # second run began from zero while the first still ran, and both ran out of time)
+            pending = self._pending_check
+            if pending is not None and pending[0] == digest and not pending[1].cancelled():
+                future = pending[1]
+            else:
+                future = resilience.start(corroborate_report, self.llm, report, self.rec.files,
+                                          list(self.rec.state.get("evidence", [])))
+            self._pending_check = (digest, future)
+            c = resilience.wait_for(future, self._report_check_seconds())
+            self._pending_check = None
+        except DeadlineExceeded as e:  # still running: the next check of this report waits for it
+            return (Verification if self.rigor == "quick" else Corroboration)(error=type(e).__name__)
         except Exception as e:  # noqa: BLE001 - verification never blocks finishing
+            self._pending_check = None
             return (Verification if self.rigor == "quick" else Corroboration)(error=type(e).__name__)
         self.rec.state["corroboration"] = {"claims": c.claims, "sources": c.sources, "unchecked": c.unchecked,
                                            "error": c.error, "report_sha": digest}
@@ -2392,7 +2417,7 @@ class Scout:
         seconds. Never blocks finishing: a failure is recorded as not checked; the record's own flags (a file
         missing or changed) are kept even then."""
         from . import filecheck
-        seconds = max(SAVED_CHECK_MIN, REPORT_CHECK_SECONDS[self.rigor] - used)
+        seconds = max(SAVED_CHECK_MIN, self._report_check_seconds() - used)
         try:
             return run_with_time_limit(filecheck.check_report_files, seconds, self.llm, report, list(self.rec.files))
         except Exception as e:  # noqa: BLE001
