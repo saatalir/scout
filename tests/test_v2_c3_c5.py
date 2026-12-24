@@ -2093,3 +2093,45 @@ def test_a_split_hold_is_refused_when_there_is_nowhere_to_let_go_without_pressin
     d = drive("move 10 10\nhold mouse", f)
     assert d.statuses == ["done", "refused"] and "let go" in d.result.turn.lines[-1].detail
     assert not any(isinstance(e, ev.MouseDown) for e in f.posted)
+
+
+def _titles(*facts: g.Facts):
+    """Facts read one after another (the last one stays)."""
+    seq = list(facts)
+    return lambda: seq.pop(0) if len(seq) > 1 else seq[0]
+
+
+def test_a_window_title_change_keeps_the_terminals_pending_command():
+    """R2: the terminal's title changes between the typing and the Return (a shell sets it as it runs): the typed
+    line is kept by the app's own name, so the destructive command still asks."""
+    facts = _titles(g.Facts(app="ada@box: ~/src", surface="xterm"), g.Facts(app="git reset --hard", surface="xterm"))
+    d = drive('type "git reset --hard"\npress enter', term_fake(), mode="ask", facts=facts)
+    assert d.rules == [g.ALLOWED, "destructive-command"] and d.asked and d.statuses == ["done", "refused"]
+
+
+@pytest.mark.parametrize("second", [g.Facts(app="t"), g.Facts(app="t", surface="xterm")])
+def test_a_missing_or_newly_known_app_name_makes_the_terminal_line_unknown(second):
+    """R2: one read of the windows that failed (no app name where there was one, or the other way round) never
+    gives a fresh, fully known line."""
+    first = g.Facts(app="t", surface="xterm") if second.surface is None else g.Facts(app="t")
+    d = drive('type "echo hi"\npress enter', term_fake(), mode="ask", facts=_titles(first, second))
+    assert d.rules == [g.ALLOWED, "unchecked-command"] and d.asked
+
+
+def test_a_terminal_line_typed_through_another_element_is_unknown():
+    """R2: the same app, another element: the line is not the one that was tracked."""
+    f = term_fake()
+    f.then("post", lambda x: (x.drop(TERM.id), x.put(dataclasses.replace(TERM, id=18))))
+    d = drive('type "echo hi"\npress enter', f, mode="ask", facts=lambda: g.Facts(surface="xterm"))
+    assert d.rules == [g.ALLOWED, "unchecked-command"] and d.asked
+
+
+def test_two_terminal_apps_keep_lines_of_their_own():
+    gate = g.Gate()
+    a = situation(TERM, surface="xterm")
+    b = situation(TERM, surface="kitty")
+    [cmd] = turn('type "git reset --hard"', TERM)
+    gate.ran(cmd, a)
+    [enter] = turn("press enter", TERM)
+    assert gate.judge(enter, situation(TERM, surface="xterm")).rule == "destructive-command"
+    assert gate.judge(enter, b).outcome == g.ALLOWED

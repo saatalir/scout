@@ -986,11 +986,13 @@ def _area(el: Element) -> float:
 class Facts:
     """What the caller knows about the screen besides the element table (C6, C8 supply it, line by line): the
     page's address and S4 page facts when a browser shows one, a CAPTCHA the vision role reported, the app or
-    window in front."""
+    window in front (`app`: its title or app, shown to the person and read for a run dialog), and the app's own name
+    (`surface`: never a title, which changes as the app works; what keeps a terminal's typed line)."""
     url: str | None = None
     page: dict | None = None
     captcha: bool = False
     app: str | None = None
+    surface: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1009,6 +1011,7 @@ class Situation:
     captcha: bool = False                   # the vision role (or the backend) reported a CAPTCHA on screen
     page: dict | None = None                # page facts when known (S4 `page_kinds`: controls, frames)
     disposable: bool = False                # the desktop is Scout's own and thrown away (the VM container)
+    surface: str | None = None              # the app in front by its own name, never its title (`Facts.surface`)
 
     def __post_init__(self) -> None:
         if self.elements is not None:
@@ -1027,7 +1030,8 @@ class Situation:
         f = facts or Facts()
         table = tuple(r.value) if r.ok else None
         return cls(table, mapping, source, getattr(backend, "platform", "linux"), f.app, f.url,
-                   f.captcha or table_shows_captcha(table), f.page, bool(getattr(backend, "disposable", False)))
+                   f.captcha or table_shows_captcha(table), f.page, bool(getattr(backend, "disposable", False)),
+                   f.surface)
 
     @property
     def readable(self) -> bool:
@@ -1181,13 +1185,20 @@ def walk(typed: TypedLine, added: str) -> tuple[list[TypedLine], TypedLine]:
 
 def _focus_key(target: Any, situation: "Situation | None" = None) -> Any:
     """Which typed line a keyboard target types into: one per element (an empty search field must not clear a
-    terminal's line), one for an unknown focus, and one per terminal app (a terminal keeps its typed line, not the
-    element: a backend may give it another id on each read)."""
+    terminal's line), one for an unknown focus, and one per terminal app by the app's own name (`Situation.surface`,
+    never the window's title, which a terminal changes as it runs; empty when the backend does not say). A terminal's
+    element is its owner (`_owner`): a typed line read through another element, or with the app's name missing
+    where it was known (or known where it was missing), is unknown (`Gate.line`)."""
     if not isinstance(target, Element):
         return "unknown"
     if role_kind(target) == TERMINAL:
-        return ("terminal", str(situation.app or "") if situation is not None else "")
+        return ("terminal", str(situation.surface or "") if situation is not None else "")
     return (target.id, target.role)
+
+
+def _owner(target: Any) -> Any:
+    """The element a typed line was typed through: its id and role."""
+    return (target.id, target.role) if isinstance(target, Element) else None
 
 
 # =================================================================================================== one line
@@ -1743,12 +1754,36 @@ class Gate:
 
     def __init__(self) -> None:
         self.typed: dict[Any, TypedLine] = {}
+        self.owners: dict[Any, Any] = {}           # a terminal's typed line → the element it was typed through
+        self.last_terminal: Any = None             # the key of the terminal line written last
+
+    def typed_line(self, target: Any, situation: Situation) -> TypedLine:
+        """The typed line of a keyboard target. A terminal's is unknown (its text kept, for the deny check) when
+        its identity moved: another element than the one it was typed through, or the app's own name missing now
+        and known before, or the other way round (one read of the windows failed): never a fresh empty line that
+        would let the rest of a command through as known."""
+        key = _focus_key(target, situation)
+        got = self.typed.get(key)
+        if not (isinstance(key, tuple) and key[0] == "terminal"):
+            return got or TypedLine()
+        if got is not None:
+            return got if self.owners.get(key) == _owner(target) else TypedLine(got.text, False)
+        last = self.typed.get(self.last_terminal)
+        if last is not None and not (key[1] and self.last_terminal[1]):
+            return TypedLine(last.text, False)
+        return TypedLine()
+
+    def _store(self, key: Any, target: Any, typed: TypedLine) -> None:
+        self.typed[key] = typed
+        if isinstance(key, tuple) and key[0] == "terminal":
+            self.owners[key] = _owner(target)
+            self.last_terminal = key
 
     def line(self, cmd: c.Command, situation: Situation, held: ev.Held | None = None) -> Line:
         held = held or ev.Held()
         target = Line(cmd, situation).keyboard_target()
         return Line(cmd, situation, frozenset(held.keys), frozenset(held.buttons), held.pointer,
-                    self.typed.get(_focus_key(target, situation), TypedLine()))
+                    self.typed_line(target, situation))
 
     def judge(self, cmd: c.Command, situation: Situation, held: ev.Held | None = None) -> Verdict:
         return judge(self.line(cmd, situation, held))
@@ -1803,13 +1838,12 @@ class Gate:
         line = self.line(cmd, situation, held)
         if getattr(cmd, "button", None) == "middle":
             for el in line.presses():
-                key = _focus_key(el, situation)
-                self.typed[key] = TypedLine(self.typed.get(key, TypedLine()).text, False)
+                self._store(_focus_key(el, situation), el, TypedLine(self.typed_line(el, situation).text, False))
         target = line.keyboard_target()
         if target is None:
             return
-        key = _focus_key(target, situation)
-        self.typed[key] = line.line_after() if ok else TypedLine(line.typed.text, False)
+        self._store(_focus_key(target, situation), target,
+                    line.line_after() if ok else TypedLine(line.typed.text, False))
 
 
 # What a review (C7's risk question) may add to a verdict: each answer and how the line's action is marked for S4.
