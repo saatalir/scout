@@ -731,7 +731,8 @@ def test_a_rebuild_keeps_the_data_disk_and_knows_the_host_key_before_the_first_b
     assert lab.data()["home"][".local/share/containers/secrets.json"] == PIA_SECRET   # the PIA secrets too
     d = lab.dom()
     assert any(x.get("serial") == "scout-data" and x["source"].endswith("browser-vm-data.qcow2") for x in d["disks"])
-    assert any(x["source"] == "default/browser-vm-os-1.qcow2" for x in d["disks"])
+    assert any(x["source"].endswith("/default/browser-vm-os-1.qcow2") for x in d["disks"])
+    assert all(x["source"].startswith("/") for x in d["disks"] if x["source"])     # by file: QEMU's user gets them
     assert not (lab.hv / "pools" / "default" / "browser-vm-seed.iso").exists()      # it held the private key
     assert (lab.hv / "pools" / "default" / "browser-vm.qcow2").exists()             # the old OS disk is kept
     assert "old OS disk is kept" in r[0].actions[0].detail
@@ -828,6 +829,13 @@ def test_the_domain_definition_keeps_the_data_disk_and_publishes_nothing():
     assert info.data_disk().source == "default/browser-vm-data.qcow2" and info.data_disk().target == "vdb"
     assert info.os_disk().source == "default/browser-vm-os-1.qcow2"
     assert "<graphics" not in xml and "hostfwd" not in xml and "0.0.0.0" not in xml
+    files = {v: f"/pool/{v}" for v in ("browser-vm-os-1.qcow2", "browser-vm-data.qcow2", "browser-vm-seed.iso")}
+    by_file = parse_domain(domain_xml(DomainSpec("browser-vm", 8192, 2, "default", "browser-vm-os-1.qcow2",
+                                                 "browser-vm-data.qcow2", "browser-vm-seed.iso", "default", "x86_64",
+                                                 files)))
+    assert by_file.os_disk().source == "/pool/browser-vm-os-1.qcow2"
+    assert by_file.data_disk().source == "/pool/browser-vm-data.qcow2" and by_file.data_disk().target == "vdb"
+    assert any(d.source == "/pool/browser-vm-seed.iso" and d.device == "cdrom" for d in by_file.disks)
 
 
 # -- secrets -------------------------------------------------------------------------------------------------------

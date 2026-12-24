@@ -236,6 +236,10 @@ def virsh(args: list[str]) -> None:
     elif cmd == "start":
         if d["state"] == "running":
             die("error: Domain is already active")
+        for x in d["disks"]:                  # live, 2026-12-24: a pool/volume disk of a new domain stayed root's
+            if x.get("source") and not x["source"].startswith("/"):
+                die(f"error: Failed to start domain '{name}'\nerror: internal error: qemu unexpectedly closed the "
+                    f"monitor: Could not open '{x['source']}': Permission denied")
         d["state"] = "running"
         save_dom(name, d)
         first_boot(name, d)

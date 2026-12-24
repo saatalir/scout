@@ -206,6 +206,17 @@ class DomainSpec:
     seed_volume: str | None
     network: str
     arch: str = "x86_64"
+    paths: dict[str, str] = field(default_factory=dict)    # volume -> its file (vol_path): disks named by file
+
+
+def _disk(s: DomainSpec, volume: str, inner: str, device: str = "disk") -> str:
+    """One disk element. By its file when known (live, 2026-12-24: on the hypervisor, libvirt left `type='volume'`
+    disks of a new domain owned by root with mode 0600 and QEMU could not open them; named by file, libvirt hands them
+    to QEMU's user at the start, as attach_disk's disks always were), else by pool and volume."""
+    q = _xml_attr
+    path = s.paths.get(volume)
+    source = f"<source file={q(path)}/>" if path else f"<source pool={q(s.pool)} volume={q(volume)}/>"
+    return f"<disk type={q('file' if path else 'volume')} device={q(device)}>{inner.replace('{source}', source)}</disk>"
 
 
 def domain_xml(s: DomainSpec) -> str:
@@ -213,9 +224,8 @@ def domain_xml(s: DomainSpec) -> str:
     cloud-init seed as a cdrom, one virtio NIC on the declared network, the guest agent's channel, a serial console
     and no graphics. Nothing listens anywhere: the VM's own services bind its loopback (rule 6)."""
     q = _xml_attr
-    seed = (f"    <disk type='volume' device='cdrom'><driver name='qemu' type='raw'/>"
-            f"<source pool={q(s.pool)} volume={q(s.seed_volume)}/><target dev='sda' bus='sata'/><readonly/></disk>\n"
-            if s.seed_volume else "")
+    seed = ("    " + _disk(s, s.seed_volume, "<driver name='qemu' type='raw'/>{source}<target dev='sda' bus='sata'/>"
+                                         "<readonly/>", "cdrom") + "\n" if s.seed_volume else "")
     kib = s.memory_mb * 1024
     machine = "q35" if s.arch == "x86_64" else "virt"
     return f"""<domain type='kvm'>
@@ -231,8 +241,8 @@ def domain_xml(s: DomainSpec) -> str:
   <on_reboot>restart</on_reboot>
   <on_crash>destroy</on_crash>
   <devices>
-    <disk type='volume' device='disk'><driver name='qemu' type='qcow2'/><source pool={q(s.pool)} volume={q(s.os_volume)}/><target dev='vda' bus='virtio'/></disk>
-    <disk type='volume' device='disk'><driver name='qemu' type='qcow2'/><source pool={q(s.pool)} volume={q(s.data_volume)}/><target dev='vdb' bus='virtio'/><serial>{DATA_SERIAL}</serial></disk>
+    {_disk(s, s.os_volume, "<driver name='qemu' type='qcow2'/>{source}<target dev='vda' bus='virtio'/>")}
+    {_disk(s, s.data_volume, f"<driver name='qemu' type='qcow2'/>{{source}}<target dev='vdb' bus='virtio'/><serial>{DATA_SERIAL}</serial>")}
 {seed}    <interface type='network'><source network={q(s.network)}/><model type='virtio'/></interface>
     <channel type='unix'><target type='virtio' name='{AGENT_CHANNEL}'/></channel>
     <serial type='pty'/>
