@@ -476,7 +476,11 @@ class _Terminated(BaseException):
 
 # what a restart carries over from the job's command: (argparse dest, option); the rest is fixed per task
 CARRIED = (("max_steps", "--max-steps"), ("where", "--where"), ("log", "--log"), ("rigor", "--rigor"),
-           ("task_minutes", "--task-minutes"), ("session", "--session"))
+           ("task_minutes", "--task-minutes"), ("session", "--session"),
+           # the values fixed per task, as the job's command gave them (`job start` writes a new task's approval
+           # mode into it): equal to the record they are a note; a record whose first run was interrupted before it
+           # stored them takes these, never the environment's (finding N7-1)
+           ("approvals", "--approvals"), ("slot", "--slot"), ("desktop", "--desktop"))
 
 
 def resume_argv(job: dict) -> list[str] | None:
