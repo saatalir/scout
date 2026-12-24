@@ -123,6 +123,19 @@ _alive_cache: dict[tuple[int, str], tuple[bool, float]] = {}
 _counter = iter(range(1, 1 << 62))
 _counter_lock = threading.Lock()
 
+# The threads of this process waiting in the engine's queue for a slot, and since when (time.monotonic()). A
+# sub-agent waiting there is not stalled: Q7's stall watch asks `queued` before it gives a part up.
+_queued: dict[int, float] = {}
+_queued_lock = threading.Lock()
+
+
+def queued(thread: int | None) -> float | None:
+    """Since when (time.monotonic()) the thread has been waiting for an engine slot; None when it is not waiting."""
+    if thread is None:
+        return None
+    with _queued_lock:
+        return _queued.get(thread)
+
 
 def _next() -> int:
     with _counter_lock:
@@ -281,7 +294,11 @@ class Engine:
             slots = self.slots(st)
         at_once = granted                       # no wait at all: nothing lost (the file's own lock is not a wait)
         poll = POLL_FIRST
+        me = threading.get_ident()
         try:
+            if not granted:
+                with _queued_lock:
+                    _queued[me] = t0
             while not granted:
                 waited = time.monotonic() - t0
                 if waited >= limit:
@@ -297,6 +314,9 @@ class Engine:
         except BaseException:
             self._drop(ticket["id"])
             raise
+        finally:
+            with _queued_lock:
+                _queued.pop(me, None)
         self._local.depth = 1
         try:
             yield Grant(0.0 if at_once else time.monotonic() - t0, slots)
