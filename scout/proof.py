@@ -30,6 +30,7 @@ import html
 import os
 import posixpath
 import re
+import struct
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +44,7 @@ TEXT_CHARS = filecheck.TEXT_CHARS
 EPUB_DOCS = 8                 # an EPUB's first documents in reading order (cover, title page, copyright page...)
 EPUB_ENTRY_BYTES = 2 << 20    # read at most this much of one entry of the archive
 EPUB_ENTRIES = 5000           # an archive with more entries than this is not read (a zip bomb, not a book)
+EPUB_DIRECTORY_BYTES = 2 << 20  # nor one whose directory is larger (checked before zipfile builds any entry)
 TITLE_CHARS = 200
 OPENING_CHARS = 160           # the start of the file's text quoted when the title asked is not in it
 
@@ -51,17 +53,25 @@ OPENING_CHARS = 160           # the start of the file's text quoted when the tit
 
 @dataclass
 class Reading:
-    """What one file states about itself. `read_from` is how it was read: pdf, epub, text, or none."""
+    """What one file states about itself. `read_from` is how it was read: pdf, epub, text, or none. Every text in it
+    was scrubbed of the task's secrets when it was read (`read_file(scrub=)`), before any check quotes it."""
     read_from: str = "none"
     text: str = ""                         # everything read: the metadata lines, then the pages
     body: str = ""                         # the pages alone (a PDF's or EPUB's metadata is not its text)
+    pages: list[str] = field(default_factory=list)          # the body, a page (an EPUB: a document) each
     title: str = ""                        # the file's own title as recorded: its metadata, else its first line
-    editions: list[int] = field(default_factory=list)
-    isbns: list[str] = field(default_factory=list)        # ISBN-13, checksums checked
+    package_title: str = ""                # an EPUB's package title: the publication's own metadata
+    title_page: str = ""                   # an EPUB's title page heading, when the first page with text has one
+    editions: list[int] = field(default_factory=list)       # the editions the file names as its own
+    other_editions: dict[int, str] = field(default_factory=dict)   # named, but not as its own: where
+    edition_conflict: bool = False         # it names several as its own and does not say which it is
+    isbns: list[str] = field(default_factory=list)          # its own ISBN-13s, checksums checked
+    other_isbns: dict[str, str] = field(default_factory=dict)      # given, but for another book or edition: where
+    unsure_isbns: dict[str, str] = field(default_factory=dict)     # given beside an edition the file leaves open
     publisher: str = ""
     year: int | None = None
-    dois: list[str] = field(default_factory=list)
-    arxivs: list[str] = field(default_factory=list)
+    dois: list[str] = field(default_factory=list)          # its own: the metadata, the title block, page 1's
+    arxivs: list[str] = field(default_factory=list)        # header or footer (never a cited one)
 
     @property
     def readable(self) -> bool:
@@ -69,11 +79,49 @@ class Reading:
         return bool(re.search(r"\w{3}", self.body))
 
 
+def _directory_ok(path: Path) -> bool:
+    """Whether a zip's central directory is small enough to load, read from its end record before anything is built
+    (zipfile builds every entry when it opens a file): at most EPUB_ENTRIES entries in at most EPUB_DIRECTORY_BYTES."""
+    try:
+        size = path.stat().st_size
+        with open(path, "rb") as f:
+            n = min(size, 22 + 0xFFFF)
+            f.seek(size - n)
+            tail = f.read(n)
+            i = tail.rfind(b"PK\x05\x06")
+            if i < 0 or len(tail) - i < 22:
+                return False
+            entries, cd_size = struct.unpack("<HI", tail[i + 10:i + 16])
+            if entries == 0xFFFF or cd_size == 0xFFFFFFFF:          # ZIP64: its own end record says
+                loc = tail[i - 20:i] if i >= 20 else b""
+                if not loc.startswith(b"PK\x06\x07"):
+                    return False
+                f.seek(struct.unpack("<Q", loc[8:16])[0])
+                rec = f.read(56)
+                if not rec.startswith(b"PK\x06\x06") or len(rec) < 56:
+                    return False
+                entries, cd_size = struct.unpack("<QQ", rec[32:48])
+    except (OSError, struct.error, ValueError):
+        return False
+    return entries <= EPUB_ENTRIES and cd_size <= EPUB_DIRECTORY_BYTES
+
+
+def _open_zip(path: Path) -> zipfile.ZipFile:
+    """A zip opened only once its directory passed `_directory_ok` (else ValueError); its entries counted again."""
+    if not _directory_ok(Path(path)):
+        raise ValueError("the archive's directory is too large or unreadable")
+    z = zipfile.ZipFile(path)
+    if len(z.infolist()) > EPUB_ENTRIES:
+        z.close()
+        raise ValueError("the archive has too many entries")
+    return z
+
+
 def is_epub(path: Path) -> bool:
     if path.suffix.lower() == ".epub":
         return True
     try:
-        with zipfile.ZipFile(path) as z:
+        with _open_zip(path) as z:
             return _entry(z, "mimetype", 100).strip() == b"application/epub+zip"
     except (OSError, zipfile.BadZipFile, KeyError, ValueError):
         return False
@@ -97,21 +145,24 @@ def _plain(markup: str) -> str:
     return "\n".join(l for l in (re.sub(r"\s+", " ", line).strip() for line in s.splitlines()) if l)
 
 
-def epub_parts(path: Path) -> tuple[dict, str]:
-    """An EPUB's metadata (title, creators, identifiers, publisher, date) and the text of its first documents in
-    reading order ({}, "" when it cannot be read). Read with plain patterns, never an XML parser: no entity is
-    expanded, and every entry is read up to a cap."""
+HEADING = re.compile(r"(?is)<h([1-2])\b[^>]*>(.*?)</h\1\s*>")
+
+
+def epub_docs(path: Path) -> tuple[dict, list[str]]:
+    """An EPUB's package metadata (title, creators, identifiers, publisher, date; and `headings`: the first heading
+    of each document read, for the title page) and the text of its first documents in reading order, one entry each,
+    at most TEXT_CHARS in all ({}, [] when it cannot be read). Read with plain patterns, never an XML parser: no
+    entity is expanded; the archive's directory is checked before it is loaded, and every entry is read up to a
+    cap."""
     meta: dict = {}
     texts: list[str] = []
     try:
-        with zipfile.ZipFile(path) as z:
-            if len(z.infolist()) > EPUB_ENTRIES:
-                return {}, ""
+        with _open_zip(path) as z:
             container = _entry(z, "META-INF/container.xml").decode("utf-8", "replace")
             m = re.search(r"<(?:\w+:)?rootfile\b[^>]*>", container, re.I)
             opf_name = _attr(m.group(0), "full-path") if m else ""
             if not opf_name:
-                return {}, ""
+                return {}, []
             opf = _entry(z, opf_name).decode("utf-8", "replace")
             block = re.search(r"(?is)<(?:\w+:)?metadata\b.*?</(?:\w+:)?metadata\s*>", opf)
             md = block.group(0) if block else opf
@@ -119,12 +170,13 @@ def epub_parts(path: Path) -> tuple[dict, str]:
                 values = [_plain(v) for v in re.findall(
                     r"(?is)<dc:" + key + r"\b[^>]*>(.*?)</dc:" + key + r"\s*>", md)]
                 meta[key] = [v for v in values if v]
+            meta["headings"] = []
             manifest = {}
             for tag in re.findall(r"(?is)<(?:\w+:)?item\b[^>]*>", opf):
                 manifest[_attr(tag, "id")] = (_attr(tag, "href"), _attr(tag, "media-type"))
             base = posixpath.dirname(opf_name)
             names = set(z.namelist())
-            chars = 0
+            left = TEXT_CHARS
             for tag in re.findall(r"(?is)<(?:\w+:)?itemref\b[^>]*>", opf)[:EPUB_DOCS]:
                 href, mtype = manifest.get(_attr(tag, "idref"), ("", ""))
                 if not href or (mtype and "html" not in mtype and "xml" not in mtype):
@@ -132,14 +184,23 @@ def epub_parts(path: Path) -> tuple[dict, str]:
                 name = posixpath.normpath(posixpath.join(base, unquote(href.split("#")[0])))
                 if name not in names:
                     continue
-                text = _plain(_entry(z, name).decode("utf-8", "replace"))
+                markup = _entry(z, name).decode("utf-8", "replace")
+                h = HEADING.search(markup)
+                meta["headings"].append(_plain(h.group(2)).replace("\n", " ").strip()[:TITLE_CHARS] if h else "")
+                text = _plain(markup)[:left]
                 texts.append(text)
-                chars += len(text)
-                if chars > TEXT_CHARS:
+                left -= len(text) + 1
+                if left <= 0:
                     break
     except (OSError, zipfile.BadZipFile, KeyError, ValueError, RuntimeError, NotImplementedError, EOFError):
-        return meta, "\n".join(texts)[:TEXT_CHARS]
-    return meta, "\n".join(texts)[:TEXT_CHARS]
+        return meta, texts
+    return meta, texts
+
+
+def epub_parts(path: Path) -> tuple[dict, str]:
+    """An EPUB's metadata and the text of its first documents as one text (`epub_docs`)."""
+    meta, docs = epub_docs(path)
+    return meta, "\n".join(docs)[:TEXT_CHARS]
 
 
 def epub_text(path: Path) -> str:
@@ -150,15 +211,6 @@ def epub_text(path: Path) -> str:
 def _epub_joined(meta: dict, body: str) -> str:
     lines = [v for key in ("title", "identifier", "publisher", "date") for v in meta.get(key, [])]
     return "\n".join([*lines, body]).strip()
-
-
-def _pdf_title(path: Path) -> str:
-    try:
-        from pypdf import PdfReader
-        info = PdfReader(str(path)).metadata
-        return str(info.title).strip() if info and info.title else ""
-    except Exception:  # noqa: BLE001 - an unreadable PDF has no title
-        return ""
 
 
 # A metadata title that names no work: the tool or file that made the PDF.
@@ -194,25 +246,72 @@ def isbn13(value: str | None) -> str | None:
     return None
 
 
-# "ISBN 978-0-13-468599-1", "ISBN-10: 0-13-468599-X", "urn:isbn:9780134685991", or a bare 978/979 number
-ISBN_PATTERNS = (
-    re.compile(r"(?i)\bisbn(?:[- ]?1[03])?\s*[:#]?\s*((?:\d[\s\-‐-–]?){9}[\dXx](?:[\s\-‐-–]?\d){0,3})"),
-    re.compile(r"(?<![\d\-])(97[89](?:[\s\-‐-–]?\d){10})(?![\d\-])"),
-)
+# "ISBN 978-0-13-468599-1", "ISBN-10: 0-13-468599-X", "urn:isbn:9780134685991", or a bare 978/979 number. A token
+# is read whole: 13 digits or 10, as its label states; one that fails its checksum is no ISBN (never a prefix of it).
+_SEP = r"[\s\-‐-–]?"
+_D13 = r"\d(?:" + _SEP + r"\d){12}"
+_D10 = r"\d(?:" + _SEP + r"\d){8}" + _SEP + r"[\dXx]"
+ISBN_LABELLED = re.compile(r"(?i)\bisbn(?:[- ]?(1[03]))?\s*[:#]?\s*(" + _D13 + "|" + _D10 + r")(?!" + _SEP + r"[\dXx])")
+ISBN_BARE = re.compile(r"(?<![\d\-])(97[89](?:" + _SEP + r"\d){10})(?![\d\-])")
 
 
 def isbns_in(text: str) -> list[str]:
     out: list[str] = []
-    for pattern in ISBN_PATTERNS:
-        for m in pattern.finditer(text or ""):
-            raw = re.sub(r"[^0-9Xx]", "", m.group(1))
-            for cand in (raw, raw[:10], raw[:13]):         # "ISBN 0134685997 (pbk.)" or a number run on
-                n = isbn13(cand) if len(cand) in (10, 13) else None
-                if n:
-                    if n not in out:
-                        out.append(n)
-                    break
+    for m in ISBN_LABELLED.finditer(text or ""):
+        digits = re.sub(r"[^0-9Xx]", "", m.group(2))
+        if m.group(1) and len(digits) != int(m.group(1)):
+            continue                                  # "ISBN-13:" over 10 digits, or "ISBN-10:" over 13
+        if (n := isbn13(digits)) and n not in out:
+            out.append(n)
+    for m in ISBN_BARE.finditer(text or ""):
+        if (n := isbn13(m.group(1))) and n not in out:
+            out.append(n)
     return out
+
+
+ISBN_LABEL_ALONE = re.compile(r"(?i)\bisbn(?:[- ]?1[03])?\s*[:#]?\s*$")
+
+
+def _isbn_lines(text: str) -> list[str]:
+    """The text's lines, a line that ends with an ISBN label joined with the next (the number below its label)."""
+    out: list[str] = []
+    for line in (text or "").splitlines():
+        if out and ISBN_LABEL_ALONE.search(out[-1]):
+            out[-1] += " " + line
+        else:
+            out.append(line)
+    return out
+
+
+def _isbns_by_context(text: str, ed: filecheck.Editions) -> tuple[list[str], dict[str, str], dict[str, str]]:
+    """The ISBNs a text gives, by their line: its own; another book's or edition's (an advertisement, a line that
+    names only an edition the file is not), with where; and those beside an edition the file leaves open."""
+    lines = _isbn_lines(text)
+    advert = filecheck.advert_lines(lines)
+    own: list[str] = []
+    other: dict[str, str] = {}
+    unsure: dict[str, str] = {}
+    for i, line in enumerate(lines):
+        for n in isbns_in(line):
+            near = filecheck.editions_in(line)
+            if i in advert:
+                other.setdefault(n, "where it advertises other books")
+            elif near and ed.own and not near & set(ed.own):
+                other.setdefault(n, f"beside the {_ords(near)} edition, which the file is not "
+                                    f"(it names the {_ords(ed.own)} as its own)")
+            elif near and ed.conflict:
+                unsure.setdefault(n, f"beside the {_ords(near)} edition, and the file names the {_ords(ed.own)} "
+                                     "editions without saying which it is")
+            elif n not in own:
+                own.append(n)
+    for n in own:
+        other.pop(n, None)
+        unsure.pop(n, None)
+    return own, other, unsure
+
+
+def _ords(ns) -> str:
+    return ", ".join(filecheck._ordinal(n) for n in sorted(ns))
 
 
 # -- the imprint ---------------------------------------------------------------------------------------------------
@@ -250,44 +349,108 @@ def imprint(text: str) -> tuple[str, int | None]:
 
 DOI_IN_TEXT = re.compile(r"\b(10\.\d{4,9}/[^\s\"<>]+)")
 ARXIV_IN_TEXT = re.compile(r"(?i)\barxiv\s*:\s*(\d{4}\.\d{4,5})(?:v\d+)?")
+# A document's own identifier: on a line of its own title block (a PDF's first page, an EPUB's or a text file's first
+# lines), the identifier last on its line after its label ("doi:", "https://doi.org/") and at most a short header
+# before it ("J. Energy 12 (2020) 1-20"), or arXiv's stamp; never a sentence, a reference or a list entry.
+OWN_DOI_LINE = re.compile(r"(?i)(?:^|[\s,;|])(?:doi\s*:?\s*|https?://(?:dx\.)?doi\.org/)(10\.\d{4,9}/[^\s\"<>]+?)"
+                          r"[.,;]?\s*$")
+OWN_ARXIV_LINE = re.compile(r"(?i)^\s*arxiv\s*:\s*(\d{4}\.\d{4,5})(?:v\d+)?(?:\s+\[[^\]]{1,24}\])?"
+                            r"(?:\s+\d{1,2}\s+[a-z]{3,9}\.?\s+\d{4})?\s*$")
+CITING = re.compile(r"(?i)\bet\s+al\b|\bcf\.|\bsee\b|\bin\s+press\b|^\s*(?:\[\d{1,3}\]|\d{1,3}[.)]\s)|"
+                    r"\breferences\b|\bbibliography\b|\bcited\b")
+HEADER_WORDS = 6               # letter words a header line may hold before its identifier
+TITLE_BLOCK_LINES = 40         # of an EPUB's first documents or a text file: its title block
 
 
-def read_file(path: Path) -> Reading:
-    """Everything the file says about itself, from its own first pages and metadata."""
+def _own_identifiers(lines: list[str], meta_values: list[str]) -> tuple[list[str], list[str]]:
+    """The DOIs and arXiv ids a document states as its own: in its metadata, or on a line of its title block that
+    holds nothing but a short header and the identifier (OWN_DOI_LINE, OWN_ARXIV_LINE)."""
     from .library import norm_arxiv, norm_doi
+    dois: list[str] = []
+    arxivs: list[str] = []
+    for v in meta_values:
+        dois += [norm_doi(m.group(1).rstrip(".,;)]")) for m in DOI_IN_TEXT.finditer(v)]
+        arxivs += [norm_arxiv(m.group(1)) for m in ARXIV_IN_TEXT.finditer(v)]
+    for line in lines:
+        if CITING.search(line) or len(DOI_IN_TEXT.findall(line)) + len(ARXIV_IN_TEXT.findall(line)) != 1:
+            continue
+        if (m := OWN_DOI_LINE.search(line)) and len(re.findall(r"[^\W\d_]{2,}", line[:m.start()])) <= HEADER_WORDS:
+            dois.append(norm_doi(m.group(1).rstrip(".,;)]")))
+        elif m := OWN_ARXIV_LINE.match(line):
+            arxivs.append(norm_arxiv(m.group(1)))
+    return list(dict.fromkeys(d for d in dois if d)), list(dict.fromkeys(a for a in arxivs if a))
+
+
+# Headings that name a part of the book, not its title (an EPUB's title page is the first one that is neither).
+NOT_TITLE_HEADINGS = re.compile(r"(?i)^\W*(cover|title\s+page|half\s+title|copyright|contents|table\s+of\s+contents|"
+                                r"dedication|preface|foreword|acknowledg|about\s+the\s+authors?|chapter\b|part\b|"
+                                r"introduction\b|imprint)")
+
+
+def _title_page(meta: dict, pages: list[str]) -> str:
+    """An EPUB's title page heading: the heading of its first document with text, when it reads as a title."""
+    for heading, text in zip(meta.get("headings") or [], pages):
+        if not re.search(r"\w{3}", text):
+            continue                                   # an image-only cover
+        if heading and len(re.findall(r"[^\W\d_]{2,}", heading)) >= 2 and not NOT_TITLE_HEADINGS.match(heading):
+            return heading
+        return ""
+    return ""
+
+
+def _scrubbed_meta(meta: dict, clean: Callable[[str], str]) -> dict:
+    return {k: ([clean(x) for x in v] if isinstance(v, list) else clean(v) if isinstance(v, str) else v)
+            for k, v in meta.items()}
+
+
+def read_file(path: Path, *, scrub: Callable[[str], str] | None = None) -> Reading:
+    """Everything the file says about itself, from its own first pages and metadata (`filecheck.read_parts`, the
+    reader Q6 shares). `scrub`: the task's scrubber (S3), applied to every text read before anything is checked or
+    quoted from it."""
+    clean = scrub or (lambda t: t)
     path = Path(path)
-    r = Reading()
-    meta: dict = {}
-    if path.suffix.lower() == ".pdf":
-        r.read_from, r.text = "pdf", filecheck.file_text(path)       # pdf_text: the metadata title, then the pages
-        r.title = _pdf_title(path)
-        lines = r.text.split("\n", 1)
-        r.body = lines[1] if r.title and len(lines) > 1 and lines[0] == re.sub(r"\s+", " ", r.title).strip() \
-            else ("" if r.title and r.text.strip() == re.sub(r"\s+", " ", r.title).strip() else r.text)
-    elif is_epub(path):
-        meta, r.body = epub_parts(path)
-        r.read_from, r.text = "epub", _epub_joined(meta, r.body)
-        r.title = (meta.get("title") or [""])[0]
+    raw = filecheck.read_parts(path)
+    parts = filecheck.FileText(raw.kind, _scrubbed_meta(raw.meta, clean), [clean(t) for t in raw.pages])
+    meta = parts.meta
+    r = Reading(pages=parts.pages, body=parts.body)
+    r.text = "\n".join([*parts.meta_lines(), r.body]).strip()
+    epub = parts.kind == "epub"
+    if parts.kind == "pdf":
+        r.read_from, r.title = "pdf", meta.get("Title", "")
+        title_block = (parts.pages[0] if parts.pages else "").splitlines()
+        meta_values = [v for v in meta.values() if isinstance(v, str)]
+    elif epub:
+        r.read_from = "epub"
+        r.title = r.package_title = (meta.get("title") or [""])[0]
+        r.title_page = _title_page(meta, parts.pages)
+        title_block = r.body.splitlines()[:TITLE_BLOCK_LINES]
+        meta_values = list(meta.get("identifier", []))
     else:
-        r.text = r.body = filecheck.file_text(path)
-        r.read_from = "text"
+        r.read_from = parts.kind or "none"
+        title_block = r.body.splitlines()[:TITLE_BLOCK_LINES]
+        meta_values = []
     if not r.readable and not r.text.strip():
         r.read_from = "none"
     if JUNK_TITLES.match(r.title or ""):
         r.title = ""
     r.title = (r.title or _first_line(r.body))[:TITLE_CHARS]
     # From the pages only: a PDF's metadata title is whatever whoever made the file typed (a label, not proof). An
-    # EPUB's package metadata is the publication's own: its identifiers, publisher and date count.
-    r.editions = sorted(filecheck.editions_in(r.body))
-    isbns = [n for v in meta.get("identifier", []) if (n := isbn13(re.sub(r"(?i)^urn:isbn:", "", v)))]
-    r.isbns = list(dict.fromkeys([*isbns, *isbns_in(r.body)]))
+    # EPUB's package metadata is the publication's own: its identifiers, publisher and date count. Each edition and
+    # ISBN is read with its line: an advertisement or another edition's line names none of the file's own.
+    ed = filecheck.editions_of(r.body)
+    r.editions, r.other_editions, r.edition_conflict = ed.own, ed.others, ed.conflict
+    isbns = [n for v in meta.get("identifier", []) if epub and (n := isbn13(re.sub(r"(?i)^urn:isbn:", "", v)))]
+    own, r.other_isbns, r.unsure_isbns = _isbns_by_context(r.body, ed)
+    r.isbns = list(dict.fromkeys([*isbns, *own]))
+    for n in isbns:
+        r.other_isbns.pop(n, None)
+        r.unsure_isbns.pop(n, None)
     r.publisher, r.year = imprint(r.body)
-    if meta.get("publisher"):
+    if epub and meta.get("publisher"):
         r.publisher = meta["publisher"][0][:80]
-    if meta.get("date") and (m := re.search(r"\b" + _YEAR + r"\b", meta["date"][0])):
+    if epub and meta.get("date") and (m := re.search(r"\b" + _YEAR + r"\b", meta["date"][0])):
         r.year = int(m.group(1))
-    r.dois = list(dict.fromkeys(norm_doi(m.group(1).rstrip(".,;)]")) for m in DOI_IN_TEXT.finditer(r.body)))
-    r.arxivs = list(dict.fromkeys(norm_arxiv(m.group(1)) for m in ARXIV_IN_TEXT.finditer(r.body)))
+    r.dois, r.arxivs = _own_identifiers(title_block, meta_values)
     return r
 
 
@@ -304,6 +467,8 @@ class Citation:
 
 
 CONFIRMED, DISAGREES, UNSTATED, UNREADABLE = "confirmed", "disagrees", "unstated", "unreadable"
+UNRESOLVED = "unresolved"     # the file names the value asked and another as its own, and does not say which it is
+FLAGGED = (DISAGREES, UNRESOLVED)          # the statuses whose notes are the item's flags
 
 
 @dataclass(frozen=True)
@@ -316,6 +481,12 @@ def _ord(n: int) -> str:
     return filecheck._ordinal(n)
 
 
+def _quoted(text: str, limit: int = OPENING_CHARS) -> str:
+    """A text quoted in a note: one flat line between plain double quotes, never a Python repr (its escapes would
+    hide a secret from the scrubber)."""
+    return '"' + re.sub(r"\s+", " ", text or "").strip()[:limit] + '"'
+
+
 def check_title(asked: Citation, r: Reading) -> Finding | None:
     if not asked.title.strip():
         return None
@@ -323,9 +494,14 @@ def check_title(asked: Citation, r: Reading) -> Finding | None:
         return Finding(UNREADABLE)                       # a metadata title alone is not the file's pages
     if filecheck.title_in_text(asked.title, r.body, 0.8):
         return Finding(CONFIRMED)
-    opening = _first_line(r.body) or re.sub(r"\s+", " ", r.body)[:OPENING_CHARS]
-    return Finding(DISAGREES, f"the file's first pages do not name the title asked ({asked.title!r}); "
-                              f"they begin {opening[:OPENING_CHARS]!r}")
+    if r.package_title and filecheck.title_in_text(asked.title, r.package_title, 0.8):
+        if r.title_page:                                 # the package says it; the title page names another
+            return Finding(UNRESOLVED, f"the EPUB's package names the title asked ({_quoted(asked.title)}), but "
+                                       f"its title page reads {_quoted(r.title_page)}")
+        return Finding(CONFIRMED)                        # the publication's own metadata (an image-only cover)
+    opening = _first_line(r.body) or r.body
+    return Finding(DISAGREES, f"the file's first pages do not name the title asked ({_quoted(asked.title)}); "
+                              f"they begin {_quoted(opening)}")
 
 
 def check_edition(asked: Citation, r: Reading) -> Finding | None:
@@ -339,11 +515,18 @@ def check_edition(asked: Citation, r: Reading) -> Finding | None:
         said = re.sub(r"\W+", " ", filecheck._fold(words)).strip()
         hit = said and re.search(r"\b" + re.escape(said) + r"\b", re.sub(r"\W+", " ", filecheck._fold(r.body)))
         return Finding(CONFIRMED) if hit else Finding(UNSTATED, f"the file does not name the edition asked ({words})")
+    if wanted in r.editions and r.edition_conflict:
+        return Finding(UNRESOLVED, f"the file names the {_ords(r.editions)} editions as its own and does not say "
+                                   f"which it is (the {_ord(wanted)} was asked)")
     if wanted in r.editions:
         return Finding(CONFIRMED)
+    elsewhere = f" (it names the {_ord(wanted)} only {r.other_editions[wanted]})" \
+        if wanted in r.other_editions else ""
     if r.editions:
-        return Finding(DISAGREES, f"the file names the {', '.join(_ord(n) for n in r.editions)} edition, "
-                                  f"not the {_ord(wanted)} asked")
+        return Finding(DISAGREES, f"the file names the {_ords(r.editions)} edition, not the {_ord(wanted)} asked"
+                                  + elsewhere)
+    if elsewhere:
+        return Finding(UNSTATED, f"the file names no edition of its own{elsewhere}")
     return Finding(UNSTATED, f"the file names no edition (the {_ord(wanted)} was asked)")
 
 
@@ -353,11 +536,16 @@ def check_isbn(asked: Citation, r: Reading) -> Finding | None:
     want = isbn13(asked.isbn)
     if not r.readable and not r.isbns:
         return Finding(UNREADABLE)
+    if want and want in r.unsure_isbns:
+        return Finding(UNRESOLVED, f"the file gives ISBN {want} {r.unsure_isbns[want]}")
     if want and want in r.isbns:
         return Finding(CONFIRMED)
+    elsewhere = f"; it gives {want} only {r.other_isbns[want]}" if want and want in r.other_isbns else ""
     if r.isbns:
         return Finding(DISAGREES, f"the file names ISBN {', '.join(r.isbns)}, not {asked.isbn.strip()} asked "
-                                  "(another edition or another format)")
+                                  "(another edition or another format)" + elsewhere)
+    if elsewhere:
+        return Finding(UNSTATED, f"the file names no ISBN of its own{elsewhere}")
     return Finding(UNSTATED, f"the file names no ISBN ({asked.isbn.strip()} was asked)")
 
 
@@ -373,7 +561,7 @@ def _identifier(kind: str, norm: Callable[[str], str | None], found: Callable[[R
             return Finding(UNREADABLE)
         if norm(value) in found(r):
             return Finding(CONFIRMED)
-        return Finding(UNSTATED, f"the file's first pages do not state the {LABELS[kind]} {value}")
+        return Finding(UNSTATED, f"the file does not state the {LABELS[kind]} {value} as its own")
     return check
 
 
@@ -397,13 +585,16 @@ class Check:
 
 # One entry per field of the citation that the file can confirm. A new field: one entry, and the field on Citation.
 CHECKS: tuple[Check, ...] = (
-    Check("title", False, check_title, "the title asked, in the file's metadata or first pages"),
+    Check("title", False, check_title, "the title asked, in the file's first pages (an EPUB: or its package "
+          "metadata, unless its title page names another)"),
     Check("edition", False, check_edition, "the edition asked, among the editions the file names (Q6's reading)"),
     Check("isbn", True, check_isbn, "the ISBN asked, among the ISBNs the file names (another one disagrees)"),
     Check("doi", True, _identifier("doi", _norm_doi, lambda r: r.dois),
-          "the DOI asked, in the file's first pages (never a disagreement: a paper cites others)"),
+          "the DOI asked, as the file's own (its metadata, its title block, page 1's header or footer; never a "
+          "cited one, and never a disagreement: a paper cites others)"),
     Check("arxiv", True, _identifier("arxiv", _norm_arxiv, lambda r: r.arxivs),
-          "the arXiv id asked, in the file's first pages (never a disagreement)"),
+          "the arXiv id asked, as the file's own (its metadata, arXiv's stamp, its title block; never a cited "
+          "one, and never a disagreement)"),
 )
 
 
@@ -433,7 +624,7 @@ class SourceClass:
     meaning: str
     trusted: bool                     # a copy from here is the work as published (it may make a confidence high)
     hosts: tuple[str, ...] = ()       # built-in domains (a subdomain matches); never a shadow library's
-    patterns: tuple[str, ...] = ()    # host name forms (regular expressions over the host)
+    patterns: tuple[str, ...] = ()    # host name forms (regular expressions): a hint only, never trusted
     env: str | None = None            # the person's own list of domains for this class (comma-separated)
     declarable: bool = False          # the model may declare it for a host no entry knows (it lowers trust only)
 
@@ -482,8 +673,10 @@ def _env_domains(var: str) -> list[str]:
 
 
 def source_class(url: str | None, *, origin: str = "", declared: str = "") -> tuple[SourceClass, str]:
-    """The class of the place a file came from, and how it was decided. The person's own lists come first, then
-    the built-in hosts; a host no entry knows takes the model's declaration only for a class that is not trusted."""
+    """The class of the place a file came from, and how it was decided. Only named domains make a class: the
+    person's own lists first, then the built-in hosts. A host no entry names takes the model's declaration of a class
+    that is not trusted; a host name that only looks like a class's (`patterns`: "repository.example") is a hint
+    that never makes it trusted, and never overrides a declaration."""
     if origin == "person":
         return CLASSES["person"], "a hand-off drop"
     host = host_of(url or "") or ""
@@ -492,11 +685,15 @@ def source_class(url: str | None, *, origin: str = "", declared: str = "") -> tu
             if c.env and any(host_matches(host, d) for d in _env_domains(c.env)):
                 return c, f"{host} is in {c.env}"
         for c in SOURCE_CLASSES:
-            if any(host_matches(host, d) for d in c.hosts) or any(re.search(p, host) for p in c.patterns):
+            if any(host_matches(host, d) for d in c.hosts):
                 return c, f"{host} is a known {c.name} host"
     d = CLASSES.get((declared or "").strip().lower())
     if d is not None and d.declarable:
         return d, "declared by the model"
+    if host:
+        for c in SOURCE_CLASSES:
+            if any(re.search(p, host) for p in c.patterns):
+                return CLASSES["web"], f"{host} looks like a {c.name} host by its name (a hint only: not trusted)"
     return CLASSES["web"], (f"{host} is not a known host" if host else "no source URL")
 
 
@@ -589,15 +786,21 @@ def published_match(download: Any) -> bool:
 
 
 def build(path: Path, asked: Citation, *, sha256: str | None = None, url: str | None = None, origin: str = "",
-          declared_class: str = "", label: str = "", published_hash: bool = False) -> dict:
-    """The proof of one file against the citation asked for: the `proof` field of its library item."""
+          declared_class: str = "", label: str = "", published_hash: bool = False,
+          scrub: Callable[[str], str] | None = None) -> dict:
+    """The proof of one file against the citation asked for: the `proof` field of its library item. `scrub`: the
+    task's scrubber (S3), applied to the file's text, the citation and the label before any note quotes them."""
+    from dataclasses import replace
     from .library import sha256_file
-    r = read_file(Path(path))
+    clean = scrub or (lambda t: t)
+    asked = replace(asked, **{k: clean(v) for k, v in vars(asked).items()})
+    label = clean(label or "")
+    r = read_file(Path(path), scrub=scrub)
     findings = {c.name: f for c in CHECKS if (f := c.judge(asked, r)) is not None}
     cls, how = source_class(url, origin=origin, declared=declared_class)
     mislabels = label_flags(label, r)
     level, rule, why = confidence(Facts(r, findings, cls, published_hash, mislabels))
-    flags = [f.note for f in findings.values() if f.status == DISAGREES] + mislabels
+    flags = [f.note for f in findings.values() if f.status in FLAGGED] + mislabels
     if not r.readable:
         flags.append("no text could be read from the file: its title, edition and ISBN are not confirmed")
     out = {

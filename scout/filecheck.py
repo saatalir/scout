@@ -23,7 +23,7 @@ from typing import Any, Callable
 
 from . import budgets
 from .library import find_existing, index_entries, library_dir, norm_arxiv, norm_doi, norm_url, read_front_matter, sha256_file
-from .tools.web import pdf_text, title_in_text
+from .tools.web import pdf_parts, title_in_text
 
 EDITION_PAGES = 8              # PDF pages read for an edition: the title page and the copyright page are early
 TEXT_CHARS = 40000             # of a plain-text file
@@ -109,6 +109,86 @@ def editions_in(text: str) -> set[int]:
             if 0 < n <= 99:
                 found.add(n)
     return found
+
+
+# A line that advertises other books or editions: what it names is not the file's own (F3 review). Formats of the same
+# book ("also available as an e-book") are not advertisements. Matched on folded text (_fold).
+ADVERT_WORDS = re.compile(
+    r"\b(?:also[ \t]+available(?![ \t]+(?:as|in)\b)|now[ \t]+available|available[ \t]+(?:now|soon)|also[ \t]+by|"
+    r"also[ \t]+from|also[ \t]+in[ \t]+this[ \t]+series|other[ \t]+(?:books|titles|editions)|related[ \t]+titles|"
+    r"of[ \t]+related[ \t]+interest|you[ \t]+may[ \t]+also|see[ \t]+also|coming[ \t]+soon|forthcoming|"
+    r"next[ \t]+edition|previous[ \t]+edition|earlier[ \t]+edition|order[ \t]+(?:now|online|your)|upgrade[ \t]+to|"
+    r"look[ \t]+for[ \t]+the)\b")
+# "this ninth edition", "the present 2nd edition": the file naming itself (wins over every other line)
+THIS_EDITION = re.compile(r"\b(?:this|the[ \t]+present)[ \t]+(?:[^\s]+[ \t]+){0,2}?"
+                          r"(?:edition\b|edn\b|ed\.|auflage\b|edicion\b|εκδοση\b)")
+HISTORY_YEAR = re.compile(r"\b(?:1[5-9]|20)\d{2}\b")       # a line that dates an edition: the edition history
+
+
+def advert_lines(lines: list[str]) -> set[int]:
+    """The lines that advertise other books: a line with ADVERT_WORDS, and the line after one that names nothing
+    itself (a heading, "Also available:")."""
+    out: set[int] = set()
+    for i, line in enumerate(lines):
+        if ADVERT_WORDS.search(_fold(line)):
+            out.add(i)
+            if not editions_in(line) and not re.search(r"\d{9}", re.sub(r"[\s\-]", "", line)) and i + 1 < len(lines):
+                out.add(i + 1)
+    return out
+
+
+@dataclass
+class Editions:
+    """The editions a file names, read with their context (F3 review): `own` the ones it names as its own,
+    `others` the ones it names but not as its own (with why), `basis` how `own` was decided (this-edition: the file
+    says "this Nth edition"; pages: undated lines; history: dated lines, the latest being the file's), `conflict`:
+    `own` holds several and nothing in the file says which it is."""
+    own: list[int] = field(default_factory=list)
+    others: dict[int, str] = field(default_factory=dict)
+    basis: str = ""
+    conflict: bool = False
+
+    @property
+    def named(self) -> list[int]:
+        return sorted({*self.own, *self.others})
+
+
+def editions_of(text: str) -> Editions:
+    """The editions a text names, line by line: an advertisement names none of its own; "this Nth edition" decides;
+    else the undated lines (a title page), else the latest of the dated ones (an edition history: "Second edition
+    2005"); several undated ones that nothing decides between are a conflict."""
+    lines = (text or "").splitlines()
+    advert = advert_lines(lines)
+    this: set[int] = set()
+    undated: set[int] = set()
+    dated: set[int] = set()
+    others: dict[int, str] = {}
+    for i, line in enumerate(lines):
+        found = editions_in(line)
+        if not found:
+            continue
+        if i in advert:
+            for n in found:
+                others.setdefault(n, "only where it advertises other books")
+            continue
+        for m in THIS_EDITION.finditer(_fold(line)):
+            this |= editions_in(m.group(0))
+        (dated if HISTORY_YEAR.search(line) else undated).update(found)
+    named = undated | dated
+    if this:
+        own, basis = this, "this-edition"
+    elif undated:
+        own, basis = undated, "pages"
+    elif dated:
+        own, basis = {max(dated)}, "history"
+    else:
+        return Editions([], others, "", False)
+    for n in sorted(named - own):
+        others[n] = ("as an earlier edition" if n < max(own) else "elsewhere") + \
+                    f" (the file calls itself the {', '.join(_ordinal(k) for k in sorted(own))})"
+    for n in own:
+        others.pop(n, None)
+    return Editions(sorted(own), others, basis, len(own) > 1)
 
 
 def edition_number(words: str) -> int | None:
@@ -230,20 +310,55 @@ def match(claim: dict, items: list[Holding], library: list[dict]) -> Holding | N
 
 # -- the claim kinds: one function each, listed in CLAIM_CHECKS ---------------------------------------------------
 
-def file_text(path: Path) -> str:
-    """The text a file states about itself (first pages of a PDF, an EPUB's metadata and first documents, the start
-    of a text file); "" if none."""
-    if path.suffix.lower() == ".pdf":
-        return pdf_text(path, pages=EDITION_PAGES, keep_lines=True)      # lines matter to the edition check
-    if path.suffix.lower() in (".epub", ".zip"):
-        from .proof import is_epub, epub_text                          # F3: one EPUB reading for Q6 and the proof
-        return epub_text(path) if is_epub(path) else ""
-    if path.suffix.lower() in (".txt", ".md", ".html", ".htm", ".xml"):
+@dataclass
+class FileText:
+    """What a file states about itself, its metadata apart from its own text (F3 and Q6: one reader). `kind`: pdf,
+    epub, text, or "" (nothing read). `meta`: a PDF's document information ({name: text}), an EPUB's package metadata
+    ({field: [values]}, and `headings`: the first heading of each document read). `pages`: the file's own text, a
+    PDF's first pages, an EPUB's first documents in reading order, the start of a text file, one entry each."""
+    kind: str = ""
+    meta: dict = field(default_factory=dict)
+    pages: list[str] = field(default_factory=list)
+
+    @property
+    def body(self) -> str:
+        """The file's own text: never its metadata, which is whatever whoever made the file typed."""
+        return "\n".join(p for p in self.pages if p)
+
+    def meta_lines(self) -> list[str]:
+        if self.kind == "pdf":
+            return [self.meta["Title"]] if self.meta.get("Title") else []
+        return [v for key in ("title", "identifier", "publisher", "date") for v in self.meta.get(key, [])]
+
+
+def read_parts(path: Path) -> FileText:
+    """The shared reader: a PDF's document information and first `EDITION_PAGES` pages (lines kept: what is on one
+    line matters to the edition reading), an EPUB's package metadata and first documents, the start of a text file;
+    each capped (`web.PDF_TEXT_CHARS`, `TEXT_CHARS`)."""
+    path = Path(path)
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        meta, pages = pdf_parts(path, pages=EDITION_PAGES, keep_lines=True)
+        return FileText("pdf", meta, pages)
+    if suffix in (".epub", ".zip"):
+        from .proof import epub_docs, is_epub                          # F3: one EPUB reading for Q6 and the proof
+        if is_epub(path):
+            meta, docs = epub_docs(path)
+            return FileText("epub", meta, docs)
+        return FileText()
+    if suffix in (".txt", ".md", ".html", ".htm", ".xml"):
         try:
-            return path.read_text(errors="ignore")[:TEXT_CHARS]
+            return FileText("text", {}, [path.read_text(errors="ignore")[:TEXT_CHARS]])
         except OSError:
-            return ""
-    return ""
+            return FileText()
+    return FileText()
+
+
+def file_text(path: Path) -> str:
+    """The text a file states about itself, its metadata lines first, then its own text ("" if none). An edition is
+    read from `read_parts(path).body` only: a metadata line is not the file's pages."""
+    parts = read_parts(path)
+    return "\n".join([*parts.meta_lines(), parts.body]).strip()
 
 
 def check_saved(claim: dict, h: Holding | None) -> str | None:
@@ -270,7 +385,7 @@ def check_edition(claim: dict, h: Holding | None) -> str | None:
         return None
     if h.file is None or not h.file_exists:
         return f"the edition ({words}) is not confirmed by the file: the item has no file"
-    text = file_text(h.file)
+    text = read_parts(h.file).body                        # the pages only: never a metadata title (F3 review)
     if not text.strip():
         return f"the edition ({words}) is not confirmed by the file: no text could be read from it"
     wanted = edition_number(words)
@@ -279,13 +394,16 @@ def check_edition(claim: dict, h: Holding | None) -> str | None:
         if said and re.search(r"\b" + re.escape(said) + r"\b", re.sub(r"\W+", " ", _fold(text))):
             return None
         return f"the edition ({words}) is not confirmed by the file: its text does not name it"
-    named = editions_in(text)
-    if wanted in named:
+    ed = editions_of(text)                                 # the file's own editions, by their context (F3's reading)
+    ords = ", ".join(_ordinal(n) for n in ed.own)
+    if wanted in ed.own and ed.conflict:
+        return (f"the edition ({words}) is not confirmed by the file: it names the {ords} editions and does not say "
+                "which it is")
+    if wanted in ed.own:
         return None
-    if named:
-        return (f"the file names the {', '.join(_ordinal(n) for n in sorted(named))} edition, "
-                f"not the {_ordinal(wanted)}")
-    return f"the edition ({words}) is not confirmed by the file: its text names no edition"
+    if ed.own:
+        return f"the file names the {ords} edition, not the {_ordinal(wanted)}"
+    return f"the edition ({words}) is not confirmed by the file: its text names no edition of its own"
 
 
 CLAIM_CHECKS: tuple[tuple[str, Callable[[dict, Holding | None], str | None]], ...] = (
