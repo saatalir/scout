@@ -251,7 +251,7 @@ def _process():
     return proc, reaper
 
 
-def test_a_reused_pid_is_never_signalled(capsys):
+def test_a_pid_that_belongs_to_another_process_before_scout_stop_starts_is_never_signalled(capsys):
     proc, _ = _process()
     try:
         rec = TaskRecord.create("Find the paper.", tor=False)
@@ -307,3 +307,129 @@ def test_scout_stop_ends_a_live_run_cleanly(capsys):
     assert rec.status == "stopped" and rec.state["stopped"]["reason"] == "enough for today"
     assert rec.state["stopped"]["who"].endswith("(scout stop)")
     assert not (rec.dir / liveness.FILE).exists()
+
+
+def test_a_pid_that_changes_owner_after_the_grace_period_is_never_signalled(monkeypatch):
+    proc, _ = _process()
+    try:
+        rec = TaskRecord.create("Find the paper.", tor=False)
+        _run_json(rec, pid=proc.pid, started=liveness.process_start(proc.pid))
+        sent: list[tuple[int, int]] = []
+
+        def say(line: str) -> None:                 # the pid goes to another process while the escalation is said
+            if "sending SIGTERM" in line:
+                monkeypatch.setattr(liveness, "process_start", lambda pid: "Mon Jan  1 00:00:00 2001")
+        out = stop.request_stop(rec, grace=0, say=say, sleep=lambda s: None, kill=lambda p, sig: sent.append((p, sig)))
+        assert sent == [] and not out.signalled and proc.poll() is None
+    finally:
+        proc.kill()
+
+
+def test_sigterm_goes_through_a_handle_on_the_process_so_a_later_owner_of_the_pid_is_never_reached(monkeypatch):
+    proc, _ = _process()
+    try:
+        info = {"pid": proc.pid, "started": liveness.process_start(proc.pid), "host": liveness.host()}
+        killed: list = []
+        real_kill = os.kill
+        monkeypatch.setattr(stop.os, "kill", lambda pid, sig: real_kill(pid, 0) if sig == 0 else killed.append(sig))
+        order: list[str] = []
+        real_same = stop._same_run
+        monkeypatch.setattr(stop, "_same_run", lambda i: order.append("checked") or real_same(i))
+
+        def opener(pid):
+            order.append("opened")
+            return os.open(os.devnull, os.O_RDONLY)
+
+        def held_process_ended(fd, sig):            # the owner changed after the final check: the handle's process
+            order.append("sent")                    # is gone, so the signal reaches nothing
+            raise ProcessLookupError
+        assert stop.terminate(info, pidfd_open=opener, pidfd_send=held_process_ended) == stop.GONE
+        assert order == ["opened", "checked", "sent"] and killed == [] and proc.poll() is None
+        assert stop.terminate({**info, "started": None}, pidfd_open=opener) == stop.UNVERIFIED
+    finally:
+        proc.kill()
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="pidfds are Linux's")
+def test_on_linux_sigterm_goes_through_a_pidfd():
+    proc, reaper = _process()
+    try:
+        info = {"pid": proc.pid, "started": liveness.process_start(proc.pid), "host": liveness.host()}
+        assert stop.terminate(info) == stop.SENT
+        reaper.join(5)
+        assert proc.returncode == -signal.SIGTERM
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_a_run_whose_start_time_was_not_recorded_is_waited_for_never_signalled_and_never_said_stopped():
+    proc, _ = _process()
+    try:
+        rec = TaskRecord.create("Find the paper.", tor=False)
+        _run_json(rec, pid=proc.pid, started=None)
+        lines: list[str] = []
+        sent: list = []
+        out = stop.request_stop(rec, grace=0.3 * SLOW, say=lines.append, kill=lambda *a: sent.append(a))
+        assert not out.stopped and not out.signalled and sent == [] and proc.poll() is None
+        text = " ".join(lines)
+        assert "SIGTERM is not available" in text and "cannot be verified" in text and "stopped." not in text
+    finally:
+        proc.kill()
+
+
+def test_stopping_a_sub_agent_s_task_is_refused_and_names_its_parent(capsys):
+    proc, _ = _process()
+    try:
+        parent = TaskRecord.create("Survey hydrogen storage.", tor=False)
+        child = TaskRecord.create("One part.", tor=False)
+        child.state["parent"] = parent.id
+        child.save()
+        _run_json(child, pid=proc.pid, started=liveness.process_start(proc.pid))    # the parent's process
+        assert cli.main(["stop", child.id, "--grace", "0"]) == 1
+        err = capsys.readouterr().err
+        assert f"part (a sub-agent) of task {parent.id}" in err and f"python -m scout stop {parent.id}" in err
+        assert not (child.dir / stop.FILE).exists() and proc.poll() is None
+    finally:
+        proc.kill()
+
+
+def test_a_request_naming_another_run_never_stops_this_one_even_at_the_same_moment(tmp_path):
+    folder = tmp_path / "t"
+    folder.mkdir()
+    same = {"pid": os.getpid(), "started": "Mon Jan  1 00:00:00 2024"}
+    w = stop.Watcher(folder, started=1000.0, run={**same, "run_id": "new"})
+    stop.write(folder, who="tester", reason="for the run before", run={**same, "run_id": "old"}, at=1000.0)
+    assert w.check("between-steps") is None                 # the same process, the same rounded time: another run
+    w.clear_stale()
+    assert not (folder / stop.FILE).exists()
+    stop.write(folder, who="tester", reason="for this run", run={**same, "run_id": "new"}, at=999.0)
+    w.clear_stale()                                         # named for this run: kept, whatever its time
+    req = stop.Watcher(folder, started=1000.0, run={**same, "run_id": "new"}).check("between-steps")
+    assert req is not None and req.reason == "for this run"
+
+
+def test_a_request_written_while_a_stale_file_is_cleared_is_kept(tmp_path, monkeypatch):
+    folder = tmp_path / "t"
+    folder.mkdir()
+    run = {"pid": os.getpid(), "started": "x", "run_id": "now"}
+    stop.write(folder, who="tester", reason="an old one", run={**run, "run_id": "before"})
+    w = stop.Watcher(folder, started=time.time(), run=run)
+    real_read = stop.read
+    writer: list[threading.Thread] = []
+
+    def read_then_a_new_request(f):
+        got = real_read(f)
+        if not writer:                              # between clear_stale's read and its unlink
+            t = threading.Thread(target=stop.write, args=(folder,),
+                                 kwargs={"who": "tester", "reason": "the current one", "run": run})
+            writer.append(t)
+            t.start()
+            t.join(0.3 * SLOW)                      # with the lock it waits; without, it replaces the file now
+        return got
+    monkeypatch.setattr(stop, "read", read_then_a_new_request)
+    w.clear_stale()
+    writer[0].join(10)
+    monkeypatch.setattr(stop, "read", real_read)
+    req, _ = stop.read(folder)
+    assert req is not None and req.reason == "the current one"
