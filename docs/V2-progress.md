@@ -127,7 +127,7 @@ Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md]
 
 **Left for the user:** the engine check (the vision suite over 3 repeats under `grid`); the orchestrator runs nothing against the model server.
 
-## If the session stops (updated 2026-12-23, 23:20: **N2 merged** and checked live; N11 checked live on Europe PMC with two fixes; next: N11 on OpenAlex/Zenodo and `--routes tor`, then G4 in chunks, then G5; the 20 remaining auto-resume alarms are still paused, not deleted)
+## If the session stops (updated 2026-12-24, 14:25: N11 checked live on OpenAlex, Zenodo and through Tor, fixes `bb5cb32`; **N13 merged** `ac81218`, its live check waits for Tailscale SSH to the GPU host on "accept"; the user took nemochonk for other work after N11: G4 and G5 wait for the engine; the 20 remaining auto-resume alarms are still paused, not deleted)
 
 **What went wrong at 18:21, so it is not repeated.** The alarm fired on time, but a scheduled prompt runs on whatever provider the orchestrator's thread is set to at that moment. The thread had been switched to Antigravity's Opus, whose own quota had run out at about 16:10 (it resets the next morning), so the run failed at once. The Claude limit had refreshed; nothing used it. **The thread must be on the Claude provider when an alarm fires.** Alarms are set every 5 hours until Sunday 2026-12-27, 23:21.
 
@@ -150,6 +150,8 @@ In flight. The builders were started again at about 19:05 and continue the work 
 Before starting a builder, check that none is already running for the same package (T3 can resume a stopped one itself).
 
 Then Stage 3 group 3 (C4, the desktop helper on the VM) and on in the order of the Stage 3 table.
+
+**N11 live check, 2026-12-24 (nemochonk):** Europe PMC passes (2026-12-23). **OpenAlex** failed four times and found four bugs, fixed in `bb5cb32`: the extractor saw only the first 8 of the page's 17 JSON calls (the results were the 12th); a sample of large records was cut to one item; a proposal was checked against a later facet call to the same endpoint; the sort button was refused as a submit and then as a payment ("Order: …"). A 409 from the engine (the user's model went down) crashed the run: now an outage that pauses `model-timeout`. Still failing: the sort menu's entries are not in the page's element list (vision clicks instead), and OpenAlex's own `sort=` URL drops the search. **Zenodo:** read by vision, `api_query` not tried: to look at. **Europe PMC through Tor:** Cloudflare's bot check on the Tor exit; the recipe was stopped for the host (gate `captcha`), nothing went direct: correct. Logs `results/n11-live-*-20261224-*`.
 
 ## Review backlog (merged without the second model's review)
 
@@ -174,6 +176,8 @@ Reviewed later by Gemini Neon, oldest first; each review is a fresh `delegate_ta
 | N11 cursor fix | the orchestrator's commit after `b1466d5` (`cursor` parameter kind, `cursor_from`, `next_parameters`) | — | on `v2` directly | no. Check that a long cursor dropped as credential-like at capture only loses the cursor variation |
 | N11 stored-replay fix | the orchestrator's commit after `58c4827` (`_replay` returns the filled recipe, `values_for`, `from_page`) | — | on `v2` directly | no |
 | N2 | `fb7b440..49ed0e7` (and `ccd4827`, the orchestrator's live-check fixes) | [V2-brief-n2.md](V2-brief-n2.md) | `95bfb00` | no. Also look at: the region per task across sub-agents and site profiles (`_browser_way`), the container limit with live tasks, nothing of the secrets or the exit address in any record or log |
+| N11/S4/model-turn live fixes | `5282773..bb5cb32` (the orchestrator's) | — | on `v2` directly | no. Look at: `offered_calls`/`call_score`, `SAMPLE_STEPS`, `_fitting`, `SET_ON_PAGE`; `SUBMIT_WORDS`' and `NOT_PAYMENT`'s sort-control wordings (a real order button must still ask); a 409 from the model server as an outage (`_engine_conflict`) |
+| N13 | `9f8f1d0..4565fc4` | [V2-brief-n13.md](V2-brief-n13.md) | `ac81218` | no. Not run on a real hypervisor yet. Look at: the guest scripts (`move-home`, the cloud-init data mount, `setup-start`), the virsh flags, rule 8's exception, `live_tasks` before every disruptive repair, the seed volume deleted after first boot |
 | Test leak (any time) | — | — | — | C4's `test_a_missing_or_old_image_is…` leaves fake-ssh tunnel processes running after the suite (three seen on 2026-12-23) |
 | Shown start time (any time) | — | — | — | `scout status` shows a run's process start two hours behind (14:43 for a run started at 16:43): likely the time zone of `ps -o lstart`; comparisons are consistent, only the text is off |
 
