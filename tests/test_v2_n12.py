@@ -226,7 +226,7 @@ def test_no_finish_after_finish_now_closes_the_task_with_what_was_found():
     script = script[:16] + ["I keep looking."] * 2 + [[call("web_search", query="one more")]]
     rec, llm, _ = run(script, web_search_fn=r05_search(), default="- [partial] the pages do not state the targets")
     assert scout_messages(rec, FINISH_NOW)
-    assert rec.pause_reason == "no-progress" and rec.status == "failed"         # nothing filed, quick: failed
+    assert rec.pause_reason == "no-progress" and rec.status == "partial"        # pages read and reported: partial
     assert scout_messages(rec, "Stopped: the last steps found nothing new")      # the closing report was asked
     assert "[partial]" in rec.report
     refused = [s for s in rec.steps if s.tool == "web_search" and "Scout ended the research" in s.summary]
@@ -446,7 +446,7 @@ def test_a_429_waits_for_its_retry_after_then_the_host_is_asked_again():
     g = P.Guard({}, verdicts, clock=lambda: now[0])
     g.judge(P.Call("fetch_page", {"url": BUSY}, {"error": "HTTPStatusError: Client error '429 Too Many Requests'"},
                    False), g.before("fetch_page", {"url": BUSY}))
-    assert g.st["paused"]["busy.example.org"]["seconds"] == 5
+    assert g.paused("busy.example.org")["seconds"] == 5
     assert g.before("browser_open", {"url": BUSY}).refusal is not None
     assert g.before("fetch_page", {"url": "https://other.example.org/"}).refusal is None
     now[0] += 6
@@ -455,7 +455,7 @@ def test_a_429_waits_for_its_retry_after_then_the_host_is_asked_again():
     g = P.Guard({}, clock=lambda: now[0])
     g.judge(P.Call("browser_open", {"url": BUSY}, {"url": BUSY, "text": '{"retryAfter":12}', "http_status": 429},
                    True), g.before("browser_open", {"url": BUSY}))
-    assert g.st["paused"]["busy.example.org"]["seconds"] == 12
+    assert g.paused("busy.example.org")["seconds"] == 12
 
 
 def test_links_search_results_redirects_and_the_objective_are_never_guesses():
@@ -474,7 +474,7 @@ def test_links_search_results_redirects_and_the_objective_are_never_guesses():
                    {"error": f"HTTPStatusError: Client error '404 Not Found' for url 'https://{HOST}/guess_en'"},
                    False), g.before("fetch_page", {"url": f"https://{HOST}/guess_en"}))
     assert g.before("fetch_page", {"url": f"https://{HOST}/guess_en"}).unseen_url is not None
-    assert g.st["guessed"][HOST] == 1
+    assert g.guesses(HOST) == 1
 
 
 def test_what_counts_as_new_per_tool():
@@ -522,9 +522,13 @@ def test_near_duplicate_searches():
     g.judge(P.Call("web_search", {"query": "hydrogen strategy electrolysers"}, {"results": []}, True))
     b = g.before("web_search", {"query": '"hydrogen" electrolysers'})
     assert b.stale and "nearly the same" in b.note
-    # stale even when it brings something: it is a copy of a search that found nothing new
-    assert g.judge(P.Call("web_search", {"query": "x"}, {"results": [{"url": "https://n.example.org/"}]}, True),
-                   b).verdict == P.STALE
+    # what it brings decides (review N12 #2): a new result is progress, whatever its words; the note is not given
+    j = g.judge(P.Call("web_search", {"query": "x"}, {"results": [{"url": "https://n.example.org/"}]}, True), b)
+    assert j.verdict == P.NEW and j.note is None
+    # nothing new: stale, and the answer says it was a near copy
+    b = g.before("web_search", {"query": "hydrogen electrolysers"})
+    j = g.judge(P.Call("web_search", {"query": "hydrogen electrolysers"}, {"results": []}, True), b)
+    assert j.verdict == P.STALE and "nearly the same" in j.why and "nearly the same" in j.note
     assert g.before("search_papers", {"query": "hydrogen electrolysers"}).stale is None   # another family
 
 
@@ -594,3 +598,228 @@ def test_an_api_query_that_returns_only_seen_results_is_stale():
     # The orchestrator's link between N11 and N12 (2026-12-23): api_query's results count like a paper search's.
     from scout import progress
     assert progress.novelty_for("api_query").name == "papers"
+
+
+# -- the second-model review of N12 (GPT Sol, 2026-12-25) --------------------------------------------------------------
+
+class Hosts(Site):
+    """Site, and more: a host name holding a secret, a redirect to a host that answers 429, a redirect to a 404."""
+
+    def __init__(self, secret_host: str = "", retry: str = "30"):
+        super().__init__()
+        self.secret_host, self.retry = secret_host, retry
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        u, host = str(request.url), request.url.host
+        if self.secret_host and host == self.secret_host:
+            self.asked.append(u)
+            return httpx.Response(429 if request.url.path == "/busy" else 404, text="no",
+                                  headers={"retry-after": self.retry})
+        if host == "entry.example.org":
+            self.asked.append(u)
+            to = "https://limited.example.org/final" if request.url.path == "/start" else "https://other.example.org/gone"
+            return httpx.Response(302, headers={"location": to})
+        if host == "limited.example.org":
+            self.asked.append(u)
+            return httpx.Response(429, text="slow down", headers={"retry-after": self.retry})
+        if host == "other.example.org":
+            self.asked.append(u)
+            return httpx.Response(404, text="gone")
+        return super().handler(request)
+
+
+def test_review_1_a_host_name_holding_a_secret_never_reaches_the_record_as_a_key():
+    from scout import redact
+    secret = "zq7secretxk9"
+    host = f"{secret}.example.org"
+    rec = TaskRecord.create("Read the pages of that site.", tor=False)
+    redact.attach(rec).add(secret)
+    script = [[call("fetch_page", url=f"https://{host}/a")],                # a guess: 404
+              [call("fetch_page", url=f"https://{host}/busy")],             # 429: the host is paused
+              [call("finish", report="- [not done] the site answered 429 and 404")]]
+    rec, _, _ = run(script, rec=rec, site=Hosts(secret_host=host))
+    p = rec.state["progress"]
+    assert p["paused"] and p["guessed"]
+    assert all(secret not in k for k in list(p["paused"]) + list(p["guessed"]))
+    assert secret not in (rec.dir / "task.json").read_text()
+    reloaded = TaskRecord.load(rec.id)                                     # the guard reads it back by the hash
+    g = P.Guard(reloaded.state)
+    assert g.guesses(host) == 1 and g.paused(host) is not None
+
+
+def test_review_1_an_older_record_with_hosts_as_keys_loads():
+    state = {"progress": {"guessed": {HOST: 3}, "paused": {"busy.example.org": {"until": 9e9, "seconds": 30,
+                                                                                  "at": 1.0}}}}
+    g = P.Guard(state)
+    assert g.paused("busy.example.org")["seconds"] == 30 and g.guesses(HOST) == 0   # which URLs is unknown: none
+    assert all(k.startswith("h:") for k in list(g.st["paused"]) + list(g.st["guessed"]))
+    assert g.before("fetch_page", {"url": BUSY}).refusal is not None
+    assert any("busy.example.org answered 429" in line for line in P.for_show(state))
+    old = {"progress": {"counted": 1, "paused": {"busy.example.org": {"until": 9e9, "seconds": 30, "at": 1.0}}}}
+    assert any("busy.example.org answered 429" in line for line in P.for_show(old))
+
+
+def test_review_2_searches_with_the_same_words_on_other_sites_that_find_new_sources_are_progress():
+    sites = [f"s{i}.example.org" for i in range(6)]
+    by_query = {f"site:{s} hydrogen storage": [f"https://{s}/report"] for s in sites}
+    script = ([[call("web_search", query="site:a.example.org hydrogen storage")]]
+              + [[call("web_search", query=f"site:{s} hydrogen storage")] for s in sites]
+              + [[call("fetch_page", url=OVERVIEW)], [call("finish", report="- [done] six reports found")]])
+    rec, llm, _ = run(script, web_search_fn=searcher(by_query), max_steps=30)
+    assert rec.state["progress"]["stale_steps"] == 1                        # only the first found nothing
+    assert not scout_messages(rec, NUDGE) and not scout_messages(rec, FINISH_NOW)
+    fetch = next(s for s in rec.steps if s.tool == "fetch_page")
+    assert fetch.ok and rec.status == "done"
+
+
+def test_review_3_a_hand_off_during_finish_now_resumes_the_research():
+    script, _ = r05_script("unused")
+    script = script[:16] + [[call("hand_to_human", reason="a person must open the strategy PDF", url=OVERVIEW)]]
+    rec, _, _ = run(script, web_search_fn=r05_search())
+    assert scout_messages(rec, FINISH_NOW) and rec.status == "needs_human"
+    assert rec.state["progress"]["finishing"]
+    again = TaskRecord.load(rec.id)
+    out, llm, _ = run([[call("web_search", query="hydrogen strategy pdf annex")],
+                       [call("finish", report="- [done] read what the person opened")],
+                       [call("finish", report="- [done] read what the person opened")]], rec=again,   # R7 asks once
+                      web_search_fn=searcher(default=["https://annex.example.org/strategy.pdf"]))
+    assert len(llm.offered[0]) > len(P.FINISH_TOOLS)                        # every tool again
+    search = [s for s in out.steps if s.tool == "web_search"][-1]
+    assert search.ok and "Scout ended the research" not in search.summary, out.report
+    assert out.status == "done" and not out.state["progress"]["finishing"], out.report
+
+
+def test_review_4_a_report_rg3_sends_back_on_the_last_finish_turn_lifts_the_finish_instead_of_closing(monkeypatch):
+    from scout.agent import Scout
+    rec = TaskRecord.create("Is hydrogen storage in salt caverns safe? Survey the evidence.", tor=False)
+    rec.state["rigor"] = "thorough"
+    rec.state["progress"] = {"finishing": True, "finish_turns": P.FINISH_TURNS - 1, "said": ["nudge", "finish"]}
+    rec.save()
+    misses = iter([["Corroboration: the claim on leaks has one source"], []])
+    monkeypatch.setattr(Scout, "_insufficient", lambda self, report: next(misses))
+    script = [[call("finish", report="- [done] caverns are safe (one source)")],
+              [call("finish", report="- [partial] caverns: one source, not corroborated")]]
+    out, llm, _ = run(script, rec=rec, max_steps=30)
+    assert out.pause_reason != "no-progress" and not scout_messages(out, "Stopped: the last steps found nothing new")
+    assert any(a["rule"] == "lifted" for a in out.state["progress"]["actions"])
+    assert len(llm.offered) == 2 and len(llm.offered[1]) > len(P.FINISH_TOOLS)   # the second turn may research again
+    assert "not corroborated" in out.report
+
+
+def test_review_5_target_urls_and_urls_with_parentheses_are_never_guesses():
+    from scout import targets
+    from scout.agent import Scout
+    rec = TaskRecord.create("Collect the targets.", tor=False)
+    rec.targets = targets.parse([{"id": "t", "citation": {"title": "Target", "url": "https://example.org/target"}}])
+    s = Scout(rec, llm=FakeLLM([]), client_factory=Site().client)
+    g = s._noprog
+    for path in ("a", "b"):
+        u = f"https://example.org/{path}"
+        g.judge(P.Call("fetch_page", {"url": u}, {"error": "HTTPStatusError: 404", "http_status": 404}, False),
+                g.before("fetch_page", {"url": u}))
+    assert g.guesses("example.org") == 2
+    assert g.before("fetch_page", {"url": "https://example.org/target"}).refusal is None
+    assert g.before("fetch_page", {"url": "https://example.org/other"}).refusal is not None
+    # balanced parentheses are part of a URL; a closing one around it is not
+    g = P.Guard({}, objective="Read https://example.org/user(given) and (see https://example.org/aside).")
+    assert g.before("fetch_page", {"url": "https://example.org/user(given)"}).unseen_url is None
+    assert g.before("fetch_page", {"url": "https://example.org/aside"}).unseen_url is None
+    g.judge(P.Call("web_search", {"query": "q"}, {"results": [{"url": "https://example.org/page(reported)"}]}, True))
+    assert g.before("fetch_page", {"url": "https://example.org/page(reported)"}).unseen_url is None
+    assert P.urls_in("[x](https://example.org/md) https://en.example.org/wiki/Foo_(bar).") == \
+        ["https://example.org/md", "https://en.example.org/wiki/Foo_(bar)"]
+
+
+def test_review_6_the_same_missing_url_twice_is_one_guess():
+    g = P.Guard({})
+    for _ in range(2):
+        u = f"https://{HOST}/missing"
+        g.judge(P.Call("fetch_page", {"url": u}, {"error": "HTTPStatusError: 404", "http_status": 404}, False),
+                g.before("fetch_page", {"url": u}))
+    assert g.guesses(HOST) == 1
+    assert g.before("fetch_page", {"url": f"https://{HOST}/new"}).refusal is None
+    u = f"https://{HOST}/other"
+    g.judge(P.Call("fetch_page", {"url": u}, {"error": "HTTPStatusError: 404", "http_status": 404}, False),
+            g.before("fetch_page", {"url": u}))
+    assert g.before("fetch_page", {"url": f"https://{HOST}/new"}).refusal is not None
+
+
+def test_review_7_a_429_or_a_404_after_a_redirect_is_the_answering_host_s():
+    site = Hosts()
+    script = [[call("fetch_page", url="https://entry.example.org/start")],    # -> limited.example.org: 429
+              [call("fetch_page", url="https://limited.example.org/again")],  # refused: it waits
+              [call("fetch_page", url="https://entry.example.org/old")],      # -> other.example.org/gone: 404
+              [call("finish", report="- [not done] limited asked to wait")]]
+    rec, _, _ = run(script, site=site, objective="Read https://entry.example.org/start and "
+                    "https://limited.example.org/again and https://entry.example.org/old")
+    g = P.Guard(rec.state)
+    assert g.paused("limited.example.org") and not g.paused("entry.example.org")
+    assert g.paused("limited.example.org")["seconds"] == 30                  # the answer's own Retry-After
+    assert "https://limited.example.org/again" not in site.asked
+    dead = {(d["host"], d["path"]) for d in rec.state.get("route_dead_paths") or []}
+    assert ("other.example.org", "/gone") in dead and ("entry.example.org", "/old") not in dead
+    failed = next(s for s in rec.steps if s.tool == "fetch_page")
+    assert failed.ok is False
+
+
+def test_review_8_calls_refused_while_a_host_waits_are_no_repeats_for_r4():
+    from scout.agent import Scout
+    now = [1000.0]
+
+    class Clocked(FakeLLM):
+        def chat(self, role, messages, **kw):
+            if role == "planner":
+                now[0] += 2                                                   # each planner turn: 2 s later
+            return super().chat(role, messages, **kw)
+    site = Hosts(retry="5")
+    busy = "https://limited.example.org/final"
+    llm = Clocked([[call("fetch_page", url=busy)]] * 4 + [[call("finish", report="- [not done] it asked to wait")]])
+    rec = TaskRecord.create(f"Read {busy}", tor=False)
+    s = Scout(rec, llm=llm, client_factory=site.client, web_search_fn=searcher())
+    s._noprog.clock = lambda: now[0]
+    rec = s.run()
+    fetches = [st for st in rec.steps if st.tool == "fetch_page"]
+    assert [("answered 429" in st.summary) for st in fetches] == [False, True, True, False]
+    assert site.asked.count(busy) == 2                                        # the retry after its 5 s went out
+    assert "You already made this exact" not in fetches[-1].summary
+
+
+def test_review_9_new_text_at_a_url_read_before_is_new():
+    g = P.Guard({})
+
+    def j(tool, text):
+        return g.judge(P.Call(tool, {"url": OVERVIEW}, {"url": OVERVIEW, "markdown": text}, True)).verdict
+    assert j("fetch_page", "The price is 10 euro. " * 20) == P.NEW
+    assert j("fetch_page", "The price is 12 euro. " * 20) == P.NEW            # it changed
+    assert j("fetch_page", "The price is 12 euro. " * 20) == P.STALE          # unchanged
+    assert j("browser_open", "another rendering of the page " * 20) == P.STALE   # the same URL, another reader
+    assert j("browser_open", "the page after a click on 'More' " * 20) == P.NEW   # the browser's own page changed
+
+
+def test_review_10_records_with_the_same_title_and_other_dois_are_other_works():
+    g = P.Guard({})
+
+    def j(*papers):
+        return g.judge(P.Call("search_papers", {"query": "q"}, {"results": list(papers)}, True)).verdict
+    assert j({"title": "Editorial", "doi": "10.1/a"}) == P.NEW
+    assert j({"title": "Editorial", "doi": "10.1/b"}) == P.NEW
+    assert j({"title": "Editorial", "doi": "10.1/b"}) == P.STALE
+    assert j({"title": "editorial"}) == P.STALE                                 # no identifier: the title decides
+    assert j({"title": "Another one"}) == P.NEW
+
+
+def test_review_11_a_campaign_session_after_an_interrupted_turn_starts_without_the_old_peak():
+    state: dict = {}
+    g = P.Guard(state)
+    stale_search(g, P.NUDGE_STREAK)                       # four stale steps, and the turn never ended
+    g2 = P.Guard(json.loads(json.dumps(state)))
+    g2.new_session()
+    stale_search(g2, 1, q="next")
+    assert g2.after_turn() is None
+
+
+def test_review_12_a_guard_close_with_nothing_new_found_stays_failed():
+    script = [[call("web_search", query=f"nothing {i}")] for i in range(P.NUDGE_STREAK + P.FINISH_GRACE)]
+    script += ["I keep looking."] * (P.FINISH_TURNS + 1)
+    rec, _, _ = run(script, default="- [not done] nothing found")
+    assert rec.pause_reason == "no-progress" and rec.status == "failed"
