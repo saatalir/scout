@@ -49,6 +49,20 @@ class AgentError(HypervisorError):
     """The guest agent did not answer (not installed, no channel, the domain not running)."""
 
 
+def parse_vol_list(text: str) -> list[str]:
+    """`virsh vol-list --pool P`'s table: a " Name  Path" header, a line of dashes, then one row per volume."""
+    lines = text.splitlines()
+    rule = next((i for i, ln in enumerate(lines) if ln.strip() and set(ln.strip()) == {"-"}), None)
+    names = []
+    for ln in lines[rule + 1 if rule is not None else 0:]:
+        row = ln.strip()
+        if not row:
+            continue
+        name, sep, path = row.rpartition(" ")
+        names.append(name.strip() if sep and path.startswith("/") else row)
+    return names
+
+
 # -- the hypervisor ----------------------------------------------------------------------------------------------
 
 @dataclass
@@ -350,8 +364,10 @@ class Libvirt:
 
     # -- volumes -------------------------------------------------------------------------------------------------------
     def volumes(self, pool: str) -> list[str]:
-        r = self.virsh("vol-list", "--pool", pool, "--name")
-        return [ln.strip() for ln in r.stdout.decode(errors="replace").splitlines() if ln.strip()]
+        """The pool's volume names. virsh's vol-list has no --name (only list and pool-list do): its table is read,
+        the name being each row less its path (the last column)."""
+        r = self.virsh("vol-list", "--pool", pool)
+        return parse_vol_list(r.stdout.decode(errors="replace"))
 
     def vol_path(self, pool: str, volume: str) -> str | None:
         r = self.virsh("vol-path", "--pool", pool, volume, check=False)

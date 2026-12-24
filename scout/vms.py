@@ -1278,6 +1278,26 @@ def _w_agent_why_not(c: Context) -> str | None:
     return None if why is None else f"the agent does not answer ({scrub(why, 120)})"
 
 
+def _w_channel_why_not(c: Context) -> str | None:
+    if c.flags.get("no-boot"):
+        return "the VM did not boot after its start"
+    if c.info().channel:
+        return "the domain already has the agent's channel"
+    return None
+
+
+def _w_channel(c: Context) -> str:
+    """A VM made by hand often has qemu-guest-agent installed (Ubuntu's cloud images do) and no virtio channel for
+    it, so the agent never starts: the channel goes into the definition and the domain starts again (the package's
+    udev rule starts the agent once the port is there). When the agent still does not answer, the next way runs."""
+    how = _restart_with(c, lambda: c.backend.add_channel(c.spec.domain))
+    c.cache.clear()
+    if not _wait_agent(c, BOOT_SECONDS):
+        raise VmError("the channel was added, but no agent answers after the start (qemu-guest-agent is probably "
+                      "not installed in the VM)")
+    return f"shut down ({how}), the agent's virtio channel added to the definition, started; the agent answers"
+
+
 def _w_customize_why_not(c: Context) -> str | None:
     if c.flags.get("no-boot"):
         return "the VM did not boot after its start: an agent installed in it would not help"
@@ -1324,11 +1344,17 @@ def _w_customize(c: Context) -> str:
 def _w_rebuild_why_not(c: Context) -> str | None:
     if not c.allow_rebuild:
         return "a task's startup never rebuilds (the task pauses route-down; `python -m scout vm repair` does it)"
+    if c.state() != "missing" and c.info().data_disk() is None and _ssh_kind(c.ssh()) == "connected":
+        return (f"the VM works over ssh and has no data disk: a rebuild would lose {LOST_WITHOUT_DATA}; it is done "
+                f"only when asked (`python -m scout vm rebuild {c.spec.name}`)")
     return None
 
 
 BOOTSTRAP: tuple[Way, ...] = (
     Way("agent", "the guest agent already answers", _w_agent_why_not, lambda c: "the agent answers"),
+    Way("channel", "the domain has no virtio channel for the agent: added to its definition, the domain started "
+                   "again (an agent installed in the VM then answers)", _w_channel_why_not, _w_channel,
+        disruptive=True),
     Way("virt-customize", "the package installed into the shut-down OS disk by virt-customize on the hypervisor (with "
                           "`sudo -n` when plain fails and sudo needs no password); the virtio channel added to the "
                           "domain's definition when it is missing", _w_customize_why_not, _w_customize,

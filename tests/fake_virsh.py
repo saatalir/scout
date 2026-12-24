@@ -284,7 +284,12 @@ def volume(cmd: str, rest: list[str], pos: list[str]) -> None:
     folder = POOLS / pool
     folder.mkdir(parents=True, exist_ok=True)
     if cmd == "vol-list":
-        print("\n".join(sorted(p.name for p in folder.iterdir())))
+        if "--name" in rest:                                  # virsh 12 has none (only list and pool-list do)
+            die("error: command 'vol-list' doesn't support option --name")
+        print(" Name   Path\n" + "-" * 30)
+        for v in sorted(folder.iterdir()):
+            print(f" {v.name}   {v}")
+        print()
         return
     name = pos[1] if cmd == "vol-create-as" else pos[0]
     p = folder / name

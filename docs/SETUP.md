@@ -728,11 +728,23 @@ ssh -i ~/.ssh/scout_hypervisor_ed25519 -- <hv-user>@<hypervisor> virsh -c qemu:/
 
 Then in `.env`: `SCOUT_HYPERVISOR_HOST=<hypervisor>`, `SCOUT_HYPERVISOR_USER=<hv-user>`,
 `SCOUT_HYPERVISOR_KEY=~/.ssh/scout_hypervisor_ed25519`, and `SCOUT_VM_DOMAIN=<the VM's libvirt name>` when it is not
-`browser-vm` (`virsh list --all` shows it). If the hypervisor's own ssh is Tailscale SSH in check mode, switch it to
-plain key login: a browser approval would stop Scout. Optional, they widen what Scout can repair: `virt-customize`
+`browser-vm` (`virsh list --all` shows it). If the hypervisor's own ssh is Tailscale SSH in check mode, a browser approval would stop Scout: give Scout plain
+key login instead. Tailscale SSH keeps port 22 on the tailnet, so run OpenSSH's server on another port, key-only and
+for that user only (a drop-in in `/etc/ssh/sshd_config.d/`: `Port 2222`, `PasswordAuthentication no`,
+`AllowUsers <hv-user>`), and name it in your own `~/.ssh/config` (`Host <alias>`, `HostName <hypervisor>`,
+`Port 2222`); `SCOUT_HYPERVISOR_HOST=<alias>`. Record its host key after comparing the fingerprint with the one the
+hypervisor itself shows (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` there). Optional, they widen what Scout can repair: `virt-customize`
 (package `guestfs-tools`) and a seed tool (`cloud-image-utils` or `genisoimage`) on the hypervisor; passwordless
 `sudo` for that user lets virt-customize open disks the libvirt group cannot. Scout finds out what is there and
 chooses its way; it assumes nothing.
+
+**Reaching root in a VM made by hand.** Ubuntu's cloud images carry `qemu-guest-agent`, but a domain defined
+without the agent's virtio channel never starts it: Scout adds the channel to the definition and starts the
+domain once again (the `channel` way), then runs setup.sh and moves `/home/scout` to a data disk in the VM's
+pool through the agent. A repair never rebuilds a VM that still works over ssh and has no data disk (a rebuild
+would lose its profiles, the PIA secrets and its tailnet identity); only `python -m scout vm rebuild <name>`
+does. Live, 2026-12-24: a hand-made VM went from no agent to every check OK in about seven minutes, its
+profiles, PIA secrets and tailnet identity kept.
 
 **What Scout does then, by itself** (`SCOUT_VM_MANAGE=auto`, the default; `report` = only say, `off` = nothing).
 The VM is declared in `config/vms.yaml` (memory, vCPUs, the pinned Ubuntu cloud image, a data disk for

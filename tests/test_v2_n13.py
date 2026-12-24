@@ -225,7 +225,7 @@ def test_the_tables_are_well_formed():
     assert called == set(repairs), set(repairs) - called              # a finding calls for every repair
     assert [r.name for r in vms.REPAIRS if r.disruptive] == ["set-resources", "run-setup", "move-home", "rebuild"]
     assert [r.name for r in vms.REPAIRS if not r.at_startup] == ["rebuild"]
-    assert [w.name for w in vms.BOOTSTRAP] == ["agent", "virt-customize", "rebuild"]
+    assert [w.name for w in vms.BOOTSTRAP] == ["agent", "channel", "virt-customize", "rebuild"]
     assert all(w.meaning and callable(w.why_not) and callable(w.run) for w in vms.BOOTSTRAP)
     assert set(vms.BACKENDS) == {"libvirt"}
     for method in ("state", "info", "start", "shutdown", "set_resources", "define", "attach_disk", "guest_exec",
@@ -654,10 +654,56 @@ def test_a_way_that_does_not_apply_says_why(lab):
     decl, ctxs = vms._contexts(None)
     c = ctxs[0]
     assert vms.BOOTSTRAP[0].why_not(c) is None                          # the agent answers: the first way applies
+    assert "already has the agent's channel" in vms.BOOTSTRAP[1].why_not(c)
     c.flags["no-boot"] = True
     assert "did not boot" in vms.BOOTSTRAP[1].why_not(c)
+    assert "did not boot" in vms.BOOTSTRAP[2].why_not(c)
     c.allow_rebuild = False
-    assert "startup never rebuilds" in vms.BOOTSTRAP[2].why_not(c)
+    assert "startup never rebuilds" in vms.BOOTSTRAP[3].why_not(c)
+
+
+def test_an_agent_installed_without_its_channel_gets_the_channel_and_one_restart(lab):
+    """Live, 2026-12-24: a VM made by hand had qemu-guest-agent installed and no virtio channel; Scout found no way
+    to root. The channel way adds it, starts the domain again, and nothing else runs."""
+    healthy(lab)
+    d = lab.dom()
+    d["channel"] = False
+    lab.put_dom(d)
+    lab.tool("virt-customize", on=False)
+    r = vms.repair()
+    act = next(a for a in r[0].actions if a.repair == "bootstrap-agent")
+    assert act.outcome == "ok" and act.detail.startswith("channel:"), act.detail
+    assert "agent: the agent does not answer" in act.detail
+    verbs = lab.virsh_verbs()
+    assert verbs.count("shutdown") == 1 and "attach-device" in verbs and "vol-clone" not in verbs
+    assert lab.dom()["channel"] and lab.dom()["state"] == "running"
+    assert all_ok(r)[0], all_ok(r)[1]
+
+
+def test_a_working_vm_with_no_data_disk_is_never_rebuilt_by_a_repair(lab):
+    """Live, 2026-12-24: with no way to root, `vm repair` went on to a rebuild of a working VM with no data disk
+    (it would have lost the profiles, the PIA secrets and the tailnet identity); only the virsh version stopped it.
+    A repair now says why and leaves it; `vm rebuild` is the person's or the job's explicit step."""
+    healthy(lab)
+    _no_agent(lab)
+    lab.tool("virt-customize", on=False)
+    lab.tool("cloud-localds")
+    d = lab.dom()
+    d["disks"] = [x for x in d["disks"] if x["serial"] != "scout-data"]
+    lab.put_dom(d)
+    r = vms.repair()
+    act = next(a for a in r[0].actions if a.repair == "bootstrap-agent")
+    assert act.outcome == "failed", act.detail
+    assert "rebuild: the VM works over ssh and has no data disk" in act.detail
+    assert "vol-clone" not in lab.virsh_verbs() and lab.dom()["state"] == "running"
+
+
+def test_the_pool_s_volumes_are_read_from_virsh_s_table():
+    from scout.vm_libvirt import parse_vol_list
+    table = (" Name         Path\n----------------------------------------------\n"
+             " disk.qcow2   /home/x/scout-vm/disk.qcow2\n seed.iso     /home/x/scout-vm/seed.iso\n\n")
+    assert parse_vol_list(table) == ["disk.qcow2", "seed.iso"]
+    assert parse_vol_list(" Name   Path\n--------------\n\n") == []
 
 
 # -- rebuild -----------------------------------------------------------------------------------------------------
