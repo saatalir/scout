@@ -594,6 +594,9 @@ def test_phase_7_runs_against_the_mock_server_and_says_what_it_skipped(tmp_path)
     assert set(rows) == {"f01-misbehaving-downloads", "f02-refused-publisher-free-copy", "l01-lead-retried-and-closed"}
     assert all(row["error"] is None for row in rows.values()), rows
     assert rows["l01-lead-retried-and-closed"]["checks"]["no_model_call"]
+    steps = [st for f in (run_dir / "tasks").glob("*/task.json") for st in json.loads(f.read_text())["steps"]]
+    tools = {st["tool"] for st in steps}
+    assert steps and tools <= {"save_to_library", "finish"}, tools     # only the fixtures: never the network
     summary = (run_dir / "summary.md").read_text()
     assert "| s01-sign-in-local-site | skip | skipped | 0 | 0s | needs browser |" in summary
     assert "| k02-desktop-fixture-app | skip | skipped | 0 | 0s | needs desktop |" in summary

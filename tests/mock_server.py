@@ -35,12 +35,12 @@ def _fake_args(schema: dict) -> dict:
     return out
 
 
-LOOPBACK_URL = re.compile(r"http://127\.0\.0\.1:\d+/[^\s)\"',]+")
+LOOPBACK_URL = re.compile(r"http://(?:127\.0\.0\.1|localhost):\d+/[^\s)\"',]+")
 
 
 def _loopback_urls(msgs: list[dict]) -> list[str]:
-    """The made-up local files an objective names (gate G5's fixtures): the mock files them first, so an offline
-    eval run of those tasks reaches its fixture and never the network."""
+    """The made-up local files an objective names (gate G5's fixtures): the mock files each of them, then finishes,
+    so an offline eval run of those tasks reaches its fixture and never the network."""
     text = " ".join(str(m.get("content") or "") for m in msgs if m.get("role") == "user")
     return list(dict.fromkeys(u.rstrip(".") for u in LOOPBACK_URL.findall(text)))
 
@@ -60,6 +60,8 @@ def _reply(body: dict) -> dict:
             fn, args = "finish", {"summary": "done"}
         elif "save_to_library" in names and tool_turns < len(local):
             fn, args = "save_to_library", {"url": local[tool_turns], "title": "test", "kind": "other"}
+        elif local and "finish" in names:
+            fn, args = "finish", {"summary": "done"}
         elif last.get("role") == "tool" and "finish" not in names:
             return {"role": "assistant", "content": "Summary: gas demand rose; storage is above average."}
         else:
