@@ -43,3 +43,57 @@ def test_15_good_citations_still_load(tmp_path):
     rec = TaskRecord.create("x", tor=False)
     rec.targets = [t]
     assert targets.outcomes(rec)[0]["outcome"] == "lead"
+
+
+# -- 1: a redirected 404 never proves an absence ------------------------------------------------------------------
+
+def _redirecting(request: httpx.Request) -> httpx.Response:
+    u = request.url
+    if u.host == "www.ebi.ac.uk":
+        return httpx.Response(200, json={"resultList": {"result": []}})
+    if u.host == "doi.org":                                   # the DOI is registered: doi.org redirects
+        return httpx.Response(302, headers={"location": "https://pub.example/landing/gone"})
+    if u.host == "arxiv.org":                                 # arXiv's PDF moved to a CDN that has lost it
+        return httpx.Response(301, headers={"location": "https://cdn.example/files/x.pdf"})
+    return httpx.Response(404, text="not here")
+
+
+def _run(script, handler):
+    rec = TaskRecord.create("get the paper", tor=False)
+    return Scout(rec, llm=FakeLLM(script), client_factory=mock(handler)).run()
+
+
+FINISH = call("finish", report="[not done] the paper")
+
+
+def test_1_a_doi_redirected_to_a_publisher_404_stays_open():
+    rec = _run([[call("download_file", url="https://pub.example/paper.pdf", doi="10.9999/moved",
+                      expected_kind="pdf")], [FINISH]], _redirecting)
+    [ld] = rec.leads
+    assert ld["status"] == "open" and ld["reason"] != "absent", ld
+
+
+def test_1_an_arxiv_pdf_redirected_to_a_cdn_404_stays_open():
+    rec = _run([[call("download_file", url="https://arxiv.org/abs/2401.00001", arxiv="2401.00001",
+                      expected_kind="pdf")], [FINISH]], _redirecting)
+    [ld] = rec.leads
+    assert ld["status"] == "open" and ld["reason"] != "absent", ld
+
+
+def test_1_the_authorities_own_404_still_proves_it():
+    def own(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "www.ebi.ac.uk":
+            return httpx.Response(200, json={"resultList": {"result": []}})
+        return httpx.Response(404, text="no such thing")
+    rec = _run([[call("download_file", url="https://arxiv.org/abs/2401.00002", arxiv="2401.00002",
+                      expected_kind="pdf")], [FINISH]], own)
+    assert rec.leads[0]["closed_by"] == "absent"
+    rec = _run([[call("download_file", url="https://pub.example/p.pdf", doi="10.9999/never",
+                      expected_kind="pdf")], [FINISH]], own)
+    assert rec.leads[0]["closed_by"] == "absent"
+    # a URL-only file: a redirect to another path that answers 404 is not the URL's own answer
+    seen = [leads.Seen(httpx.HTTPStatusError("x", request=httpx.Request("GET", "https://h.example/new/f.csv"),
+                                             response=httpx.Response(404, request=httpx.Request(
+                                                 "GET", "https://h.example/new/f.csv"))),
+                       "https://h.example/new/f.csv", "asked")]
+    assert leads.proven_absent(seen, leads.Want(url="https://h.example/f.csv"), {}) == []

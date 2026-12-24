@@ -209,17 +209,35 @@ def _doi_registry(s: Seen, want: Want, answers: dict) -> str | None:
     return None
 
 
+ARXIV_HOSTS = ("arxiv.org", "export.arxiv.org")
+
+
 def _arxiv(s: Seen, want: Want, answers: dict) -> str | None:
-    if want.arxiv and s.source == "arxiv" and s.status in (404, 410):
+    """arXiv's own answer for the id's own PDF: the final URL is still on arXiv and names the id (a redirect to a
+    CDN or a mirror that answers 404 proves nothing)."""
+    if not (want.arxiv and s.source == "arxiv" and s.status in (404, 410)) or _redirected(s):
+        return None
+    from urllib.parse import urlparse
+    path = urlparse(s.url or "").path
+    ident = norm_arxiv(want.arxiv) or ""
+    if _host(s.url) in ARXIV_HOSTS and ident and norm_arxiv(re.sub(r"^/(pdf|abs)/", "", path)) == ident:
         return "arxiv"
     return None
 
 
 def _own_host(s: Seen, want: Want, answers: dict) -> str | None:
+    """The URL's own answer: the 404 came for the URL asked itself, not for a place it redirected to."""
     if "url" in want.identifiers() and s.source in ("asked", "asked-free", "in progress") \
-            and s.status in (404, 410) and _host(s.url) == _host(want.url):
+            and s.status in (404, 410) and not _redirected(s) and norm_url(s.url) == norm_url(want.url):
         return "url"
     return None
+
+
+def _redirected(s: Seen) -> bool:
+    """Whether the failed answer came after a redirect (httpx keeps the chain on the response)."""
+    if isinstance(s.x, httpx.HTTPStatusError):
+        return bool(s.x.response.history)
+    return False
 
 
 @dataclass(frozen=True)

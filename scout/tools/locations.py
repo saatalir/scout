@@ -116,13 +116,24 @@ def _asked(free: bool) -> Callable[[httpx.Client, Ids], list[Location]]:
     return find
 
 
+def own_status(r: httpx.Response, asked: str) -> int | None:
+    """N4: the status the asked URL's own host gave, never one a redirect led to: the first answer of the chain when
+    its request was the URL asked (doi.org's 302 to a publisher that answers 404 is doi.org's 302), else None."""
+    first = r.history[0] if r.history else r
+    try:
+        same = host_of(str(first.request.url)) == host_of(asked)
+    except RuntimeError:                       # a response made without a request: only the status is known
+        same = not r.history
+    return first.status_code if same else None
+
+
 def _landing(client: httpx.Client, ids: Ids) -> list[Location]:
     for page in [p for p in (ids.url, f"https://doi.org/{ids.doi}" if ids.doi else None) if p]:
         try:
             r = client.get(page)
         except Exception:  # noqa: BLE001 - one page failing must not stop the next
             continue
-        ids.memo.setdefault("answers", {})[page] = r.status_code      # N4: doi.org's 404 proves no such DOI
+        ids.memo.setdefault("answers", {})[page] = own_status(r, page)  # N4: doi.org's own 404 proves no such DOI
         if r.status_code == 200 and "html" in r.headers.get("content-type", ""):
             return [Location(u, "landing", False) for u in web._landing_pdf_links(r.text, str(r.url))]
     return []
