@@ -37,6 +37,7 @@ from .library import find_existing, norm_arxiv, norm_doi, norm_url, read_front_m
 MAX_TARGETS = 200
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TEXT_CHARS = 1000
+DOI_RE = re.compile(r"10\.\d{4,9}/\S+")
 DOI_IN_TEXT = re.compile(r"\b(10\.\d{4,9}/[^\s\"'<>,;]+[^\s\"'<>,;.)\]])", re.I)
 ARXIV_IN_TEXT = re.compile(r"\barxiv[:\s/]*(\d{4}\.\d{4,5})(v\d+)?\b", re.I)
 
@@ -81,8 +82,8 @@ def _year(v: Any) -> int:
 
 def _doi(v: Any) -> str:
     d = norm_doi(_text(300)(v))
-    if not d or not d.startswith("10."):
-        raise ValueError("must be a DOI (10.xxxx/...)")
+    if not d or not DOI_RE.fullmatch(d):
+        raise ValueError("must be a DOI (10.xxxx/...: a registrant code of 4 to 9 digits, a slash, a suffix)")
     return d
 
 
@@ -103,8 +104,14 @@ def _isbn(v: Any) -> str:
 
 def _url(v: Any) -> str:
     s = _text(2000)(v)
-    if not re.match(r"https?://[^\s/]+", s):
-        raise ValueError("must be an http(s) URL")
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(s)
+        host, _ = parts.hostname, parts.port         # an unbalanced [ or a bad port raises here, not later
+    except ValueError:
+        raise ValueError("must be an http(s) URL (its host part cannot be read)") from None
+    if parts.scheme not in ("http", "https") or not host or " " in s:
+        raise ValueError("must be an http(s) URL with a host")
     return s
 
 
