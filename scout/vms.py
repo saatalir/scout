@@ -1251,7 +1251,9 @@ REPAIRS: tuple[Repair, ...] = (
            _r_install_key),
     Repair("update-helper", "install the helper into the Scout user's ~/.local/bin over Scout's own ssh (no root)",
            _r_update_helper),
-    Repair("run-setup", "run setup.sh as root through the agent, with the files of SETUP.md §5.4", _r_run_setup),
+    # disruptive: apt may upgrade tor or podman (their services restart) and the desktop image is rebuilt
+    Repair("run-setup", "run setup.sh as root through the agent, with the files of SETUP.md §5.4", _r_run_setup,
+           disruptive=True),
     Repair("move-home", "move /home/<user> to a data disk once (copy, compare, fstab, compare, remove the old copy)",
            _r_move_home, disruptive=True),
     Repair("rebuild", "a fresh OS disk from the pinned image, the same data disk, cloud-init with a host key Scout "

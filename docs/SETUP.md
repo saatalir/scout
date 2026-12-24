@@ -760,7 +760,7 @@ first while it can still be reached; one that cannot be reached at all is rebuil
 says what was lost: the PIA secrets (your one step again, §7.4) and the tailnet identity (`sudo tailscale up` on the
 new VM's console).
 
-**Limits.** Scout never stops, resizes, moves or rebuilds a VM a live task uses (it waits, and says so); never
+**Limits.** Scout never stops, resizes, moves `/home` on, reruns `setup.sh` on or rebuilds a VM a live task uses (it waits, and says so; starting it, keys and the helper go ahead); never
 touches an undeclared domain; never reads, copies out or prints a secret's value or a private key; never opens a
 port beyond the VM's loopback. Every action is one line in `$SCOUT_HOME/vms.log` (what, why, how long, the outcome).
 

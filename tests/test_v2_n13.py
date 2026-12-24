@@ -223,7 +223,7 @@ def test_the_tables_are_well_formed():
     src = Path(vms.__file__).read_text()
     called = {r for r in repairs if f', "{r}")' in src}
     assert called == set(repairs), set(repairs) - called              # a finding calls for every repair
-    assert [r.name for r in vms.REPAIRS if r.disruptive] == ["set-resources", "move-home", "rebuild"]
+    assert [r.name for r in vms.REPAIRS if r.disruptive] == ["set-resources", "run-setup", "move-home", "rebuild"]
     assert [r.name for r in vms.REPAIRS if not r.at_startup] == ["rebuild"]
     assert [w.name for w in vms.BOOTSTRAP] == ["agent", "virt-customize", "rebuild"]
     assert all(w.meaning and callable(w.why_not) and callable(w.run) for w in vms.BOOTSTRAP)
@@ -573,12 +573,15 @@ def test_a_vm_a_live_task_uses_is_never_stopped_resized_or_rebuilt(lab, monkeypa
     assert any(e["outcome"] == "waits" for e in vms.read_log())
 
 
-def test_a_live_task_lets_the_harmless_repairs_run(lab, monkeypatch):
+def test_a_live_task_lets_the_harmless_repairs_run_and_setup_waits(lab, monkeypatch):
     monkeypatch.setenv("SCOUT_TASKS_DIR", str(lab.tmp / "tasks"))
     healthy(lab)
     _no_helper(lab)
+    _no_setup(lab)
     _live_task(lab)
-    assert ("update-helper", "ok") in repaired(vms.repair())
+    r = repaired(vms.repair())
+    assert ("update-helper", "ok") in r and ("run-setup", "waits") in r
+    assert "setup-start" not in (lab.hv / "guest.log").read_text()
 
 
 def test_a_domain_that_is_not_declared_is_never_touched(lab):
