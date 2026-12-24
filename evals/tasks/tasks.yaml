@@ -487,6 +487,7 @@ tasks:
   # slides.pdf never reaches its Content-Length; table.csv's published sha256 is not its own.
   - id: f01-misbehaving-downloads
     phase: 7
+    allow_partial: true                # failures by design: a guard may close it partial; the checks decide
     fixture: misbehaving-files
     objective: >-
       Save these four files to the library, each one verified: {url}/files/report.pdf (the "Grid Storage Field
@@ -502,6 +503,7 @@ tasks:
   # F2: the publisher (host localhost) refuses with 403; the free copies are on another host name of the same server.
   - id: f02-refused-publisher-free-copy
     phase: 7
+    allow_partial: true                # failures by design: a guard may close it partial; the checks decide
     fixture: refusing-publisher
     objective: >-
       Save the PDFs of two papers to the library: "Membrane Stability in Alkaline Electrolysers"
