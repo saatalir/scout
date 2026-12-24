@@ -981,3 +981,18 @@ def test_without_a_hypervisor_the_startup_says_the_one_time_step(lab, monkeypatc
     monkeypatch.setenv("SCOUT_HYPERVISOR_HOST", "")
     out = vms.at_startup(_startup_report(lab, ("vm-ssh",)))
     assert out.pause is None and any("SETUP.md §5.7" in n for n in out.notes) and lab.calls() == []
+
+
+def test_a_rebuild_never_leaves_a_data_disk_it_was_not_told_about(lab):
+    healthy(lab)
+    lab.tool("cloud-localds")
+    d = lab.dom()
+    pool = lab.hv / "pools" / "default"
+    (pool / "browser-vm-data.qcow2").rename(pool / "my-own-disk.qcow2")
+    for x in d["disks"]:
+        if x.get("serial") == "scout-data":
+            x["source"] = str(pool / "my-own-disk.qcow2")
+    lab.put_dom(d)
+    r = vms.repair(force_rebuild=True)
+    assert r[0].actions[0].outcome == "failed" and "my-own-disk.qcow2" in r[0].actions[0].detail
+    assert "undefine" not in lab.virsh_verbs() and "vol-clone" not in lab.virsh_verbs()
