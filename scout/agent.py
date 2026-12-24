@@ -703,6 +703,9 @@ class Scout:
 
     def _download(self, client: httpx.Client, a: dict) -> Any:
         existing = find_existing(url=a["url"])
+        if existing is None and (a.get("doi") or a.get("arxiv")):    # N5: a work the library holds with its file
+            known = find_existing(doi=a.get("doi"), arxiv=a.get("arxiv"))
+            existing = known if known and known.get("file") else None
         if existing:
             return {"already_in_library": True, "item": existing["path"], "title": existing.get("title"),
                     "has_file": bool(existing.get("file")), "note": DONE_NOTE}

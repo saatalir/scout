@@ -296,3 +296,143 @@ def test_14_merging_an_outage_into_a_captcha_lead_brings_its_replay():
     [ld] = parent.leads
     assert ld["reason"] == "outage" and ld["replay"]["args"]["url"] == "https://files.example/data.csv"
     assert leads.automatable(ld) and ld["retry_at"]
+
+
+# -- 3: an interrupted `complete` never publishes a half-made or unlinked task -------------------------------------
+
+def _short(tmp_path, approvals="deny") -> TaskRecord:
+    rec = _rec_with(tmp_path, "- {id: d, citation: {url: 'https://files.example/data.csv'}}\n")
+    rec.approvals = approvals
+    rec.status, rec.pause_reason = "partial", "step-cap"
+    rec.save()
+    return rec
+
+
+def test_3_a_failure_before_the_link_leaves_no_task_and_a_retry_makes_one(tmp_path, monkeypatch):
+    old = _short(tmp_path)
+    real_save = TaskRecord.save
+    calls = {"n": 0}
+
+    def failing(self):
+        if self.id == old.id:
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise OSError("disk full")
+        return real_save(self)
+    monkeypatch.setattr(TaskRecord, "save", failing)
+    with pytest.raises(OSError):
+        complete.make(old.id)
+    assert TaskRecord.list_ids() == [old.id]                       # nothing runnable was published
+    assert not TaskRecord.load(old.id).state.get("completed_by")
+    new = complete.make(old.id)                                    # the retry makes exactly one
+    assert sorted(TaskRecord.list_ids()) == sorted([old.id, new.id])
+    assert new.approvals == "deny" and TaskRecord.load(old.id).state["completed_by"] == [new.id]
+
+
+def test_3_a_failure_after_the_link_is_finished_by_the_next_complete(tmp_path, monkeypatch):
+    old = _short(tmp_path)
+    real_replace = complete.os.replace
+
+    def failing(src, dst):
+        if str(src).endswith(complete.STAGING + "/" + str(dst).rsplit("/", 1)[-1]):
+            raise OSError("interrupted")
+        return real_replace(src, dst)
+    monkeypatch.setattr(complete.os, "replace", failing)
+    with pytest.raises(OSError):
+        complete.make(old.id)
+    linked = TaskRecord.load(old.id).state
+    [nid] = linked["completed_by"]
+    assert linked["completing"]["id"] == nid and TaskRecord.list_ids() == [old.id]   # linked, not yet visible
+    staged = (old.dir / complete.STAGING / nid / "task.json").read_text()
+    assert '"approvals": "deny"' in staged and f'"completes": "{old.id}"' in staged  # whole before it was written
+    monkeypatch.setattr(complete.os, "replace", real_replace)
+    new = complete.make(old.id)
+    assert new.id == nid and new.approvals == "deny" and len(TaskRecord.list_ids()) == 2
+    assert "completing" not in TaskRecord.load(old.id).state
+    with pytest.raises(complete.CompleteError, match="already completed"):
+        complete.make(old.id)
+
+
+# -- 7: what is missing is computed inside the lock -----------------------------------------------------------------
+
+def test_7_a_filing_just_before_the_lock_is_seen(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    old = _short(tmp_path)
+    leads.from_fetch(old, {"url": "https://files.example/data.csv"},
+                     {"seen": [leads.Seen(httpx.ConnectError("down"), "https://files.example/data.csv", "asked")]},
+                     tool="download_file")
+    old.save()
+    real_lock = complete.task_lock
+
+    @contextmanager
+    def late(folder):
+        # another holder of the lock filed the data and closed its lead just before `complete` got the lock
+        rec = TaskRecord.load(old.id)
+        md, _ = save_item(Item(title="Data", source_url="https://files.example/data.csv", kind="dataset"),
+                          task_id=rec.id)
+        rec.files.append(str(md))
+        leads.filed(rec, urls=["https://files.example/data.csv"], doi=None, arxiv=None, item=md.name)
+        rec.save()
+        with real_lock(folder):
+            yield
+    monkeypatch.setattr(complete, "task_lock", late)
+    with pytest.raises(complete.CompleteError, match="nothing is known to be missing"):
+        complete.make(old.id)
+
+
+# -- 8: what was filed meanwhile is neither carried nor fetched again ----------------------------------------------
+
+def test_8_a_lead_filed_from_a_mirror_is_closed_not_carried(tmp_path):
+    rec = _rec_with(tmp_path, "- {id: p, citation: {doi: '10.5555/mirror', title: Mirrored Paper}}\n")
+    leads.from_fetch(rec, {"url": "https://pub.example/orig.pdf", "expected_title": "Mirrored Paper"},
+                     {"seen": [leads.Seen(httpx.ConnectError("down"), "https://pub.example/orig.pdf", "asked")]},
+                     tool="download_file")
+    md, _ = save_item(Item(title="Mirrored Paper", doi="10.5555/mirror", source_url="https://mirror.example/p.pdf",
+                           kind="paper"), task_id=rec.id)
+    rec.files.append(str(md))
+    leads.filed(rec, urls=["https://mirror.example/p.pdf"], doi="10.5555/mirror", arxiv=None, item=md.name)
+    rec.report = "- [not done] Mirrored Paper: the publisher was down"
+    rec.status, rec.pause_reason = "partial", "wall"
+    rec.save()
+    assert leads.open_ones(rec)                                   # the outage lead on the URL is still open
+    with pytest.raises(complete.CompleteError, match="nothing is known to be missing"):
+        complete.make(rec.id)                                     # neither the lead nor the report line comes back
+    assert TaskRecord.list_ids() == [rec.id]
+
+
+def test_8_report_lines_only_without_a_structured_outcome():
+    rec = TaskRecord.create("Find X", tor=False)
+    rec.leads = [{"id": "l1", "status": "closed", "closed_by": "filed", "url": "https://h.example/x", "reason":
+                  "outage", "attempts": 1}]
+    rec.report = "- [not done] X: the host was down"
+    rec.status, rec.pause_reason = "partial", "wall"
+    rec.save()
+    assert complete.missing(TaskRecord.load(rec.id))["not_done"] == []
+
+
+def test_8_download_file_with_a_doi_the_library_holds_fetches_nothing(tmp_path):
+    f = tmp_path / "p.pdf"
+    f.write_bytes(make_pdf("Held Paper"))
+    save_item(Item(title="Held Paper", doi="10.5555/held", kind="paper"), task_id="other", file=f)
+    asked = []
+
+    def h(request):
+        asked.append(str(request.url))
+        return httpx.Response(503)
+    rec = _run([[call("download_file", url="https://pub.example/held.pdf", doi="10.5555/held", expected_kind="pdf")],
+                [call("finish", report="r")]], h)
+    assert asked == [] and "already_in_library" in next(m["content"] for m in rec.messages if m["role"] == "tool")
+
+
+# -- 11: the site profile the browser last moved to is carried ------------------------------------------------------
+
+def test_11_the_saved_site_profile_is_carried_unless_the_task_has_a_slot(tmp_path):
+    old = _short(tmp_path, approvals="auto")
+    old.state["browser_profile"] = "research-site-x"
+    old.save()
+    new = complete.make(old.id)
+    assert new.state["browser_profile"] == "research-site-x" and new.slot is None
+    other = _short(tmp_path, approvals="auto")
+    other.slot, other.state["browser_profile"] = "my-slot", "research-site-x"
+    other.save()
+    assert "browser_profile" not in complete.make(other.id).state
