@@ -189,7 +189,7 @@ Reviewed later by Gemini Neon, oldest first; each review is a fresh `delegate_ta
 | N10 | 10 (1) | builder running |
 | N12 | 12 (2) | builder running |
 | N2 | 10 (2) | builder running |
-| N13 | — | the first review was stopped by OpenAI's safety filter; a reworded retry is running |
+| N13 | 15 (8) | builder running (the first review was stopped by OpenAI's safety filter; the reworded retry went through) |
 | G5 | 11 (2) | builder running |
 
 Merges go into `v2` one at a time, each after the full suite passes on the merge.
