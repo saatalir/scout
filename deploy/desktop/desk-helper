@@ -68,11 +68,17 @@ KEY_DELAY = 0.002               # seconds between typed characters
 MAX_SCROLL_CLICKS = 100         # wheel clicks of one scroll event, each way
 PRESS_ACTIONS = ("click", "press", "activate", "toggle", "jump", "open")   # untranslated names, in this order
 ROLE_PASSWORD_TEXT = 40         # ATSPI_ROLE_PASSWORD_TEXT: checked beside the role name (which may be translated)
+PASSWORD_LABEL = "password field"   # a password field's name in the table: fixed, its own name and description are
+                                    # never read (an app may put the field's contents there)
 
 ENV_FILE = Path("/tmp/desk-session.json")      # written by desktop-entry: the home it chose, the screen size
 CODES = ("failed", "timeout", "changed", "gone", "unsupported", "refused")
 CHANGED = "the element changed; read the table again"
 GONE = "the element is no longer on the screen; read the table again"
+UNSURE = ("the press was sent but its answer was lost: it may or may not have happened; read the screen again "
+          "before pressing again")
+UNSURE_TYPED = ("the text was sent but its answer was lost: it may or may not be in the field; read the screen "
+                "again before typing again")
 
 # Roles as the gate in Scout reads them (scout/computer/gate.py ROLE_KINDS), grouped for the table's order.
 CONTROL_ROLES = frozenset({
@@ -92,6 +98,7 @@ TEXT_ROLES = frozenset({"entry", "entry multi line", "text", "terminal", "docume
 # 7 right).
 BUTTONS = {"left": 1, "middle": 2, "right": 3}
 WHEEL = {"up": 4, "down": 5, "left": 6, "right": 7}
+WHEEL_NAMES = {n: f"wheel_{way}" for way, n in WHEEL.items()}    # held and released as mouse_wheel_up …
 
 # `open`: apps by name (one entry each; the first word of an alias list is how it is shown), folders by Scout's
 # commands.FOLDERS keys (resolved here, never a path from the request).
@@ -208,25 +215,37 @@ def scroll_clicks(dx: int, dy: int) -> list[tuple[int, int]]:
 class X11Screen:
     """The X server through python3-xlib: the root window's pixels, XTest input, what is held, the windows."""
 
-    def __init__(self, display: str | None = None):
-        try:
-            from Xlib import X, XK, display as xdisplay  # noqa: F401
-            from Xlib.ext import xtest  # noqa: F401
-        except ImportError as e:
-            raise Refusal(f"python3-xlib is missing in the image ({e})", "unsupported",
-                          "the image is out of date: close the desktop and open it again (Scout rebuilds it)")
-        from Xlib import X, XK, display as xdisplay
-        from Xlib.ext import xtest
-        self.X, self.XK, self.xtest = X, XK, xtest
-        try:
-            self.d = xdisplay.Display(display)
-        except Exception as e:  # noqa: BLE001
-            raise Refusal(f"cannot reach the virtual screen {display or os.environ.get('DISPLAY')}: {e}", "failed",
-                          "the desktop's screen is not up: close the desktop and open it again")
-        if not self.d.query_extension("XTEST").present:
-            raise Refusal("the X server has no XTest extension", "unsupported", "Xvfb provides it: rebuild the image")
+    def __init__(self, display: str | None = None, *, parts: tuple | None = None):
+        """`parts` (tests): (display, X, XK, xtest) already made, instead of python3-xlib's on `display`."""
+        if parts is not None:
+            self.d, self.X, self.XK, self.xtest = parts
+        else:
+            try:
+                from Xlib import X, XK, display as xdisplay  # noqa: F401
+                from Xlib.ext import xtest  # noqa: F401
+            except ImportError as e:
+                raise Refusal(f"python3-xlib is missing in the image ({e})", "unsupported",
+                              "the image is out of date: close the desktop and open it again (Scout rebuilds it)")
+            from Xlib import X, XK, display as xdisplay
+            from Xlib.ext import xtest
+            self.X, self.XK, self.xtest = X, XK, xtest
+            try:
+                self.d = xdisplay.Display(display)
+            except Exception as e:  # noqa: BLE001
+                raise Refusal(f"cannot reach the virtual screen {display or os.environ.get('DISPLAY')}: {e}",
+                              "failed", "the desktop's screen is not up: close the desktop and open it again")
+            if not self.d.query_extension("XTEST").present:
+                raise Refusal("the X server has no XTest extension", "unsupported",
+                              "Xvfb provides it: rebuild the image")
         self.root = self.d.screen().root
         self._names: dict[int, str] | None = None
+        # What this helper pressed, from key-down to key-up and cleanup: per keysym the physical keycode, whether
+        # that keycode is a borrowed spare (its mapping is given back at the release), and who needs the Shift this
+        # helper pressed for it (`_shift`: the keysyms that need it; Shift goes up when none is left). A Shift that
+        # was already down (held on purpose) is never pressed or released here.
+        self._down: dict[int, tuple[int, bool]] = {}
+        self._shift: set[int] = set()
+        self._shift_code: int | None = None         # the Shift this helper pressed, while `_shift` is not empty
 
     # -- the screen
     def size(self) -> tuple[int, int]:
@@ -267,35 +286,92 @@ class X11Screen:
                 out.append((first + i, True))
         return out
 
-    def key(self, sym: int, press: bool) -> None:
-        """Press or release the key that types keysym `sym`, with Shift when the keysym is on the shifted column
-        (Freefall x11.rs `key`); a keysym on no key borrows a free keycode and gives it back after the release."""
-        kind = self.X.KeyPress if press else self.X.KeyRelease
-        codes = sorted(self._codes_for(sym), key=lambda c: c[1])
-        if codes:
-            code, shift = codes[0]
-            shift_code = self._codes_for(self.XK.string_to_keysym("Shift_L"))[0][0] if shift else None
-            if shift_code and press:
-                self.xtest.fake_input(self.d, self.X.KeyPress, shift_code)
-            self.xtest.fake_input(self.d, kind, code)
-            if shift_code and not press:
-                self.xtest.fake_input(self.d, self.X.KeyRelease, shift_code)
-            return
+    def _shift_codes(self) -> set[int]:
+        out = set()
+        for name in ("Shift_L", "Shift_R"):
+            out |= {code for code, _ in self._codes_for(self.XK.string_to_keysym(name))}
+        return out
+
+    def _shift_held(self) -> bool:
+        """A Shift is down that this helper did not press for a character (held on purpose, or by the person)."""
+        down = {code for code, _ in self._down_codes()}
+        return bool((self._shift_codes() & down) - ({self._shift_code} if self._shift_code is not None else set()))
+
+    def _mapping(self) -> tuple[int, list]:
         first = self.d.display.info.min_keycode
         count = self.d.display.info.max_keycode - first + 1
-        mapping = self.d.get_keyboard_mapping(first, count)
-        spare = next((first + i for i in range(len(mapping) - 1, -1, -1) if not any(mapping[i])), None)
+        return first, self.d.get_keyboard_mapping(first, count)
+
+    def key(self, sym: int, press: bool) -> None:
+        """Press or release the key that types keysym `sym`, with Shift when the keysym is on the shifted column
+        (Freefall x11.rs `key`); a keysym on no key borrows a free keycode and gives it back after the release.
+        The release uses what the press recorded (the same keycode, the same borrowed spare), and a Shift that was
+        already down is left as it is."""
+        if not press:
+            self._key_up(sym)
+            return
+        if sym in self._down:                       # already down (a repeat): the same physical key again
+            self.xtest.fake_input(self.d, self.X.KeyPress, self._down[sym][0])
+            return
+        codes = sorted(self._codes_for(sym), key=lambda c: c[1])
+        if codes:
+            code, shifted = codes[0]
+            if shifted and not self._shift_held():
+                if self._shift_code is None:
+                    shift = sorted(self._shift_codes())
+                    if not shift:
+                        raise Refusal("there is no Shift key on this keyboard map", "unsupported")
+                    self._shift_code = shift[0]
+                    self.xtest.fake_input(self.d, self.X.KeyPress, self._shift_code)
+                self._shift.add(sym)
+            self.xtest.fake_input(self.d, self.X.KeyPress, code)
+            self._down[sym] = (code, False)
+            return
+        first, mapping = self._mapping()
+        borrowed = {code for code, spare in self._down.values() if spare}
+        spare = next((first + i for i in range(len(mapping) - 1, -1, -1)
+                      if not any(mapping[i]) and first + i not in borrowed), None)
         if spare is None:
             raise Refusal("no free keycode for this character", "unsupported")
         per = len(mapping[0]) if mapping else 1
-        if press:
-            self.d.change_keyboard_mapping(spare, [(sym,) * per])
+        self.d.change_keyboard_mapping(spare, [(sym,) * per])
+        self.d.sync()
+        self._down[sym] = (spare, True)
+        self.xtest.fake_input(self.d, self.X.KeyPress, spare)
+
+    def _key_up(self, sym: int) -> None:
+        rec = self._down.pop(sym, None)
+        if rec is None:                             # not pressed by this helper: its ordinary key, nothing more
+            codes = sorted(self._codes_for(sym), key=lambda c: c[1])
+            if codes:
+                self.xtest.fake_input(self.d, self.X.KeyRelease, codes[0][0])
+            return
+        code, spare = rec
+        self.xtest.fake_input(self.d, self.X.KeyRelease, code)
+        if spare:
             self.d.sync()
-            self.xtest.fake_input(self.d, kind, spare)
-        else:
-            self.xtest.fake_input(self.d, kind, spare)
-            self.d.sync()
-            self.d.change_keyboard_mapping(spare, [(0,) * per])
+            self._give_back(code)
+        self._shift.discard(sym)
+        if not self._shift and self._shift_code is not None:
+            self.xtest.fake_input(self.d, self.X.KeyRelease, self._shift_code)
+            self._shift_code = None
+
+    def _give_back(self, code: int) -> None:
+        _, mapping = self._mapping()
+        per = len(mapping[0]) if mapping else 1
+        self.d.change_keyboard_mapping(code, [(0,) * per])
+
+    def reset_keys(self) -> None:
+        """After everything was let go: give back every borrowed keycode and forget what was pressed."""
+        for code, spare in list(self._down.values()):
+            if spare:
+                try:
+                    self._give_back(code)
+                except Exception:  # noqa: BLE001: the next borrow skips a code still mapped
+                    pass
+        self._down.clear()
+        self._shift.clear()
+        self._shift_code = None
 
     def keycode(self, code: int, press: bool) -> None:
         self.xtest.fake_input(self.d, self.X.KeyPress if press else self.X.KeyRelease, code)
@@ -304,6 +380,10 @@ class X11Screen:
         self.d.sync()
 
     # -- what is held
+    def _down_codes(self) -> list[tuple[int, int]]:
+        keys = self.d.query_keymap()
+        return [(byte * 8 + bit, 0) for byte, bits in enumerate(keys) for bit in range(8) if bits & (1 << bit)]
+
     def down_keys(self) -> list[tuple[int, str]]:
         keys = self.d.query_keymap()
         out = []
@@ -326,9 +406,11 @@ class X11Screen:
         return self._names.get(sym)
 
     def down_buttons(self) -> list[int]:
+        """Buttons 1 to 5 as the pointer's mask says (6 and 7 have no mask bit: the helper tracks those itself)."""
         mask = self.root.query_pointer().mask
-        return [n for n, m in ((1, self.X.Button1Mask), (2, self.X.Button2Mask), (3, self.X.Button3Mask))
-                if mask & m]
+        X = self.X
+        return [n for n, m in ((1, X.Button1Mask), (2, X.Button2Mask), (3, X.Button3Mask), (4, X.Button4Mask),
+                               (5, X.Button5Mask)) if mask & m]
 
     # -- windows
     def windows(self) -> list[dict]:
@@ -410,23 +492,34 @@ class AtspiBus:
             raise Refusal(f"the accessibility registry does not answer: {e}", "unsupported",
                           "close the desktop and open it again; screenshots and raw input still work")
 
-    def apps(self) -> list:
-        return [a for a in (self.desktop.get_child_at_index(i) for i in range(self.desktop.get_child_count())) if a]
+    def apps(self):
+        """The apps on the bus, one lookup at a time (the walk checks its budgets before each)."""
+        return self.children(self.desktop)
 
     def info(self, obj) -> Node:
+        """One read of an accessible. The role comes first: for a password field no name or description is asked
+        for (an app may put the field's contents there), only its role, states and rectangle."""
         A = self.A
-        role = obj.get_role()
+        role = int(obj.get_role())
+        role_name = obj.get_role_name() or ""
+        password = role == ROLE_PASSWORD_TEXT or role_name.lower() == "password text"
         states = frozenset(s.value_nick.replace("-", "_") for s in obj.get_state_set().get_states())
         ifaces = frozenset(obj.get_interfaces() or ())
         extents = None
         if "Component" in ifaces:
             r = A.Component.get_extents(obj, A.CoordType.SCREEN)
             extents = (r.x, r.y, r.width, r.height)
-        return Node(int(role), obj.get_role_name() or "", obj.get_name() or "", obj.get_description() or "",
-                    states, ifaces, extents)
+        if password:
+            return Node(role, role_name, "", "", states, ifaces, extents)
+        return Node(role, role_name, obj.get_name() or "", obj.get_description() or "", states, ifaces, extents)
 
-    def children(self, obj) -> list:
-        return [c for c in (obj.get_child_at_index(i) for i in range(obj.get_child_count())) if c is not None]
+    def children(self, obj):
+        """An object's children, one lookup at a time: a node with 10,000 children costs only as many lookups as
+        the walk's budgets let it make."""
+        for i in range(obj.get_child_count()):
+            child = obj.get_child_at_index(i)
+            if child is not None:
+                yield child
 
     def text(self, obj, limit: int) -> str | None:
         return self.A.Text.get_text(obj, 0, limit)
@@ -498,23 +591,52 @@ class Walk:
     found: list = field(default_factory=list)
 
     def stop(self, why: str) -> bool:
-        if self.partial is None:
-            self.partial = why
+        self.note(why)
         return False
 
-    def go(self, obj, depth: int) -> bool:
-        """Walk one node; False once a limit is reached (the table is then partial)."""
+    def note(self, why: str) -> None:
+        """The table is incomplete (the first reason is kept); the walk goes on."""
+        if self.partial is None:
+            self.partial = why
+
+    def budget(self) -> bool:
+        """The time and node budgets, checked before every lookup (False: stop, the table is partial)."""
         if self.clock() > self.deadline:
             return self.stop(f"the walk took longer than {WALK_SECONDS:g} s")
         if self.nodes >= MAX_NODES:
             return self.stop(f"more than {MAX_NODES} accessibility nodes")
-        if depth > MAX_DEPTH:
-            self.stop(f"the tree is deeper than {MAX_DEPTH}")
+        return True
+
+    def each(self, kids, depth: int) -> bool:
+        """Walk the nodes `kids` gives, one lookup at a time, each only after the budgets allow it."""
+        try:
+            kids = iter(kids)
+        except Exception:  # noqa: BLE001
+            self.note("an accessibility read failed: the children of an element could not be listed")
             return True
+        while True:
+            if not self.budget():
+                return False
+            try:
+                child = next(kids)
+            except StopIteration:
+                return True
+            except Exception:  # noqa: BLE001: an app that does not answer in time
+                self.note("an accessibility read failed: the children of an element could not be listed")
+                return True
+            if child is not None and not self.go(child, depth):
+                return False
+
+    def go(self, obj, depth: int) -> bool:
+        """Walk one node; False once a limit is reached (the table is then partial). A read that fails makes the
+        table incomplete (what it hid may be a focused field, or a password field), never a silent gap."""
+        if not self.budget():
+            return False
         self.nodes += 1
         try:
             n = self.bus.info(obj)
         except Exception:  # noqa: BLE001: an object that went away, or an app that does not answer in time
+            self.note("an accessibility read failed: an element could not be read")
             return True
         if depth > 0 and "showing" not in n.states:
             return True                                 # hidden subtrees (other tabs, closed menus)
@@ -523,14 +645,15 @@ class Walk:
             self.found.append((obj, entry))
         if is_password(n):
             return True                                 # nothing under a password field is walked
+        if depth + 1 > MAX_DEPTH:
+            self.note(f"the tree is deeper than {MAX_DEPTH}")
+            return True                                 # its children are not even listed
         try:
             kids = self.bus.children(obj)
         except Exception:  # noqa: BLE001
+            self.note("an accessibility read failed: the children of an element could not be listed")
             return True
-        for child in kids:
-            if not self.go(child, depth + 1):
-                return False
-        return True
+        return self.each(kids, depth + 1)
 
 
 def describe(bus, obj, n: Node, screen: tuple[int, int]) -> dict | None:
@@ -547,7 +670,8 @@ def describe(bus, obj, n: Node, screen: tuple[int, int]) -> dict | None:
     role = role_of(n)
     password = role == "password text"
     enabled = "enabled" in n.states or "sensitive" in n.states
-    name = (n.name or n.description or "").strip()[:MAX_NAME]
+    # A password field gets a fixed label: its own name and description are never used (they may hold its text).
+    name = PASSWORD_LABEL if password else (n.name or n.description or "").strip()[:MAX_NAME]
     group = group_of(role, enabled, name)
     if group is None:
         return None
@@ -599,6 +723,7 @@ class Helper:
         self.listed: dict[int, Listed] = {}
         self.last_hash: str | None = None
         self.answered = 0
+        self.wheel: set[int] = set()         # wheel buttons (4-7) pressed and not let go yet: a scroll in flight
 
     # -- the two OS classes, made on first use
     @property
@@ -693,14 +818,20 @@ class Helper:
         bus = self.bus
         size = self.screen.size()
         walk = Walk(bus, size, self.clock() + WALK_SECONDS, self.clock)
-        for app in bus.apps():
-            if not walk.go(app, 0):
-                break
-        found = sorted(walk.found, key=lambda f: (f[1]["_group"], f[1]["rect"][1], f[1]["rect"][0]))
+        try:
+            apps = bus.apps()
+        except Exception:  # noqa: BLE001
+            apps = ()
+            walk.note("an accessibility read failed: the apps on the bus could not be listed")
+        walk.each(apps, 0)
+        order = lambda f: (f[1]["_group"], f[1]["rect"][1], f[1]["rect"][0])  # noqa: E731
+        found = sorted(walk.found, key=order)
         partial = walk.partial
         if len(found) > MAX_ELEMENTS:
             partial = partial or f"more than {MAX_ELEMENTS} elements on the screen; the first {MAX_ELEMENTS} listed"
-            found = found[:MAX_ELEMENTS]
+            # The focused element and password fields stay listed whatever the cut: the gate needs them most.
+            must = [f for f in found[MAX_ELEMENTS:] if f[1]["focused"] or f[1]["password"]][:MAX_ELEMENTS // 2]
+            found = sorted(found[:MAX_ELEMENTS - len(must)] + must, key=order)
         return found, partial
 
     def op_elements(self, a: dict) -> dict:
@@ -716,7 +847,12 @@ class Helper:
             table.append(entry)
         return {"elements": table, "partial": partial}
 
-    def _post_one(self, e: dict) -> None:
+    def _late(self, deadline: float | None) -> None:
+        """Inside a long event (typing, a scroll): past the post's deadline it is cut short (op_post lets go)."""
+        if deadline is not None and self.clock() > deadline:
+            raise Refusal("the events took longer than their time; what was held was let go", "timeout")
+
+    def _post_one(self, e: dict, deadline: float | None = None) -> None:
         t = e.get("t")
         s = self.screen
         if t == "move":
@@ -743,6 +879,7 @@ class Helper:
             if None in syms:
                 raise Refusal("the text holds a control character that no key types", "refused")
             for sym in syms:
+                self._late(deadline)
                 s.key(sym, True)
                 s.key(sym, False)
                 s.sync()
@@ -753,8 +890,11 @@ class Helper:
                 raise Refusal("a scroll takes whole wheel lines", "refused")
             for b, n in scroll_clicks(dx, dy):
                 for _ in range(n):
+                    self._late(deadline)
+                    self.wheel.add(b)                   # in flight until its release went through
                     s.button(b, True)
                     s.button(b, False)
+                    self.wheel.discard(b)
         else:
             raise Refusal(f"unknown event {str(t)[:20]!r}", "refused")
 
@@ -770,7 +910,7 @@ class Helper:
                     raise Refusal("an event is a JSON object", "refused")
                 if self.clock() > deadline:
                     raise Refusal(f"the events took longer than {seconds} s; what was held was let go", "timeout")
-                self._post_one(e)
+                self._post_one(e, deadline)
             self.screen.sync()
         except BaseException:
             # A post cut short lets go itself (the seam's rule): nothing stays down after an error.
@@ -793,6 +933,11 @@ class Helper:
                 raise Refusal(GONE, "gone")
             if not same(listed.entry, want):
                 raise Refusal(CHANGED, "changed")
+        self._check(listed, want)
+        return listed
+
+    def _check(self, listed: Listed, want: dict) -> Node:
+        """The listed element read again now: gone, changed, or its fresh read (the entry updated)."""
         try:
             n = self.bus.info(listed.obj)
         except Exception:  # noqa: BLE001
@@ -802,7 +947,7 @@ class Helper:
         now = describe(self.bus, listed.obj, n, self.screen.size()) if not is_password(n) else None
         if is_password(n):
             x, y, w, h = n.extents or (0, 0, 0, 0)
-            now = {"role": "password text", "name": (n.name or n.description or "").strip()[:MAX_NAME],
+            now = {"role": "password text", "name": PASSWORD_LABEL,
                    "enabled": "enabled" in n.states or "sensitive" in n.states, "rect": [x, y, w, h],
                    "password": True}
         if now is None:
@@ -810,7 +955,18 @@ class Helper:
         if not same(now, want) or not same(listed.entry, want):
             raise Refusal(CHANGED, "changed")
         listed.entry = {**listed.entry, **{k: v for k, v in now.items() if k != "_group"}}
-        return listed
+        return n
+
+    def _check_typing(self, listed: Listed, want: dict) -> Node:
+        """Just before text goes in: the element read again (a field may turn into a password field when it takes
+        the focus): typing into a password field is refused, a changed element too."""
+        try:
+            n = self.bus.info(listed.obj)
+        except Exception:  # noqa: BLE001
+            raise Refusal(GONE, "gone") from None
+        if is_password(n):
+            raise Refusal("the element became a password field; nothing was typed", "refused")
+        return self._check(listed, want)
 
     def _click_centre(self, entry: dict) -> None:
         x, y, w, h = entry["rect"]
@@ -835,12 +991,19 @@ class Helper:
         if not entry.get("enabled") and action != "focus":
             raise Refusal("the element is disabled", "refused")
         if action == "press":
+            # The pointer only when accessibility cannot press it (no press action, its actions unreadable) or
+            # declined it. An action whose answer was lost may have happened: never pressed a second time.
             try:
                 index = press_index(bus.action_names(obj))
-                if index is not None and bus.do_action(obj, index):
+            except Exception:  # noqa: BLE001: nothing was sent
+                index = None
+            if index is not None:
+                try:
+                    done = bus.do_action(obj, index)
+                except Exception:  # noqa: BLE001
+                    raise Refusal(UNSURE, "timeout") from None
+                if done:
                     return "ax-press"
-            except Exception:  # noqa: BLE001: fall back to the pointer
-                pass
             self._click_centre(entry)
             return "pointer-press"
         focused = False
@@ -855,14 +1018,20 @@ class Helper:
                 self._click_centre(entry)
                 return "pointer-focus"
             raise Refusal("the element cannot take the focus", "unsupported")
-        try:
-            n = bus.info(obj)
-            if "EditableText" in n.interfaces and bus.insert_text(obj, text):
+        n = self._check_typing(listed, want)                # after the focus moved, before any text goes in
+        if "EditableText" in n.interfaces:
+            try:
+                inserted = bus.insert_text(obj, text)
+            except Exception:  # noqa: BLE001: the text may be in: never typed a second time
+                raise Refusal(UNSURE_TYPED, "timeout") from None
+            if inserted:
                 return "ax-insert"
-        except Exception:  # noqa: BLE001: fall back to keys
-            pass
         if not focused:
             self._click_centre(entry)
+        n = self._check_typing(listed, want)                # the keys go to the focus: it must be this field
+        if "focused" not in n.states:
+            raise Refusal("the element did not take the focus; nothing was typed (read the screen again)",
+                          "refused")
         self.op_post({"events": [{"t": "text", "s": text}], "seconds": a.get("seconds") or 30})
         return "keys-type"
 
@@ -898,22 +1067,31 @@ class Helper:
                 "--force-renderer-accessibility", "--password-store=basic", "--disable-gpu"]
         return argv + ([url] if url else ["--new-window"])
 
+    def _buttons_down(self) -> list[tuple[int, str]]:
+        """Every button down: 1-3 by Scout's names, the wheel's (4-7) as the pointer's mask says (4, 5) and as a
+        scroll in flight left them."""
+        down = set(self.screen.down_buttons()) | self.wheel
+        names = {**{n: b for b, n in BUTTONS.items()}, **WHEEL_NAMES}
+        return [(n, f"mouse_{names[n]}") for n in sorted(down) if n in names]
+
     def op_held(self, a: dict) -> list[str]:
         s = self.screen
-        return [name for _, name in s.down_keys()] + [f"mouse_{b}" for b, n in BUTTONS.items()
-                                                      if n in s.down_buttons()]
+        return [name for _, name in s.down_keys()] + [name for _, name in self._buttons_down()]
 
     def op_release_all(self, a: dict) -> list[str]:
         s = self.screen
         gone = []
-        for b, n in BUTTONS.items():
-            if n in s.down_buttons():
-                s.button(n, False)
-                gone.append(f"mouse_{b}")
+        for n, name in self._buttons_down():
+            s.button(n, False)
+            self.wheel.discard(n)
+            gone.append(name)
         for code, name in s.down_keys():
             s.keycode(code, False)
             gone.append(name)
         s.sync()
+        reset = getattr(s, "reset_keys", None)
+        if reset is not None:
+            reset()                                     # borrowed keycodes given back, nothing left recorded
         return gone
 
     def op_windows(self, a: dict) -> list[dict]:

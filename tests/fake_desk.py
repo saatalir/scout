@@ -172,13 +172,18 @@ def login_tree() -> dict:
 
 class FakeBus:
     """A scripted accessibility tree. A node's `hang` makes its read take that many seconds (a stuck app); a node
-    missing from `nodes` is gone. Every text read, action, focus and insert is recorded in `log`."""
+    missing from `nodes` is gone; `info_fails` makes its read raise (an app that did not answer in time);
+    `on_focus` is a dict of fields the node takes when it gets the focus (an entry that turns into a password
+    field); `act_lost` makes `do_action` and `insert_text` apply and then raise TimeoutError (the answer was lost).
+    Children are given one lookup at a time (`lookups` counts them). Every text read, action, focus and insert is
+    recorded in `log`."""
 
     def __init__(self, tree: dict | None = None, folder: Path | None = None):
         self.tree_path = Path(folder) / "tree.json" if folder is not None else None
         self.log_path = Path(folder) / "bus.json" if folder is not None else None
         self.tree = tree if tree is not None else _load(self.tree_path, login_tree())
         self.log = _load(self.log_path, {"text": [], "acted": [], "focus": [], "insert": []})
+        self.lookups = 0
 
     def _reload(self) -> None:
         if self.tree_path is not None and self.tree_path.exists():
@@ -197,17 +202,27 @@ class FakeBus:
             time.sleep(n["hang"])
         return n
 
+    def _apply_lost(self, obj) -> None:
+        if self._node(obj).get("act_lost"):
+            raise TimeoutError("the app did not answer in time")
+
     def apps(self):
         self._reload()
-        return list(self.tree["apps"])
+        for a in list(self.tree["apps"]):
+            self.lookups += 1
+            yield a
 
     def info(self, obj):
         n = self._node(obj)
+        if n.get("info_fails"):
+            raise TimeoutError("the app did not answer in time")
         return dh.Node(n["role"], n["role_name"], n["name"], n.get("description", ""), frozenset(n["states"]),
                        frozenset(n["interfaces"]), tuple(n["rect"]) if "Component" in n["interfaces"] else None)
 
     def children(self, obj):
-        return list(self._node(obj)["children"])
+        for child in list(self._node(obj)["children"]):
+            self.lookups += 1
+            yield child
 
     def text(self, obj, limit):
         self._note("text", obj)
@@ -219,14 +234,18 @@ class FakeBus:
 
     def do_action(self, obj, index):
         self._note("acted", [obj, self._node(obj)["actions"][index]])
+        self._apply_lost(obj)
         return True
 
     def grab_focus(self, obj):
         self._note("focus", obj)
-        return "focusable" in self._node(obj)["states"] or "editable" in self._node(obj)["states"]
+        n = self._node(obj)
+        n.update(n.pop("on_focus", None) or {})
+        return "focusable" in n["states"] or "editable" in n["states"]
 
     def insert_text(self, obj, text):
         n = self._node(obj)
         self._note("insert", [obj, len(text)])
         n["text"] = (n.get("text") or "") + text
+        self._apply_lost(obj)
         return True

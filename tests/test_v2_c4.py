@@ -73,7 +73,7 @@ def test_the_element_table_lists_what_is_on_the_screen_and_never_reads_a_passwor
     names = [e["name"] for e in table]
     assert "Off screen" not in names and "Hidden" not in names            # off the screen; not SHOWING
     assert "inside the password field" not in names                      # nothing under a password field is walked
-    pw = by_name(table, "Password")
+    pw = by_name(table, dh.PASSWORD_LABEL)
     assert pw["password"] is True and pw["role"] == "password text" and pw["value"] is None
     assert "pw" not in h.bus.log["text"] and "pwinner" not in h.bus.log["text"]   # no Text call on it
     assert SECRET not in json.dumps(table)
@@ -92,7 +92,7 @@ def test_the_roles_the_gate_reads():
     from scout.computer.backend import Element
     table = ok(helper(), "elements")["elements"]
     kind = {e["name"]: role_kind(Element(e["id"], e["role"], e["name"], password=e["password"])) for e in table}
-    assert (kind["User name"], kind["Notes"], kind["Password"], kind["Log in"]) == (LINE, MESSAGE, PASSWORD, CONTROL)
+    assert (kind["User name"], kind["Notes"], kind[dh.PASSWORD_LABEL], kind["Log in"]) == (LINE, MESSAGE, PASSWORD, CONTROL)
     n = dh.Node(61, "text", "Body", "", frozenset({"single_line", "editable"}), frozenset(), (0, 0, 1, 1))
     assert dh.role_of(n) == "entry"
     assert dh.role_of(dh.Node(40, "Passworttext", "", "", frozenset(), frozenset(), None)) == "password text"
@@ -189,7 +189,7 @@ def test_a_post_past_its_time_is_cut_short_and_lets_go():
 def test_act_presses_types_and_focuses_after_checking_the_element():
     h = helper()
     table = ok(h, "elements")["elements"]
-    login, user, pw = by_name(table, "Log in"), by_name(table, "User name"), by_name(table, "Password")
+    login, user, pw = by_name(table, "Log in"), by_name(table, "User name"), by_name(table, dh.PASSWORD_LABEL)
     assert ok(h, "act", element=login, action="press") == "ax-press"
     assert h.bus.log["acted"] == [["login", "click"]]
     assert ok(h, "act", element=user, action="type", text="bob") == "ax-insert"
@@ -219,6 +219,10 @@ def test_act_falls_back_to_the_pointer():
     table = ok(h, "elements")["elements"]
     assert ok(h, "act", element=by_name(table, "Log in"), action="press") == "pointer-press"
     assert h.bus.log["acted"] == [] and h.screen.s["pointer"] == [50, 225]  # the centre of (10, 210, 80, 30)
+    out = ask(h, "act", element=by_name(table, "Notes"), action="type", text="hi")
+    assert not out["ok"] and "did not take the focus" in out["error"]      # keys go only to a field that has it
+    assert not h.screen.s["typed"].endswith("hi")
+    h.bus.tree["nodes"]["notes"]["states"].append("focused")               # the click gave it the focus
     assert ok(h, "act", element=by_name(table, "Notes"), action="type", text="hi") == "keys-type"
     assert h.screen.s["typed"].endswith("hi")
     assert ok(h, "act", element=by_name(table, "Notes"), action="focus") == "pointer-focus"
@@ -391,7 +395,7 @@ def test_every_backend_method_through_ssh(vm):
     els = bk.elements(10)
     assert els.ok and bk.partial is None
     table = {e.name: e for e in els.value}
-    assert table["Password"].password and table["Password"].value is None
+    assert table[dh.PASSWORD_LABEL].password and table[dh.PASSWORD_LABEL].value is None
     assert table["Notes"].role == "entry multi line"
     assert bk.act(table["Log in"], "press", None, 10).value == "ax-press"
     assert bk.act(table["User name"], "type", "bob", 10).ok
@@ -427,7 +431,7 @@ def test_a_key_the_linux_desktop_lacks_is_refused_before_the_wire(vm, monkeypatc
 def test_a_password_fields_text_never_crosses_the_wire(vm):
     bk = vm.backend()
     table = {e.name: e for e in bk.elements(10).value}
-    assert not bk.act(table["Password"], "type", "x", 10).ok                # the seam refuses first
+    assert not bk.act(table[dh.PASSWORD_LABEL], "type", "x", 10).ok                # the seam refuses first
     bk.act(table["User name"], "type", "hello", 10)
     bk.capture(10)
     bk.held(10)
@@ -435,8 +439,10 @@ def test_a_password_fields_text_never_crosses_the_wire(vm):
     assert SECRET not in wire and "inside the password field" not in wire
     bus = json.loads((vm.desk / "bus.json").read_text())
     assert "pw" not in bus["text"] and "pwinner" not in bus["text"]
+    wire = bk.wire                                                          # kept: close() lets go of it
+    wait_for(lambda: any("capture" in line for line in wire.stderr), what="the helper's log to arrive")
     bk.close()
-    assert SECRET not in "\n".join(bk.wire.stderr if bk.wire else [])
+    assert wire.stderr and SECRET not in "\n".join(wire.stderr)
 
 
 def test_a_call_past_its_timeout_fails_and_its_late_answer_is_dropped(vm):
@@ -522,7 +528,7 @@ def test_parse_driver_backend_helper(vm):
     table = b.table(bk.elements(10).value)
     user = next(e for e in table.values() if e.name == "User name")
     login = next(e for e in table.values() if e.name == "Log in")
-    pw = next(e for e in table.values() if e.name == "Password")
+    pw = next(e for e in table.values() if e.name == dh.PASSWORD_LABEL)
     turn = c.parse(f'type #{user.id} "carol"\npress #{login.id}\nclick 100 120\nscroll 640 400 0 200',
                    coords="pixels", size=(shot.width, shot.height), elements=table)
     assert not turn.refused
