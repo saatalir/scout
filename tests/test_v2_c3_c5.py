@@ -2135,3 +2135,16 @@ def test_two_terminal_apps_keep_lines_of_their_own():
     [enter] = turn("press enter", TERM)
     assert gate.judge(enter, situation(TERM, surface="xterm")).rule == "destructive-command"
     assert gate.judge(enter, b).outcome == g.ALLOWED
+
+
+@pytest.mark.parametrize("text", ["rm -rf ${HOME}", "rm -rf ${HOME}/", 'rm -r "${HOME}"', "rm -rf ${HOME}/*",
+                                  "cd /tmp && rm -rf ${HOME}", "echo ${x:-$(rm -rf /)}", "${ rm -rf /; }"])
+def test_a_braced_home_folder_is_still_a_hard_refusal(text):
+    """R3: a parameter expansion's braces are part of its word, never a command's end."""
+    assert g.shell_danger(text) is not None and g.shell_danger(text).name == "rm-root", text
+
+
+def test_the_splitter_keeps_a_parameter_expansion_whole_and_reads_what_is_inside():
+    assert g.commands_in("rm -rf ${HOME}; ls") == ["rm -rf ${HOME}", " ls"]
+    assert "rm -rf /" in g.commands_in("echo ${x:-$(rm -rf /)}")
+    assert g.commands_in("{ ls; }") == ["", " ls", " ", ""]

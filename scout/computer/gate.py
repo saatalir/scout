@@ -131,13 +131,40 @@ _REMOTE_SCRIPT = (
 )
 _ROOTISH = r"(?:/\*?|~/?|\$HOME/?|\$\{HOME\}/?)(?=\s|$|[;&|)])"
 # Where one command of a line ends: a line break, ;, &, |, the start of a substitution ($( or a backquote) and
-# brackets ( ) { }: `rm -- x $(rm -rf /)` is two commands, and each is read.
+# brackets ( ) { }: `rm -- x $(rm -rf /)` is two commands, and each is read. The braces of a parameter expansion
+# (`${HOME}`, `${x:-y}`) are part of its word, never a command's end; what is inside one is still read (a `$(…)` in
+# `${x:-$(rm -rf /)}` is a command). `${ ` and `${|` (bash 5.3's command substitutions) start a command.
 COMMAND_END = re.compile(r"\$\(|[\n;&|`(){}]")
 
 
 def commands_in(text: str) -> list[str]:
-    """The commands of a text, split where one ends (COMMAND_END); one pass, linear."""
-    return COMMAND_END.split(text)
+    """The commands of a text, split where one ends (COMMAND_END), a parameter expansion's braces kept in its word;
+    one pass, linear."""
+    out: list[str] = []
+    start = i = 0
+    n = len(text)
+    braces = 0                                      # parameter expansions open at i
+    while i < n:
+        ch = text[i]
+        if ch == "$" and i + 1 < n and text[i + 1] in "({":
+            if text[i + 1] == "{" and (i + 2 >= n or text[i + 2] not in " \t\n|"):
+                braces += 1                         # ${name…}: one word
+                i += 2
+                continue
+            out.append(text[start:i])
+            i += 2
+            start = i
+            continue
+        if ch == "}" and braces:
+            braces -= 1
+            i += 1
+            continue
+        if ch in "\n;&|`(){}":
+            out.append(text[start:i])
+            start = i + 1
+        i += 1
+    out.append(text[start:])
+    return out
 
 
 def _first_command(text: str, word: re.Pattern):
