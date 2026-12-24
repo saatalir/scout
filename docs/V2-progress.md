@@ -127,7 +127,7 @@ Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md]
 
 **Left for the user:** the engine check (the vision suite over 3 repeats under `grid`); the orchestrator runs nothing against the model server.
 
-## If the session stops (updated 2026-12-24, 18:40: N11 checked live on OpenAlex, Zenodo and through Tor, fixes `bb5cb32`; **N13 merged** `ac81218` and **checked live**: Scout manages the browser VM through its own hypervisor user, see the N13 note below; the user took nemochonk for other work after N11: G4 and G5 wait for the engine; the 20 remaining auto-resume alarms are still paused, not deleted)
+## If the session stops (updated 2026-12-24, 18:30: N11 checked live on OpenAlex, Zenodo and through Tor, fixes `bb5cb32`; **N13 merged** `ac81218` and **checked live**: Scout manages the browser VM through its own hypervisor user, see the N13 note below; the user took nemochonk for other work after N11: G4 and G5 wait for the engine; the 20 remaining auto-resume alarms are still paused, not deleted)
 
 **What went wrong at 18:21, so it is not repeated.** The alarm fired on time, but a scheduled prompt runs on whatever provider the orchestrator's thread is set to at that moment. The thread had been switched to Antigravity's Opus, whose own quota had run out at about 16:10 (it resets the next morning), so the run failed at once. The Claude limit had refreshed; nothing used it. **The thread must be on the Claude provider when an alarm fires.** Alarms are set every 5 hours until Sunday 2026-12-27, 23:21.
 
