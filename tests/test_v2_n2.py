@@ -244,16 +244,62 @@ def test_each_container_publishes_only_its_proxy_on_the_vm_loopback_and_pins_the
 def test_the_port_ranges_collide_with_nothing(monkeypatch):
     monkeypatch.setenv("SCOUT_WHERE", "vm")
     cfg = load_browser_config(ROOT / "config" / "browsers.yaml")
-    proxy = {REAL_PORT_FOR(None)} | {REAL_PORT_FOR(r.name) for r in vpn.REGIONS} | {REAL_PORT_FOR("Atlantis")}
-    browser = {vpn.browser_port_for(r.name) for r in vpn.REGIONS} | {vpn.browser_port_for("Atlantis")}
-    assert len(proxy) == len(vpn.REGIONS) + 2 and proxy <= set(vpn.PROXY_PORTS)
-    assert len(browser) == len(vpn.REGIONS) + 1 and browser <= set(vpn.BROWSER_PORTS)
+    proxy = {REAL_PORT_FOR(None)} | {REAL_PORT_FOR(r) for r in vpn.REGION_ORDER}
+    browser = {vpn.browser_port_for(r) for r in vpn.REGION_ORDER}
+    assert len(proxy) == len(vpn.REGION_ORDER) + 1 and proxy <= set(vpn.PROXY_PORTS)
+    assert len(browser) == len(vpn.REGION_ORDER) and browser <= set(vpn.BROWSER_PORTS)
+    assert len(set(vpn.PROXY_PORTS)) == len(vpn.PROXY_PORTS) and len(set(vpn.BROWSER_PORTS)) == len(vpn.BROWSER_PORTS)
     assert not set(vpn.PROXY_PORTS) & set(vpn.BROWSER_PORTS)
     fixed = {p.port for p in cfg.profiles.values() if not p.vpn_region} | {9050}
     for r in (vpn.PROXY_PORTS, vpn.BROWSER_PORTS):
         assert not set(r) & fixed
         assert max(r) < site_profiles.PORT_START and not set(r) & set(range(6100, 6200))   # live views
     assert vpn.CONTAINER_PORT not in (8000, 9999, 53)                  # gluetun's own servers stay unpublished
+
+
+# The ports every region had before REGION_ORDER (9111 + its place in REGIONS): they never move.
+BEFORE = ["DE Frankfurt", "DE Berlin", "UK London", "UK Manchester", "France", "Netherlands", "Belgium", "Luxembourg",
+          "Switzerland", "Austria", "IT Milano", "ES Madrid", "Portugal", "Ireland", "Denmark", "Norway",
+          "SE Stockholm", "FI Helsinki", "Poland", "Czech Republic", "Hungary", "Romania", "Bulgaria", "Greece",
+          "Estonia", "Latvia", "Lithuania", "Iceland", "US East", "US New York", "US Chicago", "US Texas",
+          "US Florida", "US West", "US Seattle", "CA Toronto", "CA Montreal", "CA Vancouver", "Mexico", "Brazil",
+          "JP Tokyo", "Singapore", "Hong Kong", "India", "AU Sydney", "AU Melbourne", "New Zealand", "South Africa",
+          "Israel", "Turkey"]
+
+
+def test_every_supported_region_has_its_own_stable_ports(monkeypatch):
+    """Finding 9: Albania and Algeria (both in the pinned image) shared the override's ports 9199 and 9299."""
+    real = {line.strip() for line in FIXTURE.read_text().splitlines() if line.strip()}
+    assert set(vpn.REGION_ORDER) == real and len(vpn.REGION_ORDER) == len(real)          # every name, once
+    assert list(vpn.REGION_ORDER[:len(BEFORE)]) == BEFORE                                # never reordered
+    assert {r.name for r in vpn.REGIONS} <= set(vpn.REGION_ORDER)
+    assert len({vpn.slug(r) for r in vpn.REGION_ORDER}) == len(vpn.REGION_ORDER)       # one container name each
+    assert len(vpn.PROXY_PORTS) - 1 >= len(vpn.REGION_ORDER) and len(vpn.BROWSER_PORTS) >= len(vpn.REGION_ORDER)
+    for i, name in enumerate(BEFORE):                                                    # the old ports kept
+        assert (REAL_PORT_FOR(name), vpn.browser_port_for(name)) == (9111 + i, 9211 + i)
+    assert REAL_PORT_FOR("Albania") != REAL_PORT_FOR("Algeria")
+    assert vpn.browser_port_for("Albania") != vpn.browser_port_for("Algeria")
+    assert (REAL_PORT_FOR("Albania"), REAL_PORT_FOR("ZA Streaming Optimized")) == (9167, 7236)   # pinned
+    assert REAL_PORT_FOR("albania") == REAL_PORT_FOR("Albania")                         # case ignored
+    with pytest.raises(vpn.VpnError, match="Atlantis"):
+        REAL_PORT_FOR("Atlantis")
+    monkeypatch.setenv("SCOUT_VPN_REGION", "algeria")
+    assert vpn.setting() == "Algeria"
+    monkeypatch.setenv("SCOUT_VPN_REGION", "Atlantis")
+    with pytest.raises(vpn.VpnError, match="no PIA region the pinned gluetun image knows"):
+        vpn.setting()
+
+
+def test_a_saved_region_s_profile_resolves_whatever_the_override_says(monkeypatch):
+    monkeypatch.setenv("SCOUT_WHERE", "vm")
+    monkeypatch.setenv("SCOUT_VPN_REGION", "Algeria")
+    cfg = load_browser_config(ROOT / "config" / "browsers.yaml")
+    al, ag = cfg.profile("research-vpn-albania"), cfg.profile("research-vpn-algeria")
+    assert al.vpn_region == "Albania" and ag.vpn_region == "Algeria"
+    assert al.port != ag.port and al.proxy != ag.proxy
+    assert vpn.profile_for(cfg, "Albania") == "research-vpn-albania"
+    sp = site_profiles.SiteProfile(name="shop-al", sites=("shop.example",), base="research-vpn-albania", port=9400)
+    assert site_profiles.merge(cfg, {"shop-al": sp}, source=Path("sp.yaml")).profile("shop-al").vpn_region == "Albania"
 
 
 def test_the_research_vpn_profile_and_its_derived_region_profiles(monkeypatch):
@@ -268,7 +314,7 @@ def test_the_research_vpn_profile_and_its_derived_region_profiles(monkeypatch):
     d = cfg.profile("research-vpn-de-frankfurt")
     assert d.vpn_region == "DE Frankfurt" and d.proxy == f"http://127.0.0.1:{vpn.port_for('DE Frankfurt')}"
     assert d.flags == p.flags and d.host == p.host and d.port == vpn.browser_port_for("DE Frankfurt")
-    assert len(cfg.search.vpn_profiles) == len(vpn.REGIONS) + 1
+    assert len(cfg.search.vpn_profiles) == len(vpn.REGION_ORDER) + 1
     ports = [q.port for q in cfg.profiles.values() if q.host.name == p.host.name]
     assert len(ports) == len(set(ports))                                   # no two profiles of the VM share a port
     assert site_profiles.profile_route(cfg, "research-vpn-de-frankfurt") == "vpn"
@@ -281,9 +327,55 @@ def test_the_research_vpn_profile_and_its_derived_region_profiles(monkeypatch):
     from scout.browser.hosts import helper_start_args
     args = helper_start_args(d)
     assert args[args.index("--proxy") + 1] == d.proxy                     # the VM's browser uses the proxy directly
-    monkeypatch.setenv("SCOUT_VPN_REGION", "Atlantis")                    # an override the table does not hold
+    monkeypatch.setenv("SCOUT_VPN_REGION", "Albania")                     # an override REGIONS does not hold
     cfg = load_browser_config(ROOT / "config" / "browsers.yaml")
-    assert cfg.profile("research-vpn-atlantis").proxy.endswith(f":{vpn.PROXY_PORTS[-1]}")
+    assert cfg.profile("research-vpn-albania").proxy.endswith(f":{REAL_PORT_FOR('Albania')}")
+
+
+def test_a_profile_named_like_a_derived_one_or_on_a_vpn_port_is_refused(tmp_path, monkeypatch):
+    """Finding 1: an unproxied `research-vpn-de-frankfurt` in the config was silently kept and then started for a
+    VPN-only task, without --proxy."""
+    monkeypatch.setenv("SCOUT_WHERE", "vm")
+    raw = yaml.safe_load((ROOT / "config" / "browsers.yaml").read_text())
+    vm_host = raw["profiles"]["research-vpn"]["host"]
+    for extra, says in (({"research-vpn-de-frankfurt": {"host": vm_host, "port": 9350}}, "rename the profile"),
+                        ({"mine": {"host": vm_host, "port": 9211}}, "port 9211"),
+                        ({"mine": {"host": vm_host, "port": 7200}}, "port 7200")):
+        cfg = dict(raw, profiles={**raw["profiles"], **extra})
+        f = tmp_path / "b.yaml"
+        f.write_text(yaml.safe_dump(cfg))
+        from scout.browser.config import ConfigError
+        with pytest.raises(ConfigError, match=says) as e:
+            load_browser_config(f)
+        assert str(f) in str(e.value) and "fix:" in str(e.value)
+
+
+def test_a_vpn_browser_starts_only_with_the_task_region_s_proxy(vm, monkeypatch):
+    cfg = load_browser_config()
+    assert vpn.profile_problem(cfg, "research-vpn-de-frankfurt", "DE Frankfurt") is None
+    assert vpn.profile_problem(cfg, "research-vpn", None) is None
+    assert "does not go the vpn route" in vpn.profile_problem(cfg, "research", "DE Frankfurt")
+    assert "exits in UK London" in vpn.profile_problem(cfg, "research-vpn-uk-london", "DE Frankfurt")
+    bad = replace(cfg, profiles={**cfg.profiles, "research-vpn-de-frankfurt": replace(
+        cfg.profiles["research-vpn-de-frankfurt"], proxy=None)})
+    assert "proxy none" in vpn.profile_problem(bad, "research-vpn-de-frankfurt", "DE Frankfurt")
+    with pytest.raises(vpn.VpnError, match="not started"):
+        vpn.profile_for(bad, "DE Frankfurt")
+    rec = record(["vpn"], browser_route="vpn")
+    rec.vpn_region = "DE Frankfurt"
+    s = scout.agent.Scout(rec, llm=FakeLLM([]), client_factory=mock_client)
+    ensured = []
+    monkeypatch.setattr(vpn, "ensure_cached", lambda *a, **k: ensured.append(a))
+    for wrong in ("research", "research-vpn-uk-london", "research-vpn"):
+        with pytest.raises(ValueError, match="browser is not started"):
+            s._vpn_ready(wrong)
+    assert ensured == []                                                # nothing started for a wrong profile
+    monkeypatch.setattr(scout.agent, "BrowserRunner", lambda *a, **k: pytest.fail("a browser was started"))
+    monkeypatch.setattr(scout.agent.Scout, "_route_profile", lambda self, cfg: "research")
+    with pytest.raises(ValueError, match="browser is not started"):
+        s.browser
+    s._vpn_ready("research-vpn-de-frankfurt")
+    assert len(ensured) == 1
 
 
 def test_in_local_mode_the_browser_takes_the_next_listed_route_and_the_vpn_keeps_its_host(monkeypatch):
@@ -822,8 +914,8 @@ def test_a_whole_run_on_the_vpn_fetches_through_its_region_and_records_no_secret
 def test_the_browser_opens_the_region_s_profile_after_its_container_is_ensured(vm, monkeypatch):
     asked = []
     real = vpn.ensure_cached
-    monkeypatch.setattr(vpn, "ensure_cached", lambda host, region=None, notify=None: asked.append(region)
-                        or real(host, region, notify))
+    monkeypatch.setattr(vpn, "ensure_cached", lambda host, region=None, notify=None, **kw: asked.append(region)
+                        or real(host, region, notify, **kw))
     rec = record(["vpn"], browser_route="vpn")
     rec.vpn_region = "UK London"
     s = scout.agent.Scout(rec, llm=FakeLLM([]), client_factory=mock_client)

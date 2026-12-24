@@ -873,20 +873,30 @@ class Scout:
         except routing.RouteUnavailable as e:
             raise ValueError(f"the browser's vpn route cannot be used: {e}") from None
 
-    def _vpn_ready(self, profile: str | None) -> None:
-        """N2: before a browser on the vpn route starts (its profile's proxy is the VPN container's, on the VM), the
-        container runs and its tunnel is up (scout/vpn.py, cached for a few minutes). Not for a test's browser setup.
-        A VpnError is the browser refused (ValueError): never another route."""
+    def _vpn_ready(self, profile: str | None, region: Any = False) -> None:
+        """N2: before a browser on the vpn route starts (its profile's proxy is the VPN container's, on the VM): the
+        profile is the task's region's, with that region's proxy (scout/vpn.py `profile_problem`: a vpn browser
+        without it never starts), and the container runs with its tunnel up (cached for a few minutes). `region`:
+        the region to check against (default: the task's). Not for a test's browser setup. A problem is the browser
+        refused (ValueError): never another route."""
         if self.browser_setup is not None or not profile:
             return
         from . import site_profiles
         from .browser.config import load_browser_config
         cfg = load_browser_config()
-        if profile not in cfg.profiles or site_profiles.profile_route(cfg, profile) != routing.VPN:
+        task_vpn = routing.browser_route(self.rec) == routing.VPN
+        on_vpn = profile in cfg.profiles and site_profiles.profile_route(cfg, profile) == routing.VPN
+        if not task_vpn and not on_vpn:
             return
         from . import vpn
         try:
-            vpn.ensure_cached(vpn.vpn_host(cfg), cfg.profiles[profile].vpn_region, self.notify)
+            if region is False:
+                region = vpn.setting() or self.rec.vpn_region
+            problem = (vpn.profile_problem(cfg, profile, region) if task_vpn else
+                       f"the profile {profile} goes the vpn route, and this task's browser does not")
+            if problem:
+                raise vpn.VpnError(f"the browser is not started: {problem}")
+            vpn.ensure_cached(vpn.vpn_host(cfg), cfg.profiles[profile].vpn_region, self.notify, task=self.rec.id)
         except routing.RouteUnavailable as e:
             raise ValueError(f"the browser's vpn route cannot be used: {e}") from None
 

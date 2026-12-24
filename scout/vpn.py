@@ -76,9 +76,15 @@ PREFIX = "scout-vpn"                                # every container of the rou
 IMAGE = ("docker.io/qmcgaw/gluetun@sha256:6de0e8b9654e44b83eb74b78777b5d8acd05d157362bdd990086745a7412a468")
 CONTAINER_PORT = 8888       # gluetun's HTTP proxy inside its namespace (its 8000, 9999 and 53 are never published)
 # Ports on the VM's 127.0.0.1. Nothing else Scout runs there uses them: the profiles' 9301-9312, site profiles from
-# 9400, Tor's 9050, the desktops' live views 6100-6199 (`test_the_port_ranges_collide_with_nothing`).
-PROXY_PORTS = range(9110, 9200)     # 9110: the automatic one; 9111 + a region's place in REGIONS; the last: an override
-BROWSER_PORTS = range(9210, 9300)   # the derived browser profiles, by the same places (the automatic: research-vpn's)
+# 9400, Tor's 9050, the desktops' live views 6100-6199 (`test_the_port_ranges_collide_with_nothing`). Every region
+# has its own two ports for good, by its place in REGION_ORDER (below): the blocks are read in order, and REGION_ORDER
+# is only ever appended to, so no region's ports move when another is added. 9199 and 9299 stay unused (before
+# 2026-12-25 every override shared them).
+AUTO_PROXY_PORT = 9110              # the automatic container's (research-vpn's own proxy)
+PROXY_BLOCKS = (range(9111, 9199), range(7110, 7400))      # the regions' proxies, by their places in REGION_ORDER
+BROWSER_BLOCKS = (range(9211, 9299), range(7410, 7700))    # the derived browser profiles, by the same places
+PROXY_PORTS = (AUTO_PROXY_PORT,) + tuple(p for b in PROXY_BLOCKS for p in b)
+BROWSER_PORTS = tuple(p for b in BROWSER_BLOCKS for p in b)
 SECRETS = ("openvpn_user", "openvpn_password")      # podman secrets of the VM's Scout user; values never read
 LABEL = "scout.vpn.config"
 REGION_VAR = "SCOUT_VPN_REGION"
@@ -155,6 +161,49 @@ REGIONS: tuple[Region, ...] = (
 )
 BY_NAME = {r.name.lower(): r for r in REGIONS}
 
+# Every PIA region the pinned gluetun image knows (tests/fixtures/gluetun-pia-regions.txt), in a fixed order that is
+# ONLY EVER APPENDED TO: a region's place here gives its proxy and browser ports for good (PROXY_BLOCKS,
+# BROWSER_BLOCKS), so moving or inserting a name would move the ports of every region after it. A name a newer image
+# adds goes at the end; a name it drops stays (its ports stay taken). SCOUT_VPN_REGION and the model's request take
+# any of these names; REGIONS holds those with a country and a position (for `near` and a country asked by name).
+REGION_ORDER: tuple[str, ...] = (
+    # REGIONS' fifty, at the places they had before this table (proxies 9111-9160, browsers 9211-9260)
+    'DE Frankfurt', 'DE Berlin', 'UK London', 'UK Manchester', 'France', 'Netherlands', 'Belgium', 'Luxembourg',
+    'Switzerland', 'Austria', 'IT Milano', 'ES Madrid', 'Portugal', 'Ireland', 'Denmark', 'Norway', 'SE Stockholm',
+    'FI Helsinki', 'Poland', 'Czech Republic', 'Hungary', 'Romania', 'Bulgaria', 'Greece', 'Estonia', 'Latvia',
+    'Lithuania', 'Iceland', 'US East', 'US New York', 'US Chicago', 'US Texas', 'US Florida', 'US West', 'US Seattle',
+    'CA Toronto', 'CA Montreal', 'CA Vancouver', 'Mexico', 'Brazil', 'JP Tokyo', 'Singapore', 'Hong Kong', 'India',
+    'AU Sydney', 'AU Melbourne', 'New Zealand', 'South Africa', 'Israel', 'Turkey',
+    # the rest of the pinned image's names (2026-12-25), sorted once; a name a newer image adds goes after them
+    'AR Streaming Optimized', 'AT Streaming Optimized', 'AU Adelaide', 'AU Brisbane', 'AU Perth', 'AU Woolloomooloo',
+    'Albania', 'Algeria', 'Andorra', 'Argentina', 'Armenia', 'Australia Streaming Optimized', 'Azerbaijan',
+    'BE Streaming Optimized', 'BR Streaming Optimized', 'Bahamas', 'Bangladesh', 'Belarus', 'Bermuda', 'Bhutan',
+    'Bolivia', 'Bosnia and Herzegovina', 'Brunei', 'CA Ontario', 'CA Ontario Streaming Optimized',
+    'CH Streaming Optimized', 'CL Streaming Optimized', 'Cambodia', 'Cayman Islands', 'Chile', 'China', 'Colombia',
+    'Costa Rica', 'Croatia', 'Cuba', 'Cyprus', 'DE Germany Streaming Optimized', 'DK Streaming Optimized',
+    'Dominican Republic', 'ES Streaming Optimized', 'ES Valencia', 'Ecuador', 'Egypt', 'FI Streaming Optimized',
+    'FR Streaming Optimized', 'Georgia', 'Ghana', 'Greenland', 'Guam', 'Guatemala', 'HU Streaming Optimized',
+    'Honduras', 'IL Streaming Optimized', 'IT Naples', 'IT Streaming Optimized', 'Indonesia', 'Isle of Man',
+    'JP Streaming Optimized', 'Jamaica', 'Jersey', 'KR Streaming Optimized', 'Kazakhstan', 'Kenya',
+    'LT Streaming Optimized', 'LU Streaming Optimized', 'Laos', 'Lebanon', 'Liechtenstein', 'MX Streaming Optimized',
+    'Macao', 'Malaysia', 'Malta', 'Moldova', 'Monaco', 'Mongolia', 'Montenegro', 'Morocco', 'Myanmar',
+    'NL Netherlands Streaming Optimized', 'NZ Streaming Optimized', 'Nepal', 'Nigeria', 'North Macedonia',
+    'PL Streaming Optimized', 'PT Streaming Optimized', 'Pakistan', 'Panama', 'Peru', 'Philippines', 'Puerto Rico',
+    'Qatar', 'RO Streaming Optimized', 'RS Streaming Optimized', 'SE Streaming Optimized', 'SG Streaming Optimized',
+    'SK Streaming Optimized', 'Saudi Arabia', 'Serbia', 'Slovakia', 'Slovenia', 'South Korea', 'Sri Lanka',
+    'TW Streaming Optimized', 'Taiwan', 'Thailand', 'Trinidad and Tobago', 'UK Southampton', 'UK Streaming Optimized',
+    'UK Tottenham', 'US Alabama', 'US Alaska', 'US Arkansas', 'US Atlanta', 'US Baltimore', 'US Brooklyn',
+    'US California', 'US Connecticut', 'US Denver', 'US East Streaming Optimized', 'US Honolulu', 'US Houston',
+    'US Idaho', 'US Indiana', 'US Iowa', 'US Kansas', 'US Kentucky', 'US Las Vegas', 'US Louisiana', 'US Maine',
+    'US Massachusetts', 'US Michigan', 'US Minnesota', 'US Mississippi', 'US Missouri', 'US Montana', 'US Nebraska',
+    'US New Hampshire', 'US New Mexico', 'US North Carolina', 'US North Dakota', 'US Ohio', 'US Oklahoma',
+    'US Oregon', 'US Pennsylvania', 'US Rhode Island', 'US Salt Lake City', 'US Silicon Valley', 'US South Carolina',
+    'US South Dakota', 'US Tennessee', 'US Vermont', 'US Virginia', 'US Washington DC', 'US West Streaming Optimized',
+    'US West Virginia', 'US Wilmington', 'US Wisconsin', 'US Wyoming', 'Ukraine', 'United Arab Emirates', 'Uruguay',
+    'Uzbekistan', 'Venezuela', 'Vietnam', 'ZA Streaming Optimized',
+)
+SUPPORTED = {n.lower(): n for n in REGION_ORDER}
+
 
 def slug(region: str | None) -> str:
     """A region as a container and profile name part: lower case, letters and digits, `-` between."""
@@ -171,18 +220,36 @@ def known(name: str | None) -> Region | None:
                                                                             r.country_name.lower())), None)
 
 
+def supported(name: str | None) -> str | None:
+    """A region name as the pinned gluetun image writes it (REGION_ORDER, case ignored), or None."""
+    return SUPPORTED.get((name or "").strip().lower())
+
+
+def canonical(name: str | None) -> str | None:
+    """A region as gluetun names it: a name the pinned image knows, or a country by name or code (its first region
+    in REGIONS); None when neither."""
+    r = known(name)
+    return r.name if r is not None else supported(name)
+
+
 def closest(name: str, n: int = 3) -> list[str]:
     """The known regions nearest to a name: a country's (by name or code), else the closest spellings."""
     text = (name or "").strip().lower()
     by_country = [r.name for r in REGIONS if text in (r.country.lower(), r.country_name.lower())]
     if by_country:
         return by_country[:n]
-    return difflib.get_close_matches((name or "").strip(), [r.name for r in REGIONS], n=n, cutoff=0.4) or \
-        [r.name for r in REGIONS[:n]]
+    words: dict[str, str] = {}                    # a spelling -> the region it stands for (a country: its first)
+    for r in REGIONS:
+        words.setdefault(r.country_name.lower(), r.name)
+    for r in REGION_ORDER:
+        words.setdefault(r.lower(), r)
+    found = difflib.get_close_matches(text, list(words), n=n * 2, cutoff=0.4)
+    return list(dict.fromkeys(words[w] for w in found))[:n] or [r.name for r in REGIONS[:n]]
 
 
 def setting() -> str | None:
-    """SCOUT_VPN_REGION: the person's override (one plain region name), or None. Anything else is a VpnError."""
+    """SCOUT_VPN_REGION: the person's override (one region the pinned image knows, REGION_ORDER), as gluetun writes
+    it, or None. Anything else is a VpnError with the closest names."""
     raw = os.environ.get(REGION_VAR, "").strip()
     if not raw:
         return None
@@ -190,21 +257,34 @@ def setting() -> str | None:
         raise VpnError(f"{REGION_VAR}={raw[:40]!r} is not a plain region name; fix: one PIA region as gluetun names "
                        f"it (letters, spaces, dots, hyphens; e.g. {REGION_VAR}=\"DE Frankfurt\"), or leave it empty "
                        "for Scout to choose")
-    return raw
+    name = supported(raw)
+    if name is None:
+        raise VpnError(f"{REGION_VAR}={raw[:40]!r} is no PIA region the pinned gluetun image knows; fix: one of "
+                       f"{', '.join(closest(raw))} (scout/vpn.py REGION_ORDER lists them all), or leave it empty for "
+                       "Scout to choose")
+    return name
+
+
+def _place(region: str) -> int:
+    name = supported(region)
+    if name is None:
+        raise VpnError(f"no PIA region {str(region)[:40]!r} the pinned gluetun image knows; fix: one of "
+                       f"{', '.join(closest(str(region)))}")
+    return REGION_ORDER.index(name)
 
 
 def port_for(region: str | None) -> int:
-    """The region's proxy port on the VM's 127.0.0.1: the automatic container's first, then each known region's by its
-    place in REGIONS, the last for an override REGIONS does not hold."""
+    """The region's proxy port on the VM's 127.0.0.1: the automatic container's AUTO_PROXY_PORT, else the region's
+    own by its place in REGION_ORDER (stable: the order is only appended to). A name the image does not know: a
+    VpnError."""
     if not region:
-        return PROXY_PORTS[0]
-    r = known(region)
-    return PROXY_PORTS[1 + REGIONS.index(r)] if r else PROXY_PORTS[-1]
+        return AUTO_PROXY_PORT
+    return PROXY_PORTS[1 + _place(region)]
 
 
 def browser_port_for(region: str) -> int:
-    r = known(region)
-    return BROWSER_PORTS[1 + REGIONS.index(r)] if r else BROWSER_PORTS[-1]
+    """The DevTools port of the region's derived browser profile, by the same place."""
+    return BROWSER_PORTS[_place(region)]
 
 
 def container_name(region: str | None) -> str:
@@ -518,11 +598,19 @@ VPN_REGION_TOOL = {"type": "function", "function": {
 
 # -- the derived browser profiles -----------------------------------------------------------------------------------
 
+def derived_name(base: str, region: str) -> str:
+    return f"{base}-{slug(region)}"[:40]
+
+
 def derive_profiles(cfg: Any) -> Any:
-    """The browser config with one profile per region derived from the vpn profile (`research-vpn-<slug>`: its own
-    browser port from BROWSER_PORTS, its proxy port the region's, `vpn_region` set), and one for SCOUT_VPN_REGION
-    when REGIONS does not hold it. The vpn profile itself is the automatic container's (its proxy port must be
-    PROXY_PORTS[0]). Nothing when no vpn profile is configured."""
+    """The browser config with one profile per region the pinned image knows (REGION_ORDER), derived from the vpn
+    profile (`research-vpn-<slug>`: its own browser port, its proxy port the region's, `vpn_region` set), whatever
+    SCOUT_VPN_REGION says now: a site profile or a task saved for one region still finds its profile. The vpn
+    profile itself is the automatic container's (its proxy: AUTO_PROXY_PORT). Nothing when no vpn profile is
+    configured. A configured profile that has a derived profile's name, or a port of the vpn's on the VM, is a
+    ConfigError naming the file: a derived profile is never skipped or replaced (finding of 2026-12-25: an
+    unproxied `research-vpn-de-frankfurt` was taken for the region's)."""
+    from .browser.config import ConfigError
     names = cfg.search.vpn_profiles
     if not names or names[0] not in cfg.profiles:
         return cfg
@@ -530,19 +618,20 @@ def derive_profiles(cfg: Any) -> Any:
     proxy = urlparse(base.proxy or "")
     if proxy.scheme != "http" or proxy.hostname != "127.0.0.1":
         return cfg
-    regions = [r.name for r in REGIONS]
-    try:
-        over = setting()
-    except VpnError:
-        over = None
-    if over and not known(over):
-        regions.append(over)
+    source = getattr(cfg, "source", "config/browsers.yaml")
+    ours = set(PROXY_PORTS) | set(BROWSER_PORTS)
+    for p in cfg.profiles.values():
+        if p.name != base.name and p.host.name == base.host.name and p.port in ours:
+            raise ConfigError(f"{source}: profile {p.name}: port {p.port} on {p.host.name} is one of the vpn "
+                              f"route's (proxies and region browsers: scout/vpn.py PROXY_BLOCKS, BROWSER_BLOCKS); "
+                              "fix: give it another port")
     profiles = dict(cfg.profiles)
     derived = []
-    for region in regions:
-        name = f"{base.name}-{slug(region)}"[:40]
+    for region in REGION_ORDER:
+        name = derived_name(base.name, region)
         if name in profiles:
-            continue
+            raise ConfigError(f"{source}: profile {name}: that name is the one Scout derives for the vpn region "
+                              f"{region} (its proxy the region's VPN container); fix: rename the profile")
         profiles[name] = dataclasses.replace(base, name=name, port=browser_port_for(region),
                                              proxy=f"http://127.0.0.1:{port_for(region)}", vpn_region=region)
         derived.append(name)
@@ -550,17 +639,42 @@ def derive_profiles(cfg: Any) -> Any:
     return dataclasses.replace(cfg, profiles=profiles, search=search)
 
 
+def profile_problem(cfg: Any, name: str, region: str | None) -> str | None:
+    """Before a browser on the vpn route starts: None when the profile is the region's (derived for it, or a site
+    profile based on one; the automatic one's for None), goes the vpn route and its proxy is the region's container
+    on the VM's 127.0.0.1. Else why it must not start (a vpn browser without the region's proxy never starts)."""
+    from .site_profiles import profile_route
+    p = cfg.profiles.get(name)
+    if p is None:
+        return f"no browser profile {name}"
+    if profile_route(cfg, name) != "vpn":
+        return f"the profile {name} does not go the vpn route"
+    want = supported(region) if region else None
+    if region and want is None:
+        return f"the task's region {str(region)[:40]!r} is no PIA region the pinned gluetun image knows"
+    if (p.vpn_region or None) != want:
+        return (f"the profile {name} exits in {p.vpn_region or 'the automatic region'}, and this task in "
+                f"{want or 'the automatic region'}")
+    proxy = f"http://127.0.0.1:{port_for(want)}"
+    if (p.proxy or "") != proxy:
+        return f"the profile {name} has the proxy {p.proxy or 'none'}, not the region's {proxy}"
+    return None
+
+
 def profile_for(cfg: Any, region: str | None) -> str:
-    """The browser profile of a region: the derived one, or the vpn profile itself for the automatic choice."""
+    """The browser profile of a region: the derived one, or the vpn profile itself for the automatic choice; checked
+    by `profile_problem` (a VpnError when it is not the region's)."""
     names = cfg.search.vpn_profiles
     if not names:
         raise VpnError("config/browsers.yaml names no search.vpn_profile; fix: set search.vpn_profile: research-vpn")
-    if not region:
-        return names[0]
-    name = f"{names[0]}-{slug(region)}"[:40]
+    name = derived_name(names[0], region) if region else names[0]
     if name not in cfg.profiles:
         raise VpnError(f"no browser profile for the region {region}; fix: check that search.vpn_profile's proxy is "
-                       f"http://127.0.0.1:{PROXY_PORTS[0]}")
+                       f"http://127.0.0.1:{AUTO_PROXY_PORT}")
+    problem = profile_problem(cfg, name, region)
+    if problem:
+        raise VpnError(f"the vpn browser is not started: {problem}; fix: check config/browsers.yaml's "
+                       "search.vpn_profile and its proxy")
     return name
 
 
@@ -736,7 +850,7 @@ def state(host: Any, name: str | None = None, *, region: str | None = None, with
     """A container on the VM (`name`, else the region's), and every scout-vpn container, in one ssh call."""
     name = name or container_name(region)
     if region is None and name != container_name(None):
-        region = next((r.name for r in REGIONS if container_name(r.name) == name), None)
+        region = next((r for r in REGION_ORDER if container_name(r) == name), None)
     script_args = [IMAGE, name, LABEL, "yes" if with_log else "no", str(LOG_LINES), PREFIX]
     r = _ssh(host, ["sh", "-c", STATE_SCRIPT, "scout-vpn", *script_args], timeout=timeout)
     if r.returncode == 255:
@@ -890,15 +1004,16 @@ def make_room(host: Any, st: State, notify: Callable[[str], Any]) -> None:
         stop(host, name=name)
 
 
-def ensure(host: Any, region: str | None = None, notify: Callable[[str], Any] | None = None) -> str:
+def ensure(host: Any, region: str | None = None, notify: Callable[[str], Any] | None = None, *,
+           task: str | None = None) -> str:
     """A region's container (None: the automatic one) running with the current configuration and its tunnel up.
     What was done: "current" (nothing), "started", "restarted" (another configuration, or stopped), "pulled" (the
     image first). A VpnError names the cause and the fix. One at a time in this process."""
     with _ENSURE_LOCK:
-        return _ensure(host, region, notify or _say)
+        return _ensure(host, region, notify or _say, task)
 
 
-def _ensure(host: Any, region: str | None, notify: Callable[[str], Any]) -> str:
+def _ensure(host: Any, region: str | None, notify: Callable[[str], Any], task: str | None = None) -> str:
     st = state(host, region=region)
     if st.missing_secrets:
         raise VpnError(f"the VPN's credentials are not on the VM: no podman secret {' or '.join(st.missing_secrets)} "
@@ -943,7 +1058,8 @@ def forget() -> None:
         _ENSURED.clear()
 
 
-def ensure_cached(host: Any, region: str | None = None, notify: Callable[[str], Any] | None = None) -> str:
+def ensure_cached(host: Any, region: str | None = None, notify: Callable[[str], Any] | None = None, *,
+                  task: str | None = None) -> str:
     """`ensure`, unless one passed for this host, region and configuration less than FRESH_SECONDS ago (each HTTP
     client of a task opens the route: one ssh call each would add up). When the tunnel went down since, requests
     through it fail and the verdicts say so."""
@@ -952,7 +1068,7 @@ def ensure_cached(host: Any, region: str | None = None, notify: Callable[[str], 
             seen = _ENSURED.get((host.target, container_name(region)))
         if seen and seen[1] == config_label(region) and time.monotonic() - seen[0] < FRESH_SECONDS:
             return "current"
-        return ensure(host, region, notify)
+        return ensure(host, region, notify, task=task)
 
 
 # -- where the containers run, the tunnel and the check -------------------------------------------------------------
@@ -993,7 +1109,7 @@ def _wait_port(port: int, proc: subprocess.Popen, timeout: float = TUNNEL_SECOND
 def proxy_url(host: Any, port: int | None = None) -> Iterator[str]:
     """An HTTP proxy URL on this machine that reaches a proxy port of the VM's 127.0.0.1 through an SSH tunnel."""
     local = hosts.free_port()
-    remote = PROXY_PORTS[0] if port is None else port
+    remote = AUTO_PROXY_PORT if port is None else port
     proc = subprocess.Popen(
         ["ssh", *hosts.SSH_OPTS, *host.ssh_opts, "-N", "-o", "ExitOnForwardFailure=yes",
          "-L", f"127.0.0.1:{local}:127.0.0.1:{remote}", "--", host.target],
