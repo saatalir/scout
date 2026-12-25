@@ -951,9 +951,16 @@ def test_doctor_task_reads_the_task_s_routes_and_region(monkeypatch):
 
 
 def test_complete_carries_the_region():
-    import inspect
     from scout import complete
-    assert "new.vpn_region = old.vpn_region" in inspect.getsource(complete.make)
+    from scout.task import TaskRecord
+    old = TaskRecord.create("get the data", routes=["vpn", "direct"])
+    old.vpn_region = "DE Frankfurt"
+    old.leads = [{"id": "l1", "url": "https://example.org/d.zip", "reason": "outage", "status": "open",
+                  "attempts": 1, "retry_at": 0}]
+    old.status, old.pause_reason = "partial", "step-cap"
+    old.save()
+    new = complete.make(old.id)
+    assert new.vpn_region == "DE Frankfurt" and TaskRecord.load(new.id).vpn_region == "DE Frankfurt"
 
 
 # -- the orchestrator's live check of 2026-12-23 ---------------------------------------------------------------------

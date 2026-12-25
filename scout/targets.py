@@ -4,9 +4,10 @@ it is read; an error names the file, the entry and the fix, and nothing is made.
 
 The report then gives exactly one outcome per target, computed in code from the task record (never from what the
 model wrote): `filed` (the library item; also an item the library already held), `negative` (an outage to retry,
-or a proven absence: N4's negatives) or `lead` (N4's open lead and its reason). A target with no outcome is a lead
-"not tried", written into the record (`settle`) so `scout complete` (N5) carries it. Each outcome names the route the
-task used.
+or a proven absence of every identifier the target has: N4's negatives) or `lead` (N4's open lead and its reason). A
+target with no outcome is a lead "not tried", written into the record (`settle`, which never changes a lead that was
+tried) so `scout complete` (N5) carries it. Each outcome names the route the file or the failure came by (N1's
+verdicts), when the record says.
 
 A target file:
 
@@ -19,7 +20,8 @@ A target file:
         citation: "Hydrogen blending in gas grids, IEA report 2021, doi:10.1787/abcd"   # free text: ids read from it
 
 Tables: FIELDS (an entry's fields: a new one is one entry), CITATION_FIELDS (the fields of a citation mapping),
-MATCHES (how a target is recognised in an item or a lead: the shared identifiers decide, then the URL, then the title).
+`matches` (how a target is recognised in an item, a library entry or a lead: an explicit conflict says no, then the
+shared identifiers decide, then the URL, then the title).
 """
 
 from __future__ import annotations
@@ -32,11 +34,12 @@ from typing import Any, Callable
 import yaml
 
 from . import leads as ledger
-from .library import find_existing, norm_arxiv, norm_doi, norm_url, read_front_matter
+from .library import index_entries, library_dir, norm_arxiv, norm_doi, norm_url, read_front_matter
 
 MAX_TARGETS = 200
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
 TEXT_CHARS = 1000
+DOI_RE = re.compile(r"10\.\d{4,9}/\S+")
 DOI_IN_TEXT = re.compile(r"\b(10\.\d{4,9}/[^\s\"'<>,;]+[^\s\"'<>,;.)\]])", re.I)
 ARXIV_IN_TEXT = re.compile(r"\barxiv[:\s/]*(\d{4}\.\d{4,5})(v\d+)?\b", re.I)
 
@@ -81,8 +84,8 @@ def _year(v: Any) -> int:
 
 def _doi(v: Any) -> str:
     d = norm_doi(_text(300)(v))
-    if not d or not d.startswith("10."):
-        raise ValueError("must be a DOI (10.xxxx/...)")
+    if not d or not DOI_RE.fullmatch(d):
+        raise ValueError("must be a DOI (10.xxxx/...: a registrant code of 4 to 9 digits, a slash, a suffix)")
     return d
 
 
@@ -103,8 +106,14 @@ def _isbn(v: Any) -> str:
 
 def _url(v: Any) -> str:
     s = _text(2000)(v)
-    if not re.match(r"https?://[^\s/]+", s):
-        raise ValueError("must be an http(s) URL")
+    from urllib.parse import urlsplit
+    try:
+        parts = urlsplit(s)
+        host, _ = parts.hostname, parts.port         # an unbalanced [ or a bad port raises here, not later
+    except ValueError:
+        raise ValueError("must be an http(s) URL (its host part cannot be read)") from None
+    if parts.scheme not in ("http", "https") or not host or " " in s:
+        raise ValueError("must be an http(s) URL with a host")
     return s
 
 
@@ -247,29 +256,89 @@ def _title_key(s: Any) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", str(s or "").lower()))
 
 
+ARXIV_URL = re.compile(r"^https?://(?:www\.|export\.)?arxiv\.org/(?:abs|pdf)/([^?#]+?)(?:\.pdf)?/?(?:[?#].*)?$", re.I)
+DOI_URL = re.compile(r"^https?://(?:dx\.)?doi\.org/(10\.[^?#]+)", re.I)
+
+
 def _ids(c: dict) -> dict:
+    """The identifiers a citation, an item's front matter or a lead names: its own fields, and those its URLs carry
+    (an arXiv abs or PDF link, a doi.org link)."""
     from .proof import isbn13
-    return {"doi": norm_doi(c.get("doi")), "arxiv": norm_arxiv(c.get("arxiv")), "isbn": isbn13(c.get("isbn"))}
+    out = {"doi": norm_doi(c.get("doi")), "arxiv": norm_arxiv(c.get("arxiv")), "isbn": isbn13(c.get("isbn"))}
+    for k in ("url", "source_url"):
+        u = str(c.get(k) or "").strip()
+        m = ARXIV_URL.match(u)
+        if m and not out["arxiv"]:
+            out["arxiv"] = norm_arxiv(m.group(1))
+        m = DOI_URL.match(u)
+        if m and not out["doi"]:
+            out["doi"] = norm_doi(m.group(1))
+    return out
+
+
+def _surnames(v: Any) -> set[str]:
+    import unicodedata
+    names = [v] if isinstance(v, str) else list(v or []) if isinstance(v, (list, tuple)) else []
+    out = set()
+    for n in names:
+        n = str(n)
+        part = n.split(",", 1)[0] if "," in n else (n.split() or [""])[-1]
+        folded = "".join(ch for ch in unicodedata.normalize("NFKD", part.lower()) if ch.isalpha())
+        if folded:
+            out.add(folded)
+    return out
+
+
+def _year_of(v: Any) -> int | None:
+    m = re.search(r"\b(\d{4})\b", str(v or ""))
+    return int(m.group(1)) if m else None
+
+
+def _edition_conflict(c: dict, other: dict) -> bool:
+    if not (c.get("edition") and other.get("edition")):
+        return False
+    from .filecheck import edition_number
+    ea, eb = edition_number(str(c["edition"])), edition_number(str(other["edition"]))
+    return ea is not None and eb is not None and ea != eb
+
+
+def conflict(c: dict, other: dict, *, by_title: bool) -> str | None:
+    """An explicit bibliographic conflict between a citation and an item or a lead: an ISBN or an edition both name
+    and that differ (whatever else matches), and for a match by title alone the year (more than one apart: a
+    preprint's year may come before the journal's) and the authors (no surname in common)."""
+    a, b = _ids(c), _ids(other)
+    if a["isbn"] and b["isbn"] and a["isbn"] != b["isbn"]:
+        return "another ISBN"
+    if _edition_conflict(c, other):
+        return "another edition"
+    if by_title:
+        ya, yb = _year_of(c.get("year")), _year_of(other.get("year"))
+        if ya and yb and abs(ya - yb) > 1:
+            return "another year"
+        sa, sb = _surnames(c.get("authors")), _surnames(other.get("authors"))
+        if sa and sb and not sa & sb:
+            return "other authors"
+    return None
 
 
 def matches(c: dict, other: dict) -> bool:
-    """Whether `other` (an item's front matter, a lead) is the thing the citation `c` names. A shared identifier
-    decides (equal: yes; all shared ones different: no); else the URL; else the title (and the edition when both
-    name one)."""
+    """Whether `other` (an item's front matter, a library entry, a lead) is the thing the citation `c` names. An
+    explicit conflict (`conflict`: an ISBN, an edition; for a title alone the year and the authors) says no. Then a
+    shared identifier decides (equal: yes; all shared ones different: no), the identifiers in recognised URLs
+    included (an arXiv link, a doi.org link); else the URL; else the title, or for a free-text citation that names
+    no identifier, its whole text as the title."""
     a, b = _ids(c), _ids(other)
     shared = [k for k in a if a[k] and b[k]]
     if shared:
-        return any(a[k] == b[k] for k in shared)
+        return any(a[k] == b[k] for k in shared) and conflict(c, other, by_title=False) is None
     urls = {norm_url(other.get(k)) for k in ("url", "source_url") if other.get(k)}
     if c.get("url") and norm_url(c["url"]) in urls:
-        return True
+        return conflict(c, other, by_title=False) is None
     title = _title_key(c.get("title"))
+    if not title and c.get("text") and not any(a.values()) and not c.get("url"):
+        title = _title_key(c["text"])                         # a free-text citation that is only the title
     if title and title == _title_key(other.get("title")):
-        if c.get("edition") and other.get("edition"):
-            from .filecheck import edition_number
-            ea, eb = edition_number(str(c["edition"])), edition_number(str(other["edition"]))
-            return ea is None or eb is None or ea == eb
-        return True
+        return conflict(c, other, by_title=True) is None
     return False
 
 
@@ -288,52 +357,104 @@ def _items(rec: Any) -> list[tuple[str, dict]]:
     return out
 
 
-def _in_library(c: dict) -> dict | None:
+def _library() -> list[dict]:
+    """The library's index, read once per pass over the targets."""
     try:
-        return find_existing(doi=c.get("doi"), arxiv=c.get("arxiv"), url=c.get("url"))
-    except OSError:
-        return None
+        return index_entries()
+    except (OSError, ValueError):
+        return []
 
 
-def outcome(rec: Any, t: dict, items: list[tuple[str, dict]] | None = None) -> dict:
+def _in_library(c: dict, index: list[dict] | None = None) -> dict | None:
+    """An item the library already holds that `matches` the citation (the same matcher as the task's own items):
+    the candidates by identifier, URL or title from the index, each judged on its own front matter."""
+    index = _library() if index is None else index
+    a = _ids(c)
+    url = norm_url(c.get("url")) if c.get("url") else None
+    title = _title_key(c.get("title") or (c.get("text") if not any(a.values()) else None))
+    for entry in index:
+        e = _ids({"doi": entry.get("doi"), "arxiv": entry.get("arxiv"),
+                  "url": "https://" + entry["url"] if entry.get("url") else None})
+        if not (any(a[k] and a[k] == e[k] for k in ("doi", "arxiv")) or (url and entry.get("url") == url)
+                or (title and _title_key(entry.get("title")) == title)):
+            continue
+        try:
+            meta = read_front_matter(library_dir() / str(entry.get("path")))
+        except (OSError, ValueError):
+            meta = {k: entry.get(k) for k in ("title", "doi", "arxiv", "year")}
+        if matches(c, meta):
+            return {**entry, **{"path": str(library_dir() / str(entry.get("path")))}}
+    return None
+
+
+def target_ids(c: dict) -> dict:
+    """What must be disproved for a target to be absent (N4's absence for every identifier): its DOI and arXiv id, an
+    ISBN (no authority disproves one: such a target is never absent), and its URL only when nothing else names it."""
+    a = _ids(c)
+    out = {k: v for k, v in a.items() if v}
+    if not out and c.get("url") and not (c.get("title") or c.get("text")):
+        out["url"] = norm_url(c["url"])
+    return out
+
+
+def _disproved(c: dict, absent: list[dict]) -> tuple[bool, list[str]]:
+    """Whether the absent leads disprove every identifier of the target, and the ones still open."""
+    need = target_ids(c)
+    if not need:
+        return False, ["it names no identifier an authority can disprove"]
+    got: dict[str, set] = {}
+    for ld in absent:
+        for k, v in ledger.disproved(ld).items():
+            got.setdefault(k, set()).add(v)
+    left = [f"{k} {v}" for k, v in need.items() if v not in got.get(k, set())]
+    return not left, left
+
+
+def outcome(rec: Any, t: dict, items: list[tuple[str, dict]] | None = None,
+            index: list[dict] | None = None) -> dict:
     """The one outcome of target `t`, from the record: filed, else a negative or a lead from its leads, else a
     lead "not tried"."""
     c = t.get("citation") or {}
-    route = ledger.route_of(rec)
     for path, meta in (_items(rec) if items is None else items):
         if matches(c, meta):
-            return {"target": t["id"], "outcome": "filed", "item": Path(path).name, "route": route,
-                    "detail": f"filed: {Path(path).name}"}
-    known = _in_library(c)
+            return {"target": t["id"], "outcome": "filed", "item": Path(path).name,
+                    "route": ledger.item_route(rec, Path(path).name), "detail": f"filed: {Path(path).name}"}
+    known = _in_library(c, index)
     if known is not None:
         by = f" (saved by task {known['task_id']})" if known.get("task_id") and known["task_id"] != rec.id else ""
-        return {"target": t["id"], "outcome": "filed", "item": Path(str(known.get("path"))).name,
-                "route": route if not by else None, "detail": f"filed: already in the library{by}"}
+        name = Path(str(known.get("path"))).name
+        return {"target": t["id"], "outcome": "filed", "item": name,
+                "route": None if by else ledger.item_route(rec, name), "detail": f"filed: already in the library{by}"}
     mine = [ld for ld in getattr(rec, "leads", None) or []
-            if ld.get("target") == t["id"] or (not ld.get("target") and matches(c, ld))]
+            if t["id"] in ledger.targets_of(ld) or matches(c, ld)]
     absent = [ld for ld in mine if ld.get("closed_by") == "absent"]
-    open_ = sorted((ld for ld in mine if ld.get("status") == "open"), key=lambda ld: ledger.RANK[ld["reason"]])
-    for ld in absent[:1] or open_[:1]:
+    proven, left = _disproved(c, absent) if absent else (False, [])
+    open_ = sorted((ld for ld in mine if ld.get("status") == "open" and ld.get("reason") != "not-tried"),
+                   key=lambda ld: ledger.RANK[ld["reason"]])
+    for ld in absent[:1] if proven else open_[:1]:
         neg = ledger.negative(ld)
         r = ledger.reason(ld["reason"])
         when = f"; retry after {ledger._when(ld['retry_at'])}" if ld.get("retry_at") else ""
         ev = f": {ld['evidence'][0]}" if ld.get("evidence") else ""
         return {"target": t["id"], "outcome": "negative" if neg else "lead", "negative": neg,
-                "reason": ld["reason"], "lead": ld["id"], "route": ld.get("route") or route,
+                "reason": ld["reason"], "lead": ld["id"], "route": ld.get("route_used") or ld.get("route"),
                 "detail": (f"negative ({neg}, {r.name}){ev}{when}" if neg else f"lead ({r.name}){ev}")}
-    return {"target": t["id"], "outcome": "lead", "reason": "not-tried", "lead": None, "route": None,
-            "detail": "lead (not tried)"}
+    tried = next((ld for ld in mine if ld.get("status") == "open" and ld.get("reason") == "not-tried"), None)
+    detail = "lead (not tried)" + (f"; proven absent only in part, still open: {', '.join(left)}" if left and absent
+                                   else "")
+    return {"target": t["id"], "outcome": "lead", "reason": "not-tried", "lead": tried["id"] if tried else None,
+            "route": None, "detail": detail}
 
 
 def outcomes(rec: Any) -> list[dict]:
     ledger.refresh(rec)
-    items = _items(rec)
-    return [outcome(rec, t, items) for t in getattr(rec, "targets", None) or []]
+    items, index = _items(rec), _library()
+    return [outcome(rec, t, items, index) for t in getattr(rec, "targets", None) or []]
 
 
 def settle(rec: Any) -> list[dict]:
     """The outcomes, with a lead "not tried" written into the record for every target that has none (the caller
-    saves the record)."""
+    saves the record). A "not tried" never changes a lead that was tried: it only names the target on it."""
     out = outcomes(rec)
     by_id = {t["id"]: t for t in rec.targets}
     for o in out:
@@ -343,8 +464,6 @@ def settle(rec: Any) -> list[dict]:
                              url=c.get("url"), doi=c.get("doi"), arxiv=c.get("arxiv"),
                              title=c.get("title") or c.get("text"), what=f"target {o['target']}",
                              kind=ledger._kind(c.get("kind"), c.get("doi"), c.get("arxiv")), target=o["target"])
-            if ld["reason"] == "not-tried":
-                ld["attempts"] = 0
             o["lead"] = ld["id"]
     return out
 
@@ -368,6 +487,6 @@ def report_section(rec: Any) -> str:
 
 def for_show(rec: Any) -> list[str]:
     by_id = {t["id"]: t for t in rec.targets}
-    return [f"  {shown(by_id[o['target']])}: {o['outcome']}: {o['detail']}" + (f" [lead {o['lead']}]" if o.get("lead")
-                                                                              else "")
+    return [f"  {shown(by_id[o['target']])}: {o['outcome']}: {o['detail']}"
+            + (f" [lead {o['lead']}]" if o.get("lead") else "") + (f" (route {o['route']})" if o.get("route") else "")
             for o in outcomes(rec)]

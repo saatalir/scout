@@ -739,7 +739,7 @@ class Scout:
         try:
             with self._files_lock:
                 ld = leads.from_fetch(self.rec, {**a, **{k: v for k, v in (fetched or {}).items() if v}}, out,
-                                      tool=tool)
+                                      tool=tool, identity=self.__dict__.get("_replay_identity"))
         except Exception:  # noqa: BLE001 - a lead that cannot be written never fails the tool
             return res
         if ld is not None:
@@ -756,6 +756,9 @@ class Scout:
             with self._files_lock:
                 leads.filed(self.rec, urls=[a.get("url"), a.get("source_url"), d.url if d else None, asked],
                             doi=a.get("doi"), arxiv=a.get("arxiv"), item=md.name)
+                used = leads.route_used(self.rec, [d.url], worked=True) if d is not None and d.url else None
+                if used:                                   # N6: the route the file came by, for its outcome
+                    self.rec.state.setdefault("item_routes", {})[md.name] = used
         except Exception:  # noqa: BLE001
             pass
 
@@ -769,6 +772,9 @@ class Scout:
 
     def _download(self, client: httpx.Client, a: dict) -> Any:
         existing = find_existing(url=a["url"])
+        if existing is None and (a.get("doi") or a.get("arxiv")):    # N5: a work the library holds with its file
+            known = find_existing(doi=a.get("doi"), arxiv=a.get("arxiv"))
+            existing = known if known and known.get("file") else None
         if existing:
             return {"already_in_library": True, "item": existing["path"], "title": existing.get("title"),
                     "has_file": bool(existing.get("file")), "note": DONE_NOTE}

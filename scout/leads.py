@@ -34,6 +34,7 @@ from typing import Any, Callable
 import httpx
 
 from .library import norm_arxiv, norm_doi, norm_url
+from .routes import RouteUnavailable
 
 KINDS = ("paper", "file", "page", "dataset")
 NEGATIVES = ("outage", "absent")            # the two kinds of negative; never confused
@@ -209,17 +210,35 @@ def _doi_registry(s: Seen, want: Want, answers: dict) -> str | None:
     return None
 
 
+ARXIV_HOSTS = ("arxiv.org", "export.arxiv.org")
+
+
 def _arxiv(s: Seen, want: Want, answers: dict) -> str | None:
-    if want.arxiv and s.source == "arxiv" and s.status in (404, 410):
+    """arXiv's own answer for the id's own PDF: the final URL is still on arXiv and names the id (a redirect to a
+    CDN or a mirror that answers 404 proves nothing)."""
+    if not (want.arxiv and s.source == "arxiv" and s.status in (404, 410)) or _redirected(s):
+        return None
+    from urllib.parse import urlparse
+    path = urlparse(s.url or "").path
+    ident = norm_arxiv(want.arxiv) or ""
+    if _host(s.url) in ARXIV_HOSTS and ident and norm_arxiv(re.sub(r"^/(pdf|abs)/", "", path)) == ident:
         return "arxiv"
     return None
 
 
 def _own_host(s: Seen, want: Want, answers: dict) -> str | None:
+    """The URL's own answer: the 404 came for the URL asked itself, not for a place it redirected to."""
     if "url" in want.identifiers() and s.source in ("asked", "asked-free", "in progress") \
-            and s.status in (404, 410) and _host(s.url) == _host(want.url):
+            and s.status in (404, 410) and not _redirected(s) and norm_url(s.url) == norm_url(want.url):
         return "url"
     return None
+
+
+def _redirected(s: Seen) -> bool:
+    """Whether the failed answer came after a redirect (httpx keeps the chain on the response)."""
+    if isinstance(s.x, httpx.HTTPStatusError):
+        return bool(s.x.response.history)
+    return False
 
 
 @dataclass(frozen=True)
@@ -263,6 +282,58 @@ def route_of(rec: Any) -> str:
     return "tor" if getattr(rec, "tor", None) else "direct"
 
 
+def route_used(rec: Any, urls: list[str | None], *, worked: bool = False) -> str | None:
+    """The route the requests to these URLs' hosts last went by (N1's verdicts: every answer records the route it
+    came by), the newest; `worked`: the newest that answered (a file that came). A task with one route: that one;
+    None when the record does not say."""
+    allowed = list(getattr(rec, "routes", None) or ())
+    hosts = {(urlparse_host(u)) for u in urls if u} - {""}
+    rows = [(r.get("at") or 0, i, r) for i, r in enumerate(getattr(rec, "route_verdicts", None) or [])
+            if r.get("host") in hosts and r.get("route") and (r.get("ok") or not worked)]
+    if rows:
+        return max(rows, key=lambda x: x[:2])[2]["route"]
+    if len(allowed) == 1:
+        return allowed[0]
+    if not allowed and getattr(rec, "tor", None) is not None:
+        return "tor" if rec.tor else "direct"
+    return None
+
+
+def urlparse_host(url: str | None) -> str:
+    from urllib.parse import urlparse
+    try:
+        return (urlparse(url or "").hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def item_route(rec: Any, item: str) -> str | None:
+    """The route an item of the task was fetched by (kept when it was filed: `state["item_routes"]`)."""
+    got = (getattr(rec, "state", None) or {}).get("item_routes", {}).get(item)
+    return got or route_used(rec, [])
+
+
+def targets_of(lead: dict) -> list[str]:
+    """The targets a lead is about (N6): several targets may name one thing (other pages of one paper)."""
+    out = list(lead.get("targets") or [])
+    if lead.get("target") and lead["target"] not in out:
+        out.insert(0, lead["target"])
+    return out
+
+
+def disproved(lead: dict) -> dict:
+    """The identifiers a lead closed as absent proves absent (`absent_ids`); an older lead: its own identifiers (a
+    URL only when it names nothing else)."""
+    if lead.get("closed_by") != "absent":
+        return {}
+    if lead.get("absent_ids"):
+        return dict(lead["absent_ids"])
+    out = {k: v for k, v in (("doi", norm_doi(lead.get("doi"))), ("arxiv", norm_arxiv(lead.get("arxiv")))) if v}
+    if not out and lead.get("url") and not lead.get("title"):
+        out["url"] = norm_url(lead["url"])
+    return out
+
+
 def _key(url: str | None, doi: str | None, arxiv: str | None, what: str | None = None) -> tuple:
     return (norm_doi(doi) or "", norm_arxiv(arxiv) or "", "" if (doi or arxiv) else (norm_url(url) or ""),
             "" if (doi or arxiv or url) else (what or ""))
@@ -285,32 +356,48 @@ def open_ones(rec: Any) -> list[dict]:
 def note(rec: Any, *, reason_name: str, evidence: list[str] | str, url: str | None = None, kind: str | None = None,
          doi: str | None = None, arxiv: str | None = None, title: str | None = None, what: str | None = None,
          tool: str | None = None, replay: dict | None = None, retry_after: float | None = None,
-         handoff: str | None = None, target: str | None = None, now: float | None = None) -> dict:
+         handoff: str | None = None, target: str | None = None, now: float | None = None,
+         absent_ids: dict | None = None, route: str | None = None) -> dict:
     """Open a lead, or update the open lead on the same thing (one attempt more, the newest reason and evidence).
     A hand-off never hides why it was needed: a lead blocked by a CAPTCHA, a sign-in or a paywall keeps that reason.
-    A proven absence closes the lead at once. The caller saves the record."""
+    A "not tried" (N6's settle) never changes a lead on the same thing: it only names its target on it. A proven
+    absence closes the lead at once, naming the identifiers it disproves (`absent_ids`). `route`: the route the
+    failing requests went by (`route_used`); `lead["route"]` stays the routes the task allows. The caller saves the
+    record."""
     r = reason(reason_name)
     now = time.time() if now is None else now
     evidence = [evidence] if isinstance(evidence, str) else list(evidence)
     evidence = [str(e)[:EVIDENCE_CHARS] for e in evidence if e]
     k = _key(url, doi, arxiv, what)
     lead = next((ld for ld in open_ones(rec) if key_of(ld) == k), None)
+    if lead is not None and r.name == "not-tried":
+        if target and target not in targets_of(lead):
+            lead["targets"] = targets_of(lead) + [target]
+            lead["target"] = lead.get("target") or target
+        return lead
     if lead is None:
         n = len(rec.leads) + 1
         lead = {"id": f"l{n}", "status": "open", "kind": _kind(kind, doi, arxiv), "url": url, "doi": doi,
                 "arxiv": arxiv, "title": title, "what": what, "reason": r.name, "evidence": [], "attempts": 0,
                 "retry_at": None, "opened": round(now, 3), "updated": None, "closed": None, "closed_by": None,
                 "item": None, "tool": tool, "replay": replay, "handoff": handoff, "target": target,
-                "route": route_of(rec)}
+                "targets": [target] if target else [], "route": route_of(rec), "route_used": None}
         rec.leads.append(lead)
     elif not (r.name == "person" and reason(lead["reason"]).person):
         lead["reason"] = r.name
     for f, v in (("title", title), ("tool", tool), ("replay", replay), ("handoff", handoff), ("target", target)):
         if v and not lead.get(f):
             lead[f] = v
-    lead["attempts"] += 1
+    if target and target not in targets_of(lead):
+        lead["targets"] = targets_of(lead) + [target]
+    if r.name != "not-tried":
+        lead["attempts"] += 1
     lead["updated"] = round(now, 3)
     lead["route"] = route_of(rec)
+    if route:
+        lead["route_used"] = route
+    if absent_ids:
+        lead["absent_ids"] = dict(absent_ids)
     lead["evidence"] = (lead["evidence"] + [e for e in evidence if e not in lead["evidence"]])[-MAX_EVIDENCE:]
     lr = reason(lead["reason"])
     if lr.automatable:
@@ -333,15 +420,22 @@ def close(lead: dict, how: str, *, item: str | None = None, now: float | None = 
     return lead
 
 
-def from_fetch(rec: Any, a: dict, out: dict, *, tool: str, now: float | None = None) -> dict | None:
+def from_fetch(rec: Any, a: dict, out: dict, *, tool: str, now: float | None = None,
+               identity: dict | None = None) -> dict | None:
     """A download (download_file, or save_to_library with a url) that gave up: one lead from what each location
     did (`out["seen"]`, F2's skipped hosts too). The reason is the first in REASONS that any location shows, or a
-    proven absence when an authority proves every identifier absent."""
+    proven absence when an authority proves every identifier absent. `identity`: what the lead is about when the
+    call is a replay (`replay_for` keeps it apart from the filing name it made up), never the call's own title."""
     seen: list[Seen] = list(out.get("seen") or [])
     read = [read_failure(s) for s in seen]
-    want = Want(url=a.get("url"), doi=a.get("doi"), arxiv=a.get("arxiv"),
-                title=a.get("expected_title") or a.get("title"))
+    who = identity if identity is not None else {"url": a.get("url"), "doi": a.get("doi"), "arxiv": a.get("arxiv"),
+                                                 "title": a.get("expected_title") or a.get("title")}
+    want = Want(url=who.get("url"), doi=who.get("doi"), arxiv=who.get("arxiv"), title=who.get("title") or None)
     absent = proven_absent(seen, want, out.get("answers") or {})
+    absent_ids = None
+    if absent:
+        absent_ids = {k: (norm_url(want.url) if k == "url" else norm_doi(want.doi) if k == "doi"
+                          else norm_arxiv(want.arxiv)) for k in want.identifiers()}
     if absent:
         name, evidence = "absent", absent
     elif read:
@@ -350,27 +444,33 @@ def from_fetch(rec: Any, a: dict, out: dict, *, tool: str, now: float | None = N
     else:
         name, evidence = "not-found", ["no location to try was found"]
     retry_after = max((s.retry_after for s in seen if s.retry_after is not None), default=None)
-    title = (a.get("expected_title") or a.get("title") or "").strip() or None
+    title = (str(who.get("title") or "")).strip() or None
     kind = "dataset" if a.get("kind") == "dataset" else "paper" if a.get("kind") == "paper" else "file"
+    used = route_used(rec, [s.url for s in seen if not s.skipped])
     return note(rec, reason_name=name, evidence=evidence, url=a.get("url"), kind=kind, doi=a.get("doi"),
-                arxiv=a.get("arxiv"), title=title, tool=tool, replay=replay_for(tool, a), retry_after=retry_after,
-                now=now)
+                arxiv=a.get("arxiv"), title=title, tool=tool, replay=replay_for(tool, a, identity=who),
+                retry_after=retry_after, now=now, absent_ids=absent_ids, route=used)
 
 
 REPLAY_FIELDS = ("url", "title", "kind", "doi", "arxiv", "expected_kind", "expected_title", "sha256", "filename",
                  "authors", "year", "source", "source_url", "licence", "edition", "isbn")
 
 
-def replay_for(tool: str, a: dict) -> dict:
+def replay_for(tool: str, a: dict, identity: dict | None = None) -> dict:
     """How `retry-leads` replays a lead: always `save_to_library` with the url (F2: download, verify and file in one
-    step, through the same gates), so a lead that a later time fixes is filed, not only fetched."""
+    step, through the same gates), so a lead that a later time fixes is filed, not only fetched. A filing needs a
+    title: one made up from the URL is filing metadata only, so the replay keeps what the lead is about apart
+    (`identity`: the url, DOI, arXiv id and the title the caller gave), and a replay is judged by that."""
     args = {k: a[k] for k in REPLAY_FIELDS if a.get(k) not in (None, "", [])}
     if not args.get("title"):
         name = (a.get("url") or "").rstrip("/").rsplit("/", 1)[-1]
         args["title"] = a.get("expected_title") or name or a.get("url") or "file"
     if not args.get("kind"):
         args["kind"] = "paper" if (a.get("doi") or a.get("arxiv")) else "other"
-    return {"tool": "save_to_library", "args": args}
+    who = identity if identity is not None else {"url": a.get("url"), "doi": a.get("doi"), "arxiv": a.get("arxiv"),
+                                                 "title": a.get("expected_title") or a.get("title")}
+    return {"tool": "save_to_library", "args": args,
+            "identity": {k: v for k, v in who.items() if v not in (None, "")}}
 
 
 GATE_REASONS: dict[str, str] = {           # Q8 gates whose refusal leaves a lead (the gate -> the lead's reason)
@@ -440,7 +540,13 @@ def merge(source: Any, target: Any) -> list[dict]:
             if ld.get("status") == "closed":
                 close(mine, ld.get("closed_by") or "filed", item=ld.get("item"))
             elif (ld.get("updated") or 0) >= (mine.get("updated") or 0):
-                mine.update({k: ld[k] for k in ("reason", "retry_at", "route") if k in ld})
+                mine.update({k: ld[k] for k in ("reason", "retry_at", "route", "route_used") if k in ld})
+                for k in ("replay", "tool", "absent_ids"):           # how to retry it goes with the reason
+                    if ld.get(k):
+                        mine[k] = ld[k]
+                for t in targets_of(ld):
+                    if t not in targets_of(mine):
+                        mine["targets"] = targets_of(mine) + [t]
                 mine["evidence"] = (mine["evidence"] + [e for e in ld.get("evidence") or []
                                                         if e not in mine["evidence"]])[-MAX_EVIDENCE:]
             continue
@@ -496,10 +602,13 @@ def describe(lead: dict) -> str:
     else:
         state = f"closed {_when(lead.get('closed'))} ({lead.get('closed_by')}" + (
             f": {lead['item']}" if lead.get("item") else "") + ")"
-    tgt = f" target {lead['target']}" if lead.get("target") else ""
+    tgts = targets_of(lead)
+    tgt = f" target{'s' if len(tgts) > 1 else ''} {', '.join(tgts)}" if tgts else ""
+    route = (f"route {lead['route_used']} (allowed {lead.get('route')})" if lead.get("route_used")
+             and lead.get("route_used") != lead.get("route") else f"route {lead.get('route')}")
     src = f" [from {lead['from_task']}]" if lead.get("from_task") else ""
     return (f"{lead.get('id')} {lead.get('kind')} {what}{title}: {lead.get('reason')}{neg}; {state}; "
-            f"{lead.get('attempts', 0)} attempt(s), route {lead.get('route')}{tgt}{src}")
+            f"{lead.get('attempts', 0)} attempt(s), {route}{tgt}{src}")
 
 
 def for_show(leads: list[dict]) -> list[str]:
@@ -527,7 +636,7 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
     of it), on the task's own Tor choice, with no model. A lead that is filed closes; one that fails again is read
     again (its reason, its evidence, its next time; a proven absence closes it). Every replay is a step in the
     record. Returns what happened, one entry per lead."""
-    from .agent import Scout, _partial_progress
+    from .agent import Scout
     from .net import http_client
     now = time.time() if now is None else now
     say = notify or (lambda m: None)
@@ -535,19 +644,45 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
     if not todo:
         return []
     scout = Scout(rec, llm=NoModel(), client_factory=client_factory or http_client)
-    results = []
+    results: list[dict] = []
+    try:
+        _replay(scout, rec, todo, results, say)
+    except RouteUnavailable as e:
+        route_down(rec, e)
+        raise
+    closed = sum(r["status"] == "closed" for r in results)
+    rec.report = (rec.report or "") + (f"\n\n_retry-leads {time.strftime('%Y-%m-%d %H:%M')}: {len(results)} lead(s) "
+                                       f"retried, {closed} closed; the outcomes now: `python -m scout show {rec.id}`._")
+    rec.save()
+    return results
+
+
+def route_down(rec: Any, e: Exception) -> None:
+    """N1 for retry-leads: no route the task lists could be opened. The task waits (route-down) with the verdict
+    that says so (it is in the record's route_verdicts already); its routes stay as they are; saved."""
+    rec.status, rec.pause_reason = "waiting", "route-down"
+    rec.report = (rec.report or "") + (f"\n\n_retry-leads {time.strftime('%Y-%m-%d %H:%M')}: paused, no route of "
+                                       f"this task can be used ({str(e)[:300]}). Scout never takes a route the task "
+                                       f"does not list: check it (`python -m scout doctor --task {rec.id}`), then "
+                                       f"`python -m scout retry-leads {rec.id} --automatable` or resume it._")
+    rec.save()
+
+
+def _replay(scout: Any, rec: Any, todo: list[dict], results: list[dict], say: Callable[[str], None]) -> None:
+    from .agent import _partial_progress
     with scout.client_factory(scout._task_routes()) as client:     # N1: the task's routes and verdicts
         for ld in todo:
             tool, args = ld["replay"]["tool"], dict(ld["replay"]["args"])
+            scout.__dict__["_replay_identity"] = ld["replay"].get("identity")     # what the lead is about
             t0 = time.perf_counter()
             res: Any = None
             for _ in range(RETRY_CALLS):
                 try:
                     res = scout.call(client, tool, args)
                 except Exception as e:  # noqa: BLE001 - a replay that fails is recorded, never stops the others
-                    res = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
-                    if type(e).__name__ == "TorUnavailable":
+                    if isinstance(e, RouteUnavailable):
                         raise
+                    res = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
                 if not _partial_progress(res):        # F1: a download that moved on is called again
                     break
             ok = isinstance(res, dict) and bool(res.get("saved") or res.get("already_in_library"))
@@ -560,11 +695,6 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
             rec.save()
             say(describe(ld))
             results.append(entry)
-    closed = sum(r["status"] == "closed" for r in results)
-    rec.report = (rec.report or "") + (f"\n\n_retry-leads {time.strftime('%Y-%m-%d %H:%M')}: {len(results)} lead(s) "
-                                       f"retried, {closed} closed; the outcomes now: `python -m scout show {rec.id}`._")
-    rec.save()
-    return results
 
 
 # -- the commands (scout/cli.py hands these over) ------------------------------------------------------------
@@ -634,12 +764,12 @@ def cmd_retry(a: Any) -> int:
             rec.save()
             print(f"Task {rec.id}: no automatable lead is due.")
             return 0
-        from .net import TorUnavailable
         try:
             with liveness.running(rec.dir, steps=len(rec.steps)):
                 out = retry(rec, early=a.early, notify=print)
-        except TorUnavailable as e:
-            print(f"error: Tor is this task's route and it is not available: {e}", file=sys.stderr)
+        except RouteUnavailable as e:            # saved as waiting / route-down with its verdict (route_down)
+            print(f"error: no route of task {rec.id} can be used ({e}); it waits (route-down), its routes "
+                  f"unchanged: `python -m scout doctor --task {rec.id}`", file=sys.stderr)
             return 1
     closed = sum(1 for r in out if r["status"] == "closed")
     print(f"Task {rec.id}: {len(out)} lead(s) retried, {closed} closed.")

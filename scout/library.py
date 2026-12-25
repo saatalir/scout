@@ -113,6 +113,11 @@ def _slug(text: str, limit: int = 48) -> str:
     return s[:limit].strip("-") or "item"
 
 
+def index_entries() -> list[dict]:
+    """Every entry of the library's index (N6 reads it once per pass over a task's targets)."""
+    return _read_index(library_dir())
+
+
 def _read_index(lib: Path) -> list[dict]:
     p = lib / INDEX
     if not p.exists():

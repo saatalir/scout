@@ -321,3 +321,16 @@ def test_cli_schedule_sets_the_campaign_and_installs(monkeypatch, tmp_path):
     assert scout.cli.main(["schedule", rec.id, "--remove"]) == 0 and not plist.exists()
     assert scout.cli.main(["schedule", rec.id, "--daily", "25:00", "--session", "2h"]) == 2
     assert scout.cli.main(["schedule", "no-such-task", "--daily", "09:00", "--session", "2h"]) == 2
+
+
+def test_the_compacted_transcript_keeps_the_target_contract():
+    # V2 N4-N6 review 10: a target given only in the target file is still the planner's contract after compaction
+    rec = new_task()
+    rec.targets = [{"id": "caverns-tx", "citation": {"title": "Texas salt caverns survey"}}]
+    rec.save()
+    rec, _ = session(rec, FETCH_ALL[:2] + [[call("session_notes", notes=NOTES)]])
+    rec, llm = session(TaskRecord.load(rec.id), [[call("finish", report="done")], [call("finish", report="done")]],
+                       steps=5)
+    state = llm.seen[0][2]["content"]
+    assert "This task has a target list" in state and '"id": "caverns-tx"' in state
+    assert sum("This task has a target list" in str(m.get("content")) for m in llm.seen[0]) == 1
