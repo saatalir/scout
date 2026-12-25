@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -84,6 +85,43 @@ def ancestors(probe: Any, pid: int | None = None) -> frozenset[int]:
         parent = getattr(probe, "parent", None)
         cur = parent(cur) if callable(parent) else None
     return frozenset(out)
+
+
+TMUX_SECONDS = 5.0
+
+
+def tmux_clients(environ: dict, run: Callable[..., Any] | None = None) -> list[int]:
+    """The pids of the tmux clients attached to the server Scout runs under (the terminals showing it); [] when
+    tmux cannot say."""
+    socket = str(environ.get("TMUX") or "").split(",")[0]
+    cmd = ["tmux", *(["-S", socket] if socket else []), "list-clients", "-F", "#{client_pid}"]
+    try:
+        out = (run or subprocess.run)(cmd, capture_output=True, text=True, timeout=TMUX_SECONDS, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if getattr(out, "returncode", 1) != 0:
+        return []
+    return [int(x) for x in str(out.stdout or "").split() if x.isdigit() and int(x) > 1]
+
+
+def host_pids(probe: Any, environ: dict | None = None, run: Callable[..., Any] | None = None) -> frozenset[int]:
+    """Every process that shows Scout to the person, never bound (C11 #9): Scout's ancestors and, inside tmux, the
+    ancestors of each attached client (a tmux server is a child of no terminal: the terminal that shows Scout is the
+    client's). Fail closed: inside tmux with no client found, or inside GNU screen (which cannot say), LocalError."""
+    env = os.environ if environ is None else environ
+    own = set(ancestors(probe))
+    if env.get("TMUX"):
+        clients = tmux_clients(env, run)
+        if not clients:
+            raise LocalError("Scout runs inside tmux, and the terminal that shows it cannot be found (tmux lists no "
+                             "attached client): Scout could bind to its own terminal",
+                             "attach the tmux session in your terminal first, or run Scout outside tmux")
+        for pid in clients:
+            own |= ancestors(probe, pid)
+    if env.get("STY"):
+        raise LocalError("Scout runs inside GNU screen, which cannot say which terminal shows it: Scout could bind to "
+                         "its own terminal", "run Scout outside screen (an attached tmux session is fine)")
+    return frozenset(own)
 
 
 # ------------------------------------------------------------------------------------------------ the platforms
@@ -163,8 +201,10 @@ class LocalBackend(Backend):
                  on_stop: Callable[[str], Any] | None = None, drive: bool | None = None, source: Any = None,
                  probe: Any = None, own_pids: frozenset[int] | None = None, environ: dict | None = None,
                  platform: str | None = None, clock: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], Any] = time.sleep, idle_seconds: float = person.IDLE_SECONDS):
+                 sleep: Callable[[float], Any] = time.sleep, idle_seconds: float = person.IDLE_SECONDS,
+                 run: Callable[..., Any] | None = None):
         self.app = app
+        self.run = run                        # subprocess.run for tmux (tests give a fake)
         self.ask = ask or (lambda summary: False)
         self.on_stop = on_stop
         self.drive = drive

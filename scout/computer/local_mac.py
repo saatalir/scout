@@ -57,7 +57,8 @@ from . import events as ev
 from . import keys as keytable
 from . import person
 from .backend import CHANGED, Element, Frame, Result
-from .local import (UNKNOWN_FOCUS, Check, Cut, LocalBackend, LocalError, Refused, ancestors, drive_enabled)
+from .local import (UNKNOWN_FOCUS, Check, Cut, LocalBackend, LocalError, Refused, ancestors, drive_enabled,  # noqa: F401
+                    host_pids)
 
 SCOUT_TAG = 0x5C0D7A6C          # in kCGEventSourceUserData of every event Scout posts: the tap knows them as its own
 EXTRA = "mac"
@@ -149,6 +150,14 @@ PERMISSIONS: tuple[Permission, ...] = (
 HOST_APPS = {                                   # TERM_PROGRAM → the app that holds the terminal's permissions
     "Apple_Terminal": "Terminal", "iTerm.app": "iTerm", "vscode": "Visual Studio Code (or Cursor)",
     "WezTerm": "WezTerm", "ghostty": "Ghostty", "WarpTerminal": "Warp", "tmux": "the terminal app tmux runs in",
+}
+
+
+HOST_BUNDLES: dict[str, tuple[str, ...]] = {   # TERM_PROGRAM → the bundles of the apps it can be
+    "Apple_Terminal": ("com.apple.Terminal",), "iTerm.app": ("com.googlecode.iterm2",),
+    "vscode": ("com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium", "com.todesktop.230313mzl4w4u92"),
+    "WezTerm": ("com.github.wez.wezterm",), "ghostty": ("com.mitchellh.ghostty",),
+    "WarpTerminal": ("dev.warp.Warp-Stable",),
 }
 
 
@@ -939,11 +948,7 @@ class LocalMacBackend(LocalBackend):
         self.screen = self.screen or QuartzWindows.open()
         self.ax = self.ax or MacAX.open()
         if self.own_pids is None:
-            own = set(ancestors(self.probe))
-            bundle = host_bundle(self.environ)
-            if bundle and callable(getattr(self.screen, "pids_of_bundle", None)):
-                own |= set(self.screen.pids_of_bundle(bundle))       # the app Scout runs in, even when not a parent
-            self.own_pids = frozenset(own)
+            self.own_pids = self._host_pids()
         windows, front = self.screen.snapshot()
         self._bind(windows, front)
         self._start_monitor(lambda: TapSource(clock=self.clock, grants=self.grants))
@@ -951,6 +956,24 @@ class LocalMacBackend(LocalBackend):
             self.input = QuartzInput.open()
         self._terminal = any(bnd.app_key(n) in {bnd.app_key(t) for t in TERMINAL_APPS}
                              for n in (self.binding.app, *self._aliases()))
+
+    def _host_pids(self) -> frozenset[int]:
+        """Scout's ancestors, the terminals showing its tmux session, and the app Scout runs in even when it is no
+        parent (iTerm, an IDE's terminal behind a detached server): by __CFBundleIdentifier, and by the bundles its
+        TERM_PROGRAM names (`HOST_BUNDLES`). A terminal that names itself but whose app cannot be found is refused
+        (C12 #12: Scout could bind to its own host app)."""
+        own = set(host_pids(self.probe, self.environ, self.run))
+        env = os.environ if self.environ is None else self.environ
+        lookup = getattr(self.screen, "pids_of_bundle", None)
+        bundles = [b for b in (host_bundle(env), *HOST_BUNDLES.get(str(env.get("TERM_PROGRAM", "")), ())) if b]
+        found = {p for b in bundles for p in (lookup(b) if callable(lookup) else [])}
+        term = str(env.get("TERM_PROGRAM", ""))
+        if term and term != "tmux" and not found:
+            raise LocalError(f"Scout runs in a terminal ({host_app(env)}) whose app cannot be found among the running "
+                             "apps: Scout could bind to the app it runs in",
+                             "run Scout from Terminal or iTerm directly (not from a detached server), or start it with "
+                             "__CFBundleIdentifier set to the bundle id of the app it runs in")
+        return frozenset(own | found)
 
     def _aliases(self) -> tuple[str, ...]:
         try:

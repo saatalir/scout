@@ -387,3 +387,59 @@ def test_c11_10_a_failed_bind_names_only_the_app_asked_for():
     r = b.connect()
     assert not r.ok and "'missing'" in r.error
     assert "Chat" not in r.error and "Gedit" not in r.error and "apps there" not in r.error
+
+
+# ===================================================================== C11 #9, C12 #12: Scout's own terminal and host app
+class _Tmux:
+    def __init__(self, stdout="", code=0):
+        self.stdout, self.code, self.calls = stdout, code, []
+
+    def __call__(self, cmd, **kw):
+        self.calls.append(cmd)
+        return type("R", (), {"returncode": self.code, "stdout": self.stdout})()
+
+
+def _terminal_scene():
+    """Scout (pid 4000) under a tmux server (3000, detached: no terminal above it); the attached tmux client (5000)
+    runs in a shell (5100) of GNOME Terminal (300), whose window is on the screen."""
+    from scout.computer import binding as bnd
+    windows = [bnd.Window(fl.EDITOR_WIN, 300, fl.EDITOR_RECT, True, "Gnome-terminal", "~", ("gnome-terminal",))]
+    probe = fl.FakeProbe({300: "100", 3000: "200", 4000: "300", 5000: "400", 5100: "500"},
+                         {4000: 3000, 3000: 1, 5000: 5100, 5100: 300, 300: 1})
+    return windows, probe
+
+
+def test_c11_9_scout_never_binds_the_terminal_that_shows_its_tmux_session(monkeypatch):
+    import os
+    monkeypatch.setattr(os, "getpid", lambda: 4000)
+    windows, probe = _terminal_scene()
+    tmux = _Tmux("5000\n")
+    b, *_ = fl.local_backend(app="Gnome-terminal", windows=windows, front=fl.EDITOR_WIN, probe=probe, own_pids=None,
+                             environ={"TMUX": "/tmp/tmux-1/default,3000,0"}, run=tmux)
+    r = b.connect()
+    assert not r.ok and "terminal Scout runs in" in r.error
+    assert tmux.calls == [["tmux", "-S", "/tmp/tmux-1/default", "list-clients", "-F", "#{client_pid}"]]
+    for env, run, says in (({"TMUX": "/tmp/t,3000,0"}, _Tmux(""), "tmux lists no attached client"),
+                           ({"TMUX": "/tmp/t,3000,0"}, _Tmux("", code=1), "tmux lists no attached client"),
+                           ({"STY": "1234.pts-0.host"}, None, "GNU screen")):
+        b, *_ = fl.local_backend(app="Gnome-terminal", windows=windows, probe=probe, own_pids=None, environ=env,
+                                 run=run)
+        r = b.connect()
+        assert not r.ok and says in r.error
+    b, *_ = fl.local_backend(app="Gnome-terminal", windows=windows, probe=probe, own_pids=None, environ={})
+    assert b.connect().ok                                  # outside tmux, this terminal is not Scout's: it binds
+
+
+def test_c12_12_a_detached_launch_never_binds_its_own_host_app():
+    from scout.computer import binding as bnd
+    windows = [bnd.Window(fm.EDIT_WIN, fm.EDIT, fm.EDIT_RECT, True, "Code", "main.py", ("com.microsoft.VSCode",))]
+    b, *_ = fm.mac_backend(app="Code", windows=windows, own_pids=None, environ={"TERM_PROGRAM": "vscode"},
+                           bundles={"com.microsoft.VSCode": [fm.EDIT]})
+    r = b.connect()
+    assert not r.ok and "terminal Scout runs in" in r.error          # found by TERM_PROGRAM's bundles
+    b, *_ = fm.mac_backend(app="Code", windows=windows, own_pids=None, environ={"TERM_PROGRAM": "vscode"},
+                           bundles={})
+    r = b.connect()
+    assert not r.ok and "cannot be found among the running apps" in r.error     # unresolved: refused
+    b, *_ = fm.mac_backend(app="Code", windows=windows, own_pids=None, environ={"TERM_PROGRAM": "SomeTerm"})
+    assert not b.connect().ok

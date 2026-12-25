@@ -270,7 +270,7 @@ class FakeInput:
 
 def mac_backend(*, app: str | None = "TextEdit", drive: bool = False, windows=None, front=EDIT_WIN, apps=None,
                 probe: FakeProbe | None = None, ask=None, on_stop=None, own_pids=frozenset(), source_fail=None,
-                clock: Clock | None = None, grants: FakeGrants | None = None, environ=None, bundles=None, cls=None):
+                clock: Clock | None = None, grants: FakeGrants | None = None, environ=None, bundles=None, cls=None, run=None):
     """A LocalMacBackend over the fakes (not yet connected). Returns (backend, screen, ax, source, probe, clock, input)."""
     cls = cls or lm.LocalMacBackend
     clock = clock or Clock()
@@ -281,5 +281,5 @@ def mac_backend(*, app: str | None = "TextEdit", drive: bool = False, windows=No
     inp = FakeInput(source, clock) if drive else None
     b = cls(app=app, ask=ask, on_stop=on_stop, drive=drive, screen=screen, ax=ax, input=inp, source=source,
             probe=probe, own_pids=own_pids, clock=clock, sleep=clock.advance, grants=grants or FakeGrants(),
-            environ=environ if environ is not None else {})
+            environ=environ if environ is not None else {}, run=run)
     return b, screen, ax, source, probe, clock, inp

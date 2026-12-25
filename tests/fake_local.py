@@ -157,7 +157,7 @@ class FakeProbe:
 
 def local_backend(*, app: str | None = "gedit", drive: bool = False, windows=None, front=EDITOR_WIN, tree=None,
                   probe: FakeProbe | None = None, ask=None, on_stop=None, own_pids=frozenset(), source_fail=None,
-                  clock: Clock | None = None, cls=None):
+                  clock: Clock | None = None, cls=None, environ=None, run=None):
     """A LocalX11Backend over the fakes, connected. Returns (backend, screen, bus, source, probe, clock)."""
     from scout.computer.local_x11 import LocalX11Backend
     cls = cls or LocalX11Backend
@@ -168,5 +168,5 @@ def local_backend(*, app: str | None = "gedit", drive: bool = False, windows=Non
     screen.source = source
     probe = probe or FakeProbe()
     b = cls(app=app, ask=ask, on_stop=on_stop, drive=drive, screen=screen, bus=bus, source=source,
-                        probe=probe, own_pids=own_pids, clock=clock, sleep=clock.advance)
+                        probe=probe, own_pids=own_pids, clock=clock, sleep=clock.advance, environ=environ, run=run)
     return b, screen, bus, source, probe, clock

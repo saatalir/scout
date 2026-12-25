@@ -50,7 +50,7 @@ from . import person
 from .backend import Element, Frame, Result
 from .desktop_backend import _element, _wire_event, neutral_name  # noqa: F401 (neutral_name: kept for importers)
 from .local import (DRIVE_OFF, LOCAL_DESKTOP_OPEN, OPEN_REFUSED, SETTING, UNKNOWN_FOCUS, Check, Cut,  # noqa: F401
-                    LocalBackend, LocalDesktop, LocalError, Refused, ancestors, drive_enabled)
+                    LocalBackend, LocalDesktop, LocalError, Refused, ancestors, drive_enabled, host_pids)
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER_PATH = ROOT / "deploy" / "desktop" / "desk-helper"
@@ -575,7 +575,7 @@ class LocalX11Backend(LocalBackend):
         self._drive_setting()
         self.probe = self.probe or ProcProbe()
         if self.own_pids is None:
-            self.own_pids = ancestors(self.probe)
+            self.own_pids = host_pids(self.probe, self.environ, self.run)
         self.screen = self.screen or X11Local.open()
         self.bus = self.bus or AtspiLocal.open()
         windows, front = self.screen.snapshot()
