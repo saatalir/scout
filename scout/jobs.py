@@ -368,6 +368,20 @@ class Tree:
                 new = True
         return new
 
+    def look_group(self, procs: dict[int, Proc] | None = None) -> bool:
+        """Right after the root ended (its exit was just read): every process still in the root's own process group
+        (an attempt leads its group). A pid is never reused while a group of that id has members, so these are the
+        root's, also when no look saw them while it ran. True when something new was seen."""
+        procs = snapshot() if procs is None else procs
+        if self.root in procs or self.root <= 1:
+            return False                    # the root is still there (or not one that leads a group): look() decides
+        new = False
+        for p in procs.values():
+            if p.pgid == self.root and p.pid > 1 and p.pid not in self.seen:
+                self.seen[p.pid] = p.started
+                new = True
+        return new
+
     def items(self) -> list[list]:
         return [[pid, started] for pid, started in sorted(self.seen.items())]
 
@@ -443,8 +457,12 @@ def start(command: list[str], limits: dict[str, float], *, program: list[str] | 
            "limits": dict(limits), "state": "starting", "reason": "", "task": None,
            "supervisor": None, "attempts": [], "stop": None, "next_at": None, "host": liveness.host(),
            "poll": poll, "kill_wait": kill_wait}
-    if command[0] == "resume" and len(command) > 1:
-        job["task"] = command[1]
+    if command[0] == "resume":         # the task as the command line reads it (an option may come first)
+        from . import cli
+        try:
+            job["task"] = cli.parse_args(list(command)).task_id
+        except SystemExit:
+            raise JobError(f"the job's command is not valid: `python -m scout {' '.join(command)}`") from None
     path = _path(job_id)
     with _locked(job_id):
         _write(job)
@@ -476,7 +494,11 @@ class _Terminated(BaseException):
 
 # what a restart carries over from the job's command: (argparse dest, option); the rest is fixed per task
 CARRIED = (("max_steps", "--max-steps"), ("where", "--where"), ("log", "--log"), ("rigor", "--rigor"),
-           ("task_minutes", "--task-minutes"), ("session", "--session"))
+           ("task_minutes", "--task-minutes"), ("session", "--session"),
+           # the values fixed per task, as the job's command gave them (`job start` writes a new task's approval
+           # mode into it): equal to the record they are a note; a record whose first run was interrupted before it
+           # stored them takes these, never the environment's (finding N7-1)
+           ("approvals", "--approvals"), ("slot", "--slot"), ("desktop", "--desktop"))
 
 
 def resume_argv(job: dict) -> list[str] | None:
@@ -498,8 +520,8 @@ def resume_argv(job: dict) -> list[str] | None:
 def run_limit_minutes() -> float | None:
     """In a job's run (JOB_ENV set): the minutes left before the job's deadline, less the grace and the kill wait,
     so the run writes its report before the job ends it (the CLI passes it to the run as a hard limit: it bounds
-    the run's own budget and its stretch, and never lengthens it). None outside a job, or when the job's record
-    cannot be read."""
+    the run's own budget and its stretch, and never lengthens it); 0 when nothing is left. None outside a job, or
+    when the job's record cannot be read."""
     job_id = os.environ.get(JOB_ENV, "")
     if not job_id:
         return None
@@ -509,7 +531,7 @@ def run_limit_minutes() -> float | None:
             - float(job.get("kill_wait") or KILL_WAIT_SECONDS)
     except (JobError, KeyError, TypeError, ValueError, OSError):
         return None
-    return max(0.5, left / 60)
+    return max(0.0, left) / 60          # never more than is left (no floor: a floor would pass the deadline)
 
 
 def outcome_of(job: dict, exit_code: int | None, pid: int) -> Outcome:
@@ -650,6 +672,8 @@ class Supervisor:
         code = self.proc.wait()
         job = self.job()
         ending = None if ended_by_us else judge(outcome_of(job, code, self.proc.pid))
+        if ending is not None and ending.name == "died":
+            self._clean_up(n)               # a crashed run's processes never outlive it into the next attempt
 
         def done(j: dict) -> None:
             j["attempts"][-1].update(ended_at=round(time.time(), 3), exit=code,
@@ -657,6 +681,19 @@ class Supervisor:
         update(self.id, done)
         self.say(f"attempt {n} exited with {code}" + (f": {ending.name}" if ending else ""))
         return ending
+
+    def _clean_up(self, n: int) -> None:
+        """An attempt that died: whatever is left of its tree (seen under it while it ran, or still in its process
+        group) is ended before the job starts it again or ends (finding N7-4)."""
+        if self.tree is None:
+            return
+        procs = snapshot()
+        self.tree.look_group(procs)
+        if not self.tree.alive(procs):
+            return
+        killed = self.tree.kill(wait=float(self.job().get("kill_wait") or KILL_WAIT_SECONDS))
+        if killed:
+            self.say(f"attempt {n} died; ended what was left of its process tree: {len(killed)} process(es)")
 
     def _end_attempt(self, reason: str, who: str) -> None:
         """C10's stop for the run, then its whole process tree killed (at the deadline, on job stop)."""
@@ -667,12 +704,40 @@ class Supervisor:
                 grace=job["limits"]["grace"], tree=self.tree, proc=self.proc, say=self.say)
 
 
+# What names a run in run.json, for a stop request bound to it (finding N7-5): C10's own `run_id` (a fresh id per
+# run), the pid and the process start time (Q3). `run_identity` copies every key named here that run.json has, and
+# `stop.request_stop(expect=)` compares every key it is given; the request it writes names that run_id.
+RUN_IDENTITY = ("run_id", "pid", "started")
+
+
+def run_identity(info: dict | None) -> dict | None:
+    """The identity of the run a run.json names (the keys of RUN_IDENTITY it has); None without a pid."""
+    if not info or not liveness._is_pid(info.get("pid")):
+        return None
+    return {k: info[k] for k in RUN_IDENTITY if info.get(k) is not None}
+
+
+def attempt_run(info: dict | None, pid: Any, tree: Tree) -> dict | None:
+    """The identity of the run in run.json when that run is the attempt's (its pid, or a process seen under it with
+    the same start time); None when run.json names another run, or none."""
+    ident = run_identity(info)
+    if ident is None:
+        return None
+    rpid, rstarted = ident["pid"], " ".join(str(ident.get("started") or "").split())
+    if rpid == pid or rpid in tree.seen:
+        seen = tree.seen.get(rpid)
+        if seen and rstarted and " ".join(str(seen).split()) != rstarted:
+            return None                 # the pid was reused: another process's run
+        return ident
+    return None
+
+
 def end_run(job: dict, attempt: dict | None, *, reason: str, who: str, grace: float, tree: Tree | None = None,
             proc: subprocess.Popen | None = None, say: Callable[[str], Any] = lambda line: None) -> None:
     """Ask the attempt's run to stop through C10's stop file (when its task is live in it), wait up to `grace` for
     the process to end, then kill its whole tree. Used by the supervisor and by `job stop` (idempotent)."""
-    if attempt is None:
-        return
+    if attempt is None or foreign_host(job):
+        return                          # another host's pids are never looked at here (finding N7-3)
     pid, started = attempt.get("pid"), attempt.get("started")
     tree = tree or Tree(pid, started, attempt.get("tree"))
     running = (lambda: proc.poll() is None) if proc is not None else (lambda: _alive(pid, started))
@@ -682,9 +747,9 @@ def end_run(job: dict, attempt: dict | None, *, reason: str, who: str, grace: fl
         from .task import TaskRecord
         try:
             rec = TaskRecord.load(task)
-            info = liveness.read(rec.dir)
-            if info and (info.get("pid") == pid or info.get("pid") in tree.seen):
-                stop.request_stop(rec, reason=reason[:500], who_=who[:500], wait=False)
+            expect = attempt_run(liveness.read(rec.dir), pid, tree)
+            if expect is not None:      # bound to that run: a run started since (a person's resume) is never asked
+                stop.request_stop(rec, reason=reason[:500], who_=who[:500], wait=False, expect=expect)
                 say(f"asked task {task} to stop (C10): {reason}")
         except Exception as e:  # noqa: BLE001 - the tree is killed whatever happens here
             say(f"could not ask task {task} to stop ({type(e).__name__}: {e}); its tree is killed")
@@ -754,11 +819,25 @@ def describe(job: dict) -> str:
     return line
 
 
+def foreign_host(job: dict) -> str | None:
+    """The other host a job (or its supervisor) runs on, when it is not this one; None for this host's (an older
+    record without a host is this host's)."""
+    here = liveness.host()
+    for h in (job.get("host"), (job.get("supervisor") or {}).get("host")):
+        if h and h != here:
+            return str(h)
+    return None
+
+
 def stop_job(job_id: str, *, reason: str, who: str, grace: float | None = None,
              say: Callable[[str], Any] = lambda line: None, wait: float = STOP_WAIT_SECONDS) -> dict:
     """`job stop`: no attempt starts again; the live run is stopped through C10 and its tree killed (here, whatever
     the supervisor does); then the supervisor finishes the job (or, gone or stuck, the record is written here)."""
     job = load(job_id)
+    elsewhere = foreign_host(job)
+    if elsewhere:                       # finding N7-3: its pids are another machine's; nothing here is touched
+        raise JobError(f"job {job_id} runs on another host ({elsewhere}): stop it there with "
+                       f"`python -m scout job stop {job_id}`")
     state = shown_state(job)
     if state not in ACTIVE and state != "supervisor-gone":
         raise JobError(f"job {job_id} is not active: {state} ({job.get('reason') or STATES.get(state, '')})")

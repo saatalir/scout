@@ -5,8 +5,10 @@ extractor). In "direct" mode every role resolves to the one model the run uses
 (V2 N10, scout/models.py: STRATA_MODEL when it is served, else the pick of
 models.PICK_RULES); in "litellm" mode the role name itself is sent and the
 proxy maps it. When the model goes away mid-run, the next call picks again
-(`_model_gone`), every role at once, and the new model's abilities are probed
-before it answers.
+(`_model_gone`, `switch_from`), every role at once: each candidate's abilities are
+probed pinned to it (`pinned`: no switch inside a probe), and the new model is
+used by any call only once it passed (a model the server just rejected, or one that
+failed its probe, is not picked again in that switch; at most SWITCH_CANDIDATES).
 
 Answers are not capped below the model's own maximum unless SCOUT_MAX_TOKENS says so (scout/budgets.py): a call
 with no max_tokens gets the ceiling (`max_output`), a call with one gets at most the ceiling, and a server that
@@ -19,6 +21,7 @@ import openai
 
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -26,6 +29,17 @@ from openai import OpenAI
 
 from . import budgets, models
 from .config import ROLES, Settings, load_settings
+
+
+SWITCH_CANDIDATES = 3          # models one switch may try (each probed first) before the run pauses
+
+
+def _holds_image(messages: list) -> bool:
+    for m in messages or ():
+        content = m.get("content") if isinstance(m, dict) else None
+        if isinstance(content, list) and any(isinstance(p, dict) and p.get("type") == "image_url" for p in content):
+            return True
+    return False
 
 
 @dataclass
@@ -63,7 +77,10 @@ class LLM:
         self.on_model_change: Any = None            # (old, new, note) -> None: told when the model is picked again
         self.model_notes: list[str] = []            # what was said about the model this client uses (one per pick)
         self._told = 0                              # how many of them were taken (take_notes)
-        self._switch = threading.RLock()            # a probe of the new model may meet another switch
+        self._switch = threading.RLock()            # one switch at a time; a call that meets one waits for it
+        self._local = threading.local()             # this thread's pin (a probe) and rebuild flag (`pinned`, ...)
+        self.answered: dict[str, int] = {}          # model sent -> calls it answered (not probes; directly only)
+        self._count = threading.Lock()
 
     # -- token budgets (scout/budgets.py) -----------------------------------------------------------------
     def _budget_key(self, role: str) -> tuple[str, str]:
@@ -134,6 +151,35 @@ class LLM:
         """The largest budget a call for `role` may have."""
         return self.ceiling(role).tokens
 
+    # -- V2 N10: a probe's pin and the caller that rebuilds ---------------------------------------------------------
+    @contextmanager
+    def pinned(self, model: str):
+        """In this thread, every role sends `model` and a call whose model goes away is never switched (a probe of
+        `model`: its caller decides what to do). Nothing for LiteLLM (the template decides)."""
+        if self.settings.router == "litellm":
+            yield
+            return
+        before = getattr(self._local, "pin", None)
+        self._local.pin = model
+        try:
+            yield
+        finally:
+            self._local.pin = before
+
+    def _pin(self) -> str | None:
+        return getattr(self._local, "pin", None) if self.settings.router != "litellm" else None
+
+    @contextmanager
+    def rebuilt_on_switch(self):
+        """In this thread, a call whose model goes away raises models.ModelSwitched once the new model is published,
+        instead of being resent as it was (the planner turn: its messages and budget depend on the model)."""
+        before = getattr(self._local, "rebuild", False)
+        self._local.rebuild = True
+        try:
+            yield
+        finally:
+            self._local.rebuild = before
+
     # -- model resolution -------------------------------------------------
     def list_models(self) -> list[str]:
         return [m.id for m in self.client.models.list().data]
@@ -167,6 +213,9 @@ class LLM:
             raise ValueError(f"Unknown role {role!r}; expected one of {ROLES}")
         if self.settings.router == "litellm":
             return role
+        pin = self._pin()
+        if pin is not None:
+            return pin                                  # a probe of this model, in this thread
         if self._resolved_model is None:
             configured = self.settings.strata_model
             if configured and configured != "auto":
@@ -210,9 +259,14 @@ class LLM:
             except openai.BadRequestError as e:
                 if budgets.NAMES_BUDGET.search(budgets.error_text(e)):   # the budget, not the flag: retried once
                     raise
+        if self._pin() is None:
+            with self._switch:                          # a switch in progress: its model, once it passed its probe
+                model = self.model_for(role)
+        else:
+            model = self.model_for(role)
         top = self.max_output(role)
         kwargs: dict[str, Any] = dict(
-            model=self.model_for(role),
+            model=model,
             messages=messages,
             temperature=temperature,
             max_tokens=top if max_tokens is None else min(max_tokens, top),
@@ -227,11 +281,19 @@ class LLM:
         try:
             resp, kwargs, retry = self._create(client, kwargs, role)
         except openai.APIStatusError as e:
-            now = self._model_gone(e, kwargs["model"])
+            sent = kwargs["model"]
+            now = self._model_gone(e, sent)
             if now is None:
                 raise
-            kwargs = {**kwargs, "model": now}           # the same call, once, on the model picked now
+            if getattr(self._local, "rebuild", False) or (_holds_image(messages) and not self._reads_images()):
+                raise models.ModelSwitched(sent, now) from e     # built for the old model: the caller builds again
+            top = self.max_output(role)                 # the new model's ceiling
+            kwargs = {**kwargs, "model": now,           # the same call, once, on the model picked now
+                      "max_tokens": top if max_tokens is None else min(max_tokens, top)}
             resp, kwargs, retry = self._create(client, kwargs, role)
+        if self._pin() is None and self.settings.router != "litellm":
+            with self._count:
+                self.answered[kwargs["model"]] = self.answered.get(kwargs["model"], 0) + 1
         latency = time.perf_counter() - t0
         usage = getattr(resp, "usage", None)
         return ChatResult(
@@ -245,35 +307,65 @@ class LLM:
             refusal=retry[1].kind if retry else "",
         )
 
+    def _reads_images(self) -> bool:
+        """The model in use reads images, unless its abilities say definitely not (probed or cached)."""
+        ab = self.abilities
+        if ab is None or ab.sources.get("images") not in ("probed", "cached"):
+            return True
+        return ab.get("images") is not False
+
     def _model_gone(self, e: BaseException, sent: str) -> str | None:
         """V2 N10: the server says the model sent is not served (models.gone). Directly, the model is picked again
-        from what the server lists now (models.PICK_RULES; STRATA_MODEL first), for every role at once, the new one's
-        abilities are probed (models.prepare) and a note is made (`model_notes`, `on_model_change`); returns the
-        model to send the call to. None: not a model that went away (the error stands). Nothing served:
-        models.NoModelServed (the agent pauses the task, model-timeout)."""
-        if self.settings.router == "litellm" or not models.gone(e):
+        (`switch_from`), for every role at once; returns the model to send the call to. None: not a model that went
+        away (the error stands), through LiteLLM, or a probe (pinned: it never switches). Nothing usable served:
+        models.NoModel (the agent pauses the task, model-timeout)."""
+        if self.settings.router == "litellm" or self._pin() is not None or not models.gone(e):
             return None
+        return self.switch_from(sent, e)
+
+    def switch_from(self, sent: str, cause: BaseException | None = None) -> str:
+        """The model `sent` is not served: the next one by models.PICK_RULES (STRATA_MODEL first), never `sent`
+        itself nor a candidate this switch rejected, each assessed first (models.assess: probed pinned to it, no
+        switch inside), at most SWITCH_CANDIDATES. The model is published (used by every call, its abilities applied,
+        a note made: `model_notes`, `on_model_change`) only once it passed; until then other calls wait for the
+        switch (`chat`) or meet the old model's error and wait here. A switch another call made already is used as
+        it is."""
         with self._switch:
             if self._resolved_model is not None and self._resolved_model != sent:
-                return self._resolved_model           # another call of this run picked already
+                return self._resolved_model           # another call of this run switched already
             try:
                 entries = models.listing(self.client, self._info_timeout())
             except Exception as err:  # noqa: BLE001 - no list now: the model is gone and nothing says what is served
                 raise models.NoModelServed(f"the model {sent} is no longer served at {self.settings.base_url} and "
-                                           f"the model list did not answer ({type(err).__name__})") from e
-            chosen = models.pick(self.settings.strata_model, entries)
-            if chosen is None:
-                raise models.NoModelServed(f"the model {sent} is no longer served at {self.settings.base_url}, and "
-                                           "the server lists no model now: load one there") from e
-            if chosen.model == sent:
-                return None                              # still listed: the error is about something else
+                                           f"the model list did not answer ({type(err).__name__})") from cause
+            rejected: list[str] = [sent]
+            last: BaseException | None = None
+            chosen = ab = None
+            for _ in range(SWITCH_CANDIDATES):
+                chosen = models.pick(self.settings.strata_model, entries, exclude=rejected)
+                if chosen is None:
+                    break
+                try:
+                    ab = models.assess(self, chosen.model)
+                    break
+                except (models.CandidateGone, models.ModelUnusable) as err:
+                    rejected.append(chosen.model)
+                    last, chosen = err, None
+            if chosen is None or ab is None:
+                if isinstance(last, models.ModelUnusable):
+                    raise last
+                if not models.offers(entries):
+                    raise models.NoModelServed(f"the model {sent} is no longer served at {self.settings.base_url}, "
+                                               "and the server lists no model now: load one there") from cause
+                raise models.NoModelServed(
+                    f"the model {sent} is no longer served at {self.settings.base_url}, and no model it lists could be "
+                    f"used (tried {', '.join(rejected[1:]) or 'none'}): load one there") from cause
             self._resolved_model = chosen.model
-            self.abilities = None
+            models.apply(self, ab)                       # its abilities and its vision convention
             note = (f"the model {sent} is no longer served at {self.settings.base_url}: this run now uses "
                     f"{chosen.model} ({chosen.why}); every role uses it. Set STRATA_MODEL={chosen.model} in .env to "
                     "make it permanent.")
             self.model_notes.append(note)
-            models.prepare(self)                         # its abilities, before it answers (ModelUnusable: no tools)
         if callable(self.on_model_change):
             self.on_model_change(sent, chosen.model, note)
         return chosen.model

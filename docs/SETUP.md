@@ -1351,25 +1351,28 @@ notes in its record why it was skipped). Campaign values (`--session`, `--until`
 before the record is made as well.
 
 **Picking the model** (V2 N10, `scout/models.py`). Scout runs whatever model the engine serves, in this order (the
-first rule that applies decides): `STRATA_MODEL` when the server lists it; else, behind a gateway that marks one
-entry active (loaded), that one; else the only model listed; else a model the passed gates were measured on
+first rule that applies decides). A listed `STRATA_MODEL` wins unless the gateway explicitly marks it inactive
+while another model is loaded. This avoids evicting the loaded model. Otherwise Scout picks the gateway’s active
+entry, else the only model listed; else a model the passed gates were measured on
 (`evals/strata_pin.json`), if listed; else the first listed, with a note. `STRATA_MODEL=auto` follows the same
 order. The pick is used for that run only (in Scout's own process; `.env` is never written) and every role uses it.
 Scout never asks a gateway for an unloaded model when a loaded one will do. When the model goes away during a run,
-the next model call picks again (a note says which, and every role moves to it at once); its abilities are probed
-before it answers; when nothing is served, the task pauses (`model-timeout`) and `resume` continues it.
+Scout excludes the rejected model even if still listed and probes up to three candidates without switching
+inside a probe. Every role moves together after the checks pass. The planner rebuilds the request with the new
+image support, coordinates and output limit. When nothing is served, the task pauses (`model-timeout`) and `resume` continues it.
 
 What each model can do is probed once and kept in `$SCOUT_HOME/models.json`: whether it calls tools (without them
 Scout cannot run), reads images (without them desktop frames are described in words), which vision position
 convention it answers right (only while `SCOUT_VISION_COORDS` is unset: the setting wins), its answer limit and
 context length (as the token budget finds them), whether it reasons before answering, and the engine's slots. A
-changed engine fingerprint probes again; a probe that fails gives its fallback for that run and is asked again next
+new or changed engine fingerprint or a different server URL triggers fresh probes. A truncated reply or unrelated
+HTTP error leaves the ability uncached. Scout uses its fallback for this run and asks again next
 time. `python -m scout models` lists what the server serves (the active entry and the model a run would use marked)
-and what Scout knows of each; `--json` for agents; `--forget <id>` probes that model again before its next run.
+and the cached abilities, probe time and engine fingerprint for each; `--json` for agents; `--forget <id>` probes that model again before its next run.
 
 The eval runners name the model they measured in the report, and a passed gate writes its pin under that model
 (`evals/strata_pin.json` keeps one entry per model, so switching back to a measured model finds its results); a gate
-measured while the engine changed its model pins nothing.
+with answers from more than one model pins nothing, even when both answered within a single task.
 
 **G5 task gate.** Run `python -m evals.phase_tasks --phase 7 --phase-only --repeats 3`. All five tasks must
 run once in each repeat, with at least three repeats and an overall phase-7 pass rate of at least 85%.
@@ -1478,7 +1481,8 @@ the terminal, the agent session or the shell that launched it does not end it. T
 be given or set (`SCOUT_ROUTES`, `SCOUT_TOR`): a job has no terminal to ask on, and approvals that would ask the
 person are denied. A `resume` job runs `--unattended` from its first attempt (a task waiting for a person is
 skipped, never resumed), and a task on your own desktop (`--desktop local`) is refused: Scout acts there only while
-you can see it. The job's record and log are in `$SCOUT_HOME/jobs/` (`<job>.json`, `<job>.log`; never in the
+you can see it. Scout checks the desktop at launch and again in the child. It saves the approval mode before
+the supervisor learns the task ID. A pending approval waits for you even after a crash. The job's record and log are in `$SCOUT_HOME/jobs/` (`<job>.json`, `<job>.log`; never in the
 repository). Its limits:
 
 | Option | Default | What it does |
@@ -1496,20 +1500,25 @@ second new task, with the options of the first command that are not fixed per ta
 ends with it. `python -m scout job list` shows every job (its state, attempts, task, deadline; `supervisor-gone`
 when its supervisor no longer runs). `python -m scout job stop <job> [--reason "…"] [--grace S]` is `scout stop`
 plus the tree: no attempt starts again, the run is stopped cleanly, then whatever is left of its tree is killed; it
-works when the supervisor itself is gone. Scout never starts a job itself (rule 18): `job start` inside a job is
+works when the supervisor itself is gone. Stop the job on the host that started it. The stop request names
+the exact run ID, so a later resume is unaffected. A crashed attempt’s surviving children are cleaned up before
+the next attempt or the end of the job. Scout never starts a job itself (rule 18): `job start` inside a job is
 refused.
 
 **The engine budget (V2 N8).** Every model call of every run and sub-agent on this machine takes one of the
 engine's slots first, through one locked file (`$SCOUT_HOME/engine.json`), so the engine never gets more requests
 at once than it can answer. How many: `SCOUT_ENGINE_SLOTS` (a number), else what Strata's fingerprint reports at the
-startup check (`/props`, `total_slots`), else 1. Two runs share the slots evenly (the run served least recently goes
+startup check (`/props`, `total_slots`), else 1. While the engine is in use, a conflicting override is refused.
+Resumes queue before startup probes. Cached abilities need no slot. The wait includes acquiring the file lock.
+Two runs share the slots evenly (the run served least recently goes
 first, however many sub-agents it has). A call that waits longer than `SCOUT_ENGINE_WAIT` (900 s) pauses its task as
 for a model timeout (status `waiting`, pause reason `model-timeout`; `resume` continues). A `resume` while as many
 runs as slots are on the engine queues for it (in turn, at most `SCOUT_ENGINE_QUEUE`, 3600 s; unattended it is then
 skipped and tried next time); a new `run` you start is never queued. The time a run loses to the engine (waiting
 for a slot, planner turns slower than 45 s, the waits after a timed-out turn) is added back to its time budget, up
 to twice the budget; `--task-minutes N` on `run` or `resume` is your own budget for that run and never stretches,
-and a campaign session's length (`--session`) is its box. Sub-agents run as many at once as keep the slots busy
+and a campaign session uses the shorter of that budget and `--session`. A job also limits each attempt to
+the remaining time after reserving time for shutdown. Sub-agents run as many at once as keep the slots busy
 while parts work their tools (from the measured turn latency and tool time; 2 before anything is measured, at most 4).
 
 **The no-progress guard (V2 N12).** A model that trusts its memory over its sources can keep searching for an

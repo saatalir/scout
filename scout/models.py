@@ -55,6 +55,30 @@ class ModelUnusable(NoModel):
     pass
 
 
+class CandidateGone(NoModelServed):
+    """A probe of a model was told the model is not served (models.gone): the model asked for is not used, and a
+    switch to it does not happen (scout/llm.py tries the next candidate). `error`: the server's error."""
+
+    def __init__(self, model: str, error: BaseException):
+        super().__init__(f"the model {model} is not served (it answered a probe: {type(error).__name__})")
+        self.model, self.error = model, error
+
+
+class ModelSwitched(RuntimeError):
+    """The model went away during a call and the client picked another, but the call held what depends on the model
+    (scout/llm.py: a caller that rebuilds its messages, or an image for a model that reads none): it is not resent as
+    it was. The caller builds it again for `new` (Scout._model_turn does)."""
+
+    def __init__(self, old: str, new: str):
+        super().__init__(f"the model {old} went away; the client now uses {new}: build the call again for it")
+        self.old, self.new = old, new
+
+
+class Inconclusive(RuntimeError):
+    """A probe's answer says nothing either way (a reply cut off by its length limit, an error that names neither the
+    ability nor the model): the fallback holds for this time only, never cached."""
+
+
 class ModelsError(RuntimeError):
     """models.json cannot be read (for `scout models`; a run then probes again and says so)."""
 
@@ -151,6 +175,16 @@ class PickContext:
     def ids(self) -> list[str]:
         return [o.id for o in self.offers]
 
+    def offer(self, model: str | None) -> Offer | None:
+        return next((o for o in self.offers if o.id == model), None)
+
+    @property
+    def named_cold(self) -> bool:
+        """STRATA_MODEL is listed but the gateway marks it not loaded while it has another loaded: asking for it would
+        make the gateway swap (load it, evict the loaded one)."""
+        o = self.offer(self.named)
+        return o is not None and o.active is False and any(x.active for x in self.offers)
+
 
 @dataclass(frozen=True)
 class PickRule:
@@ -167,8 +201,8 @@ def _active(c: PickContext) -> str | None:
 
 
 PICK_RULES: tuple[PickRule, ...] = (
-    PickRule("configured", "STRATA_MODEL, served",
-             lambda c: c.named if c.named in c.ids else None),
+    PickRule("configured", "STRATA_MODEL, served (and loaded, when the gateway marks another one loaded)",
+             lambda c: c.named if c.named in c.ids and not c.named_cold else None),
     PickRule("active", "the model the gateway has loaded", _active),     # several: a measured one, else the first
     PickRule("only", "the only model the server lists",
              lambda c: c.ids[0] if len(c.ids) == 1 else None),
@@ -185,6 +219,7 @@ class Pick:
     rule: str
     configured: str
     why: str
+    configured_cold: bool = False        # STRATA_MODEL is listed, but not loaded while another one is (named_cold)
 
     @property
     def switched(self) -> bool:
@@ -195,23 +230,30 @@ class Pick:
         """One sentence for the person: what the run uses, why, and the setting that makes it permanent."""
         at = f" at {where}" if where else ""
         named = PickContext(self.configured, ()).named
+        if named and self.configured_cold:
+            return (f"STRATA_MODEL={named} is listed{at} but not loaded, and the gateway has {self.model} loaded: this "
+                    f"run uses {self.model} ({self.why}), so the gateway swaps nothing. Load {named} there to use it, "
+                    f"or set STRATA_MODEL={self.model} in .env to make this permanent (this run's choice is not "
+                    "written anywhere).")
         head = (f"STRATA_MODEL={named} is not served{at}" if named else "STRATA_MODEL=auto")
         return (f"{head}: this run uses {self.model} ({self.why}). Set STRATA_MODEL={self.model} in .env to make it "
                 "permanent (this run's choice is not written anywhere).")
 
 
-def pick(configured: str, entries: Any, measured: tuple[str, ...] | list[str] | None = None) -> Pick | None:
-    """The model a run uses, by PICK_RULES; None when the server lists nothing. `entries`: the /v1/models entries
-    (dicts, or ids); `measured`: the pins' models (default: evals/strata_pin.json's)."""
+def pick(configured: str, entries: Any, measured: tuple[str, ...] | list[str] | None = None, *,
+         exclude: Any = ()) -> Pick | None:
+    """The model a run uses, by PICK_RULES; None when the server lists nothing (or only models in `exclude`: the ones
+    this switch already rejected, scout/llm.py). `entries`: the /v1/models entries (dicts, or ids); `measured`: the
+    pins' models (default: evals/strata_pin.json's)."""
     from . import strata_info
-    ctx = PickContext(configured or "", tuple(offers(entries)),
-                      tuple(strata_info.measured_models() if measured is None else measured))
+    left = tuple(o for o in offers(entries) if o.id not in set(exclude or ()))
+    ctx = PickContext(configured or "", left, tuple(strata_info.measured_models() if measured is None else measured))
     if not ctx.offers:
         return None
     for rule in PICK_RULES:
         got = rule.choose(ctx)
         if got:
-            return Pick(got, rule.name, ctx.configured, rule.meaning)
+            return Pick(got, rule.name, ctx.configured, rule.meaning, configured_cold=ctx.named_cold)
     return None
 
 
@@ -254,24 +296,54 @@ TOOL = {"type": "function", "function": {
     "parameters": {"type": "object", "properties": {"word": {"type": "string"}}, "required": ["word"]}}}
 TOOL_ASK = [{"role": "user", "content": "Call the tool `ready` with the word yes. Do not answer in text."}]
 REASON_ASK = [{"role": "user", "content": "Reply with the single word: ready"}]
-TOOLS_REFUSED = re.compile(r"\btools?\b|tool_choice|function", re.I)
+# A server that refuses tools says so: a word for tools and one for a refusal in one clause. Any other 400 says nothing
+# about tools (Inconclusive: the fallback, never cached). A new wording is one alternative here.
+TOOLS_REFUSED = re.compile(r"(?:\btools?\b|tool_choice|tool[ _]call|function[ _]call)[^\n.]{0,80}(?:not supported|"
+                           r"unsupported|not enabled|disabled|not allowed|unavailable for this model)"
+                           r"|(?:not supported|unsupported|does not support|doesn't support|not enabled)"
+                           r"[^\n.]{0,80}(?:\btools?\b|tool_choice|function)", re.I)
+# The same for images: a refusal of image input (a model or server without vision). Anything else (an image that
+# could not be decoded this time, a busy preprocessor) is Inconclusive.
+IMAGES_REFUSED = re.compile(r"(?:\bimages?\b|image_url|vision|multimodal|multi-modal|mmproj)[^\n.]{0,80}(?:not supported|"
+                            r"unsupported|not enabled|disabled|not allowed|unavailable for this model)"
+                            r"|(?:not supported|unsupported|does not support|doesn't support|not a multimodal|"
+                            r"not multimodal)[^\n.]{0,80}(?:\bimages?\b|image_url|vision|multimodal|multi-modal)|"
+                            r"content must be a string", re.I)
+
+
+def _cut_off(r: Any) -> bool:
+    """The reply ended at its length limit: it says nothing about the ability asked."""
+    try:
+        finish = r.raw.choices[0].finish_reason
+    except Exception:  # noqa: BLE001 - a test double without the raw reply
+        finish = getattr(r, "finish_reason", None)
+    return finish == "length"
 
 
 def _probe_tools(p: Probing) -> bool:
     """One tiny call with one tool: a tool call back is yes. A plain answer is asked once more with
-    tool_choice=required; a server that refuses tools (a 400 naming them) is no."""
+    tool_choice=required; a server that refuses tools (a 400 naming them) is no. No is only ever definite: a reply
+    cut off by its length limit, or a 400 that names neither tools nor a refusal, is Inconclusive
+    (the fallback, never cached)."""
     import openai
     from . import budgets
+    cut = 0
     for extra in ({}, {"tool_choice": "required"}):
         try:
             r = p.llm.chat(p.role, TOOL_ASK, tools=[TOOL], think=False, max_retries=0,
                            max_tokens=budgets.tokens("tools-probe", p.llm), **extra)
         except (openai.BadRequestError, openai.UnprocessableEntityError) as e:
+            if gone(e):
+                raise
             if TOOLS_REFUSED.search(budgets.error_text(e)):
                 return False
-            raise
+            raise Inconclusive(f"the tools probe was refused for another reason (HTTP "
+                               f"{getattr(e, 'status_code', '?')})") from e
         if any(getattr(getattr(c, "function", None), "name", None) == "ready" for c in (r.tool_calls or [])):
             return True
+        cut += _cut_off(r)
+    if cut:
+        raise Inconclusive("a tools probe reply was cut off by its length limit")
     return False
 
 
@@ -294,6 +366,8 @@ def _sees_red(llm: Any, role: str, replies: list | None = None) -> bool:
         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(_red_png()).decode()}},
         {"type": "text", "text": "What colour is this image? Answer with one word."}]}]
     r = llm.chat(role, msgs, max_tokens=budgets.tokens("image-probe", llm))
+    if _cut_off(r):
+        raise Inconclusive("the image probe's reply was cut off by its length limit")
     if replies is not None and getattr(r, "message", None) is not None:
         replies.append(r.message)
     text = getattr(r, "text", None) or getattr(getattr(r, "message", None), "content", "") or ""
@@ -310,13 +384,20 @@ def reads_images(llm: Any, role: str = "planner") -> bool:
 
 
 def _probe_images(p: Probing) -> bool:
-    """As reads_images, but only a refusal (a 400 or 422: the server will not take an image) is no; a failure that
-    says nothing about images (a timeout, an outage) is the fallback, never cached."""
+    """As reads_images, but only a refusal of images (a 400 or 422 whose text says the server takes no image input:
+    IMAGES_REFUSED) is no; a failure that says nothing about images (a timeout, an outage, an image that could not be
+    processed this time, a reply cut off) is the fallback, never cached."""
     import openai
+    from . import budgets
     try:
         return _sees_red(p.llm, p.role, p.replies)
-    except (openai.BadRequestError, openai.UnprocessableEntityError):
-        return False
+    except (openai.BadRequestError, openai.UnprocessableEntityError) as e:
+        if gone(e):
+            raise
+        if IMAGES_REFUSED.search(budgets.error_text(e)):
+            return False
+        raise Inconclusive(f"the image probe was refused for another reason (HTTP "
+                           f"{getattr(e, 'status_code', '?')})") from e
 
 
 # The coordinate probe's picture: a black square on white, placed so that every convention's answer differs.
@@ -395,7 +476,11 @@ def _probe_reasons(p: Probing) -> bool:
     if p.replies:
         return any(_reasoning(m) for m in p.replies)
     r = p.llm.chat(p.role, REASON_ASK, max_retries=0, max_tokens=budgets.tokens("reasoning-probe", p.llm))
-    return _reasoning(getattr(r, "message", None))
+    if _reasoning(getattr(r, "message", None)):
+        return True
+    if _cut_off(r):
+        raise Inconclusive("the reasoning probe's reply was cut off by its length limit")
+    return False
 
 
 def _probe_slots(p: Probing) -> int:
@@ -519,31 +604,57 @@ def load() -> dict:
         return _read(p)
 
 
-def cached(model: str) -> dict | None:
+# An entry is kept per model and serving endpoint (the base URL): the same model id behind another server may have
+# another chat template. The key is "<model> @ <endpoint>"; an older file's keys (the model id alone, no endpoint)
+# still load for inspection and removal, but cannot establish which server answered.
+ENDPOINT_SEP = " @ "
+
+
+def entry_key(model: str, endpoint: str | None) -> str:
+    return f"{model}{ENDPOINT_SEP}{endpoint}" if endpoint else model
+
+
+def model_of_key(key: str) -> str:
+    return key.split(ENDPOINT_SEP, 1)[0]
+
+
+def cached(model: str, endpoint: str | None = None) -> dict | None:
+    """The entry for this endpoint, or the newest entry anywhere when inspecting by model alone."""
     try:
-        return load().get(model)
+        entries = load()
     except (ModelsError, OSError):
         return None
+    if endpoint:
+        found = entries.get(entry_key(model, endpoint))
+        if found is not None:
+            return found
+        old = entries.get(model)
+        return old if old is not None and old.get("endpoint") == endpoint else None
+    mine = [v for k, v in entries.items() if model_of_key(k) == model]
+    return max(mine, key=lambda v: str(v.get("probed_at") or "")) if mine else None
 
 
-def _store(model: str, entry: dict) -> None:
+def _store(model: str, entry: dict, endpoint: str | None = None) -> None:
     p = path()
     with _locked(p):
         try:
             entries = _read(p)
         except ModelsError:
             entries = {}                     # a damaged file is replaced by what is known now
-        entries[model] = entry
+        entries[entry_key(model, endpoint)] = {**entry, **({"endpoint": endpoint} if endpoint else {})}
         _write(p, entries)
 
 
 def forget(model: str) -> bool:
+    """Everything Scout knows of `model`, at every endpoint."""
     p = path()
     with _locked(p):
         entries = _read(p)
-        if model not in entries:
+        mine = [k for k in entries if model_of_key(k) == model]
+        if not mine:
             return False
-        del entries[model]
+        for k in mine:
+            del entries[k]
         _write(p, entries)
     return True
 
@@ -582,26 +693,74 @@ def fingerprint_id(fp: dict | None) -> str | None:
     return strata_info.fingerprint_id(fp)
 
 
-def _no_answer(e: BaseException) -> bool:
+def endpoint_of(llm: Any) -> str | None:
+    """The serving endpoint (the base URL) of the real client under `llm`; None for a test double."""
+    inner = real_llm(llm)
+    return getattr(getattr(inner, "settings", None), "base_url", None) if inner is not None else None
+
+
+def diagnostic(e: BaseException, llm: Any = None) -> str:
+    """What a failed probe says of its error, safe to store and show: an authentication or permission failure by its
+    status and class only (a server may echo the key it was sent); any other error's first line, with every key the
+    client holds removed before it is cut short."""
     import openai
+    status = getattr(e, "status_code", None)
+    if isinstance(e, (openai.AuthenticationError, openai.PermissionDeniedError)) or status in (401, 403, 407):
+        return f"{type(e).__name__} (HTTP {status})" if status else type(e).__name__
+    text = str(e)
+    inner = real_llm(llm)
+    keys = set()
+    settings = getattr(inner, "settings", None)
+    for name in ("api_key", "strata_api_key", "litellm_api_key"):
+        try:
+            keys.add(getattr(settings, name, None))
+        except Exception:  # noqa: BLE001 - a settings object without that key
+            pass
+    keys.add(getattr(getattr(inner, "client", None), "api_key", None))
+    for key in sorted((k for k in keys if isinstance(k, str) and k and k != "none"),
+                      key=len, reverse=True):
+        text = text.replace(key, "[key removed]")
+    line = text.splitlines()[0][:120] if text else ""
+    return f"{type(e).__name__}: {line}"
+
+
+def _no_answer(e: BaseException) -> bool:
+    """The model (or the engine) gave no answer: no more probe calls this time. An engine whose slots stayed busy
+    (V2 N8's EngineBusy) is one: its fallbacks hold for this run, the probes are asked again next time."""
+    import openai
+    from .engine import EngineBusy
     from .resilience import is_transient
-    return isinstance(e, (openai.APITimeoutError, openai.APIConnectionError, TimeoutError, ConnectionError)) or \
-        is_transient(e)
+    return isinstance(e, (openai.APITimeoutError, openai.APIConnectionError, TimeoutError, ConnectionError,
+                          EngineBusy)) or is_transient(e)
 
 
 def probe(llm: Any, model: str, *, role: str = "planner", fingerprint: dict | None = None,
           force: bool = False, only: tuple[str, ...] | None = None) -> Abilities:
-    """The abilities of `model` (the one `llm` sends for `role`): what models.json holds for it, the missing ones
-    probed now and stored. A fingerprint other than the one stored (or `force`) probes everything again. A probe
-    that fails gives its fallback for this time only (asked again next time)."""
+    """The abilities of `model` (the one `llm` sends for `role`): what models.json holds for it at this endpoint, the
+    missing ones probed now and stored. Every probe call is pinned to `model` (scout/llm.py, `LLM.pinned`: no switch
+    to another model inside a probe); a probe told the model is not served raises CandidateGone. A fingerprint other
+    than the one stored, a fingerprint where the entry has none (or `force`) probes everything again. A probe that
+    fails, or whose answer is inconclusive, gives its fallback for this time only (asked again next time)."""
+    inner = real_llm(llm)
+    if inner is not None and callable(getattr(inner, "pinned", None)):
+        with inner.pinned(model):
+            return _probe(llm, model, role=role, fingerprint=fingerprint, force=force, only=only)
+    return _probe(llm, model, role=role, fingerprint=fingerprint, force=force, only=only)
+
+
+def _probe(llm: Any, model: str, *, role: str, fingerprint: dict | None, force: bool,
+           only: tuple[str, ...] | None) -> Abilities:
     fp_id = fingerprint_id(fingerprint)
-    entry = None if force else cached(model)
-    if entry is not None and fp_id and entry.get("fingerprint") and entry.get("fingerprint") != fp_id:
-        entry = None                                   # another engine (template, context, version): probe again
+    endpoint = endpoint_of(llm)
+    entry = None if force else cached(model, endpoint)
+    if entry is not None and fp_id and entry.get("fingerprint") != fp_id:
+        entry = None                                   # another engine (template, context, version), or one that
+                                                       # reports a fingerprint now where the entry had none: again
     known = dict((entry or {}).get("abilities") or {})
     out = Abilities(model, fingerprint=fp_id or (entry or {}).get("fingerprint"),
                     probed_at=(entry or {}).get("probed_at"))
     ctx = Probing(llm, role, fingerprint)
+    inner = real_llm(llm)
     fresh = False
     silent = ""                                        # the model did not answer a probe: no more calls are made
     for a in ABILITIES:
@@ -625,10 +784,12 @@ def probe(llm: Any, model: str, *, role: str = "planner", fingerprint: dict | No
         except NoModel:
             raise
         except Exception as e:  # noqa: BLE001 - a failed probe: its fallback, this time only
+            if gone(e) and (inner is None or inner.settings.router != "litellm"):
+                raise CandidateGone(model, e) from e   # the model is not served: nothing is kept for it
             if _no_answer(e):
                 silent = a.name                        # a hung or unreachable engine is not asked six times
             out.values[a.name] = ctx.values[a.name] = a.fallback
-            out.sources[a.name] = f"fallback: {type(e).__name__}: {str(e).splitlines()[0][:120] if str(e) else ''}"
+            out.sources[a.name] = f"fallback: {diagnostic(e, llm)}"
             continue
         out.values[a.name] = ctx.values[a.name] = value
         out.sources[a.name] = "probed"
@@ -638,7 +799,8 @@ def probe(llm: Any, model: str, *, role: str = "planner", fingerprint: dict | No
     if fresh:
         out.probed_at = time.strftime("%Y-%m-%dT%H:%M:%S")
         try:
-            _store(model, {"abilities": known, "fingerprint": out.fingerprint, "probed_at": out.probed_at})
+            _store(model, {"abilities": known, "fingerprint": out.fingerprint, "probed_at": out.probed_at},
+                   endpoint)
         except OSError:
             pass                                       # kept for this run only
     return out
@@ -652,24 +814,54 @@ def apply(llm: Any, ab: Abilities) -> None:
     if inner is None:
         return
     inner.abilities = ab
+    if coords_set():
+        return
     conv = ab.get("coords")
-    if not coords_set() and isinstance(conv, str) and conv in vision_coords.CONVENTIONS and \
-            getattr(inner.settings, "vision_coords", None) != conv:
+    if not (isinstance(conv, str) and conv in vision_coords.CONVENTIONS):
+        conv = vision_coords.DEFAULT                   # a model whose convention is not known: the default, never
+                                                       # the convention of the model before it
+    if getattr(inner.settings, "vision_coords", None) != conv:
         inner.settings = dataclasses.replace(inner.settings, vision_coords=conv)
+
+
+def assess(llm: Any, model: str, *, role: str = "planner", fingerprint: dict | None = None,
+           force: bool = False) -> Abilities:
+    """The abilities of `model`, probed pinned to it (probe), not applied: CandidateGone when it is not served,
+    ModelUnusable when it cannot run Scout. A switch (scout/llm.py) publishes the model only after this passed."""
+    ab = probe(llm, model, role=role, fingerprint=fingerprint, force=force)
+    if ab.problem:
+        raise ModelUnusable(ab.problem)
+    return ab
 
 
 def prepare(llm: Any, *, role: str = "planner", fingerprint: dict | None = None, force: bool = False
             ) -> Abilities | None:
     """Before a model's first turn: its abilities (cached, else probed), applied to the client. None for a test
-    double (no real client underneath). ModelUnusable when the model cannot run Scout (no tool calls)."""
+    double (no real client underneath). ModelUnusable when the model cannot run Scout (no tool calls). A model that
+    a probe finds not served is switched from (scout/llm.py, `LLM.switch_from`: the next pick, assessed first)."""
     inner = real_llm(llm)
     if inner is None:
         return None
-    ab = probe(llm, key_for(llm, role), role=role, fingerprint=fingerprint, force=force)
+    model = key_for(llm, role)
+    try:
+        ab = assess(llm, model, role=role, fingerprint=fingerprint, force=force)
+    except CandidateGone as e:
+        if not callable(getattr(inner, "switch_from", None)) or inner.settings.router == "litellm":
+            raise
+        inner.switch_from(model, e.error)               # publishes the new model and applies its abilities
+        return inner.abilities
     apply(llm, ab)
-    if ab.problem:
-        raise ModelUnusable(ab.problem)
     return ab
+
+
+def rebuilt_on_switch(llm: Any):
+    """A context in which a call whose model goes away is not resent as it was: ModelSwitched is raised once the new
+    model is published, so the caller builds the call again (its messages, its budget) for that model. A no-op for
+    a test double."""
+    from contextlib import nullcontext
+    inner = real_llm(llm)
+    fn = getattr(inner, "rebuilt_on_switch", None) if inner is not None else None
+    return fn() if callable(fn) else nullcontext()
 
 
 def known_for(llm: Any, role: str = "planner") -> Abilities | None:
@@ -701,16 +893,18 @@ def report(settings: Any = None, *, http_client: Any = None, timeout: float = LI
             client.close()
     chosen = None if s.router == "litellm" else pick(s.strata_model, entries)
     try:
-        known = load()
+        every = load()
     except ModelsError:
-        known = {}
+        every = {}
     pins = strata_info.load_pins()
     rows = []
     for o in offers(entries):
-        k = known.get(o.id) or {}
+        old = every.get(o.id) or {}                       # an older file's entry (no endpoint)
+        k = every.get(entry_key(o.id, s.base_url)) or (old if old.get("endpoint") == s.base_url else {})
         rows.append({"id": o.id, "active": o.active, "picked": bool(chosen and chosen.model == o.id),
                      "abilities": {n: v.get("value") for n, v in (k.get("abilities") or {}).items()},
-                     "probed_at": k.get("probed_at"), "gate": (pins.get(o.id) or {}).get("gate")})
+                     "probed_at": k.get("probed_at"), "fingerprint": k.get("fingerprint"),
+                     "gate": (pins.get(o.id) or {}).get("gate")})
     return {"server": s.base_url, "router": s.router, "configured": s.strata_model,
             "pick": dataclasses.asdict(chosen) if chosen else None,
             "note": chosen.note(s.base_url) if chosen and chosen.switched else None, "models": rows}
@@ -727,7 +921,9 @@ def render(data: dict) -> list[str]:
         held = sorted(r["abilities"].items(), key=lambda kv: order.index(kv[0]) if kv[0] in order else len(order))
         known = "; ".join(f"{n} {_shown(n, v)}" for n, v in held) or "not probed yet"
         gate = f"; gate: {r['gate']}" if r["gate"] else ""
-        lines.append(f" {mark} {r['id']}" + (f" [{state}]" if state else "") + f": {known}{gate}")
+        when = (f" (probed {r['probed_at']}" + (f", engine {r['fingerprint']}" if r.get("fingerprint") else "") + ")"
+                if r.get("probed_at") else "")
+        lines.append(f" {mark} {r['id']}" + (f" [{state}]" if state else "") + f": {known}{when}{gate}")
     if data.get("pick"):
         p = data["pick"]
         lines.append(f"a run uses {p['model']} ({p['why']})")

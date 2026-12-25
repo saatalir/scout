@@ -230,7 +230,8 @@ def _probe(llm: Any, settings: Settings, model: str, roles: list[str], timeout: 
     refused, refusal = None, ""          # the budget refused first and how the retry's was read (budgets.Retry)
     try:
         from .engine import engine
-        with engine().slot("startup check", wait=timeout):     # V2 N8: one of the engine's slots, as every call
+        # This checks the named model’s ceiling. Switching would attribute another model’s answer to it.
+        with llm.pinned(model), engine().slot("startup check", wait=timeout):
             r = llm.chat(role, PROBE, max_tokens=budgets.tokens("startup-probe", llm, top=before.tokens),
                          think=False, max_retries=0)
         works, refused, refusal = r.max_tokens, getattr(r, "refused", None), getattr(r, "refusal", "")

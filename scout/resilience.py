@@ -16,12 +16,13 @@ through (half-open) and closes again on success.
 
 from __future__ import annotations
 
+import contextvars
 import email.utils
 import os
 import random
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from typing import Any, Callable, TypeVar
@@ -263,14 +264,67 @@ class Deadline:
         return self.remaining() <= 0
 
     def fraction_used(self) -> float:
-        return 0.0 if self.seconds is None else min(1.0, (self.clock() - self.started) / self.seconds)
+        if self.seconds is None:
+            return 0.0
+        if self.seconds <= 0:                   # no time at all (a job's run with nothing left): all of it used
+            return 1.0
+        return min(1.0, (self.clock() - self.started) / self.seconds)
 
     def check(self, what: str = "task") -> None:
         if self.expired:
             raise DeadlineExceeded(f"{what} time budget of {self.seconds:.0f}s used up")
 
 
-_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="scout-limit")
+class DaemonPool:
+    """A thread pool whose workers are daemon threads (V2 N8 review 13): a call abandoned after its time limit that
+    never returns never keeps the process from exiting, as ThreadPoolExecutor's workers (joined at exit) would. At
+    most `max_workers` threads, started as work needs them; more work waits in the queue (bounded: hung calls never
+    pile up threads). A queued call whose future was cancelled never runs."""
+
+    def __init__(self, max_workers: int, thread_name_prefix: str = "scout-limit"):
+        import queue
+        self._queue: Any = queue.SimpleQueue()
+        self._max, self._prefix = max(1, int(max_workers)), thread_name_prefix
+        self._lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._idle = 0
+        self._pending = 0
+
+    def submit(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> Future:
+        future: Future = Future()
+        with self._lock:
+            if self._pending >= 2 * self._max:
+                future.set_exception(DeadlineExceeded("the time-limit pool and its queue are full"))
+                return future
+            self._pending += 1
+            if self._pending > self._idle and len(self._threads) < self._max:
+                t = threading.Thread(target=self._work, name=f"{self._prefix}_{len(self._threads)}", daemon=True)
+                self._threads.append(t)
+                t.start()
+        self._queue.put((future, contextvars.copy_context(), fn, args, kwargs))
+        return future
+
+    def _work(self) -> None:
+        while True:
+            with self._lock:
+                self._idle += 1
+            future, context, fn, args, kwargs = self._queue.get()
+            with self._lock:
+                self._idle -= 1
+                self._pending -= 1
+            if not future.set_running_or_notify_cancel():
+                continue
+            try:
+                result = context.run(fn, *args, **kwargs)
+            except BaseException as e:  # noqa: BLE001 - the caller's future.result() raises it
+                future.set_exception(e)
+            else:
+                future.set_result(result)
+                del result
+            del future, context, fn, args, kwargs
+
+
+_POOL: Any = DaemonPool(max_workers=8, thread_name_prefix="scout-limit")
 
 
 def run_with_time_limit(fn: Callable[..., T], seconds: float | None, *args: Any, **kwargs: Any) -> T:

@@ -365,7 +365,8 @@ def test_a_restart_carries_the_run_s_options():
     job = {"task": "t-9", "command": ["run", "x", "--no-tor", "--max-steps", "12", "--rigor", "standard",
                                       "--task-minutes", "200", "--slot", "s"]}
     argv = jobs.resume_argv(job)
-    assert argv[:3] == ["resume", "t-9", "--unattended"] and "--slot" not in argv and "--no-tor" not in argv
+    assert argv[:3] == ["resume", "t-9", "--unattended"] and "--no-tor" not in argv
+    assert argv[argv.index("--slot") + 1] == "s"            # fixed per task: a note when the record has it (review 1)
     assert argv[argv.index("--task-minutes") + 1] == "200.0" and argv[argv.index("--rigor") + 1] == "standard"
     assert jobs.resume_argv({"task": None, "command": ["run", "x"]}) is None
 

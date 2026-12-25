@@ -56,6 +56,7 @@ class Outcome:
     repeat: int = 1
     rigor: str = "quick"
     model: str = ""                        # V2 N10: the model the run used (the gate report and the pin name it)
+    models: list[str] = field(default_factory=list)    # every model that answered during the run (N10 review #9)
 
 
 # -- checks ------------------------------------------------------------------------
@@ -631,9 +632,12 @@ def run_set(tasks: list[dict], llm, skip: set[str], out_dir: Path, rep: int, rig
             outcomes.append(Outcome(t["id"], t["phase"], repeat=rep, status="skipped", error="dependency did not run"))
             print(f"  SKIP  {t['id']}  (after {t['after']})")
             continue
+        before = _answered(llm)
         o = run_one(t, llm, rigor)
         o.repeat = rep
-        o.model = _model_of(llm)
+        after = _answered(llm)
+        o.models = [m for m, n in after.items() if n > before.get(m, 0)] or [_model_of(llm)]
+        o.model = o.models[0] if len(o.models) == 1 else ", ".join(o.models)
         done.add(t["id"])
         outcomes.append(o)
         failed = [k for k, v in o.checks.items() if not v]
@@ -651,10 +655,18 @@ def _model_of(llm) -> str:
         return f"unknown ({type(e).__name__})"
 
 
+def _answered(llm) -> dict[str, int]:
+    """How many calls each model answered on this client so far (scout.llm.LLM.answered: probes not counted)."""
+    got = getattr(llm, "answered", None)
+    return dict(got) if isinstance(got, dict) else {}
+
+
 def gate_models(outcomes: list[Outcome]) -> list[str]:
-    """V2 N10: the models the runs used, in order. A gate measured on more than one (the engine swapped its model
-    during the eval) pins none: its results belong to no one model."""
-    return list(dict.fromkeys(o.model for o in outcomes if o.model and o.status != "skipped"))
+    """V2 N10: the models that answered during the runs, in order: every model of each run (`Outcome.models`, the
+    calls it answered), not the one the client named at its end. A gate measured on more than one (the engine swapped
+    its model during the eval, even inside one task) pins none: its results belong to no one model."""
+    return list(dict.fromkeys(m for o in outcomes if o.status != "skipped"
+                              for m in (o.models or ([o.model] if o.model else []))))
 
 
 def _strata() -> tuple[dict | None, str]:
