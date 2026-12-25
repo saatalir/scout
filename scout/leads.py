@@ -650,6 +650,9 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
     except RouteUnavailable as e:
         route_down(rec, e)
         raise
+    previous = rec.state.pop("retry_leads_pause", None)
+    if previous and (rec.status, rec.pause_reason) == ("waiting", "route-down"):
+        rec.status, rec.pause_reason = previous
     closed = sum(r["status"] == "closed" for r in results)
     rec.report = (rec.report or "") + (f"\n\n_retry-leads {time.strftime('%Y-%m-%d %H:%M')}: {len(results)} lead(s) "
                                        f"retried, {closed} closed; the outcomes now: `python -m scout show {rec.id}`._")
@@ -660,6 +663,8 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
 def route_down(rec: Any, e: Exception) -> None:
     """N1 for retry-leads: no route the task lists could be opened. The task waits (route-down) with the verdict
     that says so (it is in the record's route_verdicts already); its routes stay as they are; saved."""
+    if (rec.status, rec.pause_reason) != ("waiting", "route-down"):
+        rec.state["retry_leads_pause"] = [rec.status, rec.pause_reason]
     rec.status, rec.pause_reason = "waiting", "route-down"
     rec.report = (rec.report or "") + (f"\n\n_retry-leads {time.strftime('%Y-%m-%d %H:%M')}: paused, no route of "
                                        f"this task can be used ({str(e)[:300]}). Scout never takes a route the task "
@@ -673,7 +678,11 @@ def _replay(scout: Any, rec: Any, todo: list[dict], results: list[dict], say: Ca
     with scout.client_factory(scout._task_routes()) as client:     # N1: the task's routes and verdicts
         for ld in todo:
             tool, args = ld["replay"]["tool"], dict(ld["replay"]["args"])
-            scout.__dict__["_replay_identity"] = ld["replay"].get("identity")     # what the lead is about
+            # Older records kept the original citation on the lead alone. The filing
+            # arguments may already contain a title generated from the URL.
+            scout._replay_identity = ld["replay"].get("identity") or {
+                k: ld.get(k) or args.get(k) for k in ("url", "doi", "arxiv")
+            } | {"title": ld.get("title") or args.get("expected_title")}
             t0 = time.perf_counter()
             res: Any = None
             for _ in range(RETRY_CALLS):

@@ -327,6 +327,13 @@ def matches(c: dict, other: dict) -> bool:
     shared identifier decides (equal: yes; all shared ones different: no), the identifiers in recognised URLs
     included (an arXiv link, a doi.org link); else the URL; else the title, or for a free-text citation that names
     no identifier, its whole text as the title."""
+    # Filing metadata can repeat the requested edition even when the file itself
+    # contradicts it. Only require agreement on details the target actually names.
+    proof = other.get("proof")
+    checks = proof.get("checks") if isinstance(proof, dict) else None
+    if isinstance(checks, dict) and any(checks.get(k) == "disagrees" and c.get(k)
+                                       for k in ("title", "edition", "isbn", "doi", "arxiv")):
+        return False
     a, b = _ids(c), _ids(other)
     shared = [k for k in a if a[k] and b[k]]
     if shared:

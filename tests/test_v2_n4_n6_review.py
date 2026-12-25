@@ -266,7 +266,8 @@ def test_12_a_lead_names_the_route_its_failure_came_by():
 
 # -- 13: a replay keeps the lead's own identity ---------------------------------------------------------------
 
-def test_13_a_url_only_retry_can_prove_its_absence():
+@pytest.mark.parametrize("legacy", [False, True])
+def test_13_a_url_only_retry_can_prove_its_absence(legacy):
     state = {"gone": False}
 
     def host(request):
@@ -277,6 +278,8 @@ def test_13_a_url_only_retry_can_prove_its_absence():
     [ld] = rec.leads
     assert ld["reason"] == "outage" and ld["replay"]["args"]["title"] == "old.csv"
     assert ld["replay"]["identity"] == {"url": "https://files.example/old.csv"}
+    if legacy:
+        del ld["replay"]["identity"]
     state["gone"] = True
     leads.retry(rec, early=True, client_factory=mock(host))
     assert ld["status"] == "closed" and ld["closed_by"] == "absent", ld
@@ -469,3 +472,34 @@ def test_9_an_unavailable_route_pauses_the_task_route_down_with_its_verdict(rout
     assert after.routes == [route] and after.leads[0]["status"] == "open" and after.leads[0]["attempts"] == 1
     assert any(v["route"] == route and not v["ok"] for v in after.route_verdicts)
     assert not (after.dir / "run.json").exists()
+
+
+def test_retry_restores_the_original_pause_after_repeated_outages():
+    rec = _outage_task(["direct"])
+
+    def down(routes):
+        raise leads.RouteUnavailable("offline")
+
+    for _ in range(2):
+        with pytest.raises(leads.RouteUnavailable):
+            leads.retry(rec, early=True, client_factory=down)
+        rec = TaskRecord.load(rec.id)
+        assert (rec.status, rec.pause_reason) == ("waiting", "route-down")
+    leads.retry(rec, early=True, client_factory=mock(lambda request: httpx.Response(410)))
+    after = TaskRecord.load(rec.id)
+    assert (after.status, after.pause_reason) == ("partial", "step-cap")
+    assert after.leads[0]["closed_by"] == "absent"
+
+
+def test_file_proof_disagreement_overrides_filing_metadata(tmp_path):
+    from scout import proof
+    from test_v2_f3 import ASK_9, eighth, write
+
+    evidence = proof.build(write(tmp_path, "wrong.pdf", eighth()), ASK_9)
+    assert evidence["checks"]["edition"] == "disagrees"
+    md, _ = save_item(Item(title="Campbell Biology", kind="other",
+                           extra={"edition": "9th", "proof": evidence}), task_id="other-task")
+    rec = _rec_with(tmp_path, "- {id: b, citation: {title: Campbell Biology, edition: 9th}}\n")
+    assert targets.outcomes(rec)[0]["outcome"] == "lead"
+    rec.files.append(str(md))
+    assert targets.outcomes(rec)[0]["outcome"] == "lead"

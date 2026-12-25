@@ -1651,7 +1651,12 @@ python -m scout retry-leads <id> --automatable [--early]  # replay outages and r
 a hand-off or an absence), as `save_to_library` with the URL (download, verify, file: the same tool and gates), on
 the task's own Tor choice, with no model; it holds the task's lock and writes `run.json` while it runs, refuses a
 live task, logs each replay as a step and says which leads closed (exit 0 when all of them did). `--early` also
-replays the ones whose time has not come.
+replays the ones whose time has not come. If the routes are unavailable, Scout remembers the task's previous
+status and pause reason. A later retry that runs restores them, so a task that ran out of steps or time remains
+eligible for `complete`.
+
+A library item cannot satisfy a target when the file's proof contradicts a detail the target names, even if the
+filing metadata repeats that detail.
 
 **Targets (V2 N6).** `python -m scout run --targets targets.yaml "…"` gives the task a target list:
 
