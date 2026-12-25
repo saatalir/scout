@@ -337,7 +337,7 @@ def sample(obj: Any, depth: int = 0, items: int = SAMPLE_ITEMS, inner: int | Non
         n = inner if _in_item and inner is not None else items
         return [sample(v, depth + 1, items, inner, string, True, dropped) for v in obj[:n] if not sensitive(v)]
     if isinstance(obj, str):
-        return obj[:string]
+        return None if sensitive(obj) else obj[:string]
     return obj
 
 
@@ -1297,6 +1297,7 @@ async ([url, method, body, ctype, maxBytes]) => {
   if (body !== null) { init.body = body; init.headers['Content-Type'] = ctype; }
   let r;
   try { r = await fetch(u.href, init); } catch (e) { return {error: 'no answer: ' + String(e).slice(0, 160)}; }
+  const metadata = {status: r.status, retry_after: r.headers.get('retry-after')};
   let text = '';
   try {
     const reader = r.body?.getReader(), decoder = new TextDecoder();
@@ -1307,15 +1308,13 @@ async ([url, method, body, ctype, maxBytes]) => {
       size += value.byteLength;
       if (size > maxBytes) {
         reader.cancel().catch(() => {});
-        return {error: 'answer exceeds MAX_RESPONSE_BYTES', status: r.status,
-                retry_after: r.headers.get('retry-after')};
+        return {...metadata, error: 'answer exceeds MAX_RESPONSE_BYTES'};
       }
       text += decoder.decode(value, {stream:true});
     }
     text += decoder.decode();
-  } catch (e) { return {error: 'the answer could not be read'}; }
-  return {status: r.status, content_type: r.headers.get('content-type') || '', text,
-          url: r.url, retry_after: r.headers.get('retry-after')};
+  } catch (e) { return {...metadata, error: 'the answer could not be read'}; }
+  return {...metadata, content_type: r.headers.get('content-type') || '', text, url: r.url};
 }
 """
 

@@ -1244,6 +1244,9 @@ def test_order_for_a_product_cannot_click_through_as_a_sort_control(site):
 def test_embedded_session_urls_never_enter_samples_or_summaries(query):
     data = answer()
     data["results"][0]["summary"] = "Read https://example.org/a?q=yes&" + query
+    scalar = captured(data=data["results"][0]["summary"])
+    assert "private" not in str(ar.proposal_messages([scalar], "find results", scalar.page_url, ""))
+    assert captured(data="public result").sample == "public result"
     assert "private" not in str(ar.sample(data))
     recipe = ar.check(ar.read_proposal(proposal(1)), [captured(1)])
     recipe.fields["summary"] = "summary"
@@ -1305,3 +1308,21 @@ def test_page_stream_keeps_retry_after_when_cancelling_a_large_body(site, monkey
         assert reply["status"] == 429 and reply["retry_after"] == "87" and "MAX_RESPONSE_BYTES" in reply["error"]
     finally:
         runner.close()
+
+
+def test_page_read_failure_preserves_rate_limit():
+    import subprocess
+    from playwright._impl._driver import compute_driver_executable
+
+    # Execute the page code with Playwright's bundled Node, without a browser or network.
+    script = """
+    const location = new URL("https://example.org"), document = {baseURI: location.href};
+    const fetch = async () => ({status: 429, headers: new Headers({"Retry-After": "87"}),
+        body: {getReader: () => ({async read() { throw Error("stream interrupted"); }})}});
+    (""" + ar.PAGE_FETCH_JS + """)(["/list", "GET", null, null, 100]).then(r => console.log(JSON.stringify(r)));
+    """
+    got = json.loads(subprocess.check_output([compute_driver_executable()[0], "-e", script], timeout=10))
+    assert "could not be read" in got["error"]
+    recipe = ar.check(ar.read_proposal(proposal(1)), [captured(1)])
+    reply = ar.page_fetch(SimpleNamespace(page_fetch=lambda *args: got))(recipe, ar.values_for(recipe, {}))
+    assert reply.status == 429 and reply.retry_after == "87" and ar.judge(reply)[0] == "rate-limited"

@@ -1090,20 +1090,21 @@ class Scout:
         cfg = load_browser_config()
         if self.rec.slot and site_profiles.profile_route(cfg, self.rec.slot) == routing.VPN:
             raise ValueError(f"the task's site profile {self.rec.slot} fixes its region")
-        if self.browser_setup is None:
-            vpn.ensure_cached(vpn.vpn_host(cfg), region, self.notify, task=self.rec.id)
-        if self._browser is None or site_profiles.profile_route(cfg, self._browser.profile) != routing.VPN:
-            return None
-        to = vpn.profile_for(cfg, region)
-        self._vpn_ready(to, region)
-        old = self._browser
-        candidate = self._new_browser(to)
-        try:
-            candidate.start()
-        except Exception as exc:
-            with contextlib.suppress(Exception):
-                candidate.close()
-            raise ValueError(f"browser startup failed for {to} ({type(exc).__name__})") from exc
+        destination = (vpn.switch_destination(vpn.vpn_host(cfg), region, self.notify, task=self.rec.id)
+                       if self.browser_setup is None else contextlib.nullcontext())
+        with destination:
+            if self._browser is None or site_profiles.profile_route(cfg, self._browser.profile) != routing.VPN:
+                return None
+            to = vpn.profile_for(cfg, region)
+            self._vpn_ready(to, region)
+            old = self._browser
+            candidate = self._new_browser(to)
+            try:
+                candidate.start()
+            except Exception as exc:
+                with contextlib.suppress(Exception):
+                    candidate.close()
+                raise ValueError(f"browser startup failed for {to} ({type(exc).__name__})") from exc
         self._browser = candidate
         self.rec.state.pop("browser_profile", None)
         self.rec.state.pop("browser_url", None)
