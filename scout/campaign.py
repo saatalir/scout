@@ -235,8 +235,9 @@ def skip(state: dict, reason: str) -> None:
     c["skipped"] = (c.get("skipped", []) + [{"at": time.time(), "reason": reason[:300]}])[-50:]
 
 
-def blocked_reason(rec) -> str | None:
-    """Why an unattended session must not start (it is skipped, and tried again next time)."""
+def blocked_reason(rec, desktop: str | None = None) -> str | None:
+    """Why an unattended session must not start (it is skipped, and tried again next time). `desktop` is the run's
+    own choice when the record holds none yet (an older record that takes `resume --desktop`: C11 #6)."""
     if rec.status in ("done", "failed"):
         return f"the task is {rec.status}; remove its schedule (python -m scout schedule --remove {rec.id})"
     if rec.status == "stopped":                              # C10: a person stopped it; only a person resumes it
@@ -249,7 +250,7 @@ def blocked_reason(rec) -> str | None:
         return f"the campaign has ended ({ended})"
     if rec.tor is None:
         return "the Tor choice was never made for this task"
-    if getattr(rec, "desktop", None) == "local":            # C11: a person's own desktop, with no one watching
+    if (getattr(rec, "desktop", None) or desktop) == "local":    # C11: a person's own desktop, no one watching
         return ("the task uses your own desktop (--desktop local), and Scout acts there only while you can see it "
                 "and take over; run it by hand")
     return None

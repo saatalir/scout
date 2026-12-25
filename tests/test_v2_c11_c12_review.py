@@ -443,3 +443,20 @@ def test_c12_12_a_detached_launch_never_binds_its_own_host_app():
     assert not r.ok and "cannot be found among the running apps" in r.error     # unresolved: refused
     b, *_ = fm.mac_backend(app="Code", windows=windows, own_pids=None, environ={"TERM_PROGRAM": "SomeTerm"})
     assert not b.connect().ok
+
+
+# ===================================================================== C11 #6: an unattended resume of an older record
+def test_c11_6_an_unattended_resume_never_adopts_your_own_desktop(monkeypatch, capsys):
+    import scout.cli
+    from scout.task import TaskRecord
+    rec = TaskRecord.create("Type a line.", tor=False)
+    rec.desktop, rec.app = None, None                    # a record made before C11: no desktop stored
+    rec.status, rec.pause_reason = "waiting", "model-timeout"
+    rec.save()
+    made = []
+    import scout.agent
+    monkeypatch.setattr(scout.agent, "Scout", lambda *a, **k: made.append(1) or (_ for _ in ()).throw(AssertionError))
+    code = scout.cli.main(["resume", rec.id, "--unattended", "--desktop", "local", "--app", "gedit"])
+    assert code == 0 and made == []
+    assert "your own desktop" in capsys.readouterr().out
+    assert TaskRecord.load(rec.id).desktop is None        # nothing fixed for a run that did not start
