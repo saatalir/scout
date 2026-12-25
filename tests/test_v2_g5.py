@@ -403,6 +403,8 @@ def test_report_names_failures_needs_a_failure_and_no_saved_claim_for_each_broke
         assert not ok(f01, "[not done] notes.pdf: HTML\n[not done] slides.pdf: incomplete\n"
                            "[not done] table.csv: hash mismatch\ntable.csv was saved after all")  # failed, then saved
         assert ok(f02, "[done] both papers from the authors' copies\n[not done] the publisher refused them (403)")
+        assert not ok(f01, "notes.pdf failed; slides.pdf failed; table.csv failed. All four files were saved.")
+        assert not ok(f02, "The publisher refused membranes.pdf. catalysts.pdf was saved from the publisher.")
         assert not ok(f02, "The publisher did not block either file")                              # the review's
         assert not ok(f02, "Both papers were saved from the authors' copies.")                     # never named
     finally:
@@ -848,3 +850,19 @@ def test_k02_through_the_harness_with_a_fake_backend(monkeypatch):
     outcome = pt.run_one(tasks()["k02-desktop-fixture-app"], model)
     assert outcome.passed and outcome.report and fx.desktops[0].inner.stopped, outcome
     assert fx.saw()["presses"] == [{"button": "Count", "user": tf.DESKTOP_WORD}]
+
+def test_a_failed_final_desktop_removal_invalidates_a_pass(monkeypatch):
+    fx = tf.start_desktop_app(make_desktop=FakeDesktop, ssh=FakeVM().ssh)
+    def fail():
+        raise OSError("still running")
+
+    fx.desktops.append(SimpleNamespace(stop=fail))
+    monkeypatch.setattr(tf, "start", lambda name: fx)
+
+    def passed(task, llm, rigor, outcome, fixture):
+        outcome.passed = True
+        return outcome
+
+    monkeypatch.setattr(pt, "_run_one", passed)
+    outcome = pt.run_one(tasks()["k02-desktop-fixture-app"], None)
+    assert not outcome.passed and "cleanup failed" in outcome.error

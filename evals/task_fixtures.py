@@ -599,11 +599,14 @@ class DesktopRunning(Running):
         return {"presses": [e for e in self.events if e.get("button")]}
 
     def stop(self) -> None:
+        errors = []
         for d in self.desktops:               # a desktop the task left open: read back, then removed
             try:
                 d.stop()
-            except Exception:  # noqa: BLE001 - stopping is best effort; the task's own end removes it too
-                pass
+            except Exception as exc:  # noqa: BLE001 - attempt every remaining desktop
+                errors.append(exc)
+        if errors:
+            raise RuntimeError("could not remove all fixture desktops") from errors[0]
 
 
 def start_desktop_app(tmp: Path | None = None, make_desktop: Callable[[str], Any] | None = None,
