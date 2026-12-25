@@ -1,6 +1,8 @@
-# Serving Qwen3.8 with Strata for Online Scout
+# Connecting Online Scout to a model server
 
-This guide covers one path end to end: from model files on a GPU server to Scout on a workstation calling the model. It is the procedure behind the endpoint that passed the Phase 0 eval gate ([SETUP.md §9](SETUP.md#9-reference-results)).
+**Already have an OpenAI-compatible endpoint?** Install Scout using [SETUP §4](SETUP.md#4-the-workstation-scout-itself), check the [API requirements](SETUP.md#3-the-model-server-strata) and go straight to [§6](#6-connect-scout-the-workstation). This includes a gateway that exposes model IDs. No Strata binary, model download, GPU or tailnet is needed on the client for this path.
+
+**Building the reference server?** Sections 1–5 describe the Strata deployment behind the [Phase 0 results](SETUP.md#9-reference-results). The installer, weights, presets and credentials are external to this download. The commands and measurements refer to the version in §2. Check your installed launcher's help before using version-specific options. If Scout runs on the same host, keep the service on loopback and skip §5.
 
 Placeholders:
 
@@ -69,7 +71,7 @@ These are the measured figures for the setup this guide describes.
 | Cold start | About 20 minutes from launch to ready (`engine_ready_s: 1230`): loading, then building the expert cache |
 | Speed seen by Scout | Short prompt: first token 0.2–1.7 s, ~36 tok/s. New 8k prompt: first token 9.8 s. New 24k prompt: 21.6 s. Cached prefix: ~0.3 s |
 
-**Memory rule:** Strata uses most of both GPUs and about 94 GB of RAM. Anything else on the server, such as the browser VM, must fit in the RAM left over. The server has no swap. Check `free -g` before adding load.
+**Capacity planning.** This deployment used most of both GPUs and about 94 GB of RAM. Anything else on the server, such as the browser VM, must fit in the RAM left over. The reference server had no swap. Check `free -g` before adding load.
 
 ---
 
@@ -79,6 +81,7 @@ Strata installs per user under `~/.local/share/strata`, and its launcher is `~/.
 
 ```bash
 strata --version                 # e.g. "strata 0.2.12 (build 0.1.58; python 3.12…)"
+strata launch --help             # check supported options for this build
 strata doctor                    # read-only check of the installed engine components
 strata components                # what is installed
 nvidia-smi                       # the driver sees every GPU you intend to use
@@ -121,11 +124,11 @@ It then serves and opens a live monitor.
 | `lan` | The LAN interface | Everyone on your network | Not recommended for Scout |
 | `cloudflare` | A public quick tunnel | Anyone with the URL (and key) | Not for Scout: it would leave your tailnet |
 
-Strata generates an API key when access reaches beyond the server. Keep it on: `--no-api-key` only prints a warning, and the endpoint would then be open to every device on the tailnet.
+Enable API-key protection even with local access if a separate service will publish the listener. Before publishing, verify that an unauthenticated request to the loopback models endpoint returns 401 (§7). If it returns 200, stop and configure authentication first.
 
 ### 4.2 Every later start: the saved preset
 
-The reference preset was saved as `Q4_K_XL 256K`. Starting it again, without the screens:
+Use your own saved name. These are separate operations. Choose one launch method and reserve the stop command for shutdown. Display the key only in a private terminal outside an agent transcript.
 
 ```bash
 strata launch --list-presets                          # name, model, context, tuned?, saved at
@@ -178,7 +181,7 @@ The goal is one HTTPS address, reachable only on your tailnet, that forwards to 
 
 **Option A — let Strata do it:** start with `--access tailscale`.
 
-**Option B — a manual rule** (the reference setup: preset `access = local`, plus this rule):
+**Option B — a manual rule** for a preset with local access. Inspect `tailscale serve status` first and reserve the HTTPS root for this service. Verify the local key check above and limit access to authorized clients.
 
 ```bash
 sudo tailscale serve --bg --https=443 http://127.0.0.1:8080
@@ -189,7 +192,7 @@ tailscale serve status
 
 How the manual rule behaves:
 
-- **It persists.** `--bg` stores the rule in Tailscale's state. It survives reboots and Strata restarts, and does nothing useful until Strata listens on 8080 again.
+- **It persists.** `--bg` stores the rule in Tailscale's state. It survives reboots and Strata restarts, and forwards to whatever is listening on 8080. Remove the mapping before reassigning that port.
 - **It is not `funnel`.** `tailscale funnel` would publish to the internet. Never use it for Strata.
 - **It is independent of Strata.** With `access = local`, Strata does not know about the rule. If the rule is ever removed (`tailscale serve reset`, or a reinstall), Strata keeps serving on loopback but the workstation loses access. That is the first thing to check when the endpoint suddenly refuses connections (§8).
 
@@ -199,53 +202,53 @@ How the manual rule behaves:
 
 ## 6. Connect Scout (the workstation)
 
-1. Tailscale is installed and signed in to the same tailnet, so `tailscale status` lists `<strata-host>`.
-2. Get the key on the server with `strata launch --show-key --preset "<preset>"`. Copy it over a private channel; never paste it into chat, issues or commits.
-3. Fill in `.env` (copied from `.env.example`):
+Use the activated Python environment from [SETUP §4.1](SETUP.md#41-python-environment) in the source root. Edit the private `.env` from §4.2 there. Choose the endpoint according to what the client should reach.
 
-   ```bash
-   STRATA_BASE_URL=https://<strata-host>.<tailnet>/v1
-   STRATA_API_KEY=<strata-key>
-   STRATA_MODEL=qwen3.8-flash-next-unsloth-ud-q4_k_xl   # asked for first; not served: Scout uses what is (a note)
-   SCOUT_ROUTER=direct
-   SCOUT_REQUEST_TIMEOUT=300                            # first requests after a start can be slow
-   ```
+| Deployment | `STRATA_BASE_URL` | `STRATA_API_KEY` |
+| --- | --- | --- |
+| Same host as the model | `http://127.0.0.1:8080/v1` (adapt port) | Local service key, or literal `none` only when the server accepts a dummy bearer token |
+| Strata published by §5 | `https://<strata-host>.<tailnet>/v1` | Key from the chosen preset (§4.2), transferred privately |
+| Existing server or gateway | Its trusted API prefix, for example `https://models.example.org/v1` | Key accepted at that endpoint |
 
-4. Scout's client (`scout/llm.py`) is the standard OpenAI Python client with `base_url=STRATA_BASE_URL` and `api_key=STRATA_API_KEY`. Every role (`planner`, `browser`, `vision`, `extractor`) resolves to the one model of the run: `STRATA_MODEL` when Strata serves it, else the model Scout picks from `/v1/models` (V2 N10: a gateway's active entry, else the only one, else one the gates were measured on, else the first), with a note (docs/SETUP.md, "Picking the model").
+For all three, set these additional entries. The endpoint must support model discovery and Chat Completions with tools.
 
-`strata connect <app>` prints ready-made settings for other clients (opencode, codex, claude-code, …). Scout needs only the three values above.
+```dotenv
+SCOUT_ROUTER=direct
+STRATA_MODEL=auto
+SCOUT_REQUEST_TIMEOUT=300
+```
+
+With direct routing the OpenAI client uses one model for every role. Run `python -m scout models` and inspect the starred ID. Scout prefers an explicitly configured ID if served, except when the gateway marks it inactive while another model is loaded. With `auto` it prefers an active model, then a sole listing, then a previously measured model, then the first listed. A selection can change when a model disappears. Load the intended model on the server and verify the choice before a benchmark. Set `STRATA_VERSION` only to record a known Strata version for comparisons.
+
+For a proxy exposing role aliases instead of physical model IDs follow [SETUP Appendix B](SETUP.md#appendix-b-optional-litellm-role-routing). The proxy has its own client URL and key. Keep upstream and proxy credentials separate.
 
 ---
 
 ## 7. Verify, layer by layer
 
-Run these from the workstation, in order. The first failure names the broken layer.
+For §5 only, check the private path from the workstation. Substitute the host and suffix in the quoted value. The root request checks HTTPS, and the second request checks that the models endpoint rejects unauthenticated callers.
 
 ```bash
-set -a; . ./.env; set +a                       # load the values (contains the key: run in a private shell)
-H=${STRATA_BASE_URL#https://}; H=${H%%/*}
-
-# 1. Tailscale: name and route
-tailscale status | grep "${H%%.*}"             # the host is listed and not "offline"
-tailscale ping "${H%%.*}"                      # "pong from …"
-
-# 2. tailscale serve: HTTPS and certificate
-curl -sS -o /dev/null -w "%{http_code}\n" "https://$H/"          # any HTTP code (200: Strata's page) = HTTPS works
-echo | openssl s_client -connect "$H:443" -servername "$H" 2>/dev/null | openssl x509 -noout -subject -issuer
-#   subject=CN=<strata-host>.<tailnet>   issuer=…Let's Encrypt…
-
-# 3. Strata front server: the API key
-curl -s -o /dev/null -w "%{http_code}\n" "$STRATA_BASE_URL/models"                                         # 401
-curl -s -H "Authorization: Bearer $STRATA_API_KEY" "$STRATA_BASE_URL/models" | python3 -m json.tool       # 200
-#   "id": "qwen3.8-flash-next-unsloth-ud-q4_k_xl", "status": {"value": "loaded"},
-#   "meta": {"n_ctx": 262144}, "input_modalities": ["text", "image"]
-
-# 4. The engine: chat, tools and images, through Scout's own client
-python scripts/check_connection.py              # five OK lines
-python -m evals.run --repeats 3                 # the full gate (~15 min warm)
+H='<strata-host>.<tailnet>'
+tailscale status
+tailscale ping "$H"
+curl -sS -o /dev/null -w '%{http_code}\n' "https://$H/"
+curl -sS -o /dev/null -w '%{http_code}\n' "https://$H/v1/models"   # expect 401
 ```
 
-On the server, the equivalent checks are:
+For **any endpoint**, run the following in the activated source root. The client reads its key without putting it on the command line. Keep output private, including model IDs, URLs and errors.
+
+```bash
+python -m scout models --json
+python scripts/check_connection.py
+```
+
+1. Check that the selected model or expected role aliases appear. The list command shows cached abilities and does not run inference probes.
+2. Check the five rows for reachability, model discovery, chat, tool calling and images. The first accepts any HTTP status. Inspect the answers for `ready`, a `get_weather` call for Paris and a red image. The test only checks for nonempty text and a tool call. It does not query a weather service.
+3. An image failure exits 1 even if the model can handle text and tools. A separate `strata pin` failure alone is advisory. New models or endpoints without Strata metadata can produce this warning.
+4. After browser configuration, run `python -m scout doctor` to check startup abilities and the chosen host. For an optional benchmark, install Playwright Chromium and run `python -m evals.run --repeats 3`. Read the verdicts in the resulting summary even when the process exits 0 ([SETUP §8](SETUP.md#8-verification-step-by-step)).
+
+For the reference Strata deployment, check the server side separately. Use the actual preset ID for the log path.
 
 ```bash
 strata launch --status                          # ready at http://127.0.0.1:8080
@@ -253,12 +256,14 @@ ss -ltnp | grep -E ':8080|:443'                 # 8080 on 127.0.0.1 only; 443 on
 tailscale serve status                          # / → http://127.0.0.1:8080
 curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:8080/v1/models   # 401 (the key is enforced locally too)
 nvidia-smi --query-gpu=name,memory.used,memory.total --format=csv
-tail -f ~/.local/state/strata/launch/<preset-id>.engine.log
+tail -f "$HOME/.local/state/strata/launch/<preset-id>.engine.log"
 ```
 
 ---
 
 ## 8. Troubleshooting
+
+For other providers start with [SETUP §11](SETUP.md#11-troubleshooting). The network and launcher commands below assume the reference deployment.
 
 | Symptom (workstation) | Layer | Check | Fix |
 | --- | --- | --- | --- |
@@ -268,8 +273,9 @@ tail -f ~/.local/state/strata/launch/<preset-id>.engine.log
 | TLS/certificate error | serve | Admin console → DNS | Turn on HTTPS Certificates; run `tailscale cert <strata-host>.<tailnet>` once if needed |
 | `502` / `503` from serve | Strata | `strata launch --status` | Strata is stopped or still loading (cold start ~20 min). Start the preset and wait for "ready" |
 | `401` | Key | `strata launch --show-key --preset "<preset>"` | Copy the current key into `STRATA_API_KEY`; `--new-key` replaces it, so update `.env` afterwards |
-| `404 model not found` | Model id | `curl …/v1/models` | `STRATA_MODEL` must match the served id exactly; update it after switching presets |
-| Empty answer, `finish_reason=length` | Model behaviour | Token budget | The model reasons first: use `max_tokens` ≥ 512 |
+| `404` on discovery | API path | `python -m scout models` | Use the API prefix ending in `/v1` and confirm the server implements `GET /v1/models` |
+| Another ID selected or model disappeared | Gateway | `python -m scout models --json` | Inspect the listed IDs and active states. Load the intended model and check the exact preferred ID. See SETUP §12 for automatic replacement |
+| Empty answer, `finish_reason=length` | Model behaviour | Reasoning and output budget | The connection script asks for 512 tokens. Reduce reasoning for the probe or use another model. For tasks check the ceiling and available context in SETUP §4.2 |
 | Very slow first requests | Engine | Engine log | Normal after a start (expert cache warming). Keep `SCOUT_REQUEST_TIMEOUT=300` |
 | Slow under load, swapping | Server RAM | `free -g`, `nvidia-smi` | Other workloads (VMs, browsers) are taking RAM; stop them or shrink them |
 | Fine on the server, refused from the workstation, after a server reboot | Startup | `strata launch --status` | Strata does not start on boot (§9); start the preset |
@@ -294,7 +300,7 @@ To make Strata start automatically, run that same command from a systemd **user*
 | --- | --- |
 | Try a setting for one start | `strata launch --preset "<preset>" --set KEY=VALUE --no-tui` |
 | Switch preset or model | `strata launch --preset "<other>" --restart --no-tui`. Scout uses the new model at its next run (a note names it; `python -m scout models` shows what it probed); set `STRATA_MODEL` to the new id to silence the note, then rerun the eval gate to measure it |
-| Upgrade Strata | Note `strata --version` in `STRATA_VERSION` (`.env`) before and after. `check_connection.py` compares the server with `evals/strata_pin.json` (the Strata the last gate passed on, one entry per model measured: model, context, slots, sampling defaults, chat template); a mismatch is a note, never a gate: rerun `python -m evals.run --repeats 3` and the task gates, which write a new pin when they pass. Commit the new pin |
+| Measure a changed build | Record `strata --version` in `STRATA_VERSION`, then repeat §7. The model benchmark produces reports. Only a qualifying task gate with an available fingerprint, three or more repeats and one model used updates `evals/strata_pin.json`. Review the diff before sharing it. |
 | Rotate the key | `strata launch --preset "<preset>" --new-key --restart --no-tui`, then `--show-key`, then update `.env` on every client |
 | Update Strata | `strata update` (switches only after a test start), then the §7 checks and the eval gate |
 
