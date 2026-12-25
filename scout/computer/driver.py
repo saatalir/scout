@@ -37,6 +37,8 @@ REUSES_TABLE: tuple[type[c.Command], ...] = (c.Inspect, c.PointAt, c.Copy, c.Not
 # posts input, so the next line reads the table again.)
 
 CHANGED_WHILE_WAITING = "the screen changed while waiting for the approval; look again"
+RECONNECTED = ("the connection to the desktop was renewed during the turn: everything held was let go, so the rest "
+               "of the turn would not do what it says; look again")
 
 
 @dataclass
@@ -90,7 +92,12 @@ class Driver:
     waiting for the person does not count against the turn's time limit.
 
     A line is one unit: a drag (button down, move, button up) and a double click are posted as one line, judged
-    on both ends before they start, and are not checked again half way."""
+    on both ends before they start, and are not checked again half way.
+
+    A backend with connections (`generation`, `pin_generation`: the VM's desktop helper) runs a whole turn on one
+    connection: a screen read on another connection than the turn's first ends the turn before that line, and each
+    line's input is pinned to the connection its screen was read on (a reconnect lets go of everything held, so a
+    chord would lose its modifier)."""
 
     def __init__(self, backend: Backend, policy: ApprovalPolicy, *, gate: Gate | None = None,
                  executor: Executor | None = None, facts: Callable[[], Facts] | None = None,
@@ -122,14 +129,29 @@ class Driver:
         line; a reason refuses the line (the gate still judges every line that passes)."""
         mapping, source = mappings(frame)
         rulings: list[Ruling] = []
-        state: dict[str, Any] = {"situation": None, "previous": None, "held": None}
+        state: dict[str, Any] = {"situation": None, "previous": None, "held": None, "generation": None}
         clock = self.executor.clock
+        pin = getattr(self.backend, "pin_generation", None)
+
+        def renewed() -> bool:
+            """The situation was read on another connection than the turn's first (never for a backend without
+            connections)."""
+            gen = state["situation"].generation
+            if gen is None:
+                return False
+            if state["generation"] is None:
+                state["generation"] = gen
+            return gen != state["generation"]
 
         def before(cmd: c.Command) -> "LineResult | c.Command | None":
+            if pin is not None:
+                pin(None)
             previous = state["previous"]
             state["previous"] = cmd
             if state["situation"] is None or not isinstance(previous, REUSES_TABLE):
                 state["situation"] = self.read(mapping, source)
+            if renewed():
+                return LineResult(cmd.line, cmd.shown(), "refused", RECONNECTED)
             replaced = None
             if self.resolve is not None and (cmd.described is not None or isinstance(cmd, c.PointAt)):
                 found = self.resolve(cmd, state["situation"])
@@ -141,6 +163,8 @@ class Driver:
                     replaced = cmd = found
                     state["previous"] = cmd
                     state["situation"] = self.read(mapping, source)      # judged on the screen as it is now
+                    if renewed():
+                        return LineResult(cmd.line, cmd.shown(), "refused", RECONNECTED)
             elif cmd.described is not None:
                 return LineResult(cmd.line, cmd.shown(), "refused", "a described target needs the vision role, "
                                   "which this desktop does not have here; give X Y or an element (#N)")
@@ -170,13 +194,23 @@ class Driver:
                 if not self.gate.unchanged(cmd, state["situation"], now, state["held"]):
                     ruling = Ruling(ruling.verdict, False, f"refused: {CHANGED_WHILE_WAITING}")
                 state["situation"] = now
+                if ruling.runs and renewed():
+                    ruling = Ruling(ruling.verdict, False, f"refused: {RECONNECTED}")
             rulings.append(ruling)
             if not ruling.runs:
                 return LineResult(cmd.line, cmd.shown(), "refused", ruling.how)
+            if pin is not None:
+                pin(state["situation"].generation)     # its input goes only on the connection it was judged on
             return replaced
 
         def after(cmd: c.Command, result: LineResult) -> None:
+            if pin is not None:
+                pin(None)
             self.gate.ran(cmd, state["situation"], state["held"], ok=result.status in ("done", "no-input"))
 
-        turn = self.executor.run(commands, mapping, before=before, after=after)
+        try:
+            turn = self.executor.run(commands, mapping, before=before, after=after)
+        finally:
+            if pin is not None:
+                pin(None)
         return DriveResult(turn, rulings)

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Stand-in for `podman` on the "VM" in tests of the disposable desktop (D1).
 
-State lives in $FAKE_PODMAN_DIR: `image` (exists = the image is built; its text is the image's
-`scout.desktop.hash` label), `containers/<name>/` (a running container; `run.json` keeps the argv it was started
+State lives in $FAKE_PODMAN_DIR: `image` (exists = the scout-desktop image is built; its text is the image's
+`scout.desktop.hash` label; another tag T is `image.T`), `containers/<name>/` (a running container; `run.json` keeps the argv it was started
 with, `actions.jsonl` what was done in it, `Downloads/` its downloads). Screenshots are real PNGs whose bytes
 change after every action.
 
@@ -110,14 +110,18 @@ if cmd == "logs":
     for line in VPN_LOGS.get(VPN_SAYS, []):
         print(f"2026-12-23T10:00:00Z INFO {line}")
     sys.exit(0)
+def image_file(tag: str) -> Path:
+    return ROOT / ("image" if tag in ("scout-desktop", "localhost/scout-desktop") else f"image.{tag.replace('/', '_')}")
+
+
 if cmd == "image" and args[1:2] == ["inspect"]:
-    if not (ROOT / "image").exists():
+    if not image_file(args[-1]).exists():
         print(f"Error: {args[-1]}: image not known", file=sys.stderr)
         sys.exit(125)
-    print((ROOT / "image").read_text().strip() or "<no value>")
+    print(image_file(args[-1]).read_text().strip() or "<no value>")
     sys.exit(0)
 if cmd == "image":
-    sys.exit(0 if (ROOT / "image").exists() else 1)
+    sys.exit(0 if image_file(args[-1]).exists() else 1)
 if cmd == "build":
     import re
     label = args[args.index("--label") + 1]
@@ -133,8 +137,8 @@ if cmd == "build":
         if not (folder / name).is_file():
             print(f"Error: COPY {name}: no such file or directory", file=sys.stderr)
             sys.exit(1)
-    (ROOT / "image").write_text(label.split("=", 1)[1])
-    print("COMMIT scout-desktop")
+    image_file(args[args.index("-t") + 1]).write_text(label.split("=", 1)[1])
+    print("COMMIT " + args[args.index("-t") + 1])
     sys.exit(0)
 if cmd == "ps":
     names = sorted(p.name for p in CONTAINERS.iterdir()) if CONTAINERS.exists() else []
