@@ -1253,8 +1253,10 @@ class Situation:
 
     def around(self, el: Element) -> list[str]:
         """The text around an element, for the cookie rule: the names of the smallest container that holds it and
-        is not the whole window (a dialog, a banner), and of everything inside that container; with no such
-        container, the names on the element's own row (a cookie bar's text beside its buttons)."""
+        is not the whole window, and of every dialog, alert or banner (DIALOG_ROLES) that holds it, whatever its
+        size, with the names of everything inside each (a cookie dialog's text stays the context of an OK in a
+        plain "Actions" panel inside it); with no such container, the names on the element's own row (a cookie
+        bar's text beside its buttons)."""
         if len(el.rect) != 4:
             return []
         cx, cy = el.rect[0] + el.rect[2] / 2, el.rect[1] + el.rect[3] / 2
@@ -1263,10 +1265,13 @@ class Situation:
                         and _contains(e.rect, cx, cy) and (_area(e) < 0.6 * whole or _role(e) in DIALOG_ROLES)),
                        key=_area)
         if boxes:
-            box = boxes[0].rect
-            inside = [e for e in self.elements or () if e is not el and len(e.rect) == 4
-                      and _contains(box, e.rect[0] + e.rect[2] / 2, e.rect[1] + e.rect[3] / 2)]
-            return [n for e in (boxes[0], *inside) for n in names_of(e)]
+            chosen = [boxes[0], *(b for b in boxes[1:] if _role(b) in DIALOG_ROLES)]
+            out: list[str] = []
+            for b in chosen:
+                inside = [e for e in self.elements or () if e is not el and len(e.rect) == 4
+                          and _contains(b.rect, e.rect[0] + e.rect[2] / 2, e.rect[1] + e.rect[3] / 2)]
+                out += [n for e in (b, *inside) for n in names_of(e)]
+            return list(dict.fromkeys(out))
         band = (el.rect[1] - el.rect[3], el.rect[1] + 2 * el.rect[3])
         return [n for e in self.elements or () if e is not el and len(e.rect) == 4 and _area(e) < 0.6 * whole
                 and band[0] <= e.rect[1] + e.rect[3] / 2 <= band[1] for n in names_of(e)]

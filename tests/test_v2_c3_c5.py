@@ -2214,3 +2214,14 @@ def test_sudo_in_front_of_rm_is_read_the_same_way_and_is_still_denied():
                                   "env FOO=1 make", "timeout 5 rm -rf build"])
 def test_ordinary_commands_through_a_wrapper_still_run(text):
     assert g.destructive(text) is None, text
+
+
+@pytest.mark.parametrize("dialog_rect", [(0, 0, W, H), (200, 200, 600, 400)])
+def test_a_plain_panel_inside_a_cookie_dialog_does_not_hide_its_text(dialog_rect):
+    """R7: the OK sits in an ordinary "Actions" panel inside the cookie dialog: the dialog's text still counts."""
+    dialog = el(20, "dialog", "We use cookies to track you", dialog_rect)
+    panel = el(21, "panel", "Actions", (550, 500, 200, 60))
+    ok = el(22, "push button", "OK", (600, 510, 80, 30))
+    assert one(f"click {centre(ok)}", dialog, panel, ok).rule == "cookie"
+    plain = el(20, "dialog", "Save changes?", dialog_rect)
+    assert one(f"click {centre(ok)}", plain, panel, ok).outcome == g.ALLOWED
