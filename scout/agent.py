@@ -265,6 +265,38 @@ def _assistant_dict(msg) -> dict[str, Any]:
     return d
 
 
+def _recorded_args(name: str, raw: str) -> str | None:
+    """C6/C9: a call's arguments as the transcript may keep them, or None when they are kept as sent: computer_act's
+    lines as shown() and a desktop playbook's params by their length (typed text). Arguments that do not parse are
+    kept by their length only. The arguments that run stay in memory (the model's own call objects)."""
+    if name not in ("computer_act", "run_playbook"):
+        return None
+    try:
+        args = json.loads(raw or "{}")
+        if not isinstance(args, dict):
+            raise ValueError
+    except (ValueError, TypeError):
+        return json.dumps({"unreadable": f"({len(raw or '')} chars)"})
+    if name == "computer_act":
+        return json.dumps({"commands": computer_loop.shown_commands(str(args.get("commands") or ""))},
+                          ensure_ascii=False)
+    if _is_desktop_playbook(args):
+        return json.dumps({**args, "params": _shown_params(args.get("params"))}, ensure_ascii=False)
+    return None
+
+
+def _recorded_turn(msg) -> dict[str, Any]:
+    """The model's turn as the record keeps it (V2 C10 review): every call's typed values hidden before any of the
+    turn's calls runs, so a stop between two calls never leaves a later call's raw arguments in task.json."""
+    d = _assistant_dict(msg)
+    for tc in d.get("tool_calls") or []:
+        fn = tc["function"]
+        shown = _recorded_args(fn["name"], fn["arguments"])
+        if shown is not None:
+            fn["arguments"] = shown
+    return d
+
+
 def _short(obj: Any, limit: int = TOOL_RESULT_CHARS) -> str:
     text = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
     return text if len(text) <= limit else text[:limit] + f"… [cut: {len(text) - limit} more characters]"
@@ -449,6 +481,8 @@ class Scout:
         self._pending_frames: list[dict] = []           # frame messages to add after this turn's tool results
         self._desktop_losses = 0
         self._desktop_kept = False                      # left running for a person (a hand-off)
+        self._desktop_lock = threading.Lock()           # C10 review: a desktop started in a tool thread after the
+        self._run_ended = False                         # run's end (a stop) is removed, never kept by the task
         self.approvals = approvals or _policy_for(record)              # auto (default) | ask | deny
         self.rigor = evidence.normalize_rigor(self.rec.state.get("rigor"))   # quick (default) | standard | thorough
         if self.rigor == "quick":             # G4: quick keeps the exact tool schemas the gates G1-G3 measured
@@ -1430,10 +1464,14 @@ class Scout:
         except Exception as e:  # noqa: BLE001 - the VM may lack the desktop: say so, keep the task going
             return {"error": f"could not open the desktop: {e}"[:400],
                     "next": "Continue in the browser (vision tools work there), or hand_to_human."}
-        self._desktop = d
+        if not self._adopt_desktop(d):
+            return {"error": "the task was stopped while the desktop started: the desktop was removed"}
         self._desktop_losses = 0
         self.rec.state["desktop"] = {"name": d.name, "url": url}
         started = self._start_computer(d)
+        if self._run_over():                          # the run ended while computer use started: nothing stays
+            self._dispose_late(d)
+            return {"error": "the task was stopped while the desktop started: the desktop was removed"}
         if getattr(d, "local", False) and self._computer is None:
             # V2 C11: the person's own desktop is used only through computer_act, bound to one app: when that cannot
             # start, nothing acts there (never the vision tools)
@@ -1441,6 +1479,42 @@ class Scout:
             return {"error": f"could not use your own desktop: {started.get('cause') or started.get('note')}"[:600],
                     "next": "Continue in the browser, or hand_to_human."}
         return {**out, **started}
+
+    def _run_over(self) -> bool:
+        """C10 review: the run has ended, or was asked to stop (its stop file, SIGTERM, a parent giving it up)."""
+        return self._run_ended or (self._stop_watch is not None and self._stop_watch.request is not None) \
+            or (self.stop is not None and self.stop.is_set())
+
+    def _adopt_desktop(self, d: Any) -> bool:
+        """A desktop just started becomes the task's, unless the run ended or was asked to stop meanwhile (a tool
+        thread the run stopped waiting for): then it is removed at once, never left open."""
+        with self._desktop_lock:
+            if not self._run_over():
+                self._desktop = d
+                return True
+        self._dispose_late(d)
+        return False
+
+    def _dispose_late(self, d: Any) -> None:
+        """A desktop (and its computer-use session) that came up after the run's end: removed, whatever cleaned up."""
+        with self._desktop_lock:
+            session = self._computer if self._desktop in (d, None) else None
+            if session is not None:
+                self._computer = None
+            if self._desktop is d:
+                self._desktop = None
+                self.rec.state.pop("desktop", None)
+        if session is not None:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            d.stop()
+        except Exception as e:  # noqa: BLE001
+            self.notify(f"could not remove the desktop {getattr(d, 'name', '?')}: {e}")
+        trace.event(self.rec.dir, "note", text=f"the desktop {getattr(d, 'name', '?')} came up after the run "
+                                               "ended: removed")
 
     def _local_desktop(self) -> bool:
         """V2 C11: this task's desktop is the person's own (run --desktop local), not the VM's disposable one."""
@@ -1934,21 +2008,31 @@ class Scout:
                     p.done = True
                 changed.set()
 
+        try:
+            self._fan_out_loop(queue, active, results, parallel, poll, changed, work)
+        except stopping.Stopped as e:                 # C10: the stop file or SIGTERM: one unwind for both
+            if self._stop_watch is not None and self._stop_watch.request is None:
+                self._stop_watch.trigger(e.request, e.where)   # SIGTERM: the waits and a desktop turn end too
+            for p in list(active):                    # every part stops through its stop flag
+                self._stop_part(p, e.request)
+            for p in queue:
+                self.notify(f"  [sub {p.n}] not started: the task was stopped")
+            raise
+        return [results[p.n] for p in parts]
+
+    def _fan_out_loop(self, queue: list, active: list, results: dict, parallel: int, poll: float,
+                      changed: threading.Event, work: Callable[[Part], None]) -> None:
         while queue or active:
             while queue and len(active) < parallel:
                 p = queue.pop(0)
                 p.touch()
                 p.thread = threading.Thread(target=work, args=(p,), name=f"scout-sub-{p.n}", daemon=True)
+                active.append(p)                  # before it starts: a stop arriving now still reaches it
                 p.thread.start()
-                active.append(p)
             changed.wait(min(poll, stopping.POLL_SECONDS) if self._stop_watch is not None else poll)
             changed.clear()
             req = self._stop_watch.check("sub-agents") if self._stop_watch is not None else None
-            if req is not None:                       # C10: every part stops through its stop flag
-                for p in active:
-                    self._stop_part(p, req)
-                for p in queue:
-                    self.notify(f"  [sub {p.n}] not started: the task was stopped")
+            if req is not None:
                 raise stopping.Stopped(req, self._stop_watch.where or "sub-agents")
             for p in list(active):
                 if p.done:
@@ -1960,7 +2044,6 @@ class Scout:
                     given = self._give_up(p)
                     results[p.n] = given if given is not None else self._merge_part(p)
                     active.remove(p)
-        return [results[p.n] for p in parts]
 
     def _set_cap(self, cap_minutes: float | None, hard_minutes: float | None = None) -> None:
         """V2 N8: how far the time budget may stretch with the engine (`_engine_lost`). The person's cap
@@ -2205,8 +2288,10 @@ class Scout:
     def _where(self) -> "notes.Where":
         """V2 C9: what the run is on now, for the notes: the desktop's window in front and the browser's page."""
         window = self._computer.window() if self._computer is not None else None
-        try:
-            url = self._browser_page_url()
+        try:                                           # a site note only for a page open now (C10 review)
+            b = self._browser
+            opened = getattr(b, "open_url", None) if b is not None else None
+            url = opened() if callable(opened) else self._browser_page_url()
         except Exception:  # noqa: BLE001 - no page known
             url = None
         return notes.Where(app=str(window.get("app") or "") or None if window else None,
@@ -2605,6 +2690,7 @@ class Scout:
 
     def run(self) -> TaskRecord:
         rec = self.rec
+        self._run_ended = False
         if self.stop is None:                         # C10: a top-level run (a part has its parent's stop flag)
             self._stop_watch = stopping.Watcher.for_run(rec.dir)
             self._stop_watch.clear_stale()            # an earlier run's stop file never stops this one
@@ -2648,16 +2734,17 @@ class Scout:
                             "done without it, or finish and say the file is still awaited; the hand-off stays open "
                             "and `python -m scout handoffs` checks the drop folder.")
             self.notify("resumed after the hand-off to a person")
-        self._reattach_desktop()                     # V2 C6: a desktop kept for a hand-off
-        news = handoffs.news_for_model(rec)          # S6: files a person dropped, told once
-        if news:
-            self._nudge(news)
-        self._show_hints()                                       # Q8: what the gates refused, once per run
-        self._show_targets()                                     # N6: the target list, once per task
-        rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
-        rec.save()
         idle = 0
         try:
+            self._reattach_desktop()                 # V2 C6: a desktop kept for a hand-off (a stop
+                                                     # meanwhile is handled below, as in the loop)
+            news = handoffs.news_for_model(rec)          # S6: files a person dropped, told once
+            if news:
+                self._nudge(news)
+            self._show_hints()                                       # Q8: what the gates refused, once per run
+            self._show_targets()                                     # N6: the target list, once per task
+            rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
+            rec.save()
             self._check_routes()                       # N1: one cheap check per listed route
             self._prepare_model()                      # N10: the model's abilities, before its first turn
             with self.client_factory(self._task_routes()) as client:
@@ -2680,7 +2767,7 @@ class Scout:
                         r = self._model_turn(tools=[t for t in self.tools if t["function"]["name"] == "finish"])
                     else:
                         r = self._model_turn()
-                    rec.messages.append(_assistant_dict(r.message))
+                    rec.messages.append(_recorded_turn(r.message))   # typed values hidden for the whole turn
                     if not r.tool_calls and self.deadline.expired:
                         continue                  # cut off past the time box: the loop's top closes the task
                     if not r.tool_calls and self._guard_idle():
@@ -2741,6 +2828,8 @@ class Scout:
                 except Exception:  # noqa: BLE001
                     pass
             stop_asked = self._stop_watch is not None and self._stop_watch.request is not None
+            with self._desktop_lock:                   # a desktop_open still in a tool thread removes its own now
+                self._run_ended = True
             if self._desktop is not None and (stop_asked or not (self._desktop_kept and rec.status == "needs_human")):
                 self._close_desktop()                  # D1: disposable, whatever happened (C6: but a hand-off;
                                                        # C10: a stop closes a desktop kept for one too)
@@ -3209,6 +3298,7 @@ class Scout:
         if not kept.get("kept_for") or self._desktop is not None:
             return
         name = kept.get("name") or desktop_name(self.rec.id)
+        d = None
         try:
             if self.desktop_factory is not None:
                 d = self.desktop_factory(name)
@@ -3217,6 +3307,10 @@ class Scout:
                     adopt(kept)
             else:
                 d = Desktop.adopt(self._desktop_profile(), name, kept)
+        except stopping.Stopped:                      # C10 review: stopped while finding it: the run's end closes
+            if d is not None:                         # it (a stop closes a desktop kept for a hand-off too)
+                self._desktop = d
+            raise
         except Exception as e:  # noqa: BLE001
             self.rec.state.pop("desktop", None)
             self._nudge(f"[Scout] The desktop kept for the hand-off is gone ({str(e)[:200]}). Open one again with "

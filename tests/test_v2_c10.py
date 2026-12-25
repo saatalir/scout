@@ -251,7 +251,7 @@ def _process():
     return proc, reaper
 
 
-def test_a_reused_pid_is_never_signalled(capsys):
+def test_a_pid_that_belongs_to_another_process_before_scout_stop_starts_is_never_signalled(capsys):
     proc, _ = _process()
     try:
         rec = TaskRecord.create("Find the paper.", tor=False)
@@ -307,3 +307,258 @@ def test_scout_stop_ends_a_live_run_cleanly(capsys):
     assert rec.status == "stopped" and rec.state["stopped"]["reason"] == "enough for today"
     assert rec.state["stopped"]["who"].endswith("(scout stop)")
     assert not (rec.dir / liveness.FILE).exists()
+
+
+def test_a_pid_that_changes_owner_after_the_grace_period_is_never_signalled(monkeypatch):
+    proc, _ = _process()
+    try:
+        rec = TaskRecord.create("Find the paper.", tor=False)
+        _run_json(rec, pid=proc.pid, started=liveness.process_start(proc.pid))
+        sent: list[tuple[int, int]] = []
+
+        def say(line: str) -> None:                 # the pid goes to another process while the escalation is said
+            if "sending SIGTERM" in line:
+                monkeypatch.setattr(liveness, "process_start", lambda pid: "Mon Jan  1 00:00:00 2001")
+        out = stop.request_stop(rec, grace=0, say=say, sleep=lambda s: None, kill=lambda p, sig: sent.append((p, sig)))
+        assert sent == [] and not out.signalled and proc.poll() is None
+    finally:
+        proc.kill()
+
+
+def test_sigterm_goes_through_a_handle_on_the_process_so_a_later_owner_of_the_pid_is_never_reached(monkeypatch):
+    proc, _ = _process()
+    try:
+        info = {"pid": proc.pid, "started": liveness.process_start(proc.pid), "host": liveness.host()}
+        killed: list = []
+        real_kill = os.kill
+        monkeypatch.setattr(stop.os, "kill", lambda pid, sig: real_kill(pid, 0) if sig == 0 else killed.append(sig))
+        order: list[str] = []
+        real_same = stop._same_run
+        monkeypatch.setattr(stop, "_same_run", lambda i: order.append("checked") or real_same(i))
+
+        def opener(pid):
+            order.append("opened")
+            return os.open(os.devnull, os.O_RDONLY)
+
+        def held_process_ended(fd, sig):            # the owner changed after the final check: the handle's process
+            order.append("sent")                    # is gone, so the signal reaches nothing
+            raise ProcessLookupError
+        assert stop.terminate(info, pidfd_open=opener, pidfd_send=held_process_ended) == stop.GONE
+        assert order == ["opened", "checked", "sent"] and killed == [] and proc.poll() is None
+        assert stop.terminate({**info, "started": None}, pidfd_open=opener) == stop.UNVERIFIED
+    finally:
+        proc.kill()
+
+
+@pytest.mark.skipif(not hasattr(os, "pidfd_open"), reason="pidfds are Linux's")
+def test_on_linux_sigterm_goes_through_a_pidfd():
+    proc, reaper = _process()
+    try:
+        info = {"pid": proc.pid, "started": liveness.process_start(proc.pid), "host": liveness.host()}
+        assert stop.terminate(info) == stop.SENT
+        reaper.join(5)
+        assert proc.returncode == -signal.SIGTERM
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+
+
+def test_a_run_whose_start_time_was_not_recorded_is_waited_for_never_signalled_and_never_said_stopped():
+    proc, _ = _process()
+    try:
+        rec = TaskRecord.create("Find the paper.", tor=False)
+        _run_json(rec, pid=proc.pid, started=None)
+        lines: list[str] = []
+        sent: list = []
+        out = stop.request_stop(rec, grace=0.3 * SLOW, say=lines.append, kill=lambda *a: sent.append(a))
+        assert not out.stopped and not out.signalled and sent == [] and proc.poll() is None
+        text = " ".join(lines)
+        assert "SIGTERM is not available" in text and "cannot be verified" in text and "stopped." not in text
+    finally:
+        proc.kill()
+
+
+def test_stopping_a_sub_agent_s_task_is_refused_and_names_its_parent(capsys):
+    proc, _ = _process()
+    try:
+        parent = TaskRecord.create("Survey hydrogen storage.", tor=False)
+        child = TaskRecord.create("One part.", tor=False)
+        child.state["parent"] = parent.id
+        child.save()
+        _run_json(child, pid=proc.pid, started=liveness.process_start(proc.pid))    # the parent's process
+        assert cli.main(["stop", child.id, "--grace", "0"]) == 1
+        err = capsys.readouterr().err
+        assert f"part (a sub-agent) of task {parent.id}" in err and f"python -m scout stop {parent.id}" in err
+        assert not (child.dir / stop.FILE).exists() and proc.poll() is None
+    finally:
+        proc.kill()
+
+
+def test_a_request_naming_another_run_never_stops_this_one_even_at_the_same_moment(tmp_path):
+    folder = tmp_path / "t"
+    folder.mkdir()
+    same = {"pid": os.getpid(), "started": "Mon Jan  1 00:00:00 2024"}
+    w = stop.Watcher(folder, started=1000.0, run={**same, "run_id": "new"})
+    stop.write(folder, who="tester", reason="for the run before", run={**same, "run_id": "old"}, at=1000.0)
+    assert w.check("between-steps") is None                 # the same process, the same rounded time: another run
+    w.clear_stale()
+    assert not (folder / stop.FILE).exists()
+    stop.write(folder, who="tester", reason="for this run", run={**same, "run_id": "new"}, at=999.0)
+    w.clear_stale()                                         # named for this run: kept, whatever its time
+    req = stop.Watcher(folder, started=1000.0, run={**same, "run_id": "new"}).check("between-steps")
+    assert req is not None and req.reason == "for this run"
+
+
+def test_a_request_written_while_a_stale_file_is_cleared_is_kept(tmp_path, monkeypatch):
+    folder = tmp_path / "t"
+    folder.mkdir()
+    run = {"pid": os.getpid(), "started": "x", "run_id": "now"}
+    stop.write(folder, who="tester", reason="an old one", run={**run, "run_id": "before"})
+    w = stop.Watcher(folder, started=time.time(), run=run)
+    real_read = stop.read
+    writer: list[threading.Thread] = []
+
+    def read_then_a_new_request(f):
+        got = real_read(f)
+        if not writer:                              # between clear_stale's read and its unlink
+            t = threading.Thread(target=stop.write, args=(folder,),
+                                 kwargs={"who": "tester", "reason": "the current one", "run": run})
+            writer.append(t)
+            t.start()
+            t.join(0.3 * SLOW)                      # with the lock it waits; without, it replaces the file now
+        return got
+    monkeypatch.setattr(stop, "read", read_then_a_new_request)
+    w.clear_stale()
+    writer[0].join(10)
+    monkeypatch.setattr(stop, "read", real_read)
+    req, _ = stop.read(folder)
+    assert req is not None and req.reason == "the current one"
+
+
+def test_a_stop_between_two_calls_of_a_turn_leaves_no_raw_routine_value_in_the_record(tmp_path, monkeypatch):
+    import yaml
+    from test_v2_c6_c8 import TYPED, everything_recorded
+    from test_v2_c9 import ROUTINE
+    monkeypatch.setenv("SCOUT_PLAYBOOKS_DIR", str(tmp_path))
+    (tmp_path / "save-notes.yaml").write_text(yaml.safe_dump(ROUTINE))
+    script = [[call("desktop_open", url="https://example.org/app"),
+               call("run_playbook", playbook="save-notes", params={"file_name": TYPED})],
+              [call("finish", report="never reached")]]
+    s, _, _ = scout(script, [Desk(NEW, NAME, SAVE)])
+    made = s.desktop_factory
+
+    def stops_when_started(name):                    # the stop arrives while the turn's first call runs
+        d = made(name)
+        start = d.start
+        d.start = lambda url: (stop.write(s.rec.dir, who="tester", reason="enough for today"), start(url))[1]
+        return d
+    s.desktop_factory = stops_when_started
+    rec = s.run()
+    _stopped_ok(rec)
+    assert TYPED not in (rec.dir / "task.json").read_text() and TYPED not in everything_recorded(rec)
+    [turn] = [m for m in rec.messages if m.get("role") == "assistant" and len(m.get("tool_calls") or []) == 2]
+    assert json.loads(turn["tool_calls"][1]["function"]["arguments"])["params"] == {"file_name": "(21 chars)"}
+
+
+def test_a_desktop_that_comes_up_after_the_run_stopped_waiting_for_it_is_removed(monkeypatch):
+    monkeypatch.setattr(stop, "STOP_WAIT_SECONDS", 0.2)
+    release = threading.Event()
+    script = [[call("desktop_open", url="https://example.org/app")], [call("finish", report="never reached")]]
+    s, _, _ = scout(script, [Desk(NEW, NAME, SAVE)])
+    made = s.desktop_factory
+    started: list = []
+
+    def blocks_in_start(name):                       # the stop comes while the desktop starts, and outlasts the wait
+        d = made(name)
+        start = d.start
+
+        def slow(url):
+            stop.write(s.rec.dir, who="tester", reason="enough for today")
+            started.append(d)
+            release.wait(30)
+            return start(url)
+        d.start = slow
+        return d
+    s.desktop_factory = blocks_in_start
+    rec = s.run()
+    _stopped_ok(rec)
+    assert not started[0].stopped                    # still starting when the task was saved stopped
+    release.set()                                    # the worker comes back with a desktop
+    wait_for(lambda: started[0].stopped, what="the late desktop to be removed")
+    assert s._desktop is None and s._computer is None
+    assert TaskRecord.load(rec.id).status == "stopped" and "desktop" not in TaskRecord.load(rec.id).state
+
+
+def test_a_call_still_queued_when_the_run_stops_never_starts(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from scout import resilience
+    pool = ThreadPoolExecutor(max_workers=1)
+    monkeypatch.setattr(resilience, "_POOL", pool)
+    busy, ran = threading.Event(), []
+    pool.submit(busy.wait, 30)                       # the only worker is busy: the next call queues
+    with pytest.raises(resilience.StopWaiting, match="never ran"):
+        resilience.run_watched(lambda: ran.append(1), (), None, poll=0.01, stopped=lambda: True, linger=5)
+    with pytest.raises(resilience.DeadlineExceeded):
+        resilience.run_with_time_limit(lambda: ran.append(2), 0.05)
+    busy.set()
+    pool.shutdown(wait=True)
+    assert ran == []
+
+
+def test_sigterm_during_the_fan_out_stops_every_active_part():
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("signals reach the main thread only")
+    llm = Parts({"Survey": [[call("research_subtasks", subtasks=[Q1, Q2])], [call("finish", report="x")]],
+                 Q1: ["HANG"], Q2: ["HANG"]})
+    parent = TaskRecord.create("Survey hydrogen storage.", tor=False)
+    both = threading.Event()
+
+    def sigterm_when_both_run():
+        wait_for(lambda: len(llm.started) == 3, what="both parts to start")
+        both.set()
+        os.kill(os.getpid(), signal.SIGTERM)
+    threading.Thread(target=sigterm_when_both_run, daemon=True).start()
+    with stop.terminate_as_stop(parent.dir):
+        rec = Scout(parent, llm=llm, client_factory=mock, sub_stall_seconds=600,
+                    model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None)).run()
+    assert both.is_set()
+    assert rec.status == "stopped" and rec.state["stopped"]["where"] == "signal"
+    children = [TaskRecord.load(i) for i in TaskRecord.list_ids() if i != parent.id]
+    assert len(children) == 2
+    for child in children:
+        assert child.status == "stopped" and child.state["stopped"]["parent"] == parent.id
+        assert not (child.dir / liveness.FILE).exists()
+    wake_abandoned_parts(llm)
+    assert all(TaskRecord.load(c.id).status == "stopped" for c in children)
+
+
+def test_sigterm_while_a_kept_desktop_is_found_again_closes_it_and_records_the_stop():
+    if threading.current_thread() is not threading.main_thread():
+        pytest.skip("signals reach the main thread only")
+    from test_v2_c6_c8 import FAST, _client
+    from scout.approvals import ApprovalPolicy
+    s, _, _ = scout([[call("desktop_open", url="https://example.org/app")],
+                     [call("hand_to_human", reason="Sign in on the desktop's app")]], [Desk(NEW)])
+    rec = s.run()
+    assert rec.status == "needs_human" and rec.state["desktop"]["kept_for"]
+    barrier = threading.Event()
+
+    class Killed(FakeDesktop):
+        def adopt_kept(self, kept):                 # SIGTERM arrives while the kept desktop is being found again
+            super().adopt_kept(kept)
+            os.kill(os.getpid(), signal.SIGTERM)
+            barrier.wait(5)                          # the signal interrupts this wait
+    FakeDesktop.made = []
+    s2 = Scout(TaskRecord.load(rec.id), llm=Model([[call("finish", report="never reached")]]), client_factory=_client,
+               ask_approval=lambda x: True, approvals=ApprovalPolicy("auto"), verify=False,
+               model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None),
+               desktop_factory=lambda name: Killed(name, Desk(NEW)), computer_backend=lambda d: d.backend,
+               computer_options=FAST)
+    t0 = time.monotonic()
+    with liveness.running(rec.dir), stop.terminate_as_stop(rec.dir):
+        out = s2.run()
+    assert time.monotonic() - t0 < 4 and not barrier.is_set()
+    assert out.status == "stopped" and out.state["stopped"]["where"] == "signal"
+    assert FakeDesktop.made[0].stopped                       # the kept desktop is removed: a stop closes it too
+    on_disk = TaskRecord.load(rec.id)
+    assert on_disk.status == "stopped" and not (rec.dir / liveness.FILE).exists()

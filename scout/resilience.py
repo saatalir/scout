@@ -286,6 +286,7 @@ def run_with_time_limit(fn: Callable[..., T], seconds: float | None, *args: Any,
     try:
         return future.result(timeout=seconds)
     except FutureTimeout:
+        future.cancel()                         # still queued: it never starts later
         raise DeadlineExceeded(f"step did not finish within {seconds:.0f}s") from None
 
 
@@ -311,7 +312,9 @@ def run_watched(fn: Callable[..., T], args: tuple, seconds: float | None, *, pol
                 stopped: Callable[[], bool], linger: float) -> T:
     """run_with_time_limit that also looks every `poll` seconds whether the run was asked to stop (`stopped()`,
     which may also tell the step to end: a desktop turn's Executor.stop). Once it was, the step gets `linger` seconds
-    more to return (a desktop turn letting go of what it holds); then StopWaiting. `seconds` None: no time limit."""
+    more to return (a desktop turn letting go of what it holds); then StopWaiting. `seconds` None: no time limit.
+    A call still queued for a worker when the run stops, or when the limit passes, is cancelled: it never starts
+    later (a step that already started must clean up after itself: `Scout._adopt_desktop`)."""
     import time as _time
     future = _POOL.submit(fn, *args)
     end = None if seconds is None else _time.monotonic() + seconds
@@ -319,9 +322,12 @@ def run_watched(fn: Callable[..., T], args: tuple, seconds: float | None, *, pol
     while True:
         if asked_at is None and stopped():
             asked_at = _time.monotonic()
+            if future.cancel():                 # never started: nothing to wait for
+                raise StopWaiting("the run was asked to stop before this step started; it never ran")
         limits = [x for x in (end, None if asked_at is None else asked_at + linger) if x is not None]
         left = min(limits) - _time.monotonic() if limits else None
         if left is not None and left <= 0:
+            future.cancel()
             if asked_at is not None:
                 raise StopWaiting(f"the run was asked to stop; stopped waiting for this step after {linger:g}s")
             raise DeadlineExceeded(f"step did not finish within {seconds:.0f}s")

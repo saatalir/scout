@@ -294,8 +294,8 @@ def _with_notes(*items):
 
 
 def test_a_note_is_sent_only_while_its_app_is_in_front_and_never_saved():
-    _with_notes(("Text Editor", "Save with ctrl+s", None), ("Mail", "Sign with Best", None),
-                ("example.org", "A site note", None))
+    _with_notes(("editor", "Save with ctrl+s", None), ("Text Editor", "Only by its title", None),
+                ("Mail", "Sign with Best", None), ("example.org", "A site note", None))
     desk = Desk(NEW, NAME, SAVE)                     # the window in front: "notes.txt - Text Editor", app "editor"
     script = [[call("desktop_open", url="https://example.org/app")], act("press #3"), [call("desktop_close")],
               [call("finish", report="[done]")]]
@@ -309,7 +309,7 @@ def test_a_note_is_sent_only_while_its_app_is_in_front_and_never_saved():
     for messages in turns[1:3]:                                  # while the editor is in front
         [note] = told(messages)
         body = note.split(notes.BEGIN, 1)[1].split(notes.END, 1)[0].strip()
-        assert body == "- app Text Editor: Save with ctrl+s"        # not Mail's, not the site's
+        assert body == "- app editor: Save with ctrl+s"   # by the app's own name: not its title's, Mail's, the site's
     assert told(turns[3]) == []                                  # the desktop is closed
     assert notes.BEGIN not in json.dumps(rec.messages)           # never in the record
 
@@ -344,3 +344,67 @@ def test_a_broken_notes_file_means_no_notes_not_a_failed_task():
     assert notes.for_run(notes.Where(app="editor")) == []
     with pytest.raises(notes.NotesError, match="cannot read"):
         notes.add("Text Editor", "x")
+
+
+# =============================================================================================== C10 review: 4 and 9
+
+def test_a_typed_value_echoed_into_a_label_never_becomes_a_selector_or_reaches_a_trace(tmp_path):
+    import dataclasses
+
+    def echoing_run():
+        desk = Desk(NEW, NAME, SAVE)
+        # the app echoes the typed text as the label of the next control
+        desk.then("act", lambda b: b.put(dataclasses.replace(SAVE, name=f"Save as {TYPED}")))
+        script = [[call("desktop_open", url="https://example.org/app")],
+                  act(f'type #{NAME.id} "{TYPED}"'), act("press #3"), act("press ctrl+s"),
+                  [call("desktop_close")], [call("finish", report="[done] saved")]]
+        s, _, _ = scout(script, [desk])
+        rec = s.run()
+        assert rec.status == "done", rec.report
+        assert ("press", SAVE.id, None) in desk.acted
+        return rec
+    first, second = echoing_run(), echoing_run()
+    for rec in (first, second):
+        assert TYPED not in (rec.dir / rt.TRACE_FILE).read_text()
+        # the turn records keep no name holding it (the model still sees the screen as it is, as screen text)
+        assert TYPED not in json.dumps(rec.state["desktop_turns"])
+        assert any(a.get("typed_label") for t in rec.state["desktop_turns"] for a in t.get("acted") or [])
+    [path] = _proposals(tmp_path)
+    text = path.read_text()
+    assert TYPED not in text
+    steps = yaml.safe_load(text)["steps"]
+    assert steps[1] == {"model": "press #N"}                     # the selector depended on the typed value
+    assert steps[0]["type"]["name"] == "File name"
+
+
+def test_a_key_step_hands_back_when_the_focus_moved_before_the_keys_are_posted(routine_dir):
+    key_only = dict(ROUTINE, name="key-only", params={},
+                    steps=[{"key": {"keys": "ctrl+s", "role": "entry", "name": "File name"}}])
+    (routine_dir / "key-only.yaml").write_text(yaml.safe_dump(key_only))
+    desk = Desk(NEW, NAME, SAVE)
+    desk.focus(NAME.id)
+    desk.then("elements", lambda b: b.focus(NEW.id))             # after the screen was read: the focus moves
+    rec, _, _ = _replay(key_only, desk, {})
+    out = tool_results(rec)[1]
+    assert not out.get("done"), out
+    assert "the focus moved" in json.dumps(out) and 'push button \\"New\\"' in json.dumps(out)
+    assert not any(getattr(e, "key", None) == "s" for e in desk.posted)          # no ctrl+s went anywhere
+
+
+def test_notes_go_by_the_app_s_own_name_and_a_page_open_now_never_a_title_or_a_closed_page():
+    _with_notes(("Mail", "Sign with Best", None), ("example.org", "Search is under Tools", None))
+    # a browser window whose title ends in another app's name is the browser, not Mail
+    assert notes.for_run(notes.Where(app="Brave", window="Example page - Mail")) == []
+    assert [n.name for n in notes.for_run(notes.Where(app="Mail", window="Inbox"))] == ["Mail"]
+    llm = FakeLLM([[call("finish", report="[done]")]])
+    rec = TaskRecord.create("Look something up.", tor=False)
+    s = Scout(rec, llm=llm, client_factory=mock_client)
+    from scout.browser.agent_tools import BrowserRunner
+    closed = BrowserRunner.__new__(BrowserRunner)             # its page closed; the last page read was example.org
+    closed.page = SimpleNamespace(is_closed=lambda: True, url="https://example.org/search")
+    closed.view = SimpleNamespace(url="https://example.org/search")
+    closed.close, closed.actions = (lambda: None), []
+    assert closed.current_url() == "https://example.org/search" and closed.open_url() is None
+    s._browser = closed
+    s.run()
+    assert not any(isinstance(m.get("content"), str) and notes.BEGIN in m["content"] for m in llm.seen[0])
