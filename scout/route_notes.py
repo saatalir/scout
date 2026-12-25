@@ -216,11 +216,14 @@ RETRY_AFTER = re.compile(r"Retry-After (\d+(?:\.\d+)?) s")
 def learn(rec: Any) -> list[Note]:
     """What a task's record says about its hosts, as notes (never raises for a field it does not know). Free text
     from the record passes through the task's scrubber (scout/redact.py) first."""
-    from .redact import scrub
+    from .redact import SCRUBBED, scrub
     task = str(getattr(rec, "id", "") or "")
     out: list[Note] = []
 
     def add(host: str, kind: str, key: str, text: str, at: Any) -> None:
+        if (host.startswith("#") or SCRUBBED in host or SCRUBBED in key
+                or scrub(rec.dir, host) != host or scrub(rec.dir, key) != key):
+            return
         h = host_key(host)
         try:
             when = float(at)
@@ -233,6 +236,7 @@ def learn(rec: Any) -> list[Note]:
         if not isinstance(v, dict) or v.get("host") in (None, "*"):
             continue
         route, evidence = str(v.get("route") or ""), str(v.get("evidence") or "")
+        evidence = scrub(rec.dir, evidence)
         if v.get("ok"):
             add(v["host"], "worked", route, f"the {route} route worked ({evidence[:60]})", v.get("at"))
         else:
@@ -243,7 +247,8 @@ def learn(rec: Any) -> list[Note]:
     state = getattr(rec, "state", None) or {}
     for d in list(state.get("route_dead_paths") or []):
         if isinstance(d, dict) and d.get("host") and d.get("path"):
-            add(d["host"], "dead-path", str(d["path"])[:120], f"{str(d['path'])[:100]} was not there "
+            path_text = scrub(rec.dir, str(d["path"]))
+            add(d["host"], "dead-path", path_text[:120], f"{path_text[:100]} was not there "
                 f"(HTTP {d.get('status')})", d.get("at"))
     for host, w in dict((state.get("progress") or {}).get("paused") or {}).items():    # N12: a 429 the guard waited out
         if isinstance(w, dict) and w.get("seconds"):          # keyed by a hash, the host a value (an older record:
@@ -252,7 +257,9 @@ def learn(rec: Any) -> list[Note]:
     for host, h in dict(state.get("refusing_hosts") or {}).items():
         if isinstance(h, dict) and h.get("count"):
             why = ", ".join(str(w) for w in (h.get("why") or [])[:3])
-            add(host, "refused", "", f"it refused files {h['count']} time(s) ({why[:80]})", getattr(rec, "updated", None))
+            why = scrub(rec.dir, why)
+            add(host, "refused", "", f"it refused files {h['count']} time(s) ({why[:80]})",
+                h.get("at", getattr(rec, "updated", None)))
     return out
 
 

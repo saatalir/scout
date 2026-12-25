@@ -50,7 +50,7 @@ def wire(monkeypatch):
             if isinstance(what, Exception):
                 raise what
             if isinstance(what, int):
-                return httpx.Response(what, text="refused")
+                return httpx.Response(what, text=f"{route} exits are blocked")
             return httpx.Response(200, json={"route": route})
         return httpx.MockTransport(handler)
     monkeypatch.setattr(net, "_inner", inner)
@@ -140,6 +140,7 @@ def test_a_route_off_the_list_is_never_used_for_requests(wire):
 
 
 def test_tor_alone_never_goes_direct(wire, monkeypatch):
+    monkeypatch.setattr(routes, "socks_greets", lambda url: "proxy gone")
     for failure in (httpx.ConnectError("refused"), 403, 429, httpx.ReadTimeout("slow")):
         wire.seen.clear()
         wire.fail[("tor", "c.example")] = failure
@@ -147,7 +148,7 @@ def test_tor_alone_never_goes_direct(wire, monkeypatch):
             if isinstance(failure, int):
                 assert c.get("https://c.example/").status_code == failure
             else:
-                with pytest.raises(httpx.TransportError):
+                with pytest.raises(net.TorUnavailable if isinstance(failure, httpx.ConnectError) else httpx.TransportError):
                     c.get("https://c.example/")
         assert wire.seen and all(route == "tor" for route, _ in wire.seen)
     # the old bool, keyword or positional, is tor alone too
@@ -500,3 +501,93 @@ def test_fetch_takes_routes(monkeypatch, tmp_path, capsys):
     assert scout.cli.main(["fetch", "https://f.example/x.pdf", "--routes", "prefer", "--out", str(tmp_path)]) == 1
     assert asked == [["tor", "direct"]] and capsys.readouterr().out.startswith("FAIL TorUnavailable")
     assert scout.cli.main(["fetch", "https://f.example/x.pdf", "--routes", "nope", "--out", str(tmp_path)]) == 2
+
+
+@pytest.mark.parametrize("status", [307, 308, 503])
+def test_unsafe_body_is_never_replayed_by_redirect_or_retry(status):
+    sent = []
+    def reply(request):
+        sent.append((request.url.host, request.content))
+        return httpx.Response(status, headers={"location": "https://second.example/"})
+    v = routes.Verdicts()
+    v.record("second.example", "tor", False, "HTTP 403")
+    opened = {name: net.RetryTransport(httpx.MockTransport(reply)) for name in ("tor", "direct")}
+    with httpx.Client(transport=net.RouteTransport(list(opened), opened, v), follow_redirects=True) as c:
+        if status == 503:
+            assert c.post("https://first.example/", content=b"one").status_code == 503
+        else:
+            with pytest.raises(httpx.RequestError, match="unsafe"):
+                c.post("https://first.example/", content=b"one")
+    assert sent == [("first.example", b"one")]
+
+
+@pytest.mark.parametrize("status,headers", [(429, {"retry-after": "600"}), (403, {"cf-mitigated": "challenge"}),
+                                            (403, {}), (451, {})])
+def test_a_challenge_or_wait_stops_every_route(status, headers):
+    now, sent = [1000], []
+    v = routes.Verdicts(clock=lambda: now[0])
+    def reply(request):
+        sent.append(request)
+        return httpx.Response(status, headers=headers, text="CAPTCHA")
+    opened = {name: net.RetryTransport(httpx.MockTransport(reply)) for name in ("tor", "direct")}
+    with httpx.Client(transport=net.RouteTransport(list(opened), opened, v)) as c:
+        for path in ("a", "b"):
+            assert c.get("https://busy.example/" + path).status_code == status
+        assert len(sent) == 1
+        if status == 429:
+            now[0] += 601
+            c.get("https://busy.example/c")
+            assert len(sent) == 2
+
+
+def test_socks_probe_reads_both_bytes_and_reports_eof(monkeypatch):
+    from unittest.mock import MagicMock
+    sock = MagicMock()
+    sock.__enter__.return_value = sock
+    monkeypatch.setattr(routes.socket, "create_connection", lambda *a, **k: sock)
+    sock.recv.side_effect = [b"\x05", b"\x00", b"\x05", b""]
+    assert routes.socks_greets(FAKE_TOR) is None
+    assert "EOF" in routes.socks_greets(FAKE_TOR)
+
+
+def test_tor_tunnel_loss_after_start_pauses_the_run(wire, monkeypatch):
+    monkeypatch.setattr(routes, "socks_greets", lambda url: "proxy gone")
+    wire.fail["tor", "file.example"] = httpx.ConnectError("refused")
+    rec = scout.agent.Scout(record(["tor"]), llm=FakeLLM([[call("fetch_page", url="https://file.example/")]]),
+                            client_factory=lambda r: net.http_client(r, **FAST)).run()
+    assert (rec.status, rec.pause_reason) == ("waiting", "route-down")
+    assert wire.seen == [("tor", "file.example")]
+    assert rec.steps[-1].tool == "fetch_page" and not rec.steps[-1].ok
+
+
+def test_slot_pins_any_allowed_browser_route_and_recovers():
+    from scout import site_profiles
+    site_profiles.add("private", ["example.org"], base="research-tor")
+    site_profiles.add("ordinary", ["example.org"], base="research")
+    rec = record(["tor", "direct"])
+    rec.slot = "ordinary"
+    assert not scout.cli._slot_refused(rec.slot, scout.cli._browser_goes_tor(rec.routes))
+    routes.choose(rec, {"tor": None, "direct": None})
+    assert routes.browser_route(rec) == "direct"
+    rec.slot = "private"
+    with pytest.raises(routes.RouteUnavailable, match="private"):
+        routes.choose(rec, {"tor": "not running", "direct": None})
+    assert not scout.cli._slot_refused(rec.slot, scout.cli._browser_way_of(rec))
+    routes.choose(rec, {"tor": None, "direct": None})
+    assert routes.browser_route(rec) == "tor" and rec.routes == ["tor", "direct"]
+
+
+def test_lead_replay_refreshes_failed_tunnel_but_keeps_host_verdict(wire, monkeypatch):
+    from scout import leads
+    from test_v2_n4 import Host, run, DOWNLOAD, FINISH
+    host = Host()
+    rec = run([[DOWNLOAD], [FINISH]], host)
+    rec.routes = ["tor"]
+    v = routes.verdicts_of(rec)
+    v.record("*", "tor", False, "offline")
+    v.record("other.example", "tor", False, "HTTP 403")
+    monkeypatch.setitem(routes.ROUTES, "tor", replace(routes.ROUTES["tor"], check=lambda: None))
+    host.up = True
+    monkeypatch.setattr(net, "_inner", lambda proxy: httpx.MockTransport(host))
+    assert leads.retry(rec, early=True)[0]["ok"]
+    assert wire.opened == ["tor"] and v.bad("other.example", "tor")

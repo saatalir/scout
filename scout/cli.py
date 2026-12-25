@@ -113,9 +113,10 @@ def _routes_of(answer: Any) -> list[str]:
 
 
 def _browser_goes_tor(routes: list[str]):
-    """For --slot before a record exists: the route the task's browser would go (its first listed route with a
-    browser, V2 N2: tor, vpn or direct); none: the old Tor bool's stricter reading."""
+    """Allowed browser routes for --slot, retaining the single-route interface."""
     from . import routes as routing
+    if len(routes) > 1:
+        return routes
     first = next((n for n in routes if routing.ROUTES[n].browser), None)
     return first if first else routing.DIRECT not in routes
 
@@ -124,15 +125,15 @@ def _browser_way_of(rec: Any):
     """For --slot on resume: the way the task's browser goes (V2 N2: for the vpn with its region once the record
     has one, "vpn:<slug>"; a bare "vpn" before that); else its route, or the old Tor bool."""
     from . import routes as routing
-    route = routing.browser_route(rec)
-    if route != routing.VPN:
-        return route or rec.tor
+    if routing.VPN not in (rec.routes or ()):
+        return _browser_goes_tor(rec.routes) if rec.routes else rec.tor
     from . import vpn
     try:
         region = vpn.setting() or rec.vpn_region
     except routing.RouteUnavailable:
         region = rec.vpn_region
-    return f"vpn:{vpn.slug(region)}" if region else routing.VPN
+    way = f"vpn:{vpn.slug(region)}" if region else routing.VPN
+    return [way if r == routing.VPN else r for r in rec.routes] if len(rec.routes) > 1 else way
 
 
 # What the startup check found beyond its problem (V2 N13): `unattended` is set by the run before it is called; a
@@ -230,7 +231,11 @@ def _slot_refused(slot: str | None, tor) -> bool:
     from . import site_profiles
     from .config import HomeError
     try:
-        problem = site_profiles.slot_problem(load_browser_config(), slot, tor if isinstance(tor, str) else bool(tor))
+        cfg = load_browser_config()
+        if isinstance(tor, list):
+            actual = site_profiles.profile_route(cfg, slot) if slot in cfg.profiles else None
+            tor = next((way for way in tor if way.split(":")[0] == actual), tor[0])
+        problem = site_profiles.slot_problem(cfg, slot, tor)
     except (ValueError, OSError, HomeError) as e:      # a broken site-profiles file, or one inside the repository
         problem = str(e)
     if problem:

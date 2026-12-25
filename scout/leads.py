@@ -646,6 +646,12 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
     scout = Scout(rec, llm=NoModel(), client_factory=client_factory or http_client)
     results: list[dict] = []
     try:
+        from . import routes
+        # A fresh client opens every usable route. Recheck only those a previous run would skip.
+        verdicts = routes.verdicts_of(rec)
+        held = [name for name in rec.routes or () if verdicts.unavailable(name)]
+        if held and client_factory is None:
+            routes.check_routes(held, verdicts, rec)
         _replay(scout, rec, todo, results, say)
     except RouteUnavailable as e:
         route_down(rec, e)

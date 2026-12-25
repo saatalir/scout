@@ -90,6 +90,8 @@ class FakeProxy:
             status = 403 if host in self.refuse else 200
             body = (f"<html><head><title>Through the VPN</title></head><body><p>{host} through the vpn "
                     f"[{self.label}]</p></body></html>")
+            if status == 403:
+                body = "VPN exits are blocked"
             c.sendall((f"HTTP/1.1 {status} X\r\nContent-Type: text/html\r\nContent-Length: {len(body)}\r\n"
                        f"Connection: close\r\n\r\n{body}").encode())
 
@@ -301,6 +303,9 @@ def test_a_saved_region_s_profile_resolves_whatever_the_override_says(monkeypatc
     assert vpn.profile_for(cfg, "Albania") == "research-vpn-albania"
     sp = site_profiles.SiteProfile(name="shop-al", sites=("shop.example",), base="research-vpn-albania", port=9400)
     assert site_profiles.merge(cfg, {"shop-al": sp}, source=Path("sp.yaml")).profile("shop-al").vpn_region == "Albania"
+    from scout.browser.config import ConfigError
+    with pytest.raises(ConfigError, match="VPN proxy"):
+        site_profiles.merge(cfg, {"shop-al": replace(sp, port=REAL_PORT_FOR("Albania"))}, source=Path("sp.yaml"))
 
 
 def test_the_research_vpn_profile_and_its_derived_region_profiles(monkeypatch):
@@ -311,7 +316,8 @@ def test_the_research_vpn_profile_and_its_derived_region_profiles(monkeypatch):
     assert cfg.search.vpn_profile == "research-vpn" and cfg.search.vpn_profiles[0] == "research-vpn"
     assert p.host.kind == "ssh" and p.host.name == tor.host.name and p.vpn_region is None
     assert p.proxy == f"http://127.0.0.1:{vpn.PROXY_PORTS[0]}" and p.timezone == "UTC"
-    assert p.flags == tor.flags and any("host-resolver-rules" in f for f in p.flags) and "--disable-quic" in p.flags
+    assert set(p.flags) == set(tor.flags) | {"--proxy-bypass-list=<-loopback>"}
+    assert any("host-resolver-rules" in f for f in p.flags) and "--disable-quic" in p.flags
     d = cfg.profile("research-vpn-de-frankfurt")
     assert d.vpn_region == "DE Frankfurt" and d.proxy == f"http://127.0.0.1:{vpn.port_for('DE Frankfurt')}"
     assert d.flags == p.flags and d.host == p.host and d.port == vpn.browser_port_for("DE Frankfurt")
@@ -743,13 +749,15 @@ try:
     print(json.dumps({{"ok": vpn.ensure(vpn.vpn_host(), {region!r}, lambda t: None)}}))
 except vpn.VpnError as e:
     print(json.dumps({{"error": str(e)}}))
+sys.stdout.flush()
+sys.stdin.readline()  # keep the reservation live until the parent releases this process
 """
 
 
 def ensure_in_another_process(region: str):
     import subprocess
     return subprocess.Popen([sys.executable, "-c", CHILD.format(root=str(ROOT), region=region)],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ))
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ))
 
 
 def answer(proc) -> dict:
@@ -768,7 +776,15 @@ def test_two_scout_processes_never_exceed_the_container_limit(vm):
         live(r)
     vm.mp.setenv("FAKE_PODMAN_PS_DELAY", "1")         # both read the inventory before either starts (without a lock)
     a, b = ensure_in_another_process("France"), ensure_in_another_process("UK London")
-    got = [answer(a), answer(b)]
+    import select
+    try:
+        got = []
+        for proc in (a, b):
+            assert select.select([proc.stdout], [], [], 120)[0], "ensure never returned"
+            got.append(json.loads(proc.stdout.readline()))
+    finally:
+        for proc in (a, b):
+            proc.communicate(timeout=10)
     assert len(vm.running()) == vpn.MAX_VPN_CONTAINERS
     assert sorted("ok" in g for g in got) == [False, True]
     assert "at most 3" in next(g["error"] for g in got if "error" in g)
@@ -792,10 +808,11 @@ def test_a_container_being_started_by_another_process_is_never_evicted(vm):
     assert "scout-vpn-auto" not in vm.running()
 
 
-def test_a_running_container_of_another_configuration_is_not_replaced_under_a_live_task(vm):
+@pytest.mark.parametrize("status", ["running", "exited"])
+def test_a_container_of_another_configuration_is_not_replaced_under_a_live_task(vm, status):
     """Finding 4: the replacement path ran `podman rm -f` on a running container whose live owner was visible."""
     (vm.state / "pulled.txt").write_text(vpn.IMAGE + "\n")
-    seed(vm, "scout-vpn-de-frankfurt")                 # label "x": another configuration, running
+    seed(vm, "scout-vpn-de-frankfurt", status=status)  # label "x": another configuration, running
     owner = record(["vpn"])
     owner.vpn_region = "DE Frankfurt"
     live(owner)
@@ -1291,3 +1308,24 @@ def test_openvpn_s_own_warnings_in_gluetun_s_log_are_gluetun_retrying_not_a_fail
     assert vpn.explain("Error: initializing source docker://x: TLS handshake timeout").name == "pull"   # podman's
     assert vpn.explain("ERROR [openvpn] AUTH: Received control message: AUTH_FAILED", log=True).name == "auth"
     assert {f.name for f in vpn.FAILURES if f.in_log} == {"auth", "no-tun", "region"}
+
+
+def test_vpn_browser_loopback_never_goes_direct_even_when_the_proxy_dies():
+    from playwright.sync_api import sync_playwright, Error
+    proxy, origin = FakeProxy("proxy"), FakeProxy("origin")
+    flags = load_browser_config(ROOT / "config" / "browsers.yaml").profile("research-vpn").flags
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(args=[*flags, f"--proxy-server=http://127.0.0.1:{proxy.port}"])
+            page = browser.new_page()
+            url = f"http://127.0.0.1:{origin.port}"
+            page.goto(url + "/first")
+            assert "[proxy]" in page.content()
+            proxy.down = True
+            with pytest.raises(Error):
+                page.goto(url + "/second", timeout=5000)
+            browser.close()
+        assert not origin.seen
+    finally:
+        proxy.close()
+        origin.close()

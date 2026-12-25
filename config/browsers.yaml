@@ -75,6 +75,8 @@ profiles:
     proxy: http://127.0.0.1:9110
     timezone: UTC          # the Tor profile's convention: a time zone off the exit's country would stand out
     flags:
+      # Chromium implicitly bypasses its proxy for loopback. Keep page requests on the VPN proxy too.
+      - "--proxy-bypass-list=<-loopback>"
       # No DNS outside the proxy: every hostname is resolved behind the VPN.
       - "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"
       # WebRTC must not reveal the VM's real address with UDP around the proxy.

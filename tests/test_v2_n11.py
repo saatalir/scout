@@ -86,6 +86,13 @@ class Site(http.server.BaseHTTPRequestHandler):
         ua, cookie = self.headers.get("User-Agent") or "", self.headers.get("Cookie") or ""
         Site.log.append({"host": host, "path": u.path, "query": q, "scout": "OnlineScout" in ua, "cookie": cookie,
                          "auth": self.headers.get("Authorization") or ""})
+        if u.path == "/order":
+            return self._send(200, b"""<title>Shop</title>
+                <button type="button" onclick="document.title='Paid'">Order: newest edition</button>
+                <div style="cursor:pointer" onclick="document.title='Paid'">Order: newest edition</div>""", "text/html")
+        if u.path == "/redirect":
+            return self._send(302, b"", "text/plain", {
+                "Location": f"http://other.localhost:{self.server.server_port}/target"})
         if u.path == "/list":
             if host == "session.localhost":
                 return self._send(200, listing(f"/api/search?q=hydrogen&page=1&sort=relevance&size=5&access_token={TOKEN}",
@@ -413,12 +420,11 @@ def test_an_invented_or_unresolvable_recipe_is_refused(change, reason):
     assert e.value.reason == reason
 
 
-def test_a_post_recipe_only_for_plain_search_fields_that_change_nothing():
+def test_even_a_search_post_is_never_replayed():
     good = captured(1, query="", method="POST", body=json.dumps({"q": "hydrogen", "page": 1}),
                     headers={"content-type": "application/json"})
-    r = ar.check(ar.read_proposal(proposal(1, method="POST", params=[{"name": "q", "kind": "query"},
-                                                                     {"name": "page", "kind": "page"}])), [good])
-    assert r.method == "POST" and ar.build(r, ar.values_for(r, {"page": 2}))[2] == '{"q": "hydrogen", "page": 2}'
+    with pytest.raises(ar.Refused, match="only GET"):
+        ar.check(ar.read_proposal(proposal(1, method="POST")), [good])
     bad_call, _ = ar.clean_call("POST", "http://open.localhost:1/api/delete-items", {"content-type": "application/json"},
                                 json.dumps({"q": "x", "page": 1}), 200, "application/json",
                                 json.dumps(answer()).encode(), "http://open.localhost:1/list", None)
@@ -629,7 +635,7 @@ def test_a_malformed_or_invented_proposal_leaves_no_recipe():
         assert out["error"] and "api_recipes" not in s.rec.state and ar.load() == []
 
 
-def test_calls_to_one_host_are_spaced_by_the_route_notes(monkeypatch):
+def test_calls_to_one_host_are_spaced_independently_of_route_notes(monkeypatch):
     from scout import route_notes
     runner = Runner([captured(1)], visible(), "http://open.localhost:1/list")
     clock = iter(range(1000)).__next__
@@ -642,11 +648,11 @@ def test_calls_to_one_host_are_spaced_by_the_route_notes(monkeypatch):
     s.sleeps.clear()
     with mock_client(json_reply) as c:
         s.query(c, {"parameters": {"page": 2}})
-    assert s.sleeps and abs(s.sleeps[0] - 4.9) < 1e-6
+    assert s.sleeps and abs(s.sleeps[0] - (ar.MIN_SPACING_SECONDS - 0.1)) < 1e-6
     route_notes.remember([route_notes.Note("open.localhost", "spacing", "", "it asked for 90 s between requests "
                                                                             "(HTTP 429)", time.time() + 1)])
     with mock_client(json_reply) as c:
-        assert s.query(c, {"parameters": {"page": 3}})["reason"] == "rate-limited"
+        assert s.query(c, {"parameters": {"page": 3}})["results"]
 
 
 def test_a_stored_recipe_that_fails_is_dropped_and_learnt_anew_from_the_page():
@@ -827,6 +833,9 @@ def test_the_page_s_fetch_is_refused_off_the_page_s_origin(site):
                            None, None)
         assert got["status"] == 200 and len(json.loads(got["text"])["results"]) == 2
         assert len(r.api_snapshot()[0]) == 1                  # Scout's own call from the page is not captured
+        assert r.page_fetch(url(site, "/redirect", "session.localhost"), "GET", None, None)["error"]
+        assert any(e["path"] == "/redirect" and e["host"] == "session.localhost" for e in Site.log)
+        assert not any(e["path"] == "/target" for e in Site.log)
     finally:
         r.close()
 
@@ -1041,7 +1050,188 @@ def test_a_parameter_the_page_did_not_send_is_refused_with_how_to_get_it():
 @pytest.mark.parametrize("name, submits", [
     ("Order: Best matches. Change the order", False), ("Order by date", False), ("Sort order", False),
     ("order (desc)", False), ("Order - asc", False), ("Reverse order", False),
-    ("Order now", True), ("Place order", True), ("Complete your order", True), ("Order", True), ("Submit", True)])
+    ("Order: newest edition", True), ("Order now", True), ("Place order", True), ("Complete your order", True), ("Order", True), ("Submit", True)])
 def test_a_sort_control_is_not_submit_like_and_an_order_button_still_is(name, submits):
     from scout.browser.agent_tools import SUBMIT_WORDS
     assert bool(SUBMIT_WORDS.search(name)) is submits
+
+
+def catalogue():
+    return Runner([captured(1, headers={"cookie": "incidental=x"})], visible(), "http://open.localhost:1/list")
+
+
+@pytest.mark.parametrize("status,body,reason", [
+    (429, {}, "rate-limited"), (403, {"error": "forbidden"}, "refused"),
+    (403, {"error": "CAPTCHA required"}, "bot-check"), (401, {"challenge": True}, "bot-check"),
+    (403, {"message": "verify you are human"}, "bot-check"), (503, {}, "server-error"),
+])
+def test_first_answer_reaches_the_recipe_through_both_transports(status, body, reason):
+    runner, requests = catalogue(), []
+    def reply(request):
+        requests.append(request)
+        return httpx.Response(status, json=body) if len(requests) == 1 else json_reply(request)
+    opened = {name: net.RetryTransport(httpx.MockTransport(reply)) for name in ("tor", "direct")}
+    with httpx.Client(transport=net.RouteTransport(list(opened), opened, routing.Verdicts())) as c:
+        out = session(runner, Extractor(proposal(1))).query(c, {})
+    assert out["reason"] == reason and len(requests) == 1 and not runner.fetched
+
+
+def test_replay_is_anonymous_and_does_not_follow_redirects():
+    requests = []
+    def reply(request):
+        requests.append(request)
+        return httpx.Response(302, headers={"set-cookie": "injected=x", "location": "https://other.example/"})
+    opened = {"direct": httpx.MockTransport(reply)}
+    with httpx.Client(transport=net.RouteTransport(["direct"], opened, routing.Verdicts()),
+                      follow_redirects=True, cookies={"session": "x"}, auth=("user", "password")) as c:
+        out = session(catalogue(), Extractor(proposal(1))).query(c, {})
+        assert "injected" not in c.cookies
+    assert "redirect" in out["error"] and len(requests) == 1
+    assert "cookie" not in requests[0].headers and "authorization" not in requests[0].headers
+
+
+def test_api_secret_checks_cover_decoded_samples_templates_prompts_and_evidence():
+    secret = "private-example-4433"
+    secrets = redact.Secrets()
+    secrets.add(secret)
+    for path, data in [("/api/" + TOKEN, {}), ("/api", {"text": secret})]:
+        call, why = ar.clean_call("GET", "https://example.org" + path, {}, None, 200, "application/json",
+                                  json.dumps(data).encode("utf-16"), "https://example.org/", secrets)
+        assert call is None and why
+    template = ar.check(ar.read_proposal(proposal(1)), [captured(1)]).template()
+    with pytest.raises(ValueError):
+        ar.Recipe.from_template({**template, "path": "/api/" + TOKEN})
+    with pytest.raises(ValueError):
+        ar.Recipe.from_template({**template, "method": "POST"})
+    runner = catalogue()
+    runner.view.url += "?access_token=" + TOKEN
+    ex, evidence = Extractor(proposal(1)), []
+    s = session(runner, ex, evidence=lambda *args: evidence.append(args))
+    def reply(req):
+        data = json_reply(req).json()
+        data["results"][0]["title"] = "description with Bearer " + AUTH
+        return httpx.Response(200, json=data)
+    with mock_client(reply) as c:
+        out = s.query(c, {})
+    assert out.get("results") and evidence
+    for value in (TOKEN, AUTH):
+        assert value not in str([ex.asked, out, evidence, ar.load()])
+
+
+def test_current_listing_values_stay_together_despite_later_facets():
+    with mock_client(json_reply) as c:
+        session(catalogue(), Extractor(proposal(1))).query(c, {})
+        runner = catalogue()
+        runner.calls = [captured(1, query="q=new&page=3&sort=date&size=5"),
+                        captured(1, query="q=facet&page=1&sort=date&size=5", data={"buckets": []})]
+        out = session(runner, Extractor(None)).query(c, {"parameters": {"size": 2}})
+    assert out["parameters"] == {"q": "new", "page": 3, "sort": "date", "size": 2}
+
+
+def test_site_miss_never_learns_an_unrelated_page():
+    ex = Extractor(proposal(1))
+    with mock_client(lambda req: pytest.fail("unexpected replay")) as c:
+        out = session(catalogue(), ex).query(c, {"site": "elsewhere.example"})
+    assert out["reason"] == "no-recipe" and not ex.asked
+
+
+def test_recipe_extractor_uses_the_model_outage_policy():
+    calls = []
+    def unavailable(*a, **kw):
+        calls.append(kw)
+        raise httpx.HTTPStatusError("gateway", request=httpx.Request("GET", "https://example.org"),
+                                    response=httpx.Response(409))
+    s = session(catalogue(), SimpleNamespace(chat=unavailable),
+                model_policy=net.RetryPolicy(attempts=2, base=0, sleep=lambda _: None))
+    with mock_client(json_reply) as c:
+        assert s.query(c, {})["reason"] == "engine-unavailable"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("late", [2, 3])
+def test_a_late_verification_never_publishes_or_records_a_recipe(late):
+    from scout.resilience import DeadlineExceeded
+    s, calls = session(catalogue(), Extractor(proposal(1))), []
+    def reply(req):
+        calls.append(req)
+        if len(calls) == late:
+            ar.DEADLINE.set(time.monotonic() - 1)
+        return json_reply(req)
+    token = ar.DEADLINE.set(time.monotonic() + 60)
+    try:
+        with mock_client(reply) as c, pytest.raises(DeadlineExceeded):
+            s.query(c, {"parameters": {"page": 3}})
+    finally:
+        ar.DEADLINE.reset(token)
+    assert len(calls) == late and not ar.load() and not s.recipes and not s.rec.state.get("api_uses")
+
+
+def test_replay_reads_large_json_and_stops_before_an_oversize_stream_ends(monkeypatch):
+    recipe = ar.check(ar.read_proposal(proposal(1)), [captured(1)])
+    with mock_client(lambda req: httpx.Response(200, json={"data": "x" * 3_700_000})) as c:
+        assert len(ar.direct_fetch(c)(recipe, ar.values_for(recipe, {})).json()["data"]) == 3_700_000
+    monkeypatch.setattr(ar, "MAX_RESPONSE_BYTES", 65536)
+    def chunks():
+        yield b"x" * 131072
+        pytest.fail("oversized body was read to the end")
+    with mock_client(lambda req: httpx.Response(200, content=chunks())) as c:
+        assert "MAX_RESPONSE_BYTES" in ar.direct_fetch(c)(recipe, ar.values_for(recipe, {})).error
+
+
+def test_navigation_during_body_read_discards_the_old_document():
+    import asyncio
+    from scout.browser.agent_tools import BrowserRunner
+    page = SimpleNamespace(main_frame=object(), url="https://example.org/next")
+    document = object()
+    runner = SimpleNamespace(_is_own=lambda p: True, _api_replayed=set(), api_capture=ar.Capture(),
+                             _api_documents={id(page): document}, api_secrets=None)
+    async def body():
+        BrowserRunner._api_navigation(runner, page, SimpleNamespace(is_navigation_request=lambda: True,
+                                      frame=page.main_frame, url=page.url))
+        return b'{"a": 1}'
+    async def headers():
+        return {}
+    req = SimpleNamespace(resource_type="fetch", url="https://example.org/data", method="GET",
+                          post_data_buffer=None, all_headers=headers)
+    resp = SimpleNamespace(headers={"content-type": "application/json"}, request=req, status=200, body=body)
+    asyncio.run(BrowserRunner._api_response(runner, page, resp, document))
+    assert runner._api_documents[id(page)] is not document and not runner.api_capture.calls(id(page))
+
+
+def test_a_product_order_still_needs_a_person():
+    from scout.approvals import Action, needs_person
+    assert needs_person(Action("Order: newest edition", names=("Order: newest edition",)))
+
+
+def test_only_a_current_wait_stops_the_api(monkeypatch):
+    runner = catalogue()
+    s = session(runner, Extractor(proposal(1)))
+    with mock_client(lambda req: httpx.Response(429, headers={"retry-after": "120"})) as c:
+        assert s.query(c, {})["reason"] == "rate-limited"
+    with mock_client(json_reply) as c:
+        assert s.query(c, {})["reason"] == "rate-limited"
+        block = s.rec.state["api_blocked"]["open.localhost"]
+        assert block["until"] - block["at"] == pytest.approx(120, abs=1)
+        block["until"] = time.time() - 1
+        assert s.query(c, {})["results"]
+
+
+def test_order_for_a_product_cannot_click_through_as_a_sort_control(site):
+    from scout.browser.agent_tools import BrowserRunner
+    from scout.approvals import classify
+    runner = BrowserRunner("n11-test")
+    try:
+        runner.call("browser_open", {"url": url(site, "/order")}, approve=lambda a: False)
+        controls = [e for e in runner.view.elements if "newest edition" in e.name]
+        assert {e.tag for e in controls} == {"button", "div"}
+        for el in controls:
+            asked = []
+            approve = lambda action: asked.append(classify(action).name) or False
+            args = {"element_id": el.id, "action_summary": "Continue"}
+            out = runner.call("browser_click", args, approve)
+            if out.get("error"):
+                out = runner.call("click_submit", args, approve)
+            assert out.get("decision") == "denied" and asked == ["payment"]
+            assert runner.run(runner.page.title()) == "Shop"
+    finally:
+        runner.close()

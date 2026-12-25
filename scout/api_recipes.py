@@ -23,8 +23,7 @@ code against what was captured, verified against what the page itself showed, an
    the results are in the JSON (`RESULT_FIELDS`, a small path language: `results[*]`, `data.items[*]`, `ids.doi`).
    Code checks every field against the capture (`check`): the host and path were seen, every parameter exists in
    that call with the value seen, the result path resolves to items in the sample and each field resolves in one.
-   A POST is accepted only when its body is plain search fields and S4's no-change rule would pass a GET form like
-   it (`approvals.classify`).
+   Only GET requests are eligible for verification and replay.
 3. **Verify** (`verify`). A recipe is used only when replaying it with the values seen returns what the page itself
    showed (the same items, by title or identifier, in the visible page: scout/browser/page.py's view), and one change
    of a parameter (`VARIATIONS`: the next page, the next offset, the next cursor the answer gave, another sort, the other
@@ -35,9 +34,9 @@ code against what was captured, verified against what the page itself showed, an
    needs the page's session (it failed without the captured cookies) is called from inside Scout's own page with the
    page's own `fetch` (`PAGE_FETCH_JS`: the request leaves from the browser, on its route; no cookie or token leaves
    the browser or reaches a record), and only on the page's own origin. `NOT_USED` is the table of the reasons a
-   recipe is not used: a bot check, a CAPTCHA, a 401/403 or a rate limit means the recipe is not used for that host
-   for the rest of the task (`state.api_blocked`; a refusal is also F2's, so N3 learns it), never worked around
-   (rule 4). Calls to one host are spaced (`MIN_SPACING_SECONDS`, and N3's spacing notes).
+   recipe is not used: bot checks and refusals block the host for the task, rate limits until their expiry
+   (`state.api_blocked`; a refusal is also F2's, so N3 learns it), never worked around
+   (rule 4). Calls to one host are spaced (`MIN_SPACING_SECONDS`).
 5. **Remember** (`keep`, `succeeded`, `drop`, `forget`). Verified recipes are kept per site in
    `$SCOUT_HOME/api-recipes.json` (never in the repository; locked, atomic, 0600), as templates (`Recipe.template`:
    the values of private parameters, such as search terms, are never stored), with the date verified, the tasks that
@@ -63,11 +62,13 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
+from itertools import islice
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterable, Iterator
-from urllib.parse import parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
+from urllib.parse import unquote, parse_qsl, quote, urlencode, urljoin, urlsplit, urlunsplit
 
 from .computer.prompt import plain
 
@@ -92,8 +93,7 @@ RESULT_TEXT = 300                # characters per result field
 CHECK_ITEMS = 10                 # items of an answer compared with the visible page
 MIN_MATCHES = 3                  # ... at least this many (or all, when fewer) must be on the page, and half of them
 MIN_SPACING_SECONDS = 1.0        # between two calls to one host
-MAX_SPACING_SECONDS = 30.0       # a host that asks for more: the call is refused (later)
-REPLY_CHARS = 3_000_000          # an answer read from the page's own fetch, at most
+MAX_CAPTURES = 2                 # concurrent Playwright response bodies per browser
 VALUE_CHARS = 500                # a parameter value given by the model, at most
 KEPT_HEADERS = ("accept", "content-type")
 JSON_TYPE = re.compile(r"(^|[/+])json\b", re.I)
@@ -184,6 +184,53 @@ def credential_value(value: Any) -> str | None:
     return next((c.name for c in CREDENTIAL_VALUES if c.pattern.fullmatch(v)), None)
 
 
+def sensitive(value: Any) -> bool:
+    if not isinstance(value, str):
+        return False
+    return bool(credential_value(value) or re.search(
+        r"(?i)\b(?:bearer|basic|token)\s+\S{8,}|(?:access_token|api_key|password|signature)=[^&\s]+", value))
+
+
+def unsafe_path(path: str) -> bool:
+    decoded = unquote(unquote(path))
+    return any(sensitive(part) or credential_name(part) and part.lower() not in ("author", "authors")
+               for part in decoded.split("/") if part)
+
+
+def contains_secret(obj: Any, secrets: Any) -> bool:
+    if not secrets:
+        return False
+    if isinstance(obj, dict):
+        return any(secrets.contains(k) or contains_secret(v, secrets) for k, v in obj.items())
+    if isinstance(obj, (tuple, list)):
+        return any(contains_secret(v, secrets) for v in obj)
+    return secrets.contains(str(obj))
+
+
+def check_template(t: dict) -> None:
+    host = str(t.get("host") or "")
+    page = urlsplit(str(t.get("page") or ""))
+    path = str(t.get("path") or "")
+    if (t.get("method") != "GET" or not path.startswith("/") or unsafe_path(path)
+            or any(c in host for c in "/?#@\\") or any(c in path for c in "?#\\")
+            or page.username is not None or page.query or page.fragment
+            or unsafe_path(page.path)
+            or any(credential_name(p["name"]) or p["where"] == "body" for p in t.get("params", []))):
+        raise ValueError("unsafe API template")
+
+    def check(v):
+        if isinstance(v, dict):
+            for key, value in v.items():
+                check(key)
+                check(value)
+        elif isinstance(v, (list, tuple)):
+            for item in v:
+                check(item)
+        elif sensitive(v):
+            raise ValueError("credential in API template")
+    check(t)
+
+
 def strip_credentials(obj: Any, dropped: set[str] | None = None, depth: int = 0) -> Any:
     """A copy of a JSON value without the fields named like credentials or holding a value that looks like one
     (`dropped` gets the names removed)."""
@@ -192,14 +239,14 @@ def strip_credentials(obj: Any, dropped: set[str] | None = None, depth: int = 0)
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            if credential_name(k) or credential_value(v):
-                if dropped is not None:
+            if credential_name(k) or sensitive(k) or sensitive(v):
+                if dropped is not None and not sensitive(k):
                     dropped.add(str(k)[:60])
                 continue
             out[k] = strip_credentials(v, dropped, depth + 1)
         return out
     if isinstance(obj, list):
-        return [strip_credentials(v, dropped, depth + 1) for v in obj if not credential_value(v)]
+        return [strip_credentials(v, dropped, depth + 1) for v in obj if not sensitive(v)]
     return obj
 
 
@@ -210,10 +257,12 @@ def clean_url(url: str, dropped: set[str] | None = None) -> str:
         p = urlsplit(url)
     except ValueError:
         return ""
+    if unsafe_path(p.path):
+        return ""
     keep = []
     for k, v in parse_qsl(p.query, keep_blank_values=True):
-        if credential_name(k) or credential_value(v):
-            if dropped is not None:
+        if credential_name(k) or sensitive(k) or sensitive(v):
+            if dropped is not None and not sensitive(k):
                 dropped.add(k[:60])
             continue
         keep.append((k, v))
@@ -267,17 +316,23 @@ def origin_of(url: str | None) -> str:
 
 
 def sample(obj: Any, depth: int = 0, items: int = SAMPLE_ITEMS, inner: int | None = None,
-           string: int = SAMPLE_STRING, _in_item: bool = False) -> Any:
+           string: int = SAMPLE_STRING, _in_item: bool = False, dropped: set[str] | None = None) -> Any:
     """A bounded copy of a JSON value: lists cut to `items` (a list inside an item of a list: to `inner`), strings to
     `string`, objects to SAMPLE_KEYS."""
     if depth >= SAMPLE_DEPTH:
         return None
     if isinstance(obj, dict):
-        return {str(k)[:80]: sample(v, depth + 1, items, inner, string, _in_item)
-                for k, v in list(obj.items())[:SAMPLE_KEYS]}
+        out = {}
+        for k, v in islice(obj.items(), SAMPLE_KEYS):
+            if credential_name(k) or sensitive(k) or sensitive(v):
+                if dropped is not None and not sensitive(k):
+                    dropped.add(k[:60])
+                continue
+            out[str(k)[:80]] = sample(v, depth + 1, items, inner, string, _in_item, dropped)
+        return out
     if isinstance(obj, list):
         n = inner if _in_item and inner is not None else items
-        return [sample(v, depth + 1, items, inner, string, True) for v in obj[:n]]
+        return [sample(v, depth + 1, items, inner, string, True, dropped) for v in obj[:n] if not sensitive(v)]
     if isinstance(obj, str):
         return obj[:string]
     return obj
@@ -289,9 +344,9 @@ SAMPLE_STEPS = ((SAMPLE_ITEMS, None, SAMPLE_STRING), (SAMPLE_ITEMS, 2, SAMPLE_ST
                 (3, 1, 120), (3, 0, 80), (2, 0, 80), (1, 0, 80))
 
 
-def _bounded_sample(obj: Any) -> Any:
+def _bounded_sample(obj: Any, dropped: set[str] | None = None) -> Any:
     for items, inner, string in SAMPLE_STEPS:
-        s = sample(obj, items=items, inner=inner, string=string)
+        s = sample(obj, items=items, inner=inner, string=string, dropped=dropped)
         if len(json.dumps(s, ensure_ascii=False)) <= SAMPLE_CHARS:
             return s
     return None
@@ -337,7 +392,9 @@ def clean_call(method: str, url: str, headers: dict | None, post: str | bytes | 
         return None, "not an http(s) URL"
     if p.username or p.password or "\\" in url:
         return None, "a URL with a user name"
-    if len(payload or b"") > MAX_RESPONSE_BYTES:
+    if unsafe_path(p.path):
+        return None, "a credential in the URL path"
+    if len(payload.encode() if isinstance(payload, str) else payload or b"") > MAX_RESPONSE_BYTES:
         return None, "a larger answer than MAX_RESPONSE_BYTES"
     try:
         data = json.loads(payload)
@@ -351,10 +408,9 @@ def clean_call(method: str, url: str, headers: dict | None, post: str | bytes | 
         return None, "a request body that is neither JSON fields nor a form"
     body_kind, fields = body
     if secrets is not None:
-        texts = [url, json.dumps(fields, ensure_ascii=False), payload if isinstance(payload, str)
-                 else payload.decode("utf-8", "replace")]
+        texts = [url, page_url, fields, data]
         try:
-            if any(secrets.contains(t) for t in texts):
+            if contains_secret(texts, secrets):
                 return None, "it carries a secret of this task"
         except Exception:  # noqa: BLE001 - when it cannot be checked, it is not kept
             return None, "it could not be checked for the task's secrets"
@@ -365,7 +421,7 @@ def clean_call(method: str, url: str, headers: dict | None, post: str | bytes | 
     if len(fields) > MAX_FIELDS:
         fields = dict(list(fields.items())[:MAX_FIELDS])
     had = had or bool(dropped)
-    kept_sample = _bounded_sample(strip_credentials(data, dropped))
+    kept_sample = _bounded_sample(data, dropped)
     q = urlsplit(cleaned)
     return Captured(method=method, url=cleaned, scheme=q.scheme, host=(q.hostname or "").lower(), port=q.port,
                     path=q.path or "/", query=query, body_kind=body_kind, body=fields, status=int(status or 0),
@@ -405,6 +461,13 @@ class Capture:
     def calls(self, key: Any) -> list[Captured]:
         with self._lock:
             return list((self._pages.get(key) or {}).get("calls") or [])
+
+    def oversized(self, key: Any) -> None:
+        with self._lock:
+            if key in self._pages:
+                skipped = self._pages[key]["skipped"]
+                why = "a larger answer than MAX_RESPONSE_BYTES"
+                skipped[why] = skipped.get(why, 0) + 1
 
     def skipped(self, key: Any) -> dict:
         with self._lock:
@@ -531,6 +594,7 @@ class Recipe:
     @classmethod
     def from_template(cls, t: dict) -> "Recipe":
         """A stored or recorded template; raises ValueError when it is not one (read within the tables)."""
+        check_template(t)
         params = []
         for p in t.get("params") or []:
             if p.get("kind") not in PARAM_KINDS or p.get("where") not in ("query", "body", "path"):
@@ -685,7 +749,8 @@ def offered_calls(calls: list[Captured], page_url: str) -> list[Captured]:
 
 
 def proposal_messages(calls: list[Captured], goal: str, page_url: str, page_text: str) -> list[dict]:
-    text = PROMPT.format(goal=plain(goal, 600), page=plain(page_url, 300), text=plain(page_text, PAGE_TEXT_CHARS),
+    text = PROMPT.format(goal=plain("" if sensitive(goal) else goal, 600), page=plain(clean_url(page_url), 300),
+                         text=plain("" if sensitive(page_text) else page_text, PAGE_TEXT_CHARS),
                          calls="\n".join(c.line(i + 1) for i, c in enumerate(offered_calls(calls, page_url))),
                          kinds=", ".join(PARAM_KINDS), fields=", ".join(RESULT_FIELDS))
     return [{"role": "system", "content": SYSTEM},
@@ -740,15 +805,26 @@ def read_proposal(got: Any) -> dict | None:
             "fields": out_fields}
 
 
-def propose(llm: Any, calls: list[Captured], goal: str, page_url: str, page_text: str) -> dict | None:
-    """Ask the extractor role (Malformed when its answer cannot be used, the model failing included)."""
+def propose(llm: Any, calls: list[Captured], goal: str, page_url: str, page_text: str, *,
+            model_policy: Any = None, secrets: Any = None) -> dict | None:
+    """Apply the run’s outage policy before parsing an extractor answer."""
     from . import budgets
     from .vision import parse_json            # the one place model JSON is read
     try:
-        r = llm.chat("extractor", proposal_messages(calls, goal, page_url, page_text),
-                     max_tokens=budgets.tokens("api-recipe", llm))
+        from .agent import _outage
+        from .resilience import RetryPolicy
+        if secrets:
+            goal, page_text, page_url = map(secrets.scrub, (goal, page_text, page_url))
+        messages = proposal_messages(calls, goal, page_url, page_text)
+        if secrets:
+            messages = secrets.scrubbed(messages)
+
+        def ask():
+            check_deadline()
+            return llm.chat("extractor", messages, max_tokens=budgets.tokens("api-recipe", llm))
+        r = (model_policy or RetryPolicy()).call(ask, classify=_outage)
     except Exception as e:  # noqa: BLE001 - a model that fails: no recipe
-        raise Malformed(f"the model failed: {type(e).__name__}") from None
+        raise Refused("engine-unavailable", f"extractor unavailable ({type(e).__name__})") from None
     text = getattr(r, "text", None)
     if text is None:
         text = getattr(getattr(r, "message", None), "content", "") or ""
@@ -756,6 +832,8 @@ def propose(llm: Any, calls: list[Captured], goal: str, page_url: str, page_text
         got = parse_json(str(text))
     except Exception:  # noqa: BLE001
         raise Malformed("the answer is not JSON") from None
+    if contains_secret(got, secrets) or sensitive(json.dumps(got)):
+        raise Malformed("task secret in proposal")
     return read_proposal(got)
 
 
@@ -764,19 +842,6 @@ def propose(llm: Any, calls: list[Captured], goal: str, page_url: str, page_text
 def _integer(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) or (isinstance(value, str) and value.isdigit()
                                                                      and len(value) < 12)
-
-
-def _post_changes_nothing(call: Captured, recipe_page: str) -> str | None:
-    """A POST recipe only when its body is plain search fields and S4's no-change rule would pass a GET form like it
-    (same origin as the page, no change word in its names or its URL). The reason it is refused, or None."""
-    from .approvals import Action, FormFacts, classify
-    if any(isinstance(v, (dict, list)) for v in call.body.values()):
-        return "its body is not plain fields"
-    form = FormFacts(method="get", search=True, input_types=tuple("text" for _ in call.body) + ("button-submit",),
-                     names=(call.path,), fields=tuple(call.body), scripted=False, submitter=True,
-                     action_url=call.url)
-    cls = classify(Action(summary="search", url=recipe_page or call.page_url, names=("Search",), form=form))
-    return None if cls.name == "no-change" else f"a form like it would not change nothing (S4: {cls.name})"
 
 
 def _path_regex(template: str) -> re.Pattern:
@@ -830,10 +895,14 @@ def check_call(proposal: dict, calls: list[Captured]) -> tuple[Recipe, Captured]
         e.port
     except ValueError:
         raise Refused("invented", "the endpoint is not a URL") from None
+    if e.username is not None or e.query or e.fragment or unsafe_path(e.path):
+        raise Refused("invented", "credential in endpoint")
     host, path = (e.hostname or "").lower(), e.path or "/"
     seen = matching_calls(proposal["method"], proposal["endpoint"], calls)
     if not seen:
         raise Refused("invented", f"no captured {proposal['method']} call to {host}{path}")
+    if proposal["method"] != "GET":
+        raise Refused("changes", "only GET can be replayed")
     call = _fitting(proposal, seen)                   # the latest that fits: what the page shows now
     path_names = re.findall(r"\{([A-Za-z_][\w-]{0,40})\}", path)
     params, named = [], set()
@@ -900,10 +969,6 @@ def check_call(proposal: dict, calls: list[Captured]) -> tuple[Recipe, Captured]
     if not any(RESULT_FIELDS[k].identifies for k in fields):
         raise Refused("malformed", "no field tells the items apart (title, url, id, doi, arxiv or isbn)")
     page = clean_url(call.page_url).split("?")[0]
-    if call.method == "POST":
-        why = _post_changes_nothing(call, call.page_url)
-        if why:
-            raise Refused("changes", why)
     return Recipe(site=site_key(host), method=call.method, scheme=call.scheme, host=host, port=call.port,
                   path=path, params=params, results=proposal["results"], fields=fields, body_kind=call.body_kind,
                   page=page), call
@@ -951,7 +1016,17 @@ class Reason:
 
 
 def _bot(r: Reply) -> str | None:
-    if r.error is None and not _is_json(r) and BOT_WORDS.search(r.text[:20000] or ""):
+    if r.error is not None:
+        return None
+    text = r.text
+    if JSON_TYPE.search(r.content_type) and r.status >= 400:
+        try:
+            text = json.dumps(r.json(), ensure_ascii=False)
+        except ValueError:
+            pass
+    sample_text = text[:20000]
+    if BOT_WORDS.search(sample_text) or BOT_WORDS.search(sample_text.replace("_", " ").replace("-", " ")) or re.search(
+            r'(?i)"(?:challenge|captcha)"|"(?:message|error|code)"\s*:\s*"[^"]*challenge', text):
         return f"a bot check or CAPTCHA page (HTTP {r.status})"
     return None
 
@@ -975,12 +1050,14 @@ NOT_USED: dict[str, Reason] = {r.name: r for r in (
     Reason("invented", "the proposal or the call names a call or a parameter that was never seen", False, False),
     Reason("needs-value", "a parameter needs a value (a stored recipe keeps no search terms or filters)", False,
            False),
-    Reason("changes", "a POST that S4 would not count as changing nothing", False, False),
+    Reason("changes", "only GET requests can be verified and replayed", False, False),
     Reason("mismatch", "the replay does not return what the page showed", False, True),
     Reason("unchanged", "a changed parameter did not change the answer", False, True),
     Reason("nothing-to-vary", "no page, offset, sort, order or page-size parameter to verify it with", False, False),
     Reason("session-elsewhere", "it needs the page's session, and the endpoint is not on the page's origin", False,
            False),
+    Reason("waiting", "the current host wait has not expired", False, False),
+    Reason("engine-unavailable", "the extraction engine is unavailable", False, False),
     Reason("no-recipe", "the extractor found no call with a list of items, or its answer was malformed", False,
            False),
 )}
@@ -1002,6 +1079,8 @@ def values_for(recipe: Recipe, given: dict | None) -> dict:
     """Every parameter's value: the one given, else the one seen. Refused (as invented) for an unknown name, a
     missing private value or a value of the wrong type."""
     given = dict(given or {})
+    if any(sensitive(v) for v in given.values()):
+        raise Refused("invented", "credential in API parameters")
     names = {p.name for p in recipe.params}
     unknown = [k for k in given if k not in names]
     if unknown:
@@ -1043,15 +1122,14 @@ def build(recipe: Recipe, values: dict) -> tuple[str, str, str | None, str | Non
     for p in recipe.params:
         if p.where == "path":
             path = path.replace("{" + p.name + "}", quote(str(values[p.name]), safe=""))
+    if unsafe_path(path) or any(sensitive(v) for v in values.values()):
+        raise Refused("invented", "credential in API request")
     query = [(p.name, str(values[p.name])) for p in recipe.params if p.where == "query"]
     url = urlunsplit((recipe.scheme, recipe.host + (f":{recipe.port}" if recipe.port else ""), path,
                       urlencode(query), ""))
-    if recipe.method == "GET":
-        return "GET", url, None, None
-    body = {p.name: values[p.name] for p in recipe.params if p.where == "body"}
-    if recipe.body_kind == "json":
-        return "POST", url, json.dumps(body), "application/json"
-    return "POST", url, urlencode({k: str(v) for k, v in body.items()}), "application/x-www-form-urlencoded"
+    if recipe.method != "GET":
+        raise Refused("changes", "only GET can be replayed")
+    return "GET", url, None, None
 
 
 @dataclass
@@ -1089,18 +1167,22 @@ def extract(recipe: Recipe, data: Any, url: str) -> Answer:
         for kind, p in recipe.fields.items():
             if RESULT_FIELDS[kind].scope != "item":
                 continue
-            text = plain(_text_of(next(iter(resolve(i, p)), None) if "*" not in parse_path(p)
-                                  else resolve(i, p)), RESULT_TEXT)
+            raw_value = next(iter(resolve(i, p)), None) if "*" not in parse_path(p) else resolve(i, p)
+            text = _text_of(strip_credentials(raw_value))
+            if sensitive(text):
+                continue
             if kind == "url" and text:
-                text = clean_url(urljoin(url, text)) or text
+                text = clean_url(urljoin(url, text))
             if text:
-                out[kind] = text
+                out[kind] = plain(text, RESULT_TEXT)
         if out:
             items.append(out)
     if raw and not items:
         raise Refused("malformed", "the recipe's fields find nothing in the items")
     count = next(iter(resolve(data, recipe.fields["count"])), None) if "count" in recipe.fields else None
     nxt = next(iter(resolve(data, recipe.fields["next"])), None) if "next" in recipe.fields else None
+    if sensitive(count) or sensitive(nxt):
+        raise Refused("invented", "credential in API metadata")
     return Answer(items, count if isinstance(count, (int, float, str)) else None,
                   plain(str(nxt), 300) if isinstance(nxt, (str, int)) and nxt != "" else None, url)
 
@@ -1204,7 +1286,7 @@ def verify(recipe: Recipe, fetch: Fetch, visible: str) -> Answer:
 # The page's own fetch, on the page's own origin only; cookies are attached by the browser and never read by Scout; a
 # redirect fails the call (so nothing follows to another origin).
 PAGE_FETCH_JS = r"""
-async ([url, method, body, ctype, maxChars]) => {
+async ([url, method, body, ctype, maxBytes]) => {
   let u;
   try { u = new URL(url, document.baseURI); } catch (e) { return {error: 'not a URL'}; }
   if (u.origin !== location.origin) return {error: 'not the page\'s own origin'};
@@ -1213,8 +1295,22 @@ async ([url, method, body, ctype, maxChars]) => {
   let r;
   try { r = await fetch(u.href, init); } catch (e) { return {error: 'no answer: ' + String(e).slice(0, 160)}; }
   let text = '';
-  try { text = await r.text(); } catch (e) { return {error: 'the answer could not be read'}; }
-  return {status: r.status, content_type: r.headers.get('content-type') || '', text: text.slice(0, maxChars),
+  try {
+    const reader = r.body?.getReader(), decoder = new TextDecoder();
+    let size = 0;
+    while (reader) {
+      const {done, value} = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > maxBytes) {
+        await reader.cancel();
+        return {error: 'answer exceeds MAX_RESPONSE_BYTES', status: r.status};
+      }
+      text += decoder.decode(value, {stream:true});
+    }
+    text += decoder.decode();
+  } catch (e) { return {error: 'the answer could not be read'}; }
+  return {status: r.status, content_type: r.headers.get('content-type') || '', text,
           url: r.url, retry_after: r.headers.get('retry-after')};
 }
 """
@@ -1225,19 +1321,23 @@ def direct_fetch(client: Any) -> Fetch:
     Authorization: only Accept and Content-Type."""
     def go(recipe: Recipe, values: dict) -> Reply:
         method, url, body, ctype = build(recipe, values)
-        headers = {"Accept": "application/json"}
-        if ctype:
-            headers["Content-Type"] = ctype
+        from .net import recipe_request
         try:
-            r = client.request(method, url, content=body, headers=headers)
-        except Exception as e:  # noqa: BLE001 - a route that cannot be used is the caller's (RouteUnavailable)
-            from .routes import RouteUnavailable
-            if isinstance(e, RouteUnavailable):
-                raise
-            return Reply(0, "", "", url, error=f"{type(e).__name__}: {str(e)[:160]}")
-        text = r.content[:REPLY_CHARS].decode(r.encoding or "utf-8", "replace")
-        return Reply(r.status_code, r.headers.get("content-type", ""), text, str(r.url),
-                     r.headers.get("retry-after"))
+            with recipe_request(client, url) as r:
+                if r.is_redirect:
+                    return Reply(r.status_code, "", "", url, error="API redirect refused")
+                if r.headers.get("cf-mitigated", "").lower() == "challenge":
+                    return Reply(r.status_code, "", "bot check", url)
+                data = bytearray()
+                for chunk in r.iter_bytes(chunk_size=65536):
+                    if len(data) + len(chunk) > MAX_RESPONSE_BYTES:
+                        return Reply(r.status_code, "", "", url, error="answer exceeds MAX_RESPONSE_BYTES")
+                    data.extend(chunk)
+                encoding = json.detect_encoding(data) if data else "utf-8"
+                return Reply(r.status_code, r.headers.get("content-type", ""), data.decode(encoding, "replace"),
+                             url, r.headers.get("retry-after"))
+        except OSError as e:
+            return Reply(0, "", "", url, error=type(e).__name__)
     return go
 
 
@@ -1249,6 +1349,8 @@ def page_fetch(runner: Any) -> Fetch:
         if not isinstance(got, dict) or got.get("error"):
             return Reply(int((got or {}).get("status") or 0), "", "", url,
                          error=str((got or {}).get("error") or "no answer")[:200])
+        if len(str(got.get("text") or "").encode()) > MAX_RESPONSE_BYTES:
+            return Reply(0, "", "", url, error="answer exceeds MAX_RESPONSE_BYTES")
         return Reply(int(got.get("status") or 0), str(got.get("content_type") or ""), str(got.get("text") or ""),
                      str(got.get("url") or url), got.get("retry_after"))
     return go
@@ -1365,6 +1467,7 @@ def _write(p: Path, kept: list[Kept], now: float) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=1)
+        check_deadline()
         os.replace(tmp, p)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -1389,6 +1492,7 @@ def keep(recipe: Recipe, now: float | None = None) -> None:
     """A verified recipe: added, or its entry marked verified again (its successes kept)."""
     now = now if now is not None else time.time()
     t = recipe.template()
+    check_template(t)
 
     def fn(kept: list[Kept]) -> list[Kept]:
         for k in kept:
@@ -1399,16 +1503,19 @@ def keep(recipe: Recipe, now: float | None = None) -> None:
     _update(fn, now)
 
 
-def succeeded(recipe: Recipe, task: str, now: float | None = None) -> None:
+def succeeded(recipe: Recipe, task: str, now: float | None = None, *, verified: bool = False) -> None:
     """The recipe answered in a task: the task counted once."""
     now = now if now is not None else time.time()
     t = recipe.template()
+    check_template(t)
 
     def fn(kept: list[Kept]) -> list[Kept]:
         k = next((k for k in kept if k.id == t["id"]), None)
         if k is None:
             k = Kept(t, now)
             kept.append(k)
+        if verified:
+            k.recipe, k.verified_at = t, now
         if task and task not in k.tasks:
             k.tasks.append(task)
         k.last_success = now
@@ -1499,6 +1606,16 @@ def describe_kept(k: Kept, now: float | None = None) -> str:
 
 # -- one task's recipes: the api_query tool ----------------------------------------------------------------------------
 
+DEADLINE: ContextVar[float | None] = ContextVar("api_deadline", default=None)
+
+
+def check_deadline() -> None:
+    end = DEADLINE.get()
+    if end is not None and time.monotonic() >= end:
+        from .resilience import DeadlineExceeded
+        raise DeadlineExceeded("API query deadline passed")
+
+
 class Session:
     """The api_query tool of one run. `browser()` gives the task's BrowserRunner when one is open (never opens one);
     `deny(gate, refused, url=)` records a gate's refusal (Q8); `evidence(url, title, text)` keeps evidence (RG1)."""
@@ -1506,7 +1623,8 @@ class Session:
     def __init__(self, rec: Any, llm: Any, *, browser: Callable[[], Any], notify: Callable[[str], None],
                  deny: Callable[..., None], evidence: Callable[[str, str, str], None] | None = None,
                  sleep: Callable[[float], None] = time.sleep, clock: Callable[[], float] = time.monotonic,
-                 remember: bool = True):
+                 remember: bool = True, model_policy: Any = None):
+        self.model_policy = model_policy
         self.rec, self.llm, self.browser, self.notify, self.deny = rec, llm, browser, notify, deny
         self.evidence = evidence or (lambda url, title, text: None)
         self.sleep, self.clock, self.remember = sleep, clock, remember
@@ -1525,6 +1643,15 @@ class Session:
     def blocked(self) -> dict:
         return self.rec.state.setdefault("api_blocked", {})
 
+    def _blocked(self, host: str) -> dict | None:
+        from .tools.locations import Refusals
+        key = site_key(host)
+        blocked = self.blocked.get(key) or self.blocked.get(Refusals.hidden(key))
+        if blocked and blocked.get("reason") == "rate-limited":
+            if blocked.get("until", blocked.get("at", 0) + 60) <= time.time():
+                return None
+        return blocked
+
     def available(self, hosts: Iterable[str] = ()) -> bool:
         """Whether api_query can do anything now (the tool is offered only then): a browser page of Scout's is
         open, the task has a recipe, or a recipe is offered for a host the run met."""
@@ -1535,6 +1662,11 @@ class Session:
 
     def _block(self, host: str, reason: str, why: str, url: str) -> None:
         self.blocked[site_key(host)] = {"reason": reason, "why": why[:200], "at": round(time.time(), 3)}
+        if reason == "rate-limited":
+            from .resilience import retry_after_seconds
+            retry = why.partition("Retry-After ")[2].removesuffix(")")
+            wait = retry_after_seconds({"retry-after": retry})
+            self.blocked[site_key(host)]["until"] = time.time() + (60 if wait is None else wait)
         if reason == "refused":                     # F2's refusal rules: N3 learns the host refused
             from .tools.locations import Refusals
             m = re.search(r"\d{3}", why)
@@ -1542,7 +1674,7 @@ class Session:
         gate = NOT_USED[reason].gate
         if gate:
             self.deny(gate, f"read the API of {host} (it showed {why})", url=url)
-        self.notify(f"api_query: {host} is not used for the rest of the task ({reason}: {why[:120]})")
+        self.notify(f"api_query: stopped requests to {host} ({reason}: {why[:120]})")
 
     def _refusal(self, recipe: Recipe | None, e: Refused, url: str = "") -> dict:
         if recipe is not None and NOT_USED.get(e.reason, NOT_USED["invented"]).blocks:
@@ -1552,18 +1684,13 @@ class Session:
         if NOT_USED.get(e.reason) is not None and NOT_USED[e.reason].blocks:
             out["next"] = ("This host is not used through its API for the rest of the task (never worked around). "
                            "Read the page in the browser or use another source.")
+        if e.reason == "rate-limited":
+            out["next"] = "Wait for the host's rate limit to expire or use another source."
         return out
 
     def _space(self, host: str) -> None:
-        """MIN_SPACING_SECONDS between two calls to one host, or what N3's notes say the host asked for."""
-        from . import route_notes
+        """Space requests within the run. Historical route notes are advisory."""
         wait = MIN_SPACING_SECONDS
-        for n in route_notes.for_hosts([host]).get(route_notes.host_key(host), []):
-            m = re.search(r"(\d+(?:\.\d+)?) s between requests", n.text) if n.kind == "spacing" else None
-            if m:
-                wait = max(wait, float(m.group(1)))
-        if wait > MAX_SPACING_SECONDS:
-            raise Refused("rate-limited", f"{host} asked for {wait:g} s between requests (route notes): try later")
         last = self._last.get(host)
         if last is not None:
             left = wait - (self.clock() - last)
@@ -1573,8 +1700,32 @@ class Session:
 
     def _spaced(self, fetch: Fetch) -> Fetch:
         def go(recipe: Recipe, values: dict) -> Reply:
+            from .redact import of_record
+            from .routes import browser_route, verdicts_of
+            check_deadline()
+            secrets = of_record(self.rec)
+            try:
+                check_template(recipe.template())
+            except ValueError:
+                raise Refused("invented", "unsafe API template") from None
+            if contains_secret([recipe.template(), values], secrets):
+                raise Refused("invented", "task secret in API call")
             self._space(recipe.host)
-            return fetch(recipe, values)
+            check_deadline()
+            for row in verdicts_of(self.rec).current(recipe.host):
+                if row["host"] != recipe.host:
+                    continue
+                if row.get("stop") or (recipe.mode == "page" and row.get("refused")
+                                       and row["route"] == browser_route(self.rec)):
+                    raise Refused("waiting", "the host has an active rate limit or challenge")
+            reply = fetch(recipe, values)
+            check_deadline()
+            if secrets and (secrets.contains(reply.text) or secrets.contains(reply.url)
+                            or secrets.contains(reply.retry_after) or secrets.contains(reply.error)):
+                raise Refused("invented", "task secret in API answer")
+            if secrets and _is_json(reply) and contains_secret(reply.json(), secrets):
+                raise Refused("invented", "task secret in decoded API answer")
+            return reply
         return go
 
     def _fetcher(self, recipe: Recipe, client: Any) -> Fetch:
@@ -1588,16 +1739,23 @@ class Session:
 
     # -- the tool ------------------------------------------------------------------------------------------------
     def query(self, client: Any, a: dict) -> dict:
+        from .redact import of_record
         given = a.get("parameters") or {}
+        if contains_secret(a, of_record(self.rec)):
+            return {"error": "task secret in API parameters", "reason": "invented"}
         if not isinstance(given, dict):
             return {"error": "parameters must be an object of values by name"}
         recipe, learnt, first = None, False, None
         self._from_page = {}
         try:
             recipe, stored = self._find(a)
+            if recipe and a.get("site") and site_key(str(a["site"])) not in (recipe.site, site_key(recipe.page)):
+                raise Refused("no-recipe", "the requested recipe belongs to a different site")
             for host in ([recipe.host, recipe.site] if recipe is not None else [self._site_asked(a)]):
-                b = self.blocked.get(site_key(host or ""))
+                b = self._blocked(host or "")
                 if b:
+                    if b["reason"] == "rate-limited":
+                        return {"error": "the API rate limit is still active", "reason": b["reason"]}
                     return {"error": f"api_query: {site_key(host)} is not used for the rest of the task "
                                      f"({b['reason']}: {b['why']})", "reason": b["reason"],
                             "next": "Read the page in the browser or use another source."}
@@ -1619,6 +1777,7 @@ class Session:
                 recipe, answer = self._replay(recipe, client, given, first)
         except Refused as e:
             return self._refusal(getattr(e, "recipe", None) or recipe, e)
+        check_deadline()
         return self._result(recipe, answer, given, learnt)
 
     def _on_site(self, recipe: Recipe) -> bool:
@@ -1672,14 +1831,23 @@ class Session:
                                        "with browser_open first, then call api_query")
         calls, view = runner.api_snapshot()
         if not calls:
+            capture = getattr(runner, "api_capture", None)
+            if capture and any("MAX_RESPONSE_BYTES" in why for why in capture.skipped(id(runner.page))):
+                raise Refused("no-recipe", f"API answer exceeds {MAX_RESPONSE_BYTES} decoded bytes")
             raise Refused("no-recipe", f"the browser's page ({getattr(view, 'url', '?')}) made no JSON call Scout could "
                                        "keep: read the page itself")
-        usable = [c for c in calls if site_key(c.host) not in self.blocked]
+        from .redact import of_record
+        requested = site_key(str(a.get("site") or ""))
+        secrets = of_record(self.rec)
+        usable = [c for c in calls if c.method == "GET" and not self._blocked(c.host)
+                  and (not requested or requested in (site_key(view.url), site_key(c.host)))
+                  and not contains_secret(vars(c), secrets)]
         if not usable:
-            raise Refused("no-recipe", "every JSON call of this page goes to a host not used in this task")
+            raise Refused("no-recipe", "no eligible GET call for the requested site on the current page")
         goal = str(a.get("goal") or self.rec.objective)
         try:
-            proposal = propose(self.llm, usable, goal, view.url, view.title + "\n" + view.text)
+            proposal = propose(self.llm, usable, goal, view.url, view.title + "\n" + view.text,
+                               model_policy=self.model_policy, secrets=secrets)
         except Malformed as e:
             raise Refused("no-recipe", f"the recipe proposal was malformed ({e})") from None
         if proposal is None:
@@ -1691,17 +1859,7 @@ class Session:
         except Refused as e:
             e.recipe = recipe
             raise
-        recipe_ = self.recipes.setdefault(first[0].id, first[0])
-        self.rec.state.setdefault("api_recipes", {})[recipe_.id] = recipe_.template()
-        self.rec.state.setdefault("api_learnt", []).append({"recipe": recipe_.id, "site": recipe_.site,
-                                                            "mode": recipe_.mode, "at": round(time.time(), 3)})
-        if self.remember:
-            try:
-                keep(recipe_)
-            except Exception as e:  # noqa: BLE001 - the store never fails a task
-                self.notify(f"the API recipe was not stored: {type(e).__name__}: {str(e)[:160]}")
-        self.notify(f"api_query: learnt and verified the recipe {recipe_.id} for {recipe_.site} ({recipe_.mode})")
-        return recipe_, first[1]
+        return first
 
     def _verify_either(self, recipe: Recipe, call: Captured, client: Any, runner: Any, visible: str,
                        page_url: str) -> tuple[Recipe, Answer]:
@@ -1710,10 +1868,7 @@ class Session:
         try:
             return recipe, verify(recipe, self._spaced(direct_fetch(client)), visible)
         except Refused as e:
-            if e.reason in ("bot-check", "rate-limited"):
-                raise
-            session = call.had_credentials and e.reason in ("refused", "not-json", "gone", "unreachable",
-                                                            "mismatch", "malformed")
+            session = call.had_credentials and e.reason == "refused" and e.why == "HTTP 401"
             if not session:
                 raise
             if origin_of(page_url) != recipe.origin:
@@ -1734,28 +1889,39 @@ class Session:
     def _page_values(self, recipe: Recipe) -> Recipe:
         """A stored recipe keeps no private value (search terms, filters): when the browser's page made the same
         call, its values stand in for the missing ones."""
-        if all(p.value is not None for p in recipe.params):
-            return recipe
         b = self.browser()
-        try:                                 # the page's own calls may still be in flight (the live a01 repeats)
+        try:
             calls = b.api_calls(wait=SETTLE_SECONDS) if b is not None else []
-        except Exception:  # noqa: BLE001
-            calls = []
-        seen = matching_calls(recipe.method, recipe.endpoint, calls)
-        if not seen:
+        except Exception:  # noqa: BLE001 - no current call available
             return recipe
-        call, params = seen[-1], []
-        for p in recipe.params:
-            v = {"query": call.query, "body": call.body}.get(p.where, {}).get(p.name)
-            if p.value is None and isinstance(v, (str, int, float)):
-                params.append(replace(p, value=v))
-                self._from_page[p.name] = v
-            else:
-                params.append(p)
-        return replace(recipe, params=params)
+        expected = {p.name for p in recipe.params if p.where == "query"}
+        changed = False
+        for call in reversed(matching_calls(recipe.method, recipe.endpoint, calls)):
+            if set(call.query) != expected or call.body or not 200 <= call.status < 300:
+                continue
+            items = [i for i in resolve(call.sample, recipe.results) if isinstance(i, dict)]
+            if not items or not all(any(resolve(i, path) for i in items)
+                                    for k, path in recipe.fields.items() if RESULT_FIELDS[k].scope == "item"):
+                changed = True
+                continue
+            values = dict(call.query)
+            for part, actual in zip(recipe.path.split("/"), call.path.split("/")):
+                if part.startswith("{"):
+                    values[part[1:-1]] = unquote(actual)
+            try:
+                params = [replace(p, value=int(values[p.name]) if p.integer else values[p.name])
+                          for p in recipe.params]
+            except (KeyError, ValueError):
+                continue
+            self._from_page = {p.name: p.value for old, p in zip(recipe.params, params) if old.value != p.value}
+            return replace(recipe, params=params)
+        if changed:
+            raise Refused("malformed", "the current listing has a different result shape")
+        return recipe
 
     def _forget(self, recipe: Recipe, e: Refused, stored: bool) -> None:
         """A recipe whose replay failed (a structural reason: `NOT_USED[...].drops`): out of the task and the store."""
+        check_deadline()
         self.recipes.pop(recipe.id, None)
         (self.rec.state.get("api_recipes") or {}).pop(recipe.id, None)
         if self.remember:
@@ -1768,7 +1934,8 @@ class Session:
     def _result(self, recipe: Recipe, answer: Answer, given: dict, learnt: bool) -> dict:
         values = values_for(recipe, given)
         used = {p.name: values[p.name] for p in recipe.params if p.kind != "fixed"}
-        out: dict[str, Any] = {"recipe": recipe.id, "site": recipe.site, "endpoint": f"{recipe.method} {recipe.endpoint}",
+        out: dict[str, Any] = {"recipe": recipe.id, "lookup": "learned" if learnt else "reused", "mode": recipe.mode,
+                               "site": recipe.site, "endpoint": f"{recipe.method} {recipe.endpoint}",
                                "parameters": used, "results": answer.items}
         if answer.count is not None:
             out["count"] = answer.count
@@ -1794,17 +1961,26 @@ class Session:
                        + f"{recipe.describe()}. Structured results from the site's own API: call api_query again "
                          "with other parameters instead of clicking through the page; files still go through "
                          "download_file or save_to_library.")
-        st = self.rec.state.setdefault("api_recipes", {})
-        st.setdefault(recipe.id, recipe.template())
+        # Publish only once the entire query (including any requested override) has answered.
+        check_deadline()
+        if self.remember:
+            try:
+                succeeded(recipe, str(self.rec.id), verified=learnt)
+            except StoreError as e:
+                self.notify(f"the API recipe was not stored: {e}")
+            except OSError as e:
+                self.notify(f"the API recipe was not stored: {type(e).__name__}")
+        check_deadline()
+        if learnt:
+            self.recipes[recipe.id] = recipe
+            self.rec.state.setdefault("api_learnt", []).append({"recipe": recipe.id, "site": recipe.site,
+                                                                 "mode": recipe.mode, "at": round(time.time(), 3)})
+            self.notify(f"api_query: learnt and verified the recipe {recipe.id} for {recipe.site} ({recipe.mode})")
+        self.rec.state.setdefault("api_recipes", {})[recipe.id] = recipe.template()
         uses = self.rec.state.setdefault("api_uses", [])
         uses.append({"recipe": recipe.id, "site": recipe.site, "results": len(answer.items),
                      "at": round(time.time(), 3)})
         del uses[:-50]
-        if self.remember:
-            try:
-                succeeded(recipe, str(self.rec.id))
-            except Exception:  # noqa: BLE001
-                pass
         if answer.items:
             lines = [" | ".join(f"{k}: {v}" for k, v in i.items()) for i in answer.items]
             self.evidence(answer.url or recipe.endpoint, f"API results from {recipe.site}",

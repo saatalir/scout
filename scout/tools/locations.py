@@ -15,7 +15,9 @@ Every request goes through the client the caller gives (scout.net.http_client(to
 
 from __future__ import annotations
 
+import hashlib
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 from urllib.parse import quote, urlparse
@@ -255,14 +257,23 @@ class Refusals:
         why = refusal(x)
         host = host_of(url)
         if why and host:
-            h = self.hosts.setdefault(host, {"count": 0, "why": []})
+            h = self.hosts.setdefault(self._key(host), {"count": 0, "why": []})
+            h["at"] = time.time()
             h["count"] += 1
             if why not in h["why"]:
                 h["why"].append(why)
         return why
 
+    @staticmethod
+    def hidden(host: str) -> str:
+        return "#" + hashlib.sha256(host.encode()).hexdigest()
+
+    def _key(self, host: str) -> str:
+        hidden = self.hidden(host)
+        return hidden if hidden in self.hosts else host
+
     def skip(self, url: str) -> str | None:
-        h = self.hosts.get(host_of(url))
+        h = self.hosts.get(self._key(host_of(url) or ""))
         if h and h["count"] >= REFUSALS_BEFORE_SKIP:
             return (f"{host_of(url)} refused {h['count']} times in this task ({', '.join(h['why'])}): not asked "
                     "again in this task")

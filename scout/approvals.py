@@ -133,7 +133,8 @@ PAYMENT_PLAIN: dict[str, tuple[str, ...]] = {
 NOT_PAYMENT = re.compile(r"(?<!\w)(sort order|order by|in order to"
                          # a sort control: "Order: Best matches. Change the order", "Reverse order", "Order: newest"
                          r"|change the order|reverse order|(?:ascending|descending) order"
-                         r"|order (?:best|most|least|newest|oldest|latest|relevance|date|ascending|descending|asc|desc)"
+                         r"|order (?:best matches(?: change the order)?|most cited|newest|oldest|latest|"
+                         r"relevance|date|ascending|descending|asc|desc)$"
                          r")(?!\w)")
 ORDER_VERB_BEFORE = re.compile(r"(?<!\w)(place|confirm|submit|complete|finali[sz]e)( (the|your|my))? $")
 

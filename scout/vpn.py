@@ -390,8 +390,8 @@ def reserve(host: Any, name: str) -> None:
         d.setdefault("reserved", {}).setdefault(_host_key(host), {}).setdefault(name, {})[str(os.getpid())] = me
     try:
         _update(change)
-    except OSError:
-        pass
+    except OSError as e:
+        raise VpnError(f"cannot reserve the VPN container {name}: {e}; check SCOUT_HOME permissions") from e
 
 
 def release(host: Any, name: str) -> None:
@@ -727,7 +727,7 @@ def derive_profiles(cfg: Any) -> Any:
     source = getattr(cfg, "source", "config/browsers.yaml")
     ours = set(PROXY_PORTS) | set(BROWSER_PORTS)
     for p in cfg.profiles.values():
-        if p.name != base.name and p.host.name == base.host.name and p.port in ours:
+        if p.host.name == base.host.name and p.port in ours:
             raise ConfigError(f"{source}: profile {p.name}: port {p.port} on {p.host.name} is one of the vpn "
                               f"route's (proxies and region browsers: scout/vpn.py PROXY_BLOCKS, BROWSER_BLOCKS); "
                               "fix: give it another port")
@@ -1196,10 +1196,10 @@ def _ensure(host: Any, region: str | None, notify: Callable[[str], Any], task: s
             wait_up(host, region)          # gluetun reconnects by itself, inside its region
         _remember(host, region)
         return "current"
-    if st.running:                         # another configuration: replaced only when nobody else uses it now
+    if st.status != "missing":             # even a stopped container may belong to a live task
         who = owners(host, st.name, task=task, others_only=True)
         if who:
-            raise VpnError(f"the VPN container {st.name} runs with another configuration, and {', '.join(who)} "
+            raise VpnError(f"the VPN container {st.name} needs replacement, and {', '.join(who)} "
                            "uses it now: Scout does not remove it under them; fix: wait until it ends (then it is "
                            "started again with the current configuration), or run `python -m scout stop` on it")
     done = "started" if st.status == "missing" else "restarted"

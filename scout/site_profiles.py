@@ -170,6 +170,11 @@ def merge(cfg, profiles: dict[str, SiteProfile] | None = None, source: Path | No
         return cfg
     merged = dict(cfg.profiles)
     used = {(p.host.name, p.port): p.name for p in cfg.profiles.values() if p.port}
+    from .vpn import PROXY_PORTS
+    for name in getattr(cfg.search, "vpn_profiles", ())[:1]:
+        if name in cfg.profiles:
+            for port in PROXY_PORTS:
+                used.setdefault((cfg.profiles[name].host.name, port), "a VPN proxy")
     owner: dict[tuple[str, str], str] = {}           # (site, route) -> site profile: one per site and route
     for sp in profiles.values():
         def err(msg: str) -> ConfigError:

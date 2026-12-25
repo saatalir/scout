@@ -60,7 +60,8 @@ SUBMIT_WORDS = re.compile(
     r"\b(submit|send|pay|purchase|buy|checkout|check out|confirm|apply|sign up|register|delete|remove|"
     # "order", but not a sort control: "Order: newest", "order by", "sort order", "change the order"
     r"(?<!change the )(?<!change )(?<!sort )(?<!sorting )(?<!reverse )(?<!ascending )(?<!descending )"
-    r"order(?!\s*(?:by\b|:|\(|-\s*(?:asc|desc)))|"
+    r"order(?!\s*(?:by\b|(?:[:(-]\s*)(?:best matches(?:\. change the order)?|most cited|newest|oldest|"
+    r"relevance|date|ascending|descending|asc|desc)\)?\s*$))|"
     r"publish|post|book|reserve|subscribe|place order|transfer|accept terms)\b", re.I)
 NAV_TIMEOUT_MS = 45000
 DOWNLOAD_WAIT_S = 60          # a download can take a while to start (generated reports)
@@ -438,6 +439,9 @@ class BrowserRunner:
         self.api_capture = api_recipes.Capture()
         self.api_secrets: Any = None
         self._api_pending: set[Any] = set()
+        self._api_slots = asyncio.Semaphore(api_recipes.MAX_CAPTURES)
+        self._api_documents: dict[int, object] = {}
+        self._api_requests: dict[Any, object] = {}
         self._api_inflight: set[Any] = set()         # script requests (xhr, fetch) not finished yet
         self._api_replayed: set[str] = set()         # URLs Scout itself called from the page (never captured)
 
@@ -464,11 +468,22 @@ class BrowserRunner:
         page.on("dialog", self._on_dialog)
         page.on("download", lambda d: self._downloads.append(d))
         page.on("request", lambda req: self._api_navigation(page, req))      # V2 N11: the page's JSON calls
-        page.on("requestfinished", lambda req: self._api_inflight.discard(req))
-        page.on("requestfailed", lambda req: self._api_inflight.discard(req))
+        def finished(req):
+            self._api_requests.pop(req, None)
+            self._api_inflight.discard(req)
+        page.on("requestfinished", finished)
+        page.on("requestfailed", finished)
 
         def on_response(resp):
-            fut = asyncio.ensure_future(self._api_response(page, resp))
+            document = self._api_requests.pop(resp.request, None)
+            if document is None or len(self._api_pending) >= api_recipes.MAX_CALLS_PER_PAGE:
+                return
+
+            async def capture():
+                async with self._api_slots:
+                    if self._api_documents.get(id(page)) is document:
+                        await self._api_response(page, resp, document)
+            fut = asyncio.ensure_future(capture())
             self._api_pending.add(fut)
             fut.add_done_callback(self._api_pending.discard)
         page.on("response", on_response)
@@ -478,13 +493,15 @@ class BrowserRunner:
         """A new document in a page's main frame: its captured calls start again."""
         try:
             if req.is_navigation_request() and req.frame == page.main_frame:
+                self._api_documents[id(page)] = object()
                 self.api_capture.reset(id(page), req.url)
             elif req.resource_type in ("xhr", "fetch"):
+                self._api_requests[req] = self._api_documents.setdefault(id(page), object())
                 self._api_inflight.add(req)
         except Exception:  # noqa: BLE001 - capture never breaks the page
             pass
 
-    async def _api_response(self, page: Any, resp: Any) -> None:
+    async def _api_response(self, page: Any, resp: Any, document: object) -> None:
         """One answer to a script's request of one of Scout's own pages (never a user's tab): kept when it is JSON,
         through api_recipes.clean_call (credentials dropped, a secret of the task: not kept)."""
         try:
@@ -498,9 +515,12 @@ class BrowserRunner:
                 return
             length = resp.headers.get("content-length", "")
             if length.isdigit() and int(length) > api_recipes.MAX_RESPONSE_BYTES:
+                self.api_capture.oversized(id(page))
                 return
             body = await resp.body()
             headers = await req.all_headers()
+            if self._api_documents.get(id(page)) is not document:
+                return
             self.api_capture.add(id(page), page_url=page.url, method=req.method, url=req.url, headers=headers,
                                  post=req.post_data_buffer, status=resp.status, content_type=ctype, payload=body,
                                  secrets=self.api_secrets)
@@ -553,7 +573,7 @@ class BrowserRunner:
             self._api_replayed.add(url)
             try:
                 return await page.evaluate(api_recipes.PAGE_FETCH_JS,
-                                           [url, method, body, ctype, api_recipes.REPLY_CHARS])
+                                           [url, method, body, ctype, api_recipes.MAX_RESPONSE_BYTES])
             except PWError as e:
                 return {"error": f"the page could not call it: {str(e).splitlines()[0][:160]}"}
         return self.run(go(), timeout=90)
@@ -1161,6 +1181,8 @@ class BrowserRunner:
         self._consent_tried, self.dialogs = set(), []
         self._guard_ctx, self._guard_routes, self._guard_pages = None, set(), {}   # S3: on the next context again
         self._own = set()
+        self._api_documents.clear()
+        self._api_requests.clear()
         self.api_capture.clear()                     # V2 N11: another profile's pages
         self.profile = profile
         return left

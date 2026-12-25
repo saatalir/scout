@@ -561,6 +561,8 @@ class Scout:
                 papers = academic.search_papers(client, a["query"], src, year_from=a.get("year_from"),
                                                 max_results=max(1, min(int(a.get("max_results") or 8), 25)),
                                                 sort=a.get("sort") or "relevance", arxiv_id=a.get("arxiv_id"))
+            except routing.RouteUnavailable:
+                raise
             except Exception as e:  # noqa: BLE001 - try the next source (R2)
                 tried.append(f"{src}: {type(e).__name__}: {str(e)[:120]}")
                 continue
@@ -590,6 +592,8 @@ class Scout:
             try:
                 found = search_datasets(client, a["query"], src, year_from=a.get("year_from"),
                                         max_results=max(1, min(int(a.get("max_results") or 8), 20)))
+            except routing.RouteUnavailable:
+                raise
             except Exception as e:  # noqa: BLE001
                 tried.append(f"{src}: {type(e).__name__}: {str(e)[:120]}")
                 continue
@@ -688,6 +692,8 @@ class Scout:
                 break
             try:
                 d = self._fetch_one(client, loc.url, a, dest, deadline)
+            except routing.RouteUnavailable:
+                raise
             except Exception as e:  # noqa: BLE001
                 final = str(e.response.url) if isinstance(e, httpx.HTTPStatusError) else loc.url
                 tried.append({"url": loc.url, "source": loc.source,
@@ -1140,11 +1146,16 @@ class Scout:
         status = out.get("http_status")
         if status not in routing.REFUSAL_STATUS:
             return
+        from .vision import CAPTCHA_WORDS
+        challenge = CAPTCHA_WORDS.search(f"{out.get('title', '')} {out.get('text', '')}")
+        stop = 403 if challenge else (None if status == 403 else status)
         final = self._browser.view.url if self._browser is not None and self._browser.view is not None else url
         hosts = {(urlparse(u).hostname or "").lower() for u in (url, final)} - {""}
         for h in hosts:
             routing.verdicts_of(self.rec).record(h, routing.VPN, False,
-                                                 f"the browser was answered {status} on the vpn route")
+                                                 f"the browser was answered {status} on the vpn route",
+                                                 refused=True, stop=stop,
+                                                 seconds=60 if status == 429 else None)
 
     def _browser_call(self, name: str, a: dict) -> Any:
         if name == "browser_open":
@@ -1172,7 +1183,7 @@ class Scout:
     def api(self) -> api_recipes.Session:
         if self._api is None:
             self._api = api_recipes.Session(
-                self.rec, self.llm, browser=lambda: self._browser, notify=self.notify,
+                self.rec, self.llm, browser=lambda: self._browser, notify=self.notify, model_policy=self.model_policy,
                 deny=lambda gate, refused, url=None: self._deny(gate, refused, url=url),
                 evidence=lambda url, title, text: self._keep_evidence(url, title, text, "api_query"))
         return self._api
@@ -2528,7 +2539,15 @@ class Scout:
         research_subtasks runs here, in this thread: it has its own budgets and checks (stop.CHECKS "sub-agents")."""
         if name == "research_subtasks":
             return self.call(client, name, args)
-        return run_watched(self.call, (client, name, args), limit, poll=stopping.POLL_SECONDS,
+        end = time.monotonic() + limit if name == "api_query" and limit is not None else None
+
+        def invoke():
+            token = api_recipes.DEADLINE.set(end)
+            try:
+                return self.call(client, name, args)
+            finally:
+                api_recipes.DEADLINE.reset(token)
+        return run_watched(invoke, (), limit, poll=stopping.POLL_SECONDS,
                            stopped=lambda: self._stop_requested("tool"), linger=stopping.STOP_WAIT_SECONDS)
 
     def _progress(self) -> None:
@@ -3277,6 +3296,7 @@ class Scout:
                 self._flush_frames()
                 return True
             handoff = None
+            route_lost = None
             logged_args = args
             if name == "computer_act":
                 # C6: typed text never reaches the record, the events or the messages: the lines as shown()
@@ -3315,6 +3335,12 @@ class Scout:
                     ok = not (isinstance(result, dict) and (result.get("error") or result.get("verified") is False))
                 except DeadlineExceeded as e:
                     result, ok = {"error": f"{e}; try a lighter step or another source"}, False
+                except routing.RouteUnavailable as e:
+                    # Log this attempt before pausing. It must not consume the repeat allowance on resume.
+                    route_lost = e
+                    result, ok = {"error": str(e)}, False
+                    if sig is not None:
+                        st["calls"][sig] -= 1
                 except Exception as e:  # noqa: BLE001 - a failing tool is reported to the model
                     result, ok = {"error": f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"}, False
                     result.update(_http_error_facts(e))     # N12: the status and the URL that answered, structured
@@ -3341,6 +3367,8 @@ class Scout:
             trace.event(rec.dir, "tool", n=step.n, name=name, ok=ok, seconds=step.seconds, summary=step.summary[:300])
             self.notify(f"[{step.n}] {name} {'ok' if ok else 'FAILED'} ({step.seconds:.1f}s)")
             rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": _short(result)})
+            if route_lost is not None:
+                raise route_lost
             if handoff is not None:                 # S3/S5: sign_in or sign_up met what a person must do
                 self._hand_over(handoff)
                 self._flush_frames()
@@ -3353,7 +3381,7 @@ class Scout:
     def _guard_init(self) -> None:
         """The guard over the record's state; a campaign session starts its counts afresh (the seen sets stay)."""
         self._noprog = noprogress.Guard(self.rec.state, self.rec.route_verdicts, objective=self.rec.objective,
-                                        known=self._guard_known())
+                                        known=self._guard_known(), scrub=self._secrets.scrub)
         if self.session_minutes:
             self._noprog.new_session()
 
