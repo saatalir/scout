@@ -153,8 +153,8 @@ def _fetched_in_substitution(text: str) -> bool:
     Each substitution's end and the first fetch after each place are found once (from the right), and whether a
     good substitution can be reached from a place is one table filled from the right."""
     n = len(text)
-    if not n:
-        return False
+    if not n or not _FETCH_RE.search(text) or not _OPEN_RE.search(text):
+        return False                               # nothing fetches, or nothing is substituted
     close = [n] * (n + 1)                          # the first ) or backquote at or after i
     fetch = [n] * (n + 1)                          # the first fetch word starting at or after i
     tick = [n] * (n + 1)                           # the first backquote at or after i
@@ -263,6 +263,8 @@ def literal_data_gone(text: str) -> str:
     """The text with every quoted literal argument of a DATA_COMMANDS command that prints to the screen replaced by
     a placeholder word ('…', or "…" holding no $, backquote or backslash); everything else as written. One pass,
     linear. Only for the hard denials that look for a command word anywhere in a command (`_first_command`)."""
+    if "'" not in text and '"' not in text:
+        return text
     out: list[str] = []
     cmd: list[tuple[str, bool]] = []             # the current command's pieces, and whether each is literal data
     state = {"words": 0, "name": "", "word": [], "redirect": False, "starts": ""}

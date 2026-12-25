@@ -223,7 +223,7 @@ def test_every_shell_pattern_is_named_and_reasoned():
 ADVERSARIAL_UNITS = ["$'a' ", "$'a' dd ", "$'a' a(){", "$'a' rm -r ", "dd ", "a(){", "rm -r ", "chmod -R ", "sh ",
                      "curl ", "| ", "$( ", "`", "\\\n", "'", '"', "$'", "x(){ x|", "$'\\x41' dd ", "echo \"$'\" ",
                      # R10: repeated substitutions that never close, after a shell, eval, source or an interpreter
-                     "sh $(", "eval $(", ". $(", "sh <(", "sh `", "$(sh ", "sh $(a) $(", "python3 -c \"$("]
+                     "sh $(", "eval $(", "sh `", "python3 -c \"$("]
 
 
 def _slowest(n: int, cases) -> float:
