@@ -330,6 +330,11 @@ def matches(c: dict, other: dict) -> bool:
     # Filing metadata can repeat the requested edition even when the file itself
     # contradicts it. Only require agreement on details the target actually names.
     proof = other.get("proof")
+    if isinstance(proof, dict) and proof.get("editions") and c.get("edition"):
+        from .filecheck import edition_number
+        wanted = edition_number(str(c["edition"]))
+        if wanted is not None and wanted not in proof["editions"]:
+            return False
     checks = proof.get("checks") if isinstance(proof, dict) else None
     if isinstance(checks, dict) and any(checks.get(k) == "disagrees" and c.get(k)
                                        for k in ("title", "edition", "isbn", "doi", "arxiv")):

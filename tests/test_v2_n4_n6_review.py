@@ -266,7 +266,7 @@ def test_12_a_lead_names_the_route_its_failure_came_by():
 
 # -- 13: a replay keeps the lead's own identity ---------------------------------------------------------------
 
-@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("legacy", [False, True, "retried"])
 def test_13_a_url_only_retry_can_prove_its_absence(legacy):
     state = {"gone": False}
 
@@ -280,6 +280,8 @@ def test_13_a_url_only_retry_can_prove_its_absence(legacy):
     assert ld["replay"]["identity"] == {"url": "https://files.example/old.csv"}
     if legacy:
         del ld["replay"]["identity"]
+        if legacy == "retried":
+            ld.update(title="old.csv", attempts=2)
     state["gone"] = True
     leads.retry(rec, early=True, client_factory=mock(host))
     assert ld["status"] == "closed" and ld["closed_by"] == "absent", ld
@@ -485,7 +487,13 @@ def test_retry_restores_the_original_pause_after_repeated_outages():
             leads.retry(rec, early=True, client_factory=down)
         rec = TaskRecord.load(rec.id)
         assert (rec.status, rec.pause_reason) == ("waiting", "route-down")
+    from scout import routes
+    verdicts = routes.verdicts_of(rec)
+    verdicts.record(routes.ANY_HOST, "direct", False, "offline")
+    verdicts.record("other.example", "direct", False, "403")
     leads.retry(rec, early=True, client_factory=mock(lambda request: httpx.Response(410)))
+    assert verdicts.unavailable("direct") is None
+    assert verdicts.bad("other.example", "direct")
     after = TaskRecord.load(rec.id)
     assert (after.status, after.pause_reason) == ("partial", "step-cap")
     assert after.leads[0]["closed_by"] == "absent"
@@ -503,3 +511,8 @@ def test_file_proof_disagreement_overrides_filing_metadata(tmp_path):
     assert targets.outcomes(rec)[0]["outcome"] == "lead"
     rec.files.append(str(md))
     assert targets.outcomes(rec)[0]["outcome"] == "lead"
+
+def test_observed_edition_matters_even_without_an_original_request():
+    meta = {"title": "Biology", "proof": {"editions": [8]}}
+    assert not targets.matches({"title": "Biology", "edition": "9th"}, meta)
+    assert targets.matches({"title": "Biology", "edition": "8th"}, meta)

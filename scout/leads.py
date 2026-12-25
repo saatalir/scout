@@ -643,6 +643,12 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
     todo = [ld for ld in open_ones(rec) if automatable(ld) and (early or due(ld, now))]
     if not todo:
         return []
+    if early and rec.state.get("retry_leads_pause") and rec.pause_reason == "route-down":
+        # Re-open the routes that failed to start, preserving every site-specific refusal.
+        from .routes import ANY_HOST
+        for row in rec.route_verdicts:
+            if row.get("host") == ANY_HOST and not row.get("ok"):
+                row["until"] = 0
     scout = Scout(rec, llm=NoModel(), client_factory=client_factory or http_client)
     results: list[dict] = []
     try:
@@ -680,9 +686,15 @@ def _replay(scout: Any, rec: Any, todo: list[dict], results: list[dict], say: Ca
             tool, args = ld["replay"]["tool"], dict(ld["replay"]["args"])
             # Older records kept the original citation on the lead alone. The filing
             # arguments may already contain a title generated from the URL.
-            scout._replay_identity = ld["replay"].get("identity") or {
-                k: ld.get(k) or args.get(k) for k in ("url", "doi", "arxiv")
-            } | {"title": ld.get("title") or args.get("expected_title")}
+            identity = ld["replay"].get("identity")
+            if identity is None:
+                identity = {k: ld.get(k) or args.get(k) for k in ("url", "doi", "arxiv")}
+                title = ld.get("title")
+                generated = replay_for(tool, identity)["args"]["title"]
+                if title == generated == args.get("title") and ld.get("attempts", 0) > 1:
+                    title = None
+                identity["title"] = args.get("expected_title") or title
+            scout._replay_identity = identity
             t0 = time.perf_counter()
             res: Any = None
             for _ in range(RETRY_CALLS):
