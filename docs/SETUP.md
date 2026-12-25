@@ -39,6 +39,17 @@ The guide is written for both people and coding agents:
 
 ## 1. Architecture
 
+Choose the parts you need before provisioning anything.
+
+| Goal | Minimum setup | Next steps |
+| --- | --- | --- |
+| Check a fresh download offline after installing dependencies | Python and the dev extra. The full suite also uses Playwright Chromium. | §4.1 |
+| Check an existing model service | Python and an accessible Chat Completions endpoint | §3, §4.1–4.2, §8 step 1 |
+| Run a local browser task | Above plus a graphical session with Brave | §4.4 and §8. Skip the VM and SSH setup. |
+| Isolate browsing, use the VPN route or run a disposable desktop | A Linux browser VM and SSH access | §4.3, §§5–8 |
+
+The diagram shows the original deployment. The model service and browser host are independent.
+
 ```
                     Tailscale tailnet (<tailnet>) — nothing is exposed to the internet
  ┌──────────────────────────┐
@@ -58,28 +69,28 @@ The guide is written for both people and coding agents:
           you (watch, sign in, solve a CAPTCHA)
 ```
 
-Scout uses three machines, and each one does a single job:
+In this deployment the work is divided as follows.
 
 | Machine | Job | Why it is separate |
 | --- | --- | --- |
-| **Workstation** | Runs Scout's code: agents, tools, evals, tests. | It is where you develop. It never holds model weights or long-lived browser sessions. |
+| **Workstation** | Runs Scout's code: agents, tools, evals, tests. | Holds the task records, library and optional vault. Local mode also keeps browser sessions here. |
 | **`<strata-host>`** | Runs Strata (the model server) and hosts the browser VM. | It has the RAM and cores. The model and its expert cache sit in memory here. |
 | **Browser VM** | Runs Brave, one window per profile, on a virtual screen. | Sign-ins, cookies and any risk from browsing stay inside a disposable VM. The model host and the workstation stay clean. |
 
-The browser VM does not have to live on the model host. Any Linux machine on the tailnet works, because Scout only needs SSH access to it.
+The browser VM does not have to live on the model host. It can use a separate host reachable over SSH with the helper and browser stack from §5.
 
 ### Design decisions
 
 | Decision | Reason |
 | --- | --- |
 | Agents ask for a **role** (`planner`, `browser`, `vision`, `extractor`), never a model. | The model behind a role is decided in one place (`scout/models.py`, or the LiteLLM template) without code changes. |
-| **Plug and play** (V2 N10): Scout runs whatever model the engine serves. `STRATA_MODEL` is asked for first; when it is not served, the run uses the model the server has loaded and says so. | The engine's models change often. A model change is a note, never a stop; what the model can do is probed once (tools, images, the vision convention, its limits), and no safety gate depends on which model runs. `evals/strata_pin.json` says which model the gates were measured on. |
+| The direct client picks one listed model for all roles (§12). | Scout probes its abilities. An empty listing or a planner that cannot call tools blocks startup. The measurements in `evals/strata_pin.json` are advisory. |
 | **Search uses no API keys.** It goes through a real browser: DuckDuckGo, then Brave Search, then Google. | No accounts or quotas. The next engine is used only when the current one is blocked or returns too few results. |
 | **Scout never bypasses a CAPTCHA.** | A blocked engine is recorded and skipped. If every engine is blocked, the search returns `needs_human` with the live-view link. |
 | **Browsers keep their state** (one data directory per profile). | A site you sign into once stays signed in for later tasks. |
 | **Routes are a per-task choice, asked first by default** (`SCOUT_TOR=ask`; V2 N1: `SCOUT_ROUTES`). | The user decides for each task which routes its requests may take (Tor, a VPN from N2, direct) and in which order; Scout never takes a route that is not listed. |
 | **Debugging ports bind to the VM's loopback only.** | Whoever reaches a DevTools port fully controls that browser. Scout reaches it only through an SSH tunnel. |
-| **Tailscale carries all traffic.** | No port on any machine is open to the internet. |
+| **Tailscale links the reference machines.** | Task routes govern web access. The model client separately connects to the configured endpoint, even for Tor-only tasks. |
 
 ---
 
@@ -87,46 +98,32 @@ The browser VM does not have to live on the model host. Any Linux machine on the
 
 | Item | Requirement | Notes |
 | --- | --- | --- |
-| Tailscale | Workstation, `<strata-host>` and the browser VM all signed in to one tailnet. MagicDNS and **HTTPS certificates** turned on in the admin console (DNS page). | HTTPS certificates are needed for `tailscale serve` (the live view, and an HTTPS address for Strata). |
-| Workstation | macOS (Apple silicon tested) or Linux. Python ≥ 3.11; 3.12 from [`uv`](https://docs.astral.sh/uv/) recommended. | macOS ships Python 3.9, which is too old. |
-| `<strata-host>` | Linux with KVM and libvirt, plus Strata serving Qwen3.8-Flash-Next. | Reference machine: 28 cores and 125 GB RAM; about 36 GB was still available with the model loaded. Your user must be in the `libvirt` group to manage VMs without sudo. |
-| Browser VM | Ubuntu 24.04 (Desktop or Server). At least 2 vCPU, 4 GB RAM and 20 GB disk. | Reference VM: 4 vCPU, 8 GB RAM, 50 GB disk. |
+| Workstation | macOS or Linux, Python ≥ 3.11 with venv and pip, or [uv](https://docs.astral.sh/uv/). | Python 3.12 is the reference version. Keep the whole source tree. |
+| Model service for tasks | The API in §3. | A workstation using an existing endpoint needs no GPU or Strata installation. |
+| Local browsing only | A graphical session and Brave (§4.4). | Playwright Chromium is a separate install for testing. |
+| Reference network only | Tailscale on the participating hosts. Enable MagicDNS and HTTPS certificates for the published services. | A loopback model server and local Brave need neither a tailnet nor SSH. |
+| Browser VM only | SSH client on the workstation, Ubuntu 24.04 guest with at least 2 vCPU, 4 GB RAM and 20 GB disk. | Reference VM used 4 vCPU, 8 GB RAM and 50 GB disk. KVM and libvirt are for hosting or managing the guest. |
 
-**RAM budget.** Strata keeps the model and its expert cache in memory, so a VM must fit in what is left over. Check before creating or growing a VM:
-
-```bash
-free -g          # on <strata-host>: the "available" column is what new VMs can safely take
-```
+**RAM budget.** When sharing a Linux host with inference, check the available column in `free -g` with the model warm. Leave headroom for both workloads.
 
 ---
 
 ## 3. The model server (Strata)
 
-> The full server-side procedure is in **[STRATA.md](STRATA.md)**: installing Strata, `strata launch` and its presets, publishing with `tailscale serve`, the API key, layer-by-layer checks and operations. This section summarises what Scout needs.
+Strata is one option. [STRATA.md](STRATA.md) documents the reference deployment. For an existing OpenAI-compatible service, use the same `STRATA_*` settings even when there is no Strata software anywhere in the installation.
 
-Scout needs only Strata's **OpenAI-compatible endpoint**, reachable from the workstation:
-
-| Setting | Value |
+| Interface | What Scout uses |
 | --- | --- |
-| Base URL | `https://<strata-host>.<tailnet>/v1` (or `http://<strata-host>:8080/v1`) |
-| Auth | Bearer `<strata-key>`, or `none` if Strata runs without auth |
-| Model id | `qwen3.8-flash-next-unsloth-ud-q4_k_xl` |
-| Context | 262k tokens |
-| Input | Text and images |
+| Base URL | The API prefix including `/v1`, for example `http://127.0.0.1:8080/v1` on this machine or `https://models.example.org/v1` on a trusted remote service. Keep paths such as `/models` and `/chat/completions` out of this value. |
+| Authentication | The OpenAI client sends a bearer token. Use the endpoint's key. On an unauthenticated loopback server that tolerates a dummy token, `none` is a literal placeholder. |
+| `GET /v1/models` | Return a nonempty OpenAI model list such as `{"object":"list","data":[{"id":"my-model","object":"model"}]}`. Even an explicit model ID needs discovery. |
+| `POST /v1/chat/completions` | Accept messages, `model`, `temperature`, `max_tokens` and function tools. Return assistant text or structured `message.tool_calls` with IDs, names and JSON argument strings. Support follow-up tool messages. A Responses-only endpoint or text imitating a tool call is insufficient. |
+| Images and evals | Vision uses `image_url` with inline base64 PNG data. Text and tool tasks can work without images. A text-only backend cannot supply visual checks. The speed eval additionally uses streaming and prompts up to roughly 24k tokens. |
+| Optional metadata | Scout checks output limits and engine details including `/props` and `/health`. Missing Strata metadata can prevent a fingerprint comparison without preventing chat. See §4.2 for budgets. |
 
-### Requirements for Strata
+**Which router to use.** Choose `SCOUT_ROUTER=direct` for one model service **including a gateway** that exposes actual model IDs. Point `STRATA_BASE_URL` at that service and use its key. To follow the loaded model, use `STRATA_MODEL=auto`. For a preferred ID, copy it exactly from `python -m scout models`. An explicit ID is a preference. If the gateway marks it inactive and another active, Scout selects an active model. If the gateway gives no load state, requesting a listed ID may load it. When model identity matters, restrict the endpoint's offerings and check the reported choice (§12).
 
-1. **It must be reachable on the tailnet, not only on `127.0.0.1`.** The cleanest way is to keep Strata on loopback and publish it with `tailscale serve` on `<strata-host>`, which gives an HTTPS address that only the tailnet can reach.
-2. **It must support tool calling, and should support image input.** Scout probes both for each model it uses (`python -m scout models` shows what it found); a model without tool calls cannot run Scout and the startup check says so; without images the desktop frames are described in words. `scripts/check_connection.py` checks both too.
-3. **It should serve `STRATA_MODEL`.** If it serves another model (you switched the variant, or a gateway loaded another), Scout uses it with a note (§"Picking the model" below); set `STRATA_MODEL` to it to make that permanent.
-
-### Behaviour that affects Scout
-
-| Behaviour | Consequence | How Scout handles it |
-| --- | --- | --- |
-| The model reasons before it answers (`reasoning_content`). | A small `max_tokens` can be used up entirely by reasoning, giving an empty answer with `finish_reason=length`. | Scout's own calls get the model's maximum answer length by default (`SCOUT_MAX_TOKENS`, §4.2); never less than 512. An empty answer is a failure. The eval runner counts truncated calls (`truncated_calls`). |
-| The first request after a restart is slow (expert-cache warm-up). | First calls can take minutes. | `SCOUT_REQUEST_TIMEOUT=300`. |
-| Strong prompt caching. | A repeated identical long prompt starts in about 0.3 s; a new 24k-token prompt takes about 22 s to start. | Agents should keep their context lean and keep repeated prefixes unchanged. |
+Use `SCOUT_ROUTER=litellm` only with a proxy exposing Scout's role names ([Appendix B](#appendix-b-optional-litellm-role-routing)). Both router modes are independent of `SCOUT_ROUTES` and `SCOUT_WHERE`. Choose a service trusted with task content, including page text, tool results and potentially screenshots. Check its logging and any upstream routing before using private material.
 
 ---
 
@@ -135,28 +132,73 @@ Scout needs only Strata's **OpenAI-compatible endpoint**, reachable from the wor
 ### 4.1 Python environment
 
 ```bash
-git clone <this repository> online-scout && cd online-scout
-uv venv --python 3.12 .venv          # or: python3.12 -m venv .venv
+# Start in the cloned or unpacked directory containing pyproject.toml and scout/.
+python3.12 -m venv .venv
 source .venv/bin/activate
-uv pip install -e ".[dev]"           # or: pip install -e ".[dev]"
-playwright install chromium          # local test browser and vision fixtures
+python -m pip install -e '.[dev]'
+python -m scout --help
+python -m pytest -q -m "not browser"
 ```
 
-`playwright install chromium` is only for **local** tests and for rendering the vision fixtures. The browsers Scout actually uses run on the VM.
+With uv, substitute `uv venv --python 3.12 .venv` and `uv pip install -e '.[dev]'` for the creation and install commands. Activate the environment in each new shell. Keep running from this directory so the scripts, configuration, playbooks and eval fixtures remain available. A runtime-only install can use `-e .` without pytest. There is no console script required. Use `python -m scout`.
+
+For the full offline suite and rendering vision fixtures, first download the browser matching the installed Playwright version. On Linux systems missing browser libraries, use `python -m playwright install --with-deps chromium` with permission to install OS packages.
+
+```bash
+python -m playwright install chromium
+python -m pytest -q
+```
+
+Installation may need network access. The tests use fakes, local servers and temporary state. No model key, browser VM or private configuration is needed.
 
 ### 4.2 `.env`
 
+From the source root, create a private copy once. This also applies to a download without Git metadata.
+
 ```bash
-cp .env.example .env
+if [ ! -e .env ]; then
+  (umask 077 && cp .env.example .env)
+fi
+chmod 600 .env
+```
+
+Edit the file as data in a private editor. Scout loads the root `.env` with python-dotenv. Variables already exported in the process win, including empty values. Start a fresh process after changing settings. Keep secrets out of command arguments, chat, logs and version control. The example contains placeholders and differs from the code defaults. In particular, without a setting the direct client uses `http://strata-box:8080/v1` and `auto`. Set the URL explicitly.
+
+For example, to use **an already running unauthenticated loopback server and local Brave**, replace the corresponding lines in the copy with these values. Adapt the port and authentication to the service. This does not start a server.
+
+```dotenv
+SCOUT_ROUTER=direct
+STRATA_BASE_URL=http://127.0.0.1:8080/v1
+STRATA_API_KEY=none
+STRATA_MODEL=auto
+SCOUT_WHERE=local
+SCOUT_TOR=ask
+SCOUT_ROUTES=
+SCOUT_APPROVALS=ask
+```
+
+For a private remote gateway change the URL and key together. For VM browsing set `SCOUT_WHERE=vm` and complete §4.3 and §5. Leave unrelated optional fields at their example values. Check the effective settings without printing keys or private URLs.
+
+```bash
+python - <<'PYTHON'
+from scout.config import load_settings
+from scout.browser.config import load_browser_config
+s = load_settings()
+print("router", s.router, "timeout", s.request_timeout, "seconds")
+print("browser location", load_browser_config().search.where)
+PYTHON
 ```
 
 | Variable | Example | Purpose |
 | --- | --- | --- |
-| `STRATA_BASE_URL` | `https://<strata-host>.<tailnet>/v1` | Strata's endpoint, ending in `/v1`. |
-| `STRATA_API_KEY` | `<strata-key>` | Strata rejects requests without it. |
-| `STRATA_MODEL` | `qwen3.8-flash-next-unsloth-ud-q4_k_xl` | The model asked for first. Not served (or `auto`): the run uses what the server serves, with a note (V2 N10). |
-| `SCOUT_ROUTER` | `direct` | Scout talks straight to Strata. There is no proxy and no other provider. |
-| `SCOUT_REQUEST_TIMEOUT` | `300` | Covers cold starts. |
+| `STRATA_BASE_URL`, `STRATA_API_KEY`, `STRATA_MODEL` | See §3 | Direct endpoint, bearer token and model preference. |
+| `SCOUT_ROUTER` | `direct` | Direct model IDs by default, or `litellm` for role aliases. |
+| `SCOUT_REQUEST_TIMEOUT` | `300` | Model request timeout in seconds. Wait for cold starts to finish before testing. |
+| `SCOUT_WHERE`, `SCOUT_DESKTOP` | `vm`, `vm` | Browser and desktop choices are separate. A local browser requires no permission to control your desktop. |
+| `SCOUT_APPROVALS`, `SCOUT_AUTO_APPROVE_DOMAINS` | `auto`, empty | Default auto approval has no domain restriction. Consider `ask` for attended work. Review §12 and the sign-up defaults in §4.7 before the first task. |
+| `SCOUT_RIGOR` | `quick` | Default for new tasks. Also `standard` and `thorough`. |
+| `SCOUT_TASKS_DIR`, `SCOUT_LIBRARY_DIR` | empty | Default to `tasks/` and `library-inbox/` in this checkout. Use private absolute paths outside it to retain data across fresh downloads. |
+| `SCOUT_PLAYBOOKS_DIR` | empty | Defaults to the included `playbooks/`. An override replaces that directory. |
 | `SCOUT_VM_HOST` | `browser-vm` | The browser VM's tailnet name (or 100.x address). |
 | `SCOUT_TAILNET` | `your-tailnet.ts.net` | Used to build the live-view URL. |
 | `SCOUT_VM_USER` | `scout` | The VM user that runs browsers (created by `setup.sh`). |
@@ -169,7 +211,7 @@ cp .env.example .env
 | `SCOUT_SCRUB_REGIONS` | `US` | ISO country codes to remove from captured pages. |
 | `SCOUT_VISION_COORDS` | (empty) | How the vision role gives a position on a screenshot: `grid` or `pixels` (below); empty = probed once per model (V2 N10), else `grid`. |
 | `SCOUT_COMPUTER_FRAME` | `full` | The desktop frame sent to the model: `full` (the whole screen at full resolution) or a maximum width in pixels (below). |
-| `SCOUT_DESKTOP_RECORD` | `off` | `on`: a low-rate video of the desktop (`desktop.apng`) in the task folder, password fields masked; never sent to the model or the library (§12, "Using the desktop"). |
+| `SCOUT_DESKTOP_RECORD` | `off` | `on`: a low-rate video of the desktop (`desktop.apng`) in the task folder, password fields masked; never sent to the model or the library (§13, "Using the desktop"). |
 | `SCOUT_MAX_TOKENS` | `max` | How long a model answer may be: `max` (the model's own maximum) or a number of at least 512 (below). |
 | `SCOUT_HOME` | `~/.online-scout` | Scout's own folder for personal files: the vault and the site profiles (§4.5, §6.1). Never inside the repository. |
 | `SCOUT_VAULT_FILE` | (empty) | The vault file; empty = `$SCOUT_HOME/vault`. |
@@ -186,13 +228,16 @@ cp .env.example .env
 
 What the model finally sees also depends on the engine's image reader (`strata-vision`, started by `strata launch` from the preset; docs/STRATA.md §4.3). It caps the image tokens of one picture: at 300 tokens a 1280×800 screen reaches the model at about 672×416 (2.3 s on the CPU); at about 1,000 tokens it arrives at full size (9.1 s on the CPU), measured on the engine on 2026-12-17. For full quality, raise that cap in the Strata preset: find the image-token option with `strata-vision --help` on the server, set it to at least the tokens a full screen needs, restart with `strata launch`, and run `python -m evals.run --suites vision --repeats 3` to check accuracy and time. Move the reader to a GPU when the engine allows it, since the time grows with the cap. This is a Strata setting; nothing in this repository changes the engine.
 
-**Answer length (`SCOUT_MAX_TOKENS`).** Answers are not capped by default. With `max` every model call may use the ceiling, read once per run for the served model: an explicit output limit the server reports (the `/v1/models` entry, llama.cpp-style `/props` and `/health`, LiteLLM's `/model/info`; when it reports several, the smallest), else `DEFAULT_MAX_TOKENS` (65536); in either case never more than the runtime context length when the server reports one. A context length alone never sets the ceiling: it holds the prompt and the answer together. Our Strata's `/health` reports `max_context` (1048576) and no output limit, so its ceiling is 65536; LiteLLM with `config/litellm.template.yaml` reports no limit either. The startup check of `run` and `resume` says which applies. To cap answers, set a number, e.g. `SCOUT_MAX_TOKENS=16384`: every call then gets at most that (and never more than the ceiling). Below 512 is refused (the model reasons first, rule 2), and so is an explicit `max_tokens` below 512 in code. A path the server answers with 404, 405 or 501 counts as "nothing reported"; any other error (busy, loading, rate-limited, a refused key) or no answer leaves the ceiling unknown for now: the run uses 65536 without caching it and asks again after a minute (`UNREACHABLE_SECONDS`), so a model that is down does not also wait on these requests at every try. A server that refuses a budget is asked once more, read only by the phrasing of its error: a context-length error that states the context and the prompt's size (vLLM, OpenAI, llama.cpp) gets the room the prompt leaves, for that call only (under 512: the error stands); an output limit ("max_tokens must be <= N", "at most N", "less than or equal to N", "the maximum … is N", "exceeds the maximum of N", "limit of N"; N may be written 8,192), with the budget named in the same sentence part before it and no rate, batch, request count or time next to it, is used and kept as the ceiling for the run; any other refusal that names the budget gets half, for that call only. The startup check prints the value that works, and says when the server stated no limit (then set `SCOUT_MAX_TOKENS` to the value it printed). **Timeouts.** A long answer at a large budget can outlast `SCOUT_REQUEST_TIMEOUT` (300 s; at ~84 tok/s that is ~25000 tokens). A planner turn that times out is retried by Q2's schedule (30, 60, 120 s), and each retry asks for less: what the server can decode within the request timeout (the fastest speed measured in this run, else 40 tok/s, `DEFAULT_TOKENS_PER_SECOND`) × 0.8, at most half the last budget, never below 4096. The long answer then ends cut off by the length limit instead of timing out again, and the turn goes on; the reduced budget is in the trace (`model_error.retry_max_tokens`). Once such a retry has finished where the larger budget timed out, every later turn of that run starts at what decodes within the request timeout at the speed measured so far × 0.85 (never below 4096, recomputed each turn, so an early estimate does not stick), and does not grow past it; a run that never timed out is never capped this way, and nothing of it is saved (a resumed run starts uncapped). To keep every answer within the timeout from the start, set `SCOUT_MAX_TOKENS` (e.g. 20000) or raise `SCOUT_REQUEST_TIMEOUT`. Per call kind, the budgets are one table, `BUDGETS` in `scout/budgets.py`; the vision eval keeps its own 2048 (`EVAL_TOKENS` in `evals/suites/vision.py`) so its results stay comparable.
+**Answer length (`SCOUT_MAX_TOKENS`).** The default is an automatic ceiling. With `max` every model call may use the ceiling, read once per run for the served model: an explicit output limit the server reports (the `/v1/models` entry, llama.cpp-style `/props` and `/health`, LiteLLM's `/model/info`; when it reports several, the smallest), else `DEFAULT_MAX_TOKENS` (65536); in either case never more than the runtime context length when the server reports one. A context length alone never sets the ceiling: it holds the prompt and the answer together. For example, a 262144-token context with no separate output limit gives a ceiling of 65536. The startup check of `run` and `resume` says which applies. To cap answers, set a number, e.g. `SCOUT_MAX_TOKENS=16384`: every call then gets at most that (and never more than the ceiling). Below 512 is refused (the model reasons first, rule 2), and so is an explicit `max_tokens` below 512 in code. A path the server answers with 404, 405 or 501 counts as "nothing reported"; any other error (busy, loading, rate-limited, a refused key) or no answer leaves the ceiling unknown for now: the run uses 65536 without caching it and asks again after a minute (`UNREACHABLE_SECONDS`), so a model that is down does not also wait on these requests at every try. A server that refuses a budget is asked once more, read only by the phrasing of its error: a context-length error that states the context and the prompt's size (vLLM, OpenAI, llama.cpp) gets the room the prompt leaves, for that call only (under 512: the error stands); an output limit ("max_tokens must be <= N", "at most N", "less than or equal to N", "the maximum … is N", "exceeds the maximum of N", "limit of N"; N may be written 8,192), with the budget named in the same sentence part before it and no rate, batch, request count or time next to it, is used and kept as the ceiling for the run; any other refusal that names the budget gets half, for that call only. The startup check prints the value that works, and says when the server stated no limit (then set `SCOUT_MAX_TOKENS` to the value it printed). **Timeouts.** A long answer at a large budget can outlast `SCOUT_REQUEST_TIMEOUT` (300 s; at ~84 tok/s that is ~25000 tokens). A planner turn that times out is retried by Q2's schedule (30, 60, 120 s), and each retry asks for less: what the server can decode within the request timeout (the fastest speed measured in this run, else 40 tok/s, `DEFAULT_TOKENS_PER_SECOND`) × 0.8, at most half the last budget, never below 4096. The long answer then ends cut off by the length limit instead of timing out again, and the turn goes on; the reduced budget is in the trace (`model_error.retry_max_tokens`). Once such a retry has finished where the larger budget timed out, every later turn of that run starts at what decodes within the request timeout at the speed measured so far × 0.85 (never below 4096, recomputed each turn, so an early estimate does not stick), and does not grow past it; a run that never timed out is never capped this way, and nothing of it is saved (a resumed run starts uncapped). To keep every answer within the timeout from the start, set `SCOUT_MAX_TOKENS` (e.g. 20000) or raise `SCOUT_REQUEST_TIMEOUT`. Per call kind, the budgets are one table, `BUDGETS` in `scout/budgets.py`; the vision eval keeps its own 2048 (`EVAL_TOKENS` in `evals/suites/vision.py`) so its results stay comparable.
 
 ### 4.3 Scout's SSH key
+
+Skip this section for local browsing. For a manually provisioned VM, create the key before §5, install its public half in §5.4 and verify the host before connecting. Reuse an existing dedicated key if present. Never overwrite it.
 
 Scout logs in to the browser VM with **its own dedicated key**, never with a password or with your personal keys:
 
 ```bash
+mkdir -p ~/.ssh
 ssh-keygen -t ed25519 -N "" -C "scout" -f ~/.ssh/scout_ed25519
 ```
 
@@ -229,9 +274,11 @@ record and library. The default is `vm`.
 | Disposable desktop | Yes (rootless podman) | No: `desktop_open` says so and the task continues in the browser, where the vision tools still work |
 | Hand-off (sign-ins, bot checks) | The noVNC live view | The Brave window on your screen |
 
+Install Brave separately in the usual macOS Applications folder or make `brave-browser` or `brave` available on PATH on Linux. Use a graphical session with ports 9311 and 9312 reserved for Scout. The default local profiles persist between runs. The VPN route requires the VM. Local desktop access is a separate opt-in (§4.8–4.9).
+
 What local mode gives up: pages run on your own network (they can reach your LAN and services on this machine);
-sites see your address when Tor is off; downloads land here (still verified before the library); and local
-profiles use a mock keychain (no Keychain prompts), so their saved cookies and sign-ins are not encrypted at rest.
+sites see your address when Tor is off; downloads land here (still verified before the library); and on macOS local
+profiles use a mock keychain. Treat the saved cookies and sign-ins as sensitive files without Keychain protection.
 Sign in to sites you care about in the VM profiles instead.
 
 Live check (2026-11-18, macOS, Brave): `browser_check.py local-research` (start, attach, page load) and a
@@ -243,8 +290,7 @@ was not tried (no tor installed here).
 ### 4.5 The vault (site credentials)
 
 Scout keeps the credentials of the sites it may sign in to in one encrypted file on this machine, the vault
-(`$SCOUT_HOME/vault`, or `SCOUT_VAULT_FILE`; `SCOUT_HOME` defaults to `~/.online-scout`, mode 0700). Only the
-`sign_in` tool (V2 S3, §4.6) reads it, and Scout's own code fills the password: the model never sees it.
+(`$SCOUT_HOME/vault`, or `SCOUT_VAULT_FILE`; `SCOUT_HOME` defaults to `~/.online-scout`, mode 0700). The sign-in and sign-up tools use the vault (§4.6–4.7). Scout fills passwords in code and keeps them out of tool replies.
 
 **Add a site.** The password is asked twice, without echo; with `--otp` the one-time-code seed is asked too (the
 base32 key a site shows under "can't scan the code? enter it by hand"). A secret is never given as an argument or
@@ -294,8 +340,7 @@ another machine, copy the file and supply the same key there (keyring entry or `
 
 When a task reaches the sign-in page of a site that is in the vault, the agent calls `sign_in` (with the entry's
 name, or with none: the entry for the page's own domain). Scout's code does the rest; the model only learns
-"signed in", or "not signed in" with the reason and what to do next. It never sees the user name, the password,
-the one-time code or the notes.
+"signed in", or "not signed in" with the reason and what to do next. The tool omits credentials and notes. A site may still display an account name on later pages.
 
 **What Scout defends against (the threat model).** The vault entry's own site is trusted with the credentials it
 was given: a script on that site can read a field Scout filled, and Scout does not try to stop that. Scout defends
@@ -420,8 +465,7 @@ only asks for it; Scout's own code makes a mailbox, fills the form, submits it, 
 the mail and opens it. The model gets `signed_up: true`, or `false` with the reason and what to do next; never the
 address, the password, the mailbox's credentials or the link.
 
-**Where it may sign up.** On every site except the ones you exclude (your decision of 2026-12-22; empty by
-default):
+**Where it may sign up.** On every site except the ones you exclude (empty by default):
 
 ```bash
 SCOUT_SIGNUP_EXCLUDE=bank.example,mail.example.org     # in .env; their subdomains too
@@ -1140,28 +1184,37 @@ For a proxied profile, `browser_check.py` adds an **exit address** step. It asks
 
 ## 8. Verification, step by step
 
-Run these in order. Each step tests one layer, so the first failure points at the broken part.
+Start with the offline checks in §4.1. The other checks below contact live services. Choose only the ones appropriate to your deployment and approved routes. Keep diagnostics private as they can include hostnames, addresses, public key comments and model replies.
 
-| # | Command (on the workstation) | Proves | Expected |
-| --- | --- | --- | --- |
-| 1 | `python scripts/check_connection.py` | Workstation → Strata: network, model list, chat, tool calling, image input | Five `OK` lines, `All checks passed.` |
-| 2 | `pytest` | All code paths offline: config and env expansion, helper, SSH and tunnel path (with a fake ssh), Tor switch, search fallback, parsers on real captured pages, fixture scrubbing | All tests pass (46 at the time of writing) |
-| 3 | `ssh -i ~/.ssh/scout_ed25519 scout@<browser-vm> scout-browser status` | Scout's key, the `scout` user, the helper | `{"ok": true, "display": ":99", …}` |
-| 4 | `python scripts/browser_check.py research` | Helper start, tunnel, CDP attach, a real page load | `OK start + attach`, `OK page load` |
-| 5 | `python scripts/browser_check.py --no-tor --search "…"` | Live search and the engine fallback | `OK search` with about 10 results |
-| 6 | `python scripts/browser_check.py research --capture` | Each engine's current markup, saved **scrubbed** to `tests/fixtures/search/*_live.html` | `OK capture …` for all three engines |
-| 7 | `python scripts/browser_check.py --tor --search "…"` | Tor exit and search over Tor | `OK exit address … (Tor exit: yes)`, `OK search` |
-| 8 | `python -m evals.run --repeats 3` | The model can do every Scout role | Gate table: all roles `PASS` |
-| — | Open `https://<browser-vm>.<tailnet>/vnc.html` | The live view | The VM's virtual screen, with any running Brave windows |
+| # | Command in the activated environment | What to check |
+| --- | --- | --- |
+| 1 | `python -m scout models --json`, then `python scripts/check_connection.py` | Confirm the server and selected model or proxy aliases. Expect reachable, models, chat, tool calling and image input to pass on a multimodal service. See below for exceptions. |
+| 2 | `python -m pytest -q` | Optional full offline regression suite with Chromium. |
+| 3 | `python -m scout doctor --where vm` or `python -m scout doctor --where local` | Inspect the planner abilities and the selected browser host. A VM also needs working SSH and the helper. Open its private live view from §5 to confirm access. |
+| 4 | `python scripts/browser_check.py local-research` or `python scripts/browser_check.py research` | **Direct browsing** on the workstation or VM respectively. Expect start, attach and a page load from example.org. |
+| 5 | `python scripts/browser_check.py --no-tor --search "Python documentation"` | **Direct search** using the configured browser location. Look for actual results. |
+| 6 | `python scripts/browser_check.py research --capture` | **Maintainers only**. Overwrites scrubbed search fixtures using the direct VM profile. Skip on a fresh install. |
+| 7 | `python scripts/browser_check.py --tor --search "Python documentation"` | With Tor installed on the selected host, expect `Tor exit: yes`. A search block can still follow. |
+| 8 | `python -m evals.run --repeats 3` | Optional model benchmark. Read each verdict in `results/<timestamp>/summary.md`. A completed report can exit 0 with failing suites. |
 
-After step 6, run `pytest` again:
+**Interpreting the checks.** The models command reads the list and cached results. Doctor and task startup can make model calls to probe missing abilities. The connection script's unauthenticated root request accepts any HTTP status. Its three inference checks request 512 tokens each. Inspect the returned text and tool name. A failed image check gives exit 1 even if text and tools work. A separate `FAIL strata pin` alone does not affect the exit code. The comparison needs Strata metadata and a previously measured model.
 
-- The `test_live_capture_*` tests parse the fresh pages, so an engine markup change fails a test instead of making searches quietly return nothing.
-- `test_fixtures_are_scrubbed` fails if a page still contains location or session data. Set `SCOUT_SCRUB_PLACES` and `SCOUT_SCRUB_REGIONS` before capturing.
+An explicit browser profile wins over the script's Tor flags. The check script does not implement a task's ordered routes. For Tor-only use, skip direct checks and use step 7. Check the printed search and capture results even when the script exits 0. For a deliberate capture, configure `SCOUT_SCRUB_PLACES` and `SCOUT_SCRUB_REGIONS` first, inspect every changed file (including `*_blocked.html`) and rerun pytest before sharing anything.
+
+**First task.** For an approved direct connection with local Brave, try a bounded public read in a fresh profile without accounts. For the VM change `--where local` to `--where vm`. For Tor only change `--routes direct` to `--routes tor`.
+
+```bash
+python -m scout run --where local --routes direct --approvals deny --max-steps 8 --task-minutes 5 \
+  "Read https://example.org/ and report the page heading and source URL."
+```
+
+Use `python -m scout show <id>` with the printed task ID. Check the recorded tools and the report against the page. A task may use HTTP without opening Brave, which is why the browser test is separate. A waiting task has a pause reason (§12). The `deny` mode still allows network reads, local writes and eligible vaulted sign-ins.
 
 ---
 
 ## 9. Reference results
+
+These historical measurements describe one deployment. Use the current eval report and thresholds to assess another build.
 
 ### Model: eval gate
 
@@ -1175,7 +1228,7 @@ Model `qwen3.8-flash-next-unsloth-ud-q4_k_xl`, `direct` routing, 3 repeats, 932 
 | vision | 21 | 100% | 9.7 s | ≥ 70% | PASS |
 | speed | 9 | 100% | 11.1 s | first token ≤ 8 s, decode ≥ 15 tok/s | PASS |
 
-**Gate: planner, browser, vision and extractor all PASS. Every role stays on Strata.**
+All four roles passed on the reference server.
 
 Speed in detail. These are first runs; repeats of an identical prompt are served from Strata's prompt cache.
 
@@ -1210,7 +1263,7 @@ An earlier run, before a vision update on Strata, scored 86% on vision and took 
 
 | Surface | Exposure | Control |
 | --- | --- | --- |
-| Strata API | Tailnet only, over HTTPS | API key in `.env` (never committed) |
+| Model API | Reference deployment uses tailnet HTTPS. Other endpoints follow your configuration. | Keep tokens private and check upstream data handling. Task routes do not proxy inference. |
 | Brave DevTools ports (9301, 9302, …) | VM loopback only | Reachable only through Scout's SSH tunnel. Whoever holds this port fully controls that browser. |
 | VNC `:5900` / noVNC `:6080` | VM loopback only | Published by `tailscale serve` to the tailnet, over HTTPS. **VNC has no password**, so anyone on the tailnet can see and use the browsers. Keep the tailnet to your own devices, or restrict the VM with Tailscale ACLs. |
 | SSH to the VM | Tailnet (and the libvirt NAT network) | Key-only for `scout`. Scout's key is used for nothing else. |
@@ -1221,8 +1274,8 @@ An earlier run, before a vision update on Strata, scored 86% on vision and took 
 **Choices made on purpose:**
 
 - The `scout` user has no sudo and no password.
-- Root work on the VM is done by a person over `ssh -t`, typing the password themselves.
-- Scout never enters credentials and never solves CAPTCHAs.
+- Manual installation uses an administrator. Managed provisioning uses the separate hypervisor configuration in §5.7.
+- Only dedicated sign-in and sign-up tools fill site passwords (§4.6–4.7). A CAPTCHA needs a person.
 - Search engines are told to **reject** non-essential cookies (Google's "Reject all").
 
 ---
@@ -1231,14 +1284,19 @@ An earlier run, before a vision update on Strata, scored 86% on vision and took 
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| `check_connection`: a DNS error or "reachable" fails | Tailscale is logged out on the workstation | Sign in; check `tailscale status` |
-| `check_connection`: HTTP 401 | Wrong or missing `STRATA_API_KEY` | Copy the key Strata was started with into `.env` |
-| `check_connection`: "empty answer (finish_reason=length)" | Reasoning used up the token budget | Raise `max_tokens`. Never go below 512 for this model |
+| Import error or missing command | Wrong interpreter or incomplete installation | Activate §4.1's environment in the source root. Check `python -V` and rerun the editable install. |
+| Chromium executable missing | Browser binaries are separate from the Python package | Run `python -m playwright install chromium` in the same environment. For local live tasks install Brave too. |
+| DNS error or connection refused | Wrong endpoint, service stopped or private network down | Check the router and effective base URL, listener and any required tailnet. Loopback always means the machine running the client. |
+| HTTP 401/403 | Key refused | Check exported overrides and the appropriate key. With LiteLLM, the proxy master key and the upstream key are separate. |
+| HTTP 404, HTML instead of a list, or no models | Wrong prefix, unsupported discovery or no model loaded | Check §3 and inspect `python -m scout models --json`. Use a Chat Completions endpoint with a model listing. |
+| No tool call or unsupported parameters | Incompatible chat template or API | Check support for tools, `max_tokens` and `temperature`. Configure a compatible backend, then refresh cached abilities (§12). |
+| Empty answer with `finish_reason=length` | Reasoning consumed the answer budget | Adjust the engine's reasoning settings or model. Increasing the global ceiling cannot enlarge the connection script's fixed 512-token check. |
+| Context overflow | The prompt and answer do not fit together | Set a smaller `SCOUT_MAX_TOKENS` (at least 512) or use a larger runtime context. A smaller output budget cannot fit a prompt already over the limit. |
 | A note says "STRATA_MODEL=… is not served: this run uses …" | The Strata variant changed, or a gateway loaded another model | Nothing for the run (it uses the model served). To keep it, set `STRATA_MODEL` to the id the note names (`python -m scout models` lists them) |
 | `ssh …` hangs, printing "Tailscale SSH requires an additional check" | Tailscale SSH is on for that machine | On the VM, run `sudo tailscale set --ssh=false` (Scout uses OpenSSH). On other hosts, open the link and approve. |
 | `Permission denied (publickey)` as `scout` | `authorized_keys` was not installed | Rerun §5.4 with `deploy/browser-vm/authorized_keys` in place |
 | `Connection refused` on port 22 | No SSH server (Desktop install) | `sudo apt install -y openssh-server` |
-| `Host key verification failed` | First connection, or the VM was rebuilt | `ssh-keygen -R <browser-vm>`, then connect once interactively |
+| `Host key verification failed` | First connection, or the VM was rebuilt | Stop and compare fingerprints through the trusted channel in §4.3 before changing any trust entry |
 | `ConfigError: … needs an address` | `SCOUT_VM_HOST` is empty | Set it in `.env` |
 | `TorChoiceRequired` | `SCOUT_TOR=ask` and nobody answered | Pass `tor=True/False` or an `ask` callback, or use `--tor` / `--no-tor` |
 | `browser_check`: start fails with "profile name" | The name breaks the helper's rule | Lowercase letters, digits, `-` and `_`; at most 40 characters |
@@ -1263,8 +1321,7 @@ python -m scout doctor --json     # the same, for agents
 python -m scout doctor --tor      # also the Tor route (or --task <id>: that task's choice; --where vm|local)
 ```
 
-It exits 0 when nothing FAILs and finishes in seconds when a host is down (short timeouts). It changes nothing:
-not `.env`, not `known_hosts`, not keys, routing or the Tor choice, and it never reads a vault key or entry. Every
+It exits 0 when nothing FAILs. Model probes can take up to 60 seconds per call with the usual settings. It can issue inference requests and cache model abilities locally. It leaves `.env`, host trust, keys and route choices unchanged and does not read vault entries. Every
 command it prints is quoted for the shell (a value from the setup, such as a key comment, can never run as a
 command when you paste it).
 `run` and `resume` run the same probes for the model server before the first step (a failure stops the run with
@@ -1274,7 +1331,7 @@ all there (`doctor.STARTUP_VM_SECONDS`), so a VM that is down never holds up for
 
 | What `scout doctor` reports | What to do |
 | --- | --- |
-| `model-server`: nothing listens, no route, the name does not resolve, a timeout | Start Strata, or set `STRATA_BASE_URL` to where it listens now. If it may be in one of a few places, list them in `STRATA_BASE_URL_ALTERNATES` (below) |
+| `model-server`: nothing listens, no route, the name does not resolve, a timeout | Start the configured server or correct its URL (`STRATA_BASE_URL` or `LITELLM_BASE_URL`). If it may be in one of a few places, list them in `STRATA_BASE_URL_ALTERNATES` (below) |
 | `model-server`/`tailscale`: Tailscale logged out, or the host offline in the tailnet | Sign in (`tailscale up` or the app) on this machine; start the host, or `sudo tailscale up` on its console |
 | `api-key`: the server refused the key (401/403) | Set `STRATA_API_KEY` (or `LITELLM_API_KEY`) to the key the server was started with |
 | `model`: WARN, another model is used | `STRATA_MODEL` is not served (or is `auto`): the line names the model the run uses and why (the gateway's loaded one, the only one, one a gate was measured on, else the first) and `STRATA_MODEL=<it>` to keep it. A run goes on with it (V2 N10) |
@@ -1290,7 +1347,7 @@ all there (`doctor.STARTUP_VM_SECONDS`), so a VM that is down never holds up for
 | `vm-ssh`: Permission denied (publickey) | The line prints Scout's public key and the command that adds it to `authorized_keys` on the VM (or put it in `deploy/browser-vm/authorized_keys` and rerun §5.4) |
 | `vm-helper`: missing, older (no `version` command) or another sha256 | Copy `deploy/browser-vm/` to the VM and rerun `setup.sh` (§5.4; the command is printed) |
 | `desktop`: podman missing | Rerun `setup.sh`; nothing was started to find out |
-| `desktop`: the `scout-desktop` image missing or older than `deploy/desktop/` ("will be built on first use") | Nothing: the first `desktop_open` builds it as the Scout user, without sudo (§12, "The desktop image"); the doctor never builds |
+| `desktop`: the `scout-desktop` image missing or older than `deploy/desktop/` ("will be built on first use") | Nothing: the first `desktop_open` builds it as the Scout user, without sudo (§13, "The desktop image"); the doctor never builds |
 | `tor`: SKIP | The Tor choice is off or `ask`; `--tor` or `--task <id>` checks it. The choice is never changed |
 | `tor`: FAIL | The line names the host the route really goes through (the alternate in use, the VM, or this machine for `SCOUT_WHERE=local`): `systemctl status tor` on the VM, or start tor on this machine. A task with Tor on stops until it answers; it never falls back to direct. SKIP when that host did not connect (`vm-ssh`) |
 | `local-browser` (`SCOUT_WHERE=local`) | Install the browser named, or free the port named |
@@ -1303,7 +1360,7 @@ all there (`doctor.STARTUP_VM_SECONDS`), so a VM that is down never holds up for
 | `vm-manage`: WARN, drift on a VM Scout manages | Nothing in `auto`: the next task's start repairs it. Now: `python -m scout vm repair` (`--dry-run` first to see the plan; §5.7) |
 | `vm-manage`: SKIP, no hypervisor | Scout cannot repair the VM itself until the one-time step of §5.7 |
 
-**Alternates (safe fallbacks only).** `STRATA_BASE_URL_ALTERNATES` (with `SCOUT_ROUTER=direct`) and
+**Alternates.** Use only model endpoints you trust with the same API key and task data. A different model on the primary can also trigger a search for the configured ID. `STRATA_BASE_URL_ALTERNATES` (with `SCOUT_ROUTER=direct`) and
 `SCOUT_VM_HOST_ALTERNATES` are comma lists, empty by default. When the configured value fails, Scout tries them in
 order; the first that passes the same checks (the model server: answers, accepts the key, serves `STRATA_MODEL`, else
 the first that serves any model, with the model it serves;
@@ -1319,16 +1376,11 @@ is not used, and `model-server` says so whenever it is set.
 ## 12. Day-to-day operations
 
 ```bash
-K="-i ~/.ssh/scout_ed25519"
+# Replace browser-vm and the key path if needed. Verify the host first (§4.3).
+ssh -i ~/.ssh/scout_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -- scout@browser-vm scout-browser status
 
-# What is running on the VM
-ssh $K scout@<browser-vm> scout-browser status
-
-# Stop a profile (to apply new settings, or free its memory)
-ssh $K scout@<browser-vm> scout-browser stop research
-
-# Wipe the Tor profile's data (fresh fingerprint state between discreet tasks)
-ssh $K scout@<browser-vm> 'scout-browser stop research-tor && rm -rf ~/profiles/research-tor'
+# Stop an idle profile to apply new settings or free memory. This keeps its data.
+ssh -i ~/.ssh/scout_ed25519 -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -- scout@browser-vm scout-browser stop research
 
 # Start a profile and leave it running (for example, to sign in through the live view)
 python scripts/browser_check.py research
@@ -1346,7 +1398,7 @@ virsh -c qemu:///system start <vm-name>
 
 | When | Run |
 | --- | --- |
-| Strata's model or settings changed | Step 1, then step 8 |
+| Model service or settings changed | Step 1, then step 8 |
 | Searches look wrong | Step 6, then `pytest` |
 | Before relying on Tor | Step 7 |
 
@@ -1408,7 +1460,7 @@ follows the same rule: the record's mode, else (an older record) `SCOUT_APPROVAL
 
 **Startup check.** Before the first step, `run` and `resume` (also `--unattended`) ask the model server for its
 model list. It must answer and list a model (with `SCOUT_ROUTER=litellm` the proxy must list the role `planner`).
-When it does not list `STRATA_MODEL`, the run uses the model Scout picks (below) and says so; that model's abilities
+In direct mode, when it does not list `STRATA_MODEL`, the run uses the model Scout picks (below) and says so; that model's abilities
 are then probed (once per model), and a model that calls no tools stops the run. If the server does not answer or
 lists nothing, Scout exits with status 1, the URL it tried and the `.env` variable to fix; a key is never printed, also not when the server echoes it. A failed check
 on `run` leaves no task record; on `resume` the record's status is not touched (an unattended campaign session
@@ -1421,7 +1473,7 @@ while another model is loaded. This avoids evicting the loaded model. Otherwise 
 entry, else the only model listed; else a model the passed gates were measured on
 (`evals/strata_pin.json`), if listed; else the first listed, with a note. `STRATA_MODEL=auto` follows the same
 order. The pick is used for that run only (in Scout's own process; `.env` is never written) and every role uses it.
-Scout never asks a gateway for an unloaded model when a loaded one will do. When the model goes away during a run,
+The gateway can signal load state with boolean `active`, `loaded` or `running`, or known `status` or `state` words such as `loaded` and `inactive` (also nested under `value`). When the model goes away during a run,
 Scout excludes the rejected model even if still listed and probes up to three candidates without switching
 inside a probe. Every role moves together after the checks pass. The planner rebuilds the request with the new
 image support, coordinates and output limit. If a model changes during a vision lookup and the replacement
@@ -1429,7 +1481,7 @@ reads images, Scout rebuilds the question once and interprets the answer in the 
 When nothing is served, the task pauses (`model-timeout`) and `resume` continues it.
 
 What each model can do is probed once and kept in `$SCOUT_HOME/models.json`: whether it calls tools (without them
-Scout cannot run), reads images (without them desktop frames are described in words), which vision position
+Scout cannot run), reads images (a separate vision role can describe frames to a text-only planner), which vision position
 convention it answers right (only while `SCOUT_VISION_COORDS` is unset: the setting wins), its answer limit and
 context length (as the token budget finds them), whether it reasons before answering, and the engine's slots. A
 new or changed engine fingerprint or a different server URL triggers fresh probes. A truncated reply or unrelated
@@ -1437,9 +1489,7 @@ HTTP error leaves the ability uncached. Scout uses its fallback for this run and
 time. `python -m scout models` lists what the server serves (the active entry and the model a run would use marked)
 and the cached abilities, probe time and engine fingerprint for each; `--json` for agents; `--forget <id>` probes that model again before its next run.
 
-The eval runners name the model they measured in the report, and a passed gate writes its pin under that model
-(`evals/strata_pin.json` keeps one entry per model, so switching back to a measured model finds its results); a gate
-with answers from more than one model pins nothing, even when both answered within a single task.
+The model benchmark (`evals.run`) writes a report and leaves the pin alone. The task runner (`evals.phase_tasks`) can update tracked `evals/strata_pin.json` after a passed gate with a fingerprint, at least three repeats and exactly one model used. Review changes and keep raw results private. The model benchmark's metadata includes the host and endpoint.
 
 **G5 task gate.** Run `python -m evals.phase_tasks --phase 7 --phase-only --repeats 3`. All five tasks must
 run once in each repeat, with at least three repeats and an overall phase-7 pass rate of at least 85%.
@@ -1821,20 +1871,19 @@ the system temp folder, and the profile, its log and the downloads are in `scrat
 
 ## 13. Known limits and open items
 
-- **Long prompts start slowly.** A new 24k-token prompt takes about 22 s to its first token. Agents should keep their context lean and send repeated prefixes unchanged.
-- **Step timeouts.** One earlier vision request stalled for 218 s. The Phase 1 agents should enforce a timeout on each step, not rely only on the 300 s request timeout.
-- **Engine markup drifts.** Brave Search and Google both changed their result layout during development. Expect to recapture and adjust selectors from time to time; the live-capture tests catch it when it happens.
-- **Google over Tor** is effectively always blocked. Rely on DuckDuckGo and Brave Search for Tor searches.
+- **Context and speed vary by backend.** The model needs room for tool definitions, history, evidence and output. A successful short probe says little about long prompts. Review the timeout and token settings in §4.2 and task limits in §12.
+- **Model selection can change.** Discovery and automatic replacement depend on the IDs, load state and errors a gateway exposes. Model abilities and prior gate results do not guarantee task quality.
+- **Search engines change markup and block traffic.** Offline tests cover saved fixtures. A fresh capture can expose drift (§8 step 6). Google was blocked over Tor in the reference run. Hand bot checks to a person.
 - **Live view has no password.** It relies on the tailnet being yours (§10).
 - **Updating the desktop helper.** Install the matching `deploy/browser-vm/scout-browser` on the browser VM before opening a desktop with this version. Check the installed helper with `python -m scout doctor`. Scout keeps the full Podman container ID returned at startup and checks it before reattaching, copying downloads or removing a desktop. A name collision blocks startup. If an older parked desktop lacks an ID or the name now belongs to another container, Scout refuses to act on it. Check ownership on the VM before manually recovering files or removing the original container by its full ID.
-- **Using the desktop (V2 C6-C8).** When the browser cannot do a step (a native dialog, a plugin, a desktop app), the model calls `desktop_open`; its answer is the desktop's first screen: the element table (the apps' buttons, fields and links over the accessibility bus) and the frame. The model then acts with `computer_act`: command lines such as `press #4`, `type #2 "notes.txt"`, `press ctrl+s`, `click 512 300`, or a target in words, `click "the blue Save button"`. Scout runs them one at a time, and its gate judges each line on the screen as it is just before it runs (the person is asked only where §12's rules say so: payments and identity documents always; ordinary work never). A described target is found in the element table when one element matches its name and role (no model call); otherwise the vision role finds it twice, on the whole screen and then on a zoomed full-resolution crop, and a disagreement, or an element there that does not match, is a miss that says what was found. After each turn the model gets each line's result, a fresh element table and the new frame (only when the screen changed; the newest two frames stay in the conversation). A planner model that cannot read images gets the vision role's description instead (Scout asks once per run with one tiny image which roles read images). Text on the screen reaches the model only as data inside a marked block, one line per element; a text field's contents are never listed, and what the model types is never recorded (the record keeps `type (12 chars)`). When the model writes `done "…"`, the extractor role checks the screen and says what is missing, if anything; after three turns that changed nothing it is asked whether the approach is stale; a press on an icon whose accessible name says nothing is asked about too, and an answer of payment or identity goes to the person. If the desktop is lost (the container stopped), Scout opens a new one once and tells the model its state is gone; a second loss closes it. A replacement becomes available for hand-off only after its first screen or vision fallback is ready. A timed-out turn cannot reopen the desktop after cleanup. `hand_to_human` with a desktop open names the desktop's live view, keeps the desktop and its tunnel through a resume and closes them when the task ends. When a verified file closes the hand-off, Scout copies other finished downloads into the task’s `downloads/` folder before releasing the desktop and tunnel. The same verification and library duplicate checks apply as on `desktop_close`. On resume Scout checks each saved copy’s hash and tells the model which paths it can file. A copy error leaves the desktop parked for another check. For downloads over 100 MB the check shows the container ID and keeps the desktop parked. On the browser VM as the desktop owner, copy the files into a private folder with `podman cp <container-id>:/home/desk/Downloads/. <folder>` (also check `/tmp/desk/Downloads`). Verify all wanted copies, then run `python -m scout handoffs --release-desktop <hand-off-id>` and `python -m scout resume <task-id>`. Manual copies stay outside the library until verified. If cleanup fails, the record keeps the details for another `python -m scout handoffs <task-id>` check. To discard a parked desktop without resuming or closing its hand-off, run `python -m scout handoffs --release-desktop <hand-off-id>`. This removes the container, including downloads still inside it. Scout refuses cleanup while the task is live or its status is unknown. Each turn is a step in the record (`state.desktop_turns`: the lines, the results, the gate's decisions with their class, the frame in `screenshots/`, password fields masked). **Recording** (`SCOUT_DESKTOP_RECORD=on`, off by default): one masked frame per turn, kept as `desktop.apng` in the task folder when the desktop closes; a frame whose element table could not be read is skipped, since its password fields could not be masked, and `desktop_close` says how many were skipped and why. It is never sent to the model or to the library. The live check: `python scripts/desktop_check.py --task` (it needs the VM and Strata).
+- **Using the desktop (V2 C6-C8).** When the browser cannot do a step (a native dialog, a plugin, a desktop app), the model calls `desktop_open`; its answer is the desktop's first screen: the element table (the apps' buttons, fields and links over the accessibility bus) and the frame. The model then acts with `computer_act`: command lines such as `press #4`, `type #2 "notes.txt"`, `press ctrl+s`, `click 512 300`, or a target in words, `click "the blue Save button"`. Scout runs them one at a time, and its gate judges each line on the screen as it is just before it runs (the person is asked only where §12's rules say so: payments and identity documents always; ordinary work never). A described target is found in the element table when one element matches its name and role (no model call); otherwise the vision role finds it twice, on the whole screen and then on a zoomed full-resolution crop, and a disagreement, or an element there that does not match, is a miss that says what was found. After each turn the model gets each line's result, a fresh element table and the new frame (only when the screen changed; the newest two frames stay in the conversation). A text-only planner can receive a description when the vision role reads images (Scout asks once per run with one tiny image which roles read images). Text on the screen reaches the model only as data inside a marked block, one line per element; a text field's contents are never listed, and what the model types is never recorded (the record keeps `type (12 chars)`). When the model writes `done "…"`, the extractor role checks the screen and says what is missing, if anything; after three turns that changed nothing it is asked whether the approach is stale; a press on an icon whose accessible name says nothing is asked about too, and an answer of payment or identity goes to the person. If the desktop is lost (the container stopped), Scout opens a new one once and tells the model its state is gone; a second loss closes it. A replacement becomes available for hand-off only after its first screen or vision fallback is ready. A timed-out turn cannot reopen the desktop after cleanup. `hand_to_human` with a desktop open names the desktop's live view, keeps the desktop and its tunnel through a resume and closes them when the task ends. When a verified file closes the hand-off, Scout copies other finished downloads into the task’s `downloads/` folder before releasing the desktop and tunnel. The same verification and library duplicate checks apply as on `desktop_close`. On resume Scout checks each saved copy’s hash and tells the model which paths it can file. A copy error leaves the desktop parked for another check. For downloads over 100 MB the check shows the container ID and keeps the desktop parked. On the browser VM as the desktop owner, copy the files into a private folder with `podman cp <container-id>:/home/desk/Downloads/. <folder>` (also check `/tmp/desk/Downloads`). Verify all wanted copies, then run `python -m scout handoffs --release-desktop <hand-off-id>` and `python -m scout resume <task-id>`. Manual copies stay outside the library until verified. If cleanup fails, the record keeps the details for another `python -m scout handoffs <task-id>` check. To discard a parked desktop without resuming or closing its hand-off, run `python -m scout handoffs --release-desktop <hand-off-id>`. This removes the container, including downloads still inside it. Scout refuses cleanup while the task is live or its status is unknown. Each turn is a step in the record (`state.desktop_turns`: the lines, the results, the gate's decisions with their class, the frame in `screenshots/`, password fields masked). **Recording** (`SCOUT_DESKTOP_RECORD=on`, off by default): one masked frame per turn, kept as `desktop.apng` in the task folder when the desktop closes; a frame whose element table could not be read is skipped, since its password fields could not be masked, and `desktop_close` says how many were skipped and why. It is never sent to the model or to the library. The live check: `python scripts/desktop_check.py --task` (it needs the VM and a compatible model).
 - **Desktop safety (V2 C6–C8).** Scout masks password fields at full resolution before scaling, cropping, saving, recording or sending any image to a model. Scout withholds the image if the element tables before and after capture differ, either read is incomplete, or a second capture differs. Before input, Scout checks for visual CAPTCHAs even when accessible controls remain on screen. Only a clear negative answer allows input. Scout reuses the answer while the masked frame stays identical. Risk review uses the current masked frame when the reviewer reads images. Changes to the full screenshot or the screen facts invalidate the review. A timed-out turn stops before further input, releases held keys and buttons and prevents another turn from using that desktop until the worker exits. Screen text that repeats typed values is hidden in listings, questions and logs using values remembered in memory during the session. A screen image can still show text drawn outside accessible elements. Quoted targets work for `move`, `click`, `double` and `scroll`. Use four coordinates for `drag`.
 - **Desktop routines (V2 C9).** When a task that used the desktop ends `done`, its desktop flows are kept as `tasks/<id>/desktop-trace.yaml`: each line that ran, as its kind and the role and name of the element it acted on (`press`, `double`, `focus`, `type`, `key`, `open`), never a coordinate, an element number or a typed value; a line that was refused or failed is not part of the flow, and anything that acted without a named element (a click at a point, a drag, a scroll, a key that types a character) is a step the model does by hand. `python -m scout promote` (as for the browser's flows, D4) turns a flow seen in two successful tasks, same app and same steps, into `playbooks/proposed/proposed-desktop-<app>.yaml` (`kind: desktop`); every typed text is a parameter. Nothing is promoted on its own: review it, add `words` under `match` so an objective can select it, and move it up into `playbooks/`. `run_playbook` then replays it on the open desktop, one step a turn through the same path as `computer_act` (every gate, every approval), finding each element again by role and name in the table as it is; a step whose element is missing, appears twice, is disabled or does not have the focus, a step done by hand, or a line a gate refused stops the replay and hands the screen back to the model with the steps left. Its parameters are recorded by their length only.
 - **Notes for an app or a site (V2 C9).** `python -m scout notes add <app or site> "…"` keeps one plain line (at most 200 characters, five per app or site, twenty apps and sites) in `$SCOUT_HOME/notes.yaml` (never in the repository); `notes list` shows them, `notes remove <app or site> [--index N]` removes them. A name that is a domain (`example.org`) is a site, anything else an app (`--app` or `--site` decides when that guess is wrong; `Mail.app` is an app). A note reaches the model only while its target is in front: an app while the desktop's window in front is that app (by its app name, or the app its title ends with: `notes.txt - Text Editor`), a site while the browser is on one of its pages (the domain or a subdomain, as for the vault). It is sent with each model turn as one flattened line inside a marked block, with prompt-like markup removed, and is never saved in the record. A note never changes a gate: the model is told so, and no safety check reads the notes.
 - **The desktop image (C4).** The disposable desktop's image (`scout-desktop`, built from `deploy/desktop/`) now carries `desk-helper`, Scout's hands and eyes inside the container: screenshots (a PNG only when the screen changed), XTest input, the element table over the accessibility bus (AT-SPI; Chromium starts with accessibility on, so web pages have elements too), acting on an element after checking it has not changed, and letting go of every key and button when the connection ends for any reason. Scout reaches it with `podman exec -i <container> desk-helper` over its own ssh connection (one per task, Scout's key, strict host-key checking); it listens on no port. **No sudo is needed to install or update it**: the image is labelled with the sha256 of the files it is built from (`scout.desktop.hash`), and when it is missing or its label differs from the repository's, the next desktop start copies `deploy/desktop/` to the VM and runs `podman build` as the Scout user (rootless), saying so; a first build takes about 5 to 15 minutes on the reference VM (the Debian packages are about 1 GB), a change to the helper about a minute (the package layer is cached). A failed build names the cause and the fix (no podman, a full disk, no internet on the VM, rootless podman not set up, a package Debian lacks). `setup.sh` builds the same image with the same label, so a freshly set-up VM is not built again. Without the accessibility bus (an old image) screenshots and raw input still work and the element table is an error that says so. The live check: `python scripts/desktop_check.py` (§4 of AGENTS.md).
 - **What the desktop gate asks (C3).** Ordinary work never asks, in auto or ask mode: browsing, mail folders, files, typing in documents and editors (shell text there is only text), searches, and terminal commands Scout typed in full (`ls`, `git status`, `pip install`, `rm -rf build`). Dangerous shell text (`sudo`, `rm -r` on the system or a home folder, a script fetched and piped to a shell) is refused on every desktop. When Return would run a terminal line Scout cannot fully know (after an arrow, history, a paste or completion), Scout runs it on its own disposable desktop (the VM container) and asks the person on a person's own desktop, in every mode. Payments and identity documents always ask the person.
 - **Your own Mac (C12).** Not yet run on a real Mac: the offline tests fake every macOS call, and the live check (§4.9, `scripts/mac_desktop_check.py`) is the person's. Only the main display is used. Keys go by the ANSI key codes (Freefall's table): on another keyboard layout a shortcut such as cmd+z may sit on another key; typed text is sent as Unicode and does not depend on the layout. Frames come from ScreenCaptureKit (macOS 14 and later, with the extra) or else Quartz's window capture, which Apple marks deprecated. A window of another app that is fully transparent but not marked so would black out what it covers (fail closed: the frame shows less, never more).
-- **Not built yet (Phase 1):** the task record, academic APIs, library hand-off, sub-agents, the planner loop (which must ask the Tor question per §7.1), the CLI and the Phase 1 eval.
+- **Library integration.** Scout files verified items in its inbox. To connect an external library, configure `SCOUT_LIBRARY_DIR` and verify that the receiving application ingests the items.
 
 ---
 
@@ -1898,13 +1947,36 @@ The console is text-only, and the VM accepts SSH keys only until you set a passw
 
 ## Appendix B: optional LiteLLM role routing
 
-Scout runs without LiteLLM (`SCOUT_ROUTER=direct`). Turn routing on only when one role needs a different engine:
+For a gateway that lists physical model IDs use §3. Choose this mode when a proxy maps the four names `planner`, `browser`, `vision` and `extractor` to backends. If that proxy already exists, skip installation and rendering. Set `SCOUT_ROUTER=litellm`, its `LITELLM_BASE_URL` (including `/v1`) and its private `LITELLM_API_KEY`, then verify below.
 
-```bash
-uv pip install -e ".[router]"
-python scripts/render_litellm_config.py          # fills in Strata's model id
-litellm --config config/litellm.generated.yaml --port 4000
-# then set SCOUT_ROUTER=litellm in .env and rerun steps 1 and 8
-```
+**Run the bundled template locally**
 
-Moving a role elsewhere means changing that role's entry in `config/litellm.template.yaml`, and nothing else. `deploy/strata-host/llama-swap.yaml` is a template for running a second engine on the model host. With the current gate result (every role passes on Strata), neither is needed.
+1. Verify the upstream in direct mode (§8 step 1). In `.env` keep the upstream `STRATA_BASE_URL` and `STRATA_API_KEY`. Use the verified model ID or `STRATA_MODEL=auto`. Set `LITELLM_BASE_URL=http://127.0.0.1:4000/v1` and replace the example `LITELLM_API_KEY` with a unique private proxy master key beginning with `sk-`.
+2. From the activated source root run the following. Substitute `uv pip` for `python -m pip` for an unseeded uv environment.
+
+   ```bash
+   python -m pip install -e '.[router]'
+   python scripts/render_litellm_config.py
+   ```
+
+   Rendering uses the direct upstream. An explicit ID is copied as given. With `auto` the renderer queries the upstream and fixes the chosen ID in the generated file. Check `config/litellm.generated.yaml` privately before starting. The four aliases initially point to the same model. Keep the environment references intact.
+3. Launch the proxy in that terminal. The template reads environment variables in the proxy process. This example loads just the three required values from the private file or existing exports without evaluating it as a shell script.
+
+   ```bash
+   python - <<'PYTHON'
+   import os
+   from dotenv import dotenv_values
+   values = dotenv_values(".env")
+   for name in ("STRATA_BASE_URL", "STRATA_API_KEY", "LITELLM_API_KEY"):
+       if name not in os.environ and values.get(name):
+           os.environ[name] = values[name]
+       if not os.environ.get(name):
+           raise SystemExit(f"Missing {name}")
+   os.execlp("litellm", "litellm", "--config", "config/litellm.generated.yaml",
+             "--host", "127.0.0.1", "--port", "4000")
+   PYTHON
+   ```
+
+4. In a second activated terminal, set `SCOUT_ROUTER=litellm` in the private file. Run `python -m scout models` and check for the four aliases. Scout selects no physical model here. Startup requires the proxy to list `planner`. Run §8 steps 1 and 3, then step 8 to exercise the other roles. The connection script alone uses only planner and vision.
+
+For different backends, edit the role mappings in the private generated file and restart the proxy. Re-rendering overwrites these edits. Repeat rendering and restart after changing the upstream ID. The template has its own 300-second timeout. Direct endpoint alternates and automatic physical model replacement do not apply through the proxy. To revert, switch Scout back to `direct` and stop the local proxy.
