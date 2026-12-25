@@ -894,7 +894,7 @@ python -m scout profile remove mybank        # removes the entry; prints where t
 - **Tor:** a task never leaves its route. A task with Tor on moves only to a site profile that goes through Tor,
   and a task with Tor off only to one that does not. When the only site profiles for a page go the other way, the
   task stays where it is (the tool result says why, and the refusal is kept as a denial hint); adding a site profile
-  for the site based on the profile of its route (`--base research-tor`) unlocks it. A `--slot` that contradicts the task's Tor choice, or names no site
+  for the site based on the profile of its route (`--base research-tor`) unlocks it. A `--slot` whose route is absent from the task’s list, or names no site
   profile, is refused before the task starts.
 
 **Signing in once:** put the site in the vault and let a task sign in (`sign_in`, §4.6): it moves to the site
@@ -952,11 +952,15 @@ A task may list more than one route, in the order to try them: `SCOUT_ROUTES=tor
 | `vpn` | V2 N2: an HTTP proxy (the host name in CONNECT: nothing resolved here) over an SSH tunnel to the VPN container on the VM, which leaves only through PIA (§7.4) | The container ensured (started or pulled when needed, its tunnel up), then one CONNECT through the SSH tunnel to the proxy's own loopback; nothing reaches another site |
 | `direct` | From this machine, with its own address | Nothing to open: always available |
 
-**How a route is chosen.** Every listed route that passed its check is opened. Each request takes the first listed route not known to be bad for its host. A refusal (403, 429, 451) or a connection failure is a "failed" verdict for that host and route, held for 30 minutes; any other answer below 500 is "worked", held for 6 hours. A failed GET goes on to the next listed route at once; a POST does not (it is never sent twice). The verdicts are kept in the task's record (`route_verdicts`). With `tor` alone nothing ever goes direct: Tor down at the start, or its tunnel failing to open, ends the run as `waiting` with pause reason `route-down`; resume it when Tor is back (`python -m scout doctor --task <id>` checks it).
+**How a route is chosen.** Scout opens the listed routes that passed their checks and uses the first one that works for each host. A connection failure or an explicit refusal of Tor or VPN exits can move a GET, HEAD or OPTIONS request to the next listed route. An ambiguous refusal, a bot challenge or a legal restriction stops fallback. A 429 pauses the host across routes for its Retry-After period, or 60 seconds when none is given. A 503 with Retry-After keeps its maintenance delay. An explicit `retry-leads --early` can recheck that outage while a 429 still blocks requests. On direct-only tasks an explicit subscriber-only document counts toward the two-file refusal limit. A bot challenge still stops the host. Scout never automatically retries a POST or follows a redirect that would repeat its body.
+
+The task keeps route verdicts in `route_verdicts`. Success lasts six hours and a failure normally lasts 30 minutes. On a Tor connection error Scout checks the SOCKS listener again to distinguish a lost tunnel from an unreachable destination. With only Tor listed, tunnel loss pauses the task as `waiting` with reason `route-down`. Resume it when Tor is back. Lead replay checks previously unavailable routes again and preserves current host verdicts.
+
+A fixed `--slot` may use any route the task lists. The browser stays on the slot’s route and VPN region. If that route fails its startup check, Scout pauses and checks it again on resume. The HTTP tools retain the task’s original route order.
 
 **The browser** goes the first listed route that has a browser profile and passed its check (`research-tor` for tor, `research-vpn` for vpn, `research` for direct), for the whole run. With `SCOUT_WHERE=local` there is no vpn browser profile (the VPN runs on the VM only): the browser takes the next listed route, and the tools' HTTP still goes through the VM's VPN. **The desktop container and your own mailbox (IMAP)** can only go directly: they are used only when the task lists `direct`.
 
-**Route notes (N3).** When a run ends, what it learned about each host (the route that worked or failed there, a 429's requested spacing, paths that were not there, hosts that refused files) is kept in `$SCOUT_HOME/route-notes.json`, with a confidence that halves with time (a failed route after 3 days, a working one after 14) and is dropped below 0.2. A later task that meets the host (a search result, a page, a download) gets those notes as a hint for the model; a note about a route the task does not list is shown as not usable. A note never changes the routes or any gate.
+**Route notes (N3).** When a run ends, what it learned about each host (the route that worked or failed there, a 429's requested spacing, paths that were not there, hosts that refused files) is kept in `$SCOUT_HOME/route-notes.json`, with a confidence that halves with time (a failed route after 3 days, a working one after 14) and is dropped below 0.2. A later task that meets the host (a search result, a page, a download) gets those notes as a hint for the model; a note about a route the task does not list is shown as not usable. Notes are advisory. A historical wait never blocks a new task. Refusals keep their observation time across saves and continuations. Scout removes registered secrets before shortening text and omits notes with sensitive host or path keys.
 
 ```bash
 python -m scout routes show                 # every host's notes, with confidence and age
@@ -970,9 +974,17 @@ kept in memory (never your own tabs; cookies, `Authorization` and token-like fie
 When the model calls `api_query`, the extractor role proposes a recipe (the endpoint, what each parameter means, where
 the results are); Scout checks it against what was captured, then verifies it: the values the page used must give the
 items the page shows, and the next page (or another sort) must give a different answer. A verified recipe is then
-replayed on the task's routes (Tor alone: through Tor); an API that needs the page's session is called from inside
-Scout's own page, on its own origin only, so no cookie leaves the browser. A bot check, a CAPTCHA, a 401/403 or a 429
-stops the API of that host for the rest of the task. Verified recipes are kept per site in
+replayed on the task's routes. Verification and replay use **GET only**. Direct requests carry no cookies or
+authentication and stop at the first response, including redirects. A 401 on a call that originally carried
+credentials can trigger a same-origin request inside Scout's own page. Both paths reject redirects. Bot checks
+and refusals stop API use of the host for the task. Rate limits expire after the current wait.
+Capture and replay accept up to 16,000,000 decoded bytes per answer. For passive capture, Scout skips compressed,
+chunked and unknown-length responses because the browser would have to buffer the whole decoded body.
+Replay reads a bounded stream and keeps rate-limit headers even for oversized answers.
+Scout keeps captures with their original
+document and reuses the values from one matching listing request before applying explicit parameter changes.
+The step summary shows whether Scout learned or reused a recipe and whether it ran directly or in the page.
+Verified recipes are kept per site in
 `$SCOUT_HOME/api-recipes.json` (templates only: never your search terms), and one that worked in two tasks is offered
 to the model when its site comes up; a recipe that stops fitting the site is dropped and learnt again. Nothing to set.
 
@@ -1024,14 +1036,25 @@ health check reconnects by itself, usually within a minute or two.
 resumed task, its sign-ins and its site profiles keep one exit country; gluetun's reconnects stay inside the region
 (a reconnect changes the server, never the country). The run's start says which region and why. The rules, the first
 that applies deciding: your `SCOUT_VPN_REGION` (one PIA region name, e.g. `SCOUT_VPN_REGION="DE Frankfurt"`: your
-override, it always wins); the task's own region; a region the model asked for before the route first opened; PIA's
-region in the VM's own country, else the nearest one (Scout learns the VM's country once, by one request from the VM
-to an address-echo service; only the country and a rounded position are kept, in `$SCOUT_HOME/vpn.json`); else
-gluetun's own choice, then fixed for the task from the country it connected in. **The model may ask for another
-region** (the tool `vpn_region`, only in a task that lists vpn): when a page says it is not available in the current
-country, or the task is about one country's content; at most 2 changes a task, each recorded with its reason; never
-a way around a site that refuses the VPN (that is the next listed route). A name gluetun does not know is reported
-with PIA's choices in the container's log (`podman logs scout-vpn-<region>` on the VM).
+override, it always wins; any of the 215 names the pinned gluetun image knows, case ignored, else it is refused with
+the closest names); the task's own region; the region of the task's `--slot` (a site profile based on one region's
+profile); a region the model asked for before the route first opened; PIA's region in the VM's own country, else the
+nearest one (Scout learns the VM's country once, by one request from the VM to an address-echo service; only the
+country and a rounded position are kept, in `$SCOUT_HOME/vpn.json`, never in a task's record: it says "chosen by
+proximity"); else gluetun's automatic choice connects once, and the country it reports gives the task's region, whose
+own container is then used (a task never runs on the automatic container, whose country changes at each reconnect).
+Every region has its own two ports on the VM, for good. **The model may ask for another region** (the tool
+`vpn_region`, only in a task that lists vpn, never in a sub-agent): when a page says it is not available in the
+current country, or the task is about one country's content; at most 2 changes a task, each recorded with its reason,
+and counted only once the new region's container is up. If the task already has a VPN browser, Scout opens a
+guarded tab in the new profile before closing the old session. A failed launch leaves the old session in place. Never a way around a site that
+refuses the VPN: a 403, 429 or 451 to the vpn browser marks the host, the browser does not open it again on the vpn in
+any region, including on a redirect. A VPN refusal can move HTTP tools to another listed route. Bot challenges, 451s and active waits stop
+fallback. The shipped VPN profile sends loopback page requests through the proxy too. Restart existing VPN browsers
+to pick up the new launch flag. At most 3 VPN containers run on the VM.
+Scout starts one at a time there (a lock on the VM, for every Scout process) and never removes one a live task or
+another Scout process is using. Each client holds a shared lock on the VM over SSH for each container in use.
+This also protects tasks whose clients have separate Scout homes. Closing the connection releases the lock.
 
 **How to check.**
 

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
 from urllib.parse import quote, urlparse
@@ -254,7 +255,9 @@ def migrate_state(state: dict) -> None:
     """Older records keyed these maps by free text, which the secret scrubber never touches."""
     hosts = state.get("refusing_hosts") or {}
     for host in list(hosts):
-        if not host.startswith("host:"):
+        if host.startswith("#") and len(host) == 65:
+            hosts["host:" + host[1:25]] = hosts.pop(host)
+        elif not host.startswith("host:"):
             hosts[host_key(host)] = {**hosts.pop(host), "host": host}
     downloads = state.get("downloads_in_progress") or {}
     for url in list(downloads):
@@ -275,10 +278,15 @@ class Refusals:
         host = host_of(url)
         if why and host:
             h = self.hosts.setdefault(host_key(host), {"host": host, "count": 0, "why": []})
+            h["at"] = time.time()
             h["count"] += 1
             if why not in h["why"]:
                 h["why"].append(why)
         return why
+
+    @staticmethod
+    def hidden(host: str) -> str:
+        return "#" + hashlib.sha256(host.encode()).hexdigest()
 
     def skip(self, url: str) -> str | None:
         h = self.hosts.get(host_key(host_of(url)))

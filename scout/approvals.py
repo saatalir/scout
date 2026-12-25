@@ -133,7 +133,8 @@ PAYMENT_PLAIN: dict[str, tuple[str, ...]] = {
 NOT_PAYMENT = re.compile(r"(?<!\w)(sort order|order by|in order to"
                          # a sort control: "Order: Best matches. Change the order", "Reverse order", "Order: newest"
                          r"|change the order|reverse order|(?:ascending|descending) order"
-                         r"|order (?:best|most|least|newest|oldest|latest|relevance|date|ascending|descending|asc|desc)"
+                         r"|order (?:best matches(?: change the order)?|most cited|newest|oldest|latest|"
+                         r"relevance|date|ascending|descending|asc|desc)$"
                          r")(?!\w)")
 ORDER_VERB_BEFORE = re.compile(r"(?<!\w)(place|confirm|submit|complete|finali[sz]e)( (the|your|my))? $")
 
@@ -363,6 +364,10 @@ def payment_text(text: str, *, amounts: bool = False, field: bool = False) -> bo
     "order" does not count in a form field's own descriptor, `field`)."""
     if CARD_TOKEN.search(text or ""):
         return True
+    # Judge the quoted label independently so the trailing page URL cannot extend a sort label.
+    click = re.fullmatch(r'Click ["“]([^"”]+)["”] on (.+)', text or "", re.S)
+    if click:
+        return any(payment_text(part, amounts=amounts, field=field) for part in click.groups())
     n = _without_other_orders(normalise(text))
     if field:
         n = BARE_ORDER.sub(" ", n)

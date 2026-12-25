@@ -361,3 +361,17 @@ def test_stalled_publication_reports_uncertainty_and_can_finish_later(monkeypatc
         release.set()
         assert done.wait(10)
     assert library.find_existing(url=URL)["title"] == "Sample"
+
+
+def test_tor_loss_during_range_reads_propagates(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from scout.net import TorUnavailable
+
+    def down(*args):
+        raise TorUnavailable("tunnel closed")
+
+    monkeypatch.setattr(fetch.web, "fetch_range", down)
+    with pytest.raises(TorUnavailable):
+        fetch.fetch(None, URL, tmp_path, state_dir=tmp_path / "parts")
+    with pytest.raises(TorUnavailable):
+        fetch._Call.more_after(SimpleNamespace(client=None, url=URL, p=SimpleNamespace(have=12)), "no trailer")

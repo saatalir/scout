@@ -190,6 +190,9 @@ class TaskRecord:
         with self._lock():                        # Q7: one writer at a time for this record object
             if self.__dict__.get("_frozen"):
                 return                            # given up by its parent (a stalled part): it writes nothing more
+            for refusal in (self.state.get("refusing_hosts") or {}).values():
+                if isinstance(refusal, dict):
+                    refusal.setdefault("at", self.updated)  # legacy observations keep their original age
             self.updated = time.time()
             # S3: the secrets sign_in used in this task never reach the file, nor stay in memory (scout/redact.py)
             # Free text only (scrub_record): never the id, the status, a key, a path or a tool name; incremental.
@@ -198,6 +201,11 @@ class TaskRecord:
             from .redact import of_record
             secrets = of_record(self)
             if secrets is not None:
+                from .tools.locations import Refusals
+                hosts = self.state.get("api_blocked") or {}
+                for host in list(hosts):
+                    if secrets.contains(host):
+                        hosts[Refusals.hidden(host)] = hosts.pop(host)
                 secrets.scrub_record(self)
             self.dir.mkdir(parents=True, exist_ok=True)
             # A temporary name of this writer's own (two processes or threads never share one), then atomic.

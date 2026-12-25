@@ -598,6 +598,10 @@ def test_an_api_query_that_returns_only_seen_results_is_stale():
     # The orchestrator's link between N11 and N12 (2026-12-23): api_query's results count like a paper search's.
     from scout import progress
     assert progress.novelty_for("api_query").name == "papers"
+    guard = progress.Guard({})
+    for page, site, expected in [(1, "a", P.NEW), (2, "a", P.STALE), (3, "b", P.NEW)]:
+        result = {"site": site, "results": [{"id": "42"}], "next_parameters": {"page": page + 1}}
+        assert guard.judge(P.Call("api_query", {}, result, True), step=page).verdict == expected
 
 
 # -- the second-model review of N12 (GPT Sol, 2026-12-25) --------------------------------------------------------------

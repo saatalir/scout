@@ -100,11 +100,11 @@ def main() -> int:
         if not st.image:
             vpn.pull(host, print)
         line(True, "image", vpn.IMAGE.split("@")[0] + " (pinned by digest)")
-        if a.region and not vpn.known(a.region):
-            line(False, "region", f"{a.region!r} is not in scout/vpn.py's REGIONS; closest: "
-                 f"{', '.join(vpn.closest(a.region))}")
+        if a.region and not vpn.canonical(a.region):
+            line(False, "region", f"{a.region!r} is no region the pinned gluetun image knows (scout/vpn.py "
+                 f"REGION_ORDER); closest: {', '.join(vpn.closest(a.region))}")
             return 1
-        choice = vpn.Choice(a.region, "asked", "--region") if a.region else vpn.choose(None, host)
+        choice = vpn.Choice(vpn.canonical(a.region), "asked", "--region") if a.region else vpn.choose(None, host)
         region = choice.region
         line(True, "region", choice.said())
         done = vpn.ensure(host, region, print)

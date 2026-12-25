@@ -147,7 +147,7 @@ def test_complete_keeps_the_tasks_routes_in_order_and_their_verdicts():
     from scout import complete as cmp
     from scout import leads as ledger
     old = TaskRecord.create("Find the dataset", routes=["tor", "direct"])
-    old.route_verdicts = [{"host": "example.org", "route": "tor", "ok": False, "evidence": "403", "at": 1.0}]
+    old.route_verdicts = [{"host": "example.org", "route": "tor", "ok": False, "evidence": "403", "at": 1.0, "until": 1801.0}]
     old.leads = [{"id": "l1", "what": "the dataset", "url": "https://example.org/d.zip", "reason": "outage",
                   "status": "open", "attempts": 1, "retry_at": 0}]
     old.status, old.pause_reason = "partial", "step-cap"
@@ -156,3 +156,8 @@ def test_complete_keeps_the_tasks_routes_in_order_and_their_verdicts():
     new = cmp.make(old.id)
     assert new.routes == ["tor", "direct"]
     assert new.route_verdicts == old.route_verdicts
+    from scout.routes import Verdicts
+    v = Verdicts(new.route_verdicts, clock=lambda: 1800)
+    assert v.order(new.routes, "example.org") == ["direct", "tor"]
+    v.clock = lambda: 1802
+    assert v.order(new.routes, "example.org") == new.routes

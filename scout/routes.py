@@ -251,7 +251,8 @@ class Verdicts:
     in place, so saving the record while another thread records is safe. Thread-safe."""
 
     def __init__(self, rows: list[dict] | None = None, clock: Callable[[], float] = time.time,
-                 paths: list[dict] | None = None):
+                 paths: list[dict] | None = None, scrub: Callable[[str], str] = str):
+        self.scrub = scrub
         self.rows = rows if rows is not None else []
         self.paths = paths if paths is not None else []      # N3: dead paths (404, 410), for the route notes
         self.clock = clock
@@ -259,7 +260,7 @@ class Verdicts:
 
     def dead_path(self, host: str, path: str, status: int) -> None:
         """N3: a GET that found nothing there (no query kept: only the path)."""
-        row = {"host": (host or "").lower(), "path": (path or "/")[:200], "status": int(status),
+        row = {"host": (host or "").lower(), "path": self.scrub(path or "/")[:200], "status": int(status),
                "at": round(self.clock(), 3)}
         with self._lock:
             if any(r.get("host") == row["host"] and r.get("path") == row["path"] for r in self.paths):
@@ -267,11 +268,16 @@ class Verdicts:
             if len(self.paths) < MAX_DEAD_PATHS:
                 self.paths.append(row)
 
-    def record(self, host: str, route: str, ok: bool, evidence: str, seconds: float | None = None) -> dict:
+    def record(self, host: str, route: str, ok: bool, evidence: str, seconds: float | None = None,
+               *, stop: int | None = None, refused: bool = False) -> dict:
         now = self.clock()
         hold = seconds if seconds is not None else (WORKED_SECONDS if ok else FAILED_SECONDS)
         row = {"host": (host or ANY_HOST).lower(), "route": route, "ok": bool(ok),
-               "evidence": str(evidence)[:EVIDENCE_CHARS], "at": round(now, 3), "until": round(now + hold, 3)}
+               "evidence": self.scrub(str(evidence))[:EVIDENCE_CHARS], "at": round(now, 3), "until": round(now + hold, 3)}
+        if refused:
+            row["refused"] = True
+        if stop:
+            row["stop"] = stop
         with self._lock:
             for i, r in enumerate(self.rows):
                 if r.get("host") == row["host"] and r.get("route") == route:
@@ -320,10 +326,20 @@ def socks_greets(url: str, timeout: float = CHECK_SECONDS) -> str | None:
     through it."""
     u = urlparse(url)
     try:
+        end = time.monotonic() + timeout
         with socket.create_connection((u.hostname, u.port), timeout=timeout) as s:
             s.settimeout(timeout)
             s.sendall(b"\x05\x01\x00")
-            reply = s.recv(2)
+            reply = b""
+            while len(reply) < 2:
+                left = end - time.monotonic()
+                if left <= 0:
+                    return "SOCKS greeting timed out"
+                s.settimeout(left)
+                chunk = s.recv(2 - len(reply))
+                if not chunk:
+                    return "SOCKS greeting ended early (EOF)"
+                reply += chunk
     except OSError as e:
         return f"{type(e).__name__}: {e}"
     if reply == b"\x05\x00":
@@ -372,6 +388,15 @@ def choose(rec: Any, problems: dict[str, str | None]) -> dict[str, str | None]:
     if not usable:
         raise unavailable_error(routes, problems)
     browser = next((n for n in usable if ROUTES[n].browser and _profile_configured(n)), None)
+    if getattr(rec, "slot", None):
+        from .browser.config import load_browser_config
+        from .site_profiles import profile_route
+        cfg = load_browser_config()
+        if rec.slot not in cfg.profiles:
+            raise RouteUnavailable(f"site profile {rec.slot} is unavailable")
+        browser = profile_route(cfg, rec.slot)
+        if browser not in usable:
+            raise RouteUnavailable(f"--slot {rec.slot} needs {browser}: {problems.get(browser) or 'route not listed'}")
     if browser is None:
         rec.state.pop("browser_route", None)
     else:
@@ -398,7 +423,9 @@ def verdicts_of(rec: Any) -> Verdicts:
     """The task's verdict table, one object per record (kept on it, never saved)."""
     v = rec.__dict__.get("_verdicts")
     if v is None or v.rows is not rec.route_verdicts:
-        v = Verdicts(rec.route_verdicts, paths=rec.state.setdefault("route_dead_paths", []))
+        from .redact import scrub
+        v = Verdicts(rec.route_verdicts, paths=rec.state.setdefault("route_dead_paths", []),
+                     scrub=lambda text: scrub(getattr(rec, "dir", None), text))
         rec.__dict__["_verdicts"] = v
     return v
 

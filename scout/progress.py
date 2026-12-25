@@ -318,6 +318,10 @@ def _papers(seen: Seen, c: Call) -> tuple[str, str]:
     for p in found:
         keys = paper_keys(p) or [norm_url(p.get("url"))]
         strong = [k for k in keys if k.startswith(("doi:", "arxiv:"))]
+        if c.tool == "api_query" and p.get("id") not in (None, ""):
+            key = f"api:{r.get('site', '')}:{p['id']}"
+            keys.append(key)
+            strong.append(key)
         # a DOI or arXiv id decides when the record has one: two records titled "Editorial" with different DOIs are
         # two works. The title (or the URL) decides only for a record without either.
         fresh = not any(seen.has("paper", k) for k in (strong or keys) if k)
@@ -469,7 +473,8 @@ class Guard:
     """The no-progress guard over one task's `state["progress"]`."""
 
     def __init__(self, state: dict, verdict_rows: list | None = None, *, objective: str = "",
-                 known: Any = (), clock: Callable[[], float] = time.time):
+                 known: Any = (), clock: Callable[[], float] = time.time, scrub: Callable[[str], str] = str):
+        self.scrub = scrub
         self.st: dict = state.setdefault("progress", {})
         for k, v in (("streak", 0), ("recent", []), ("stale_steps", 0), ("counted", 0), ("guessed", {}),
                      ("paused", {}), ("actions", []), ("said", []), ("queries", []), ("pages", []),
@@ -611,7 +616,7 @@ class Guard:
         answered = _response_url(call) or asked
         if s in DEAD_STATUS:
             from .routes import Verdicts
-            Verdicts(self.verdict_rows, paths=self.state.setdefault("route_dead_paths", [])).dead_path(
+            Verdicts(self.verdict_rows, paths=self.state.setdefault("route_dead_paths", []), scrub=self.scrub).dead_path(
                 host_of(answered), urlsplit(answered).path, s)
             if before.unseen_url:
                 host = host_of(before.unseen_url)
