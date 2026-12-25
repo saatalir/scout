@@ -1544,7 +1544,11 @@ def main(argv: list[str] | None = None) -> int:
                     rec = fresh
                 rec.approvals = task_mode
                 rec.save()
-                live.enter_context(liveness.running(rec.dir, steps=len(rec.steps)))   # Q3: run.json while it runs
+                from .vms import VmError
+                try:
+                    live.enter_context(liveness.running(rec.dir, steps=len(rec.steps)))
+                except VmError as e:
+                    _startup["vm_pause"] = str(e)
             print(f"Task {rec.id} ({_routes_mod().shown(rec.routes)}, rigor {rec.state.get('rigor', 'quick')})")
             print(f"Approvals: {policy.mode}" + {
                 "auto": " (Scout approves; payments and identity documents still ask the person)",

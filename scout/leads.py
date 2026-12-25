@@ -635,9 +635,13 @@ def cmd_retry(a: Any) -> int:
             print(f"Task {rec.id}: no automatable lead is due.")
             return 0
         from .net import TorUnavailable
+        from .vms import VmError
         try:
             with liveness.running(rec.dir, steps=len(rec.steps)):
                 out = retry(rec, early=a.early, notify=print)
+        except VmError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
         except TorUnavailable as e:
             print(f"error: Tor is this task's route and it is not available: {e}", file=sys.stderr)
             return 1

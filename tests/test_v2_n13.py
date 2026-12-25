@@ -43,7 +43,7 @@ TAILNET_STATE = "TAILNET-NODE-KEY-n13-1111"        # the tailnet's state: never 
 IMAGE = json.dumps({"image": "ubuntu-24.04", "firstboot": True, "packages": ["openssh-server"]}).encode()
 SYSTEM_TOOLS = ("sh", "bash", "cat", "mktemp", "rm", "tar", "cut", "wc", "tr", "chmod", "mkdir", "sleep", "dirname",
                 "env", "grep", "sed", "head", "tail", "ls", "ps", "ssh-keygen", "true", "printf", "mv")
-HYPERVISOR_FAKES = ("virsh", "sudo", "curl", "sha256sum")       # a test adds virt-customize, a seed tool
+HYPERVISOR_FAKES = ("virsh", "sudo", "curl", "sha256sum", "stat")       # a test adds virt-customize, a seed tool
 
 
 class Lab(SimpleNamespace):
@@ -172,7 +172,7 @@ def healthy(lab: Lab, **guest) -> None:
     pool.mkdir(parents=True, exist_ok=True)
     (pool / "browser-vm.qcow2").write_text("{}")
     (pool / "browser-vm-data.qcow2").write_text(json.dumps({
-        "formatted": True, "user": ["scout", 1001, 1001], "tailscale": TAILNET_STATE,
+        "complete": True, "formatted": True, "user": ["scout", 1001, 1001], "tailscale": TAILNET_STATE,
         "home": {"profiles/research/Cookies": "signed in", ".local/share/containers/secrets.json": PIA_SECRET}}))
     lab.put_dom({"state": "running", "memory_kib": 8192 * 1024, "current_kib": 8192 * 1024, "vcpus": 2,
                  "channel": True, "autostart": True,
@@ -223,7 +223,7 @@ def test_the_tables_are_well_formed():
     src = Path(vms.__file__).read_text()
     called = {r for r in repairs if f', "{r}")' in src}
     assert called == set(repairs), set(repairs) - called              # a finding calls for every repair
-    assert [r.name for r in vms.REPAIRS if r.disruptive] == ["set-resources", "run-setup", "move-home", "rebuild"]
+    assert [r.name for r in vms.REPAIRS if r.disruptive] == ["set-resources", "move-home", "run-setup", "rebuild"]
     assert [r.name for r in vms.REPAIRS if not r.at_startup] == ["rebuild"]
     assert [w.name for w in vms.BOOTSTRAP] == ["agent", "channel", "virt-customize", "rebuild"]
     assert all(w.meaning and callable(w.why_not) and callable(w.run) for w in vms.BOOTSTRAP)
@@ -456,13 +456,14 @@ def test_setup_runs_as_root_through_the_agent_with_the_repositorys_files(lab):
     assert vms.setup_tar(pub) == vms.setup_tar(pub)          # deterministic: its sha256 names the setup
 
 
-def test_a_setup_that_fails_is_reported_with_its_log_and_not_ok(lab, monkeypatch):
+def test_a_setup_that_fails_reports_only_its_exit_and_log_location(lab, monkeypatch):
     healthy(lab)
     _no_setup(lab)
     monkeypatch.setenv("FAKE_SETUP_FAIL", "1")
     r = vms.repair()
     assert ("run-setup", "failed") in repaired(r)
-    assert "exit 1" in r[0].actions[0].detail and "Unable to locate package" in r[0].actions[0].detail
+    assert "exit 1" in r[0].actions[0].detail and "setup.log" in r[0].actions[0].detail
+    assert "short123" not in str(r) + str(vms.read_log())
     assert r[0].findings["setup"].status == vms.DRIFTED
 
 
@@ -471,7 +472,7 @@ def test_moving_home_keeps_its_files_and_a_failed_copy_switches_nothing(lab, mon
     _no_data_disk(lab)
     monkeypatch.setenv("FAKE_MOVE_FAIL", "1")
     r = vms.repair()
-    assert ("move-home", "failed") in repaired(r) and "the old copy stays in use" in r[0].actions[0].detail
+    assert ("move-home", "failed") in repaired(r) and "both copies retained" in r[0].actions[0].detail
     assert lab.guest()["home"]["profiles/research/Cookies"] == "signed in"
     monkeypatch.delenv("FAKE_MOVE_FAIL")
     r = vms.repair()
@@ -638,15 +639,15 @@ def test_bootstrap_skips_each_way_with_its_reason_and_a_startup_never_rebuilds(l
     assert "vol-clone" not in lab.virsh_verbs()
 
 
-def test_bootstrap_with_no_other_way_rebuilds(lab):
+def test_bootstrap_without_agent_cannot_verify_attached_data(lab):
     healthy(lab)
     _no_agent(lab)
     lab.tool("virt-customize", on=False)
     lab.tool("cloud-localds")
     r = vms.repair()
     act = next(a for a in r[0].actions if a.repair == "bootstrap-agent")
-    assert act.outcome == "ok" and act.detail.startswith("rebuild: rebuilt as generation 1"), act.detail
-    assert all_ok(r)[0], all_ok(r)[1]
+    assert act.outcome == "failed" and "unverified" in act.detail
+    assert "define" not in lab.virsh_verbs()
 
 
 def test_a_way_that_does_not_apply_says_why(lab):
@@ -747,14 +748,14 @@ def test_a_rebuild_keeps_the_data_disk_and_knows_the_host_key_before_the_first_b
     assert vms.built_by_scout("browser-vm")["generation"] == 1
 
 
-def test_a_second_rebuild_drops_scouts_older_disks_and_keeps_the_one_before(lab):
+def test_rebuild_retains_all_os_disks_for_recovery(lab):
     healthy(lab)
     lab.tool("cloud-localds")
     for _ in range(3):
         assert ("rebuild", "ok") in repaired(vms.repair(force_rebuild=True))
     vols = sorted(p.name for p in (lab.hv / "pools" / "default").iterdir())
     assert "browser-vm-os-3.qcow2" in vols and "browser-vm-os-2.qcow2" in vols
-    assert "browser-vm-os-1.qcow2" not in vols and "browser-vm.qcow2" in vols    # the person's disk is never deleted
+    assert "browser-vm-os-1.qcow2" in vols and "browser-vm.qcow2" in vols    # the person's disk is never deleted
 
 
 def test_a_vm_that_is_gone_is_rebuilt_with_its_data_disk(lab):
@@ -1003,8 +1004,7 @@ def test_scouts_known_hosts_are_passed_only_for_a_host_it_recorded(lab):
     vms.record_host_key("vm-a", HOSTKEY_A, "browser-vm", "test")
     opts = cfg.hosts["browser-vm"].ssh_opts
     value = next(o for o in opts if o.startswith("UserKnownHostsFile="))
-    assert value.split("=", 1)[1].split() == ["~/.ssh/known_hosts", "~/.ssh/known_hosts2",
-                                              str(vms.known_hosts_path())]
+    assert value.split("=", 1)[1].split() == [str(vms.known_hosts_path())]
     assert (vms.known_hosts_path().stat().st_mode & 0o777) == 0o600
     with pytest.raises(vms.VmError):
         vms.record_host_key("vm-a", "not a key", "browser-vm", "test")
@@ -1053,3 +1053,94 @@ def test_a_rebuild_never_leaves_a_data_disk_it_was_not_told_about(lab):
     r = vms.repair(force_rebuild=True)
     assert r[0].actions[0].outcome == "failed" and "my-own-disk.qcow2" in r[0].actions[0].detail
     assert "undefine" not in lab.virsh_verbs() and "vol-clone" not in lab.virsh_verbs()
+
+
+def test_review_pin_excludes_user_keys_and_keeps_revocations(lab, monkeypatch):
+    healthy(lab)
+    monkeypatch.setenv("HOME", str(lab.tmp))
+    (lab.tmp / ".ssh").mkdir()
+    (lab.tmp / ".ssh/known_hosts").write_text(f"vm-a {HOSTKEY_A}\n@revoked * {HOSTKEY_B}\n")
+    vms.record_host_key("vm-a", HOSTKEY_B, "browser-vm", "test")
+    assert statuses(vms.status())["host-key"] == vms.DRIFTED
+    assert (lab.home / "known_hosts.revoked").read_text() == f"@revoked * {HOSTKEY_B}\n"
+
+
+def test_review_lease_covers_registration_and_guest_timeout(lab):
+    from scout import liveness
+    healthy(lab)
+    folder = lab.tmp / "task"
+    folder.mkdir()
+    with vms.use_lease(maintenance=True):
+        with pytest.raises(vms.VmError), liveness.running(folder):
+            pytest.fail("registered during maintenance")
+        assert not liveness.read(folder)
+    with liveness.running(folder):
+        with pytest.raises(vms.VmError), vms.use_lease(maintenance=True):
+            pytest.fail("took a lease from a running task")
+    pending = lab.home / "vm-browser-vm.pending"
+    pending.write_text("move-home")
+    lab.put_guest(dict(lab.guest(), moving=True))
+    assert "still running" in vms.repair()[0].problem
+    with pytest.raises(vms.VmError), liveness.running(folder):
+        pytest.fail("registered during detached guest work")
+    lab.put_guest(dict(lab.guest(), moving=False))
+    assert not vms.repair()[0].problem and not pending.exists()
+
+
+@pytest.mark.parametrize("live", [True, False])
+def test_review_wrong_pool_or_live_disk_never_migrated(lab, live):
+    healthy(lab, home_on_data=False)
+    d = lab.dom()
+    disks = [dict(x) for x in d["disks"]]
+    disks[1]["source"] = "/other/browser-vm-data.qcow2"
+    d["live_disks" if live else "disks"] = disks
+    lab.put_dom(d)
+    old = lab.data()
+    assert vms.repair(force_rebuild=True)[0].actions[0].outcome == "failed"
+    assert "move-home" not in (lab.hv / "guest.log").read_text()
+    assert lab.data() == old and "shutdown" not in lab.virsh_verbs()
+
+
+@pytest.mark.parametrize("fault", ["attach", "tailscale", "cache", "clone", "start", "cloud", "delete", "eject"])
+def test_review_rebuild_faults_keep_recovery_disks(lab, monkeypatch, fault):
+    healthy(lab)
+    lab.tool("cloud-localds")
+    pool = lab.hv / "pools/default"
+    for name in ("browser-vm-os-1.qcow2", "browser-vm-seed.iso"):
+        (pool / name).write_bytes(b"operator")
+    original = lab.dom()["disks"][0]["source"]
+    old_data = lab.data()
+    if fault == "attach":
+        lab.put_guest(dict(lab.guest(), home_on_data=False, home={"Cookies": "original"}))
+        (pool / "browser-vm-data.qcow2").write_text("{}")
+        old_data = {}
+    elif fault == "tailscale":
+        lab.put_guest(dict(lab.guest(), bad_mount=True))
+    elif fault == "cache":
+        (pool / vms.load_vms().vms["browser-vm"].image.volume).write_bytes(b"wrong")
+    elif fault == "cloud":
+        monkeypatch.setenv("FAKE_CLOUD_INIT", "error")
+    else:
+        monkeypatch.setenv("FAKE_FAIL_ONCE", {"clone": "vol-clone", "start": "start",
+                                               "delete": "vol-delete", "eject": "change-media"}[fault])
+    act = vms.repair(force_rebuild=True)[0].actions[0]
+    assert act.outcome == "failed", act
+    if fault in ("delete", "eject"):
+        assert vms._read_state()["pending_seeds"]
+        assert not vms.repair()[0].problem
+    else:
+        assert lab.dom()["disks"][0]["source"] == original and lab.dom()["state"] == "running"
+        assert not vms.built_by_scout("browser-vm") and not vms.known_key("vm-a")
+    assert not list(pool.glob("*-seed-*.iso"))
+    assert lab.data() == old_data
+    for name in ("browser-vm-os-1.qcow2", "browser-vm-seed.iso"):
+        assert (pool / name).read_bytes() == b"operator"
+
+
+def test_review_volume_paths_with_spaces_and_firmware(lab):
+    from scout.vm_libvirt import parse_vol_list
+    assert parse_vol_list(" Name      Path\n-------------------\n a b.img   /my pool/a b.img\n") == ["a b.img"]
+    healthy(lab)
+    _, (ctx,) = vms._contexts(None)
+    ctx.backend.undefine("browser-vm")
+    assert "--keep-nvram" in lab.calls()[0] and "--nvram" not in lab.calls()[0]
