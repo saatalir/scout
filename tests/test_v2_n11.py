@@ -6,6 +6,7 @@ folder. The tokens and the session value are made up."""
 
 from __future__ import annotations
 
+import gzip
 import http.server
 import json
 import os
@@ -95,6 +96,18 @@ class Site(http.server.BaseHTTPRequestHandler):
         if u.path == "/redirect":
             return self._send(302, b"", "text/plain", {
                 "Location": f"http://other.localhost:{self.server.server_port}/target"})
+        if u.path == "/xhr":
+            return self._send(200, b"""<title>Catalogue</title><script>
+                const xhr = new XMLHttpRequest();
+                xhr.open('GET', '/api/search?sort=cited');
+                xhr.onload = () => document.title = JSON.parse(xhr.responseText).results[0].title;
+                xhr.send();
+                </script>""", "text/html", {"Set-Cookie": f"sid={SESSION}; Path=/; HttpOnly"})
+        if u.path == "/ranked":
+            page = listing("/api/search?q=hydrogen&page=1&sort=cited&size=5").replace(b"by relevance", b"by citations")
+            links = "".join(f'<a href="/detail/{n}">Supplementary material for study {n} including data and tables</a>'
+                            for n in range(120))
+            return self._send(200, page.replace(b"</main>", links.encode() + b"</main>"), "text/html")
         if u.path == "/list":
             if host == "session.localhost":
                 return self._send(200, listing(f"/api/search?q=hydrogen&page=1&sort=relevance&size=5&access_token={TOKEN}",
@@ -108,6 +121,21 @@ class Site(http.server.BaseHTTPRequestHandler):
             if host == "session.localhost" and f"sid={SESSION}" not in cookie:
                 return self._send(401, b'{"error": "sign in"}', "application/json")
             body = answer(q.get("q", ""), int(q.get("page", 1)), q.get("sort", "relevance"), int(q.get("size", 5)))
+            if host in ("chunked.localhost", "unknown.localhost"):
+                data = json.dumps(body).encode()
+                if host == "chunked.localhost":
+                    self.protocol_version = "HTTP/1.1"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                if host == "chunked.localhost":
+                    self.send_header("Transfer-Encoding", "chunked")
+                    data = b"%x\r\n%s\r\n0\r\n\r\n" % (len(data), data)
+                self.end_headers()
+                self.wfile.write(data)
+                return
+            if host == "gzip.localhost":
+                return self._send(200, gzip.compress(json.dumps(body).encode()), "application/json",
+                                  {"Content-Encoding": "gzip"})
             return self._send(200, json.dumps(body).encode(), "application/json; charset=utf-8")
         return self._send(404, b"not found", "text/html")
 
@@ -196,7 +224,8 @@ def run_task(port: int, steps: list, extractor, *, routes=("direct",), rigor: st
     rec = TaskRecord.create(objective, tor=False)
     rec.routes = list(routes)
     rec.state["rigor"] = rigor
-    script = [[call(name, **args)] for name, args in steps] + [[call("finish", report="[done] listed")]]
+    script = [step if callable(step) else [call(step[0], **step[1])] for step in steps]
+    script.append([call("finish", report="[done] listed")])
     llm = Roles(script, extractor)
     out = scout.agent.Scout(rec, llm=llm, client_factory=lambda r: net.http_client(r), browser_profile="n11-test",
                             approvals=ApprovalPolicy("auto"),
@@ -768,6 +797,67 @@ def test_the_eval_task_and_its_check():
 
 
 # -- with the local browser: the whole path ---------------------------------------------------------------------------
+
+def test_sorted_gzip_listing_hints_reach_planner_before_clipping(site):
+    from test_phase1 import call
+    seen = []
+
+    def next_turn(messages):
+        seen.append(next(m["content"] for m in reversed(messages) if m["role"] == "tool"))
+        return [call("api_query")] if "api_query" in seen[-1] else [call("finish", report="missing hint")]
+
+    rec, llm = run_task(site, [("browser_open", {"url": url(site, "/ranked", "gzip.localhost")}), next_turn],
+                        lambda m: json.dumps(proposal(site, "gzip.localhost")))
+    assert seen and "[cut:" in seen[0] and "api_query" in seen[0] and "api_query" in llm.tools[1]
+    [out] = results(rec)
+    assert out["parameters"]["sort"] == "cited"
+    assert [int(i["cited_by"]) for i in out["results"]] == [i["cites"] for i in answer(sort="cited")["results"]]
+    assert sum(e["path"] == "/api/search" and not e["scout"] for e in Site.log) == 1
+    assert CSRF not in str(llm.asked)
+    no_secret_in(rec.dir)
+
+
+@pytest.mark.parametrize("host", ["chunked.localhost", "unknown.localhost"])
+def test_xhr_without_length_captures_once_and_keeps_only_cookie_presence(site, host):
+    from scout.browser.agent_tools import BrowserRunner
+    runner = BrowserRunner("n11-test")
+    try:
+        runner.call("browser_open", {"url": url(site, "/xhr", host)}, approve=lambda a: False)
+        calls, view = runner.api_snapshot()
+        assert view.title == answer(sort="cited")["results"][0]["title"]
+        [item] = calls
+        assert item.had_credentials and item.query == {"sort": "cited"}
+        assert SESSION not in repr(item) and CSRF not in repr(item)
+        assert sum(e["path"] == "/api/search" for e in Site.log) == 1
+    finally:
+        runner.close()
+
+
+def test_gzip_over_decoded_limit_never_requests_the_body(site, monkeypatch):
+    from playwright.async_api import CDPSession
+    from scout.browser.agent_tools import BrowserRunner
+    data = json.dumps(answer(sort="cited")).encode()
+    assert len(gzip.compress(data)) < 512 < len(data)
+    monkeypatch.setattr(ar, "MAX_RESPONSE_BYTES", 512)
+    reads = []
+    send = CDPSession.send
+
+    async def track(self, method, *args, **kwargs):
+        if method == "Network.getResponseBody":
+            reads.append(method)
+        return await send(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(CDPSession, "send", track)
+    runner = BrowserRunner("n11-test")
+    try:
+        runner.call("browser_open", {"url": url(site, "/xhr", "gzip.localhost")}, approve=lambda a: False)
+        calls, view = runner.api_snapshot()
+        assert view.title == answer(sort="cited")["results"][0]["title"]
+        assert runner.api_capture.skipped(id(runner.page)) == {"a larger answer than MAX_RESPONSE_BYTES": 1}
+        assert not calls and not reads
+    finally:
+        runner.close()
+
 
 def test_a_page_s_api_is_captured_learnt_verified_and_replayed_on_the_task_s_routes(site):
     rec, llm = run_task(site, [("browser_open", {"url": url(site, "/list")}),

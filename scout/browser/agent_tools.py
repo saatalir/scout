@@ -51,7 +51,7 @@ from playwright.async_api import TimeoutError as PWTimeout
 from .. import api_recipes
 from ..approvals import Action, FormFacts, needs_person, page_action, passive
 from ..tools import web
-from . import hosts
+from . import api_capture, hosts
 from .config import BrowserConfig, load_browser_config
 from .page import PageView, locator_for, snapshot
 from .session import open_browser
@@ -466,6 +466,7 @@ class BrowserRunner:
             self._own.add(id(p))                     # opened from one of Scout's pages: Scout's too (R10)
             self._popups.append((page, p))
             self._watch(p)
+            asyncio.ensure_future(api_capture.observe(self, p))
         page.on("popup", on_popup)
         page.on("dialog", self._on_dialog)
         page.on("download", lambda d: self._downloads.append(d))
@@ -485,12 +486,15 @@ class BrowserRunner:
                 async with self._api_slots:
                     if self._api_documents.get(id(page)) is document:
                         await self._api_response(page, resp, document)
-            fut = asyncio.ensure_future(capture())
-            self._api_pending.add(fut)
-            fut.add_done_callback(self._api_pending.discard)
+            self._api_schedule(capture())
         page.on("response", on_response)
 
     # -- V2 N11: the JSON calls of Scout's own pages ------------------------------------------------------------
+    def _api_schedule(self, capture: Awaitable) -> None:
+        fut = asyncio.ensure_future(capture)
+        self._api_pending.add(fut)
+        fut.add_done_callback(self._api_pending.discard)
+
     def _api_navigation(self, page: Any, req: Any) -> None:
         """A new document in a page's main frame: its captured calls start again."""
         try:
@@ -518,8 +522,7 @@ class BrowserRunner:
             length = resp.headers.get("content-length", "")
             # Playwright body() buffers the whole decoded response. Only identity responses
             # with a known wire length have an upper bound before that call.
-            if (not length.isdigit() or resp.headers.get("transfer-encoding")
-                    or resp.headers.get("content-encoding", "identity").lower() != "identity"):
+            if not api_capture.bounded_identity(resp.headers):
                 return
             if int(length) > api_recipes.MAX_RESPONSE_BYTES:
                 self.api_capture.oversized(id(page))
@@ -624,6 +627,7 @@ class BrowserRunner:
             self.page = await self.session.new_page()
             self._own.add(id(self.page))
             self._watch(self.page)
+            await api_capture.observe(self, self.page)
         if self.guards or self.refused_navigation:
             if not await self._guard_page(self.page) and self.refused_navigation:
                 raise ValueError("the VPN browser could not guard navigation redirects")

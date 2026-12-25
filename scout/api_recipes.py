@@ -93,7 +93,7 @@ RESULT_TEXT = 300                # characters per result field
 CHECK_ITEMS = 10                 # items of an answer compared with the visible page
 MIN_MATCHES = 3                  # ... at least this many (or all, when fewer) must be on the page, and half of them
 MIN_SPACING_SECONDS = 1.0        # between two calls to one host
-MAX_CAPTURES = 2                 # concurrent Playwright response bodies per browser
+MAX_CAPTURES = 2                 # concurrent response body reads per browser
 VALUE_CHARS = 500                # a parameter value given by the model, at most
 KEPT_HEADERS = ("accept", "content-type")
 JSON_TYPE = re.compile(r"(^|[/+])json\b", re.I)
@@ -379,6 +379,20 @@ def _body_fields(post: str | bytes | None, content_type: str) -> tuple[str | Non
     return None
 
 
+def credential_flags(headers: dict) -> dict[str, bool]:
+    """Only the presence of credential headers matters, including before a response is available."""
+    flags = {}
+    for key, value in headers.items():
+        name = str(key).lower()
+        if name in KEPT_HEADERS:
+            continue
+        if name in ("cookie", "authorization", "proxy-authorization") and value:
+            flags[name] = True
+        elif name.startswith("x-") and credential_name(name):
+            flags["x-auth"] = True
+    return flags
+
+
 def clean_call(method: str, url: str, headers: dict | None, post: str | bytes | None, status: int,
                content_type: str, payload: bytes | str, page_url: str, secrets: Any = None) -> tuple[Captured | None, str]:
     """One response of a page, as kept (or None with why it is not). Pure: the browser part only gathers these."""
@@ -404,8 +418,7 @@ def clean_call(method: str, url: str, headers: dict | None, post: str | bytes | 
     except (ValueError, TypeError):
         return None, "the answer does not parse as JSON"
     h = {str(k).lower(): str(v) for k, v in (headers or {}).items()}
-    had = bool(h.get("cookie") or h.get("authorization") or h.get("proxy-authorization")
-               or any(credential_name(k) for k in h if k not in KEPT_HEADERS and k.startswith("x-")))
+    had = bool(credential_flags(h))
     body = _body_fields(post, h.get("content-type", ""))
     if body is None:
         return None, "a request body that is neither JSON fields nor a form"
