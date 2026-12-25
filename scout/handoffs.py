@@ -447,11 +447,22 @@ def desktop_downloads(rec: Any) -> list[web.Download]:
     return downloads
 
 
+MAX_DESKTOP_BYTES = 100_000_000  # scout-browser MAX_FETCH
+
+
+class OversizedDownload(Exception):
+    """The helper cannot transfer these bytes. Keep the container for manual export."""
+
+
 def _preserve_downloads(rec: Any, desktop: Any) -> None:
     """Save each successful copy before removal. A transport or disk error leaves the desktop for another check."""
     from .desktop import copy_download
     known = {d.sha256 for d in desktop_downloads(rec)}
+    oversized = []
     for file in desktop.files():
+        if file.get("bytes", 0) > MAX_DESKTOP_BYTES:
+            oversized.append(file["name"])
+            continue
         got = copy_download(desktop, file, rec.downloads)
         if not got.verified or got.sha256 in known or find_existing(sha256=got.sha256):
             if got.path:
@@ -460,6 +471,10 @@ def _preserve_downloads(rec: Any, desktop: Any) -> None:
         rec.state.setdefault("desktop_downloads", []).append(dataclasses.asdict(got))
         rec.save()
         known.add(got.sha256)
+    if oversized:
+        raise OversizedDownload(f"{len(oversized)} download(s) exceed 100 MB, including {ascii(oversized[0])[:120]}. "
+                                f"On the browser VM use podman cp from container {desktop.container} "
+                                "(/home/desk/Downloads or /tmp/desk/Downloads).")
 
 
 def _release_desktop(rec: Any, *, preserve: bool = False) -> str | None:
@@ -471,6 +486,14 @@ def _release_desktop(rec: Any, *, preserve: bool = False) -> str | None:
             Desktop.release_kept(rec.id, kept, before_stop=lambda d: _preserve_downloads(rec, d))
         else:
             Desktop.release_kept(rec.id, kept)
+    except OversizedDownload as e:
+        why = (f"{e} Verify your copies of all wanted files before removing the container with "
+               f"`python -m scout handoffs --release-desktop {kept['kept_for']}`. "
+               f"Then run `python -m scout resume {rec.id}`.")
+        if kept.get("manual_export") != why:
+            kept["manual_export"] = why
+            rec.save()
+        return why
     except Exception as e:  # noqa: BLE001 - filing succeeded even if the VM is offline
         retry = f"handoffs {rec.id}" if preserve else f"handoffs --release-desktop {kept['kept_for']}"
         return (f"could not release the desktop for {kept['kept_for']} ({str(e)[:200]}). "
@@ -567,6 +590,8 @@ def check_locked(rec: Any) -> tuple[list[dict], str | None]:
     events = check(fresh)
     _refresh(rec, fresh)
     if _closed_desktop(rec):
+        if manual := rec.state["desktop"].get("manual_export"):
+            return events, manual
         return events, f"desktop cleanup still pending for {rec.id}. Retry with `python -m scout handoffs {rec.id}`."
     return events, None
 

@@ -308,3 +308,39 @@ def test_file_handoff_preserves_verified_downloads_and_retries_copy_before_remov
         assert not handoffs.desktop_downloads(rec)
     finally:
         desk.stop()
+
+
+def test_oversized_download_kept_until_manual_export_and_release(vm, monkeypatch):
+    from scout import handoffs
+    from test_v2_stage2b import HANDOFF, TITLE, handed_over
+    rec = handed_over(**HANDOFF)
+    h = rec.handoffs[0]
+    desk = dmod.Desktop(profile(), dmod.desktop_name(rec.id))
+    desk.start("about:blank")
+    try:
+        rec.state["desktop"] = {"name": desk.name, "kept_for": h["id"], **desk.keep()}
+        rec.save()
+        folder = vm.containers / ("scout-desk-" + desk.name) / "Downloads"
+        large = folder / "large.pdf"
+        with large.open("wb") as stream:
+            stream.truncate(100_000_001)
+        (folder / "other.pdf").write_bytes(PDF)
+        (Path(h["drop"]) / "work.pdf").write_bytes(make_pdf(TITLE))
+        fetch = dmod.Desktop.fetch
+
+        def small_only(self, name):
+            assert name == "other.pdf"
+            return fetch(self, name)
+
+        monkeypatch.setattr(dmod.Desktop, "fetch", small_only)
+        [event], why = handoffs.check_task(rec)
+        assert event["ok"] and "100 MB" in why and desk.container in why and "podman cp" in why
+        assert "--release-desktop " + h["id"] in why and "resume " + rec.id in why
+        assert handoffs.check_task(TaskRecord.load(rec.id)) == ([], why)
+        assert large.stat().st_size == 100_000_001 and len(handoffs.desktop_downloads(rec)) == 1
+        large.rename(vm.state / "manual-export.pdf")
+        assert handoffs.release_desktop(rec, h["id"]) is None
+        assert handoffs.check_task(rec) == ([], None)
+        assert not folder.exists() and (vm.state / "manual-export.pdf").stat().st_size == 100_000_001
+    finally:
+        desk.stop()

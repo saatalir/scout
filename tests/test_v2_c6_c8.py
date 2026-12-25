@@ -1116,7 +1116,7 @@ def test_gate_feedback_and_question_titles_stay_inside_screen_markers():
     assert pr.screen(desk.front) in _text_of(llm.asked[-1][1])
 
 
-@pytest.mark.parametrize("block", ["final capture", "replacement start"])
+@pytest.mark.parametrize("block", ["final capture", "replacement start", "first screen"])
 @pytest.mark.parametrize("cleanup", [False, True])
 def test_timed_out_capture_cannot_reopen_after_timeout_or_cleanup(monkeypatch, block, cleanup):
     import threading
@@ -1141,11 +1141,27 @@ def test_timed_out_capture_cannot_reopen_after_timeout_or_cleanup(monkeypatch, b
         return {}
 
     monkeypatch.setattr(agent._computer, "observe", lost)
-    monkeypatch.setattr(FakeDesktop, "start", start)
+    if block == "first screen":
+        prepare = agent._start_computer
+
+        def stall_first(d):
+            ready = prepare(d)
+            stall()
+            return ready
+
+        monkeypatch.setattr(agent, "_start_computer", stall_first)
+    else:
+        monkeypatch.setattr(FakeDesktop, "start", start)
     try:
         with pytest.raises(DeadlineExceeded):
             agent._run_tool(0.5 * SLOW, None, "computer_act", {"commands": "press #1"})
         assert entered.is_set()
+        if block == "first screen":
+            assert agent._desktop is agent._computer is None
+            agent._hand_over({"reason": "need help"})
+            saved = TaskRecord.load(agent.rec.id)
+            assert "desktop" not in saved.state and not saved.state["handed_over"]["live_view"]
+            assert FakeDesktop.made[-1].live_view not in saved.report
         if cleanup:
             agent._run_ended = True
             agent._close_desktop()

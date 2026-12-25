@@ -1332,3 +1332,103 @@ def test_first_build_never_formats_an_uncertain_disk(lab):
     assert "mount" in result.actions[0].detail
     assert data.read_bytes() == b'{"unknown": "keep"}'
     assert not (lab.hv / "domains/browser-vm.json").exists()
+
+
+def test_unreachable_replacement_waits_for_clean_console_shutdown(lab, monkeypatch):
+    healthy(lab)
+    lab.tool("cloud-localds")
+    old, data = lab.dom(), lab.data()
+
+    def lost(*args):
+        _no_agent(lab)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(vms, "_wait_agent", lost)
+    failed = vms.repair(force_rebuild=True)[0].actions[0]
+    assert failed.outcome == "failed" and "hypervisor console" in failed.detail
+    pending = lab.home / "vm-browser-vm.pending"
+    assert pending.read_text() == "rebuild"
+    replacement = lab.dom()
+    journal = vms._read_state()["rebuilds"]["browser-vm"]
+    seed = Path(journal["seed"]["path"])
+    for guest in ({}, {"agent": True, "agent_enabled": True, "moving": True}):
+        lab.put_guest(dict(lab.guest(), **guest))
+        start = len(lab.virsh_verbs())
+        problem = vms.repair()[0].problem
+        assert "shut down cleanly" in problem and "vm repair" in problem
+        assert not {"shutdown", "destroy", "undefine"} & set(lab.virsh_verbs()[start:])
+        assert lab.dom() == replacement and seed.exists() and lab.data() == data
+    lab.put_dom(dict(replacement, state="shut off"))
+    assert not vms.repair()[0].problem
+    assert lab.dom()["disks"] == old["disks"] and lab.data() == data and not seed.exists()
+    assert not pending.exists()
+
+
+@pytest.mark.parametrize("change", ["none", "after_attach", "replaced", "written", "before_identity"])
+def test_first_build_interrupted_before_format(lab, monkeypatch, change):
+    healthy(lab)
+    lab.tool("cloud-localds")
+    _no_data_disk(lab)
+    (lab.hv / "domains/browser-vm.json").unlink()
+    data = lab.hv / "pools/default/browser-vm-data.qcow2"
+
+    def interrupt(*args):
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        if change == "before_identity":
+            remember = vms._remember
+            m.setattr(vms, "_remember", lambda c, v, k: interrupt() if k == "data" else remember(c, v, k))
+        elif change == "after_attach":
+            guest = vms.Context.guest
+
+            def before_format(self, name, *args, **kwargs):
+                if name == "move-home":
+                    interrupt()
+                return guest(self, name, *args, **kwargs)
+
+            m.setattr(vms.Context, "guest", before_format)
+        else:
+            m.setattr(Libvirt, "attach_disk", interrupt)
+        with pytest.raises(KeyboardInterrupt):
+            vms.repair()
+    assert data.exists() and not data.read_bytes()
+    if change == "replaced":
+        data.rename(data.with_suffix(".old"))
+    if change not in ("none", "after_attach"):
+        data.write_bytes(b'{"unknown": "keep"}')
+    result = vms.repair()[0]
+    if change in ("none", "after_attach"):
+        assert result.actions[0].outcome == "ok", result.lines()
+        assert lab.data()["complete"] and not vms._read_state()["initializing"]
+    else:
+        assert result.actions[0].outcome == "failed", result.lines()
+        assert data.read_bytes() == b'{"unknown": "keep"}'
+
+
+def test_rollback_shutdown_timeout_does_not_cut_power(lab):
+    healthy(lab)
+    lab.put_dom(dict(lab.dom(), shutdown_hangs=True))
+    _, (ctx,) = vms._contexts(None)
+    assert ctx.backend.shutdown(ctx.spec.domain, seconds=0, force=False) == "waiting"
+    assert lab.dom()["state"] == "running" and "destroy" not in lab.virsh_verbs()
+
+
+def test_retry_format_checks_all_bytes_before_authorizing_mkfs(tmp_path):
+    """Run the guest's resume decision against an ordinary file. Stop before any filesystem commands."""
+    disk = tmp_path / "device"
+    script = vms.GUEST_SCRIPTS["move-home"]
+    guard = script[script.index('if [ "$fresh" = resume ]'):script.index('if [ "$fresh" = yes ]')]
+    stubs = """set -eu
+dev=$1
+fresh=resume
+blkid() { echo "$label"; }
+blockdev() { echo 8192; }
+"""
+    for contents, label, expected in ((bytes(8192), "", b"yes"), (bytes(8191) + b"x", "", b""),
+                                      (bytes(8191), "", b""), (bytes(8192), "scout-data", b"no")):
+        disk.write_bytes(contents)
+        result = subprocess.run(["/bin/sh", "-c", stubs + guard + 'printf %s "$fresh"', "move", str(disk)],
+                                env={**os.environ, "label": label}, capture_output=True)
+        assert result.returncode == (0 if expected else 4) and result.stdout == expected
+        assert disk.read_bytes() == contents

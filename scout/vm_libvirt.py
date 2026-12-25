@@ -322,9 +322,9 @@ class Libvirt:
             return
         self.virsh("start", domain)
 
-    def shutdown(self, domain: str, seconds: float = SHUTDOWN_SECONDS) -> str:
+    def shutdown(self, domain: str, seconds: float = SHUTDOWN_SECONDS, *, force: bool = True) -> str:
         """A clean shutdown within `seconds`, else `virsh destroy` (a power-off: the guest's disks are as after a
-        power cut). How it ended: "was-off", "clean", "destroyed"."""
+        power cut). How it ended: "was-off", "clean", "destroyed", or "waiting" when force=False."""
         if self.state(domain) in ("shut off", "missing"):
             return "was-off"
         self.virsh("shutdown", domain, check=False)
@@ -333,6 +333,8 @@ class Libvirt:
             if self.state(domain) == "shut off":
                 return "clean"
             self.sleep(2.0)
+        if not force:
+            return "waiting"
         self.virsh("destroy", domain, check=False)
         return "destroyed"
 

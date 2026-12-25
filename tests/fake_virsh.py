@@ -459,6 +459,8 @@ def op_move_home(name, d, gp, g, args, data):
     u = args[0]
     user = g.get("users", {}).get(u, {"uid": 1000, "gid": 1000})
     disk = load_json(dp)
+    if args[1] == "resume" and dp.stat().st_size and not disk.get("complete"):
+        return 4, "", "nonblank disk"
     disk.update({"complete": True, "formatted": True, "home": g.pop("home", {}), "user": [u, user["uid"], user["gid"]],
                  "tailscale": g.get("tailscale", "")})
     dp.write_text(json.dumps(disk, indent=1))

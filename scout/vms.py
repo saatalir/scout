@@ -538,7 +538,7 @@ def _reconcile(c: Context) -> None:
     with use_lease(maintenance=True):
         if live_tasks():
             raise VmError("live tasks use the VM; waiting to reconcile maintenance")
-        if p.exists() and p.read_text() in ("move-home", "run-setup", "rebuild", "bootstrap-agent"):
+        if not recovery and p.exists() and p.read_text() in ("move-home", "run-setup", "rebuild", "bootstrap-agent"):
             if c.state() == "running":
                 f = c.facts()
                 if not f or f.moving or f.setup.startswith("running") or f.cloud_init == "running":
@@ -799,6 +799,16 @@ h=$(getent passwd "$u" | cut -d: -f6)
 [ "$h" = "/home/$u" ]
 [ ! -e "$h.before-data-disk" ] || { echo "legacy backup present; inspect both copies" >&2; exit 4; }
 cat > /usr/local/sbin/scout-data-disk; chmod 0755 /usr/local/sbin/scout-data-disk
+if [ "$fresh" = resume ]; then
+  # The same file can acquire data without changing identity. Require every logical byte to be zero.
+  if [ "$(blkid -s LABEL -o value "$dev" || true)" = scout-data ]; then
+    fresh=no
+  else
+    size=$(blockdev --getsize64 "$dev")
+    [ "$size" -gt 0 ] && cmp -s -n "$size" "$dev" /dev/zero || exit 4
+    fresh=yes
+  fi
+fi
 if [ "$fresh" = yes ]; then
   [ -z "$(wipefs -n -o TYPE --noheadings "$dev" || echo unknown)" ]
   mkfs.ext4 -q -L scout-data "$dev"
@@ -1439,17 +1449,46 @@ def _r_run_setup(c: Context, why: str) -> str:
         c.sleep(SETUP_POLL_SECONDS)
 
 
+def _unfinished_data(c: Context) -> dict | None:
+    """Only a successful create and recorded file identity can authorize another blank check."""
+    s = c.spec
+    inventory = _read_state()
+    item = inventory.get("initializing", {}).get(s.name)
+    if item is None:
+        return None
+    if item.get("volume") != s.data_volume or any(item.get(k) != v for k, v in _scope(c).items()):
+        raise VmError("data declaration changed during initialization; restore it and inspect vms.json")
+    if s.data_volume not in c.backend.volumes(s.pool):
+        if "stat" not in item:
+            return None
+    elif "stat" not in item:
+        raise VmError("unverified volume after interrupted creation; inspect vms.json, preserve both copies "
+                      "and move the uncertain disk aside once detached before retrying vm repair")
+    elif dict(item, kind="data") in inventory.get("volumes", []) and item == _identity(c, s.data_volume):
+        return item
+    raise VmError("data volume changed during initialization; preserve both copies, inspect vms.json "
+                  "and restore the recorded volume before retrying vm repair")
+
+
 def _r_move_home(c: Context, why: str) -> str:
     """Bind over the originals. Never format a volume found by name, even if it looks empty."""
     s = c.spec
     attached = _attached(c)
     fresh = not attached and s.data_volume not in c.backend.volumes(s.pool)
-    blank = None
+    blank = _unfinished_data(c)
+    if blank:
+        sources = (blank["path"], f"{s.pool}/{s.data_volume}")
+        for domain in c.backend.domains():
+            if domain != s.domain and any(d.source in sources for info in _definitions(c.backend, domain)
+                                          for d in info.disks):
+                raise VmError("unfinished data volume used by another domain; preserve both copies and inspect it")
     if fresh:
+        intent = dict(**_scope(c), volume=s.data_volume)
+        _update_state(lambda d: d.setdefault("initializing", {}).update({s.name: intent}))
         c.backend.vol_create(s.pool, s.data_volume, s.data_gb)
         blank = _remember(c, s.data_volume, "data")
     if not attached:
-        if not fresh:
+        if not blank:
             raise VmError("detached data volume already exists; preserve both copies and check its contents")
         c.backend.attach_disk(s.domain, s.pool, s.data_volume)
         c.cache.pop("info", None)
@@ -1465,7 +1504,8 @@ def _r_move_home(c: Context, why: str) -> str:
     if not _attached(c) or (blank and _identity(c, s.data_volume) != blank):
         raise VmError("data disk changed before migration; preserving both copies")
     c.flags["guest_pending"] = True
-    code, out, err = c.guest("move-home", [s.user, "yes" if blank else "no"],
+    mode = "yes" if fresh else "resume" if blank else "no"
+    code, out, err = c.guest("move-home", [s.user, mode],
                              data=DATA_MOUNT.encode(), timeout=MOVE_HOME_SECONDS)
     c.flags["guest_pending"] = False
     if code != 0:
@@ -1475,6 +1515,8 @@ def _r_move_home(c: Context, why: str) -> str:
     after = c.facts()
     if not after or not after.home_on_data:
         raise VmError("data migration verification failed; preserve both copies and inspect both mounts")
+    if blank:
+        _update_state(lambda d: d["initializing"].pop(s.name))
     return f"/home/{s.user} and the tailnet's state are on the data disk {s.data_volume} (checked before and after)"
 
 
@@ -1717,6 +1759,8 @@ def _remember(c: Context, volume: str, kind: str) -> dict:
     item = _identity(c, volume)
     def change(d: dict) -> None:
         d.setdefault("volumes", []).append(dict(item, kind=kind))
+        if kind == "data" and c.spec.name in d.get("initializing", {}):
+            d["initializing"][c.spec.name] = item
         if kind == "seed":
             d.setdefault("pending_seeds", {})[c.spec.name] = item
     _update_state(change)
@@ -1792,9 +1836,22 @@ def _rollback(c: Context, recovery: dict) -> None:
             if (not os_disk or os_disk.source != recovery["os"]["path"] or
                     not seed or seed.device != "cdrom" or seed.source != recovery["seed"]["path"]):
                 raise VmError("unexpected domain during rebuild recovery; inspect vms.json before vm repair")
-        lv.shutdown(s.domain)
-        if lv.state(s.domain) != "shut off":
-            raise VmError("replacement did not stop; retry vm repair")
+        if state != "shut off":
+            # Even the immediate exception path may have lost contact mid-write.
+            c.reset()
+            manual = (f"Keep both disks and the seed. Check {s.domain} at the hypervisor console, wait for "
+                      "cloud-init, setup and disk migration to finish, then shut down cleanly from the guest "
+                      "and run `python -m scout vm repair`. Never force power off.")
+            try:
+                f = c.facts() if state == "running" else None
+            except (VmError, HypervisorError, OSError) as exc:
+                raise VmError(f"cannot verify replacement guest activity. {manual}") from exc
+            if (not f or f.moving or f.setup.startswith("running") or
+                    f.cloud_init not in ("done", "error", "disabled")):
+                raise VmError(f"replacement guest work still running or unverified. {manual}")
+            lv.shutdown(s.domain, force=False)
+            if lv.state(s.domain) != "shut off":
+                raise VmError(f"replacement did not stop. {manual}")
         if old:
             lv.define(old)
         else:
@@ -1832,11 +1889,16 @@ def rebuild(c: Context, why: str) -> str:
                               "Verify both mounts and run vm repair before rebuilding")
         elif s.data_volume in lv.volumes(s.pool):
             raise VmError("detached data disk; keeping both copies until migration can be verified")
-    data_new = s.data_volume not in lv.volumes(s.pool)
+    initializing = _unfinished_data(c)
+    if initializing and existing and have:
+        # A previous move finished both mounts but the client missed its acknowledgement.
+        _update_state(lambda d: d["initializing"].pop(s.name))
+        initializing = None
+    data_new = initializing is not None or s.data_volume not in lv.volumes(s.pool)
     if data_new:
         lost = LOST_WITHOUT_DATA
-    # Only move-home may create and format a new disk, in the same invocation after cloud-init.
-    data_id = None if data_new else _identity(c, s.data_volume)
+    # Keep an unfinished volume out of bootcmd. Only move-home may initialize it after cloud-init.
+    data_id = initializing if data_new else _identity(c, s.data_volume)
     # the base image, pinned by sha256, cached as a volume of the pool
     cache = hashlib.sha256(json.dumps([_scope(c), s.image.sha256]).encode()).hexdigest()
     image = _read_state().get("images", {}).get(cache)
