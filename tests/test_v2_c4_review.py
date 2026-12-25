@@ -527,3 +527,144 @@ def test_an_action_applied_before_a_lost_reply_is_never_run_twice(vm):
     r = bk.post([ev.Text("once")], 10)
     assert not r.ok and "not run again" in r.error and bk.reconnects == 1
     assert vm.screen()["typed"].count("once") == 1
+
+
+# ============================================================ 13, 14, 5: the image and the desktop's start
+import io  # noqa: E402
+import tarfile  # noqa: E402
+import threading  # noqa: E402
+
+from scout import desktop  # noqa: E402
+from scout.browser import hosts  # noqa: E402
+from scout.browser.config import Profile  # noqa: E402
+
+
+def _profile(vm):
+    return Profile(name="desk", host=vm.host, port=9999)
+
+
+def test_inspection_build_and_start_use_the_tag_the_vm_runs(vm, monkeypatch):
+    desktop.ensure_image(vm.host, lambda s: None)                              # scout-desktop is current
+    asked: list = []
+
+    async def run_helper(profile, *args, timeout=60.0):
+        asked.append(args)
+        if args[0] == "version":
+            return {"ok": True, "image": "custom-desktop"}                     # SCOUT_DESKTOP_IMAGE there
+        if args[0] == "desktop-start":
+            assert (vm.state / "image.custom-desktop").exists(), "started before its image was built"
+            return {"ok": True, "view_port": 6100, "width": 1280, "height": 800}
+        return {"ok": True}
+    monkeypatch.setattr(hosts, "run_helper", run_helper)
+    monkeypatch.setattr(desktop.Desktop, "_open_tunnel", lambda self, local=None: None)
+    d = desktop.Desktop(_profile(vm), "t1", notify=lambda s: None)
+    d.start("https://example.org/")
+    assert desktop.image_state(vm.host, image="custom-desktop")[0] == "current"
+    assert [a[0] for a in asked] == ["version", "desktop-stop", "desktop-start"]
+    assert json.loads(desktop_builds(vm)[-1])[desktop_builds_tag(vm)] == "custom-desktop"
+
+
+def desktop_builds(vm) -> list:
+    return (vm.state / "builds.log").read_text().splitlines()
+
+
+def desktop_builds_tag(vm) -> int:
+    return json.loads(desktop_builds(vm)[-1]).index("-t") + 1
+
+
+def test_a_tag_that_is_no_tag_is_refused_before_any_command():
+    for bad in ("-oProxyCommand=x", "a b", "", None, "x" * 300):
+        with pytest.raises(desktop.DesktopImageError, match="not an image tag"):
+            desktop.check_tag(bad)
+    assert desktop.check_tag("localhost/scout-desktop:2") == "localhost/scout-desktop:2"
+
+
+def test_the_label_and_the_archive_come_from_one_snapshot(tmp_path, monkeypatch):
+    for n in desktop.IMAGE_FILES:
+        (tmp_path / n).write_bytes((desktop.DESKTOP_DIR / n).read_bytes())
+    sent: dict = {}
+
+    def ssh(host, remote, *, timeout, data=None):
+        sent["label"], sent["tar"] = remote[4].split("=", 1)[1], data
+        return subprocess.CompletedProcess(remote, 0, b"", b"")
+    real_tar = desktop.image_tar
+
+    def tar_after_a_change(*a, **kw):
+        (tmp_path / "desk-helper").write_bytes(b"#!/bin/sh\necho changed meanwhile\n")
+        return real_tar(*a, **kw)
+    monkeypatch.setattr(desktop, "_ssh", ssh)
+    monkeypatch.setattr(desktop, "image_tar", tar_after_a_change)
+    host = SimpleNamespace(target="vm")
+    desktop.build_image(host, folder=tmp_path)
+    with tarfile.open(fileobj=io.BytesIO(sent["tar"])) as tar:
+        packed = {m.name: tar.extractfile(m).read() for m in tar.getmembers()}
+    assert desktop.image_hash(files=packed) == sent["label"]
+
+
+class _Slow:
+    """A desktop whose start takes longer than desktop_open's time, then returns (as a first build would)."""
+
+    def __init__(self, name):
+        self.name, self.cancelled, self.stopped = name, None, False
+        self.release = threading.Event()
+        self.finished = threading.Event()
+        _Slow.made.append(self)
+
+    made: list = []
+
+    def start(self, url):
+        self.release.wait(10)
+        self.finished.set()
+        return {"desktop": self.name, "size": "1280x800", "live_view": None}
+
+    def stop(self):
+        self.stopped = True
+
+
+def test_a_start_that_finishes_after_desktop_open_gave_up_is_removed_not_attached(monkeypatch):
+    from scout import agent as agent_mod
+    from test_v2_c6_c8 import _client, Model, call
+    from scout.task import TaskRecord
+    from scout.resilience import RetryPolicy
+    monkeypatch.setattr(agent_mod, "OPEN_SECONDS", 0.3)
+    _Slow.made = []
+    rec = TaskRecord.create("open the desktop", tor=False)
+    model = Model([[call("desktop_open", url="https://example.org/")], [call("finish", report="[done]")]])
+    s = agent_mod.Scout(rec, llm=model, client_factory=_client, ask_approval=lambda x: True,
+                        approvals=ApprovalPolicy("auto"), verify=False, tool_seconds=0.2,
+                        model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None),
+                        desktop_factory=_Slow, computer_backend=lambda d: None)
+    s.run()
+    d = _Slow.made[0]
+    assert d.cancelled is not None and d.cancelled()                            # the caller moved on
+    d.release.set()
+    wait_for(lambda: d.stopped, what="the late desktop to be removed")
+    assert s._desktop is None
+
+
+def test_the_start_makes_nothing_once_cancelled(vm, monkeypatch):
+    calls: list = []
+    gave_up = threading.Event()
+
+    async def run_helper(profile, *args, timeout=60.0):
+        calls.append(args[0])
+        if args[0] == "desktop-start":
+            gave_up.set()                                                      # the caller's time ran out now
+            return {"ok": True, "view_port": 6100, "width": 1280, "height": 800}
+        return {"ok": True, "image": "scout-desktop"}
+    monkeypatch.setattr(hosts, "run_helper", run_helper)
+    monkeypatch.setattr(desktop, "ensure_image", lambda *a, **kw: "current")
+    monkeypatch.setattr(desktop.Desktop, "_open_tunnel", lambda self, local=None: None)
+    d = desktop.Desktop(_profile(vm), "t1", notify=lambda s: None)
+    d.cancelled = gave_up.is_set
+    with pytest.raises(desktop.DesktopCancelled):
+        d.start("https://example.org/")
+    assert calls == ["version", "desktop-stop", "desktop-start", "desktop-stop"]   # made, then removed
+    calls.clear()
+    with pytest.raises(desktop.DesktopCancelled):
+        d.start("https://example.org/")
+    assert calls == ["version"]                                                # nothing made at all
+
+
+def test_desktop_opens_limit_covers_a_first_build():
+    assert desktop.OPEN_SECONDS >= desktop.BUILD_SECONDS + desktop.START_SECONDS

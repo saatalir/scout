@@ -162,7 +162,7 @@ TOOLS = [
 from .browser.agent_tools import BROWSER_TOOL_NAMES, BROWSER_TOOLS, BrowserRunner  # noqa: E402
 # Phase 3: vision on the current screen (the browser page, or the desktop). Its gates are in scout/vision.py.
 from .vision import VISION_TOOL_NAMES, VISION_TOOLS, VisionTools  # noqa: E402
-from .desktop import DESKTOP_TOOL_NAMES, DESKTOP_TOOLS, Desktop, desktop_name  # noqa: E402
+from .desktop import DESKTOP_TOOL_NAMES, DESKTOP_TOOLS, OPEN_SECONDS, Desktop, desktop_name  # noqa: E402
 # V2 C6: computer use on the open desktop (scout/computer/loop.py); offered only while a desktop is open.
 from .computer import loop as computer_loop  # noqa: E402
 from .computer import person as computer_person  # noqa: E402
@@ -439,6 +439,10 @@ class Scout:
         self._vision: VisionTools | None = None
         self._api: api_recipes.Session | None = None   # V2 N11: api_query (made when first needed)
         self._desktop: Desktop | None = None
+        # V2 C4 review: the desktop_open call in flight (its token); None once the caller moved on (its time ran
+        # out), so a start that finishes later removes its container instead of attaching it.
+        self._desktop_opening: object | None = None
+        self._desktop_opening_lock = threading.Lock()
         # V2 C6: computer use on the open desktop. The factories are for tests (a fake desktop and backend); the
         # options are passed on to the session (capture settings, sleep, clock).
         self.desktop_factory = desktop_factory
@@ -1424,13 +1428,28 @@ class Scout:
             return {"error": "desktop_open needs an http(s) URL"}
         if self._desktop is not None:
             self._close_desktop()
+        token = object()
+        with self._desktop_opening_lock:
+            self._desktop_opening = token
+        abandoned = lambda: self._desktop_opening is not token  # noqa: E731
         try:
             d = self._new_desktop()
+            d.cancelled = abandoned                 # Desktop.start asks it before each step that makes something
             out = d.start(url)
         except Exception as e:  # noqa: BLE001 - the VM may lack the desktop: say so, keep the task going
             return {"error": f"could not open the desktop: {e}"[:400],
                     "next": "Continue in the browser (vision tools work there), or hand_to_human."}
-        self._desktop = d
+        with self._desktop_opening_lock:
+            late = abandoned()                      # the call's time ran out while it started: nobody waits
+            if not late:
+                self._desktop_opening = None
+                self._desktop = d
+        if late:
+            try:
+                d.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            return {"error": "the desktop opened after desktop_open had given up; it was removed"}
         self._desktop_losses = 0
         self.rec.state["desktop"] = {"name": d.name, "url": url}
         started = self._start_computer(d)
@@ -3050,6 +3069,8 @@ class Scout:
                     limit = None if name == "research_subtasks" else self.tool_seconds   # it has its own budgets
                     if name == "sign_up" and limit is not None:     # S5: it waits for the confirmation mail
                         limit = max(limit, signup.TOOL_SECONDS)
+                    if name == "desktop_open" and limit is not None:    # C4: a first use builds the image
+                        limit = max(limit, OPEN_SECONDS)
                     result = self._run_tool(limit, client, name, args)
                     ok = not (isinstance(result, dict) and (result.get("error") or result.get("verified") is False))
                 except DeadlineExceeded as e:
@@ -3058,6 +3079,9 @@ class Scout:
                     result, ok = {"error": f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"}, False
                 finally:
                     self._tool_now = None       # a timed-out tool still running must not name the next one
+                    if name == "desktop_open":  # a start still running after this is abandoned (C4)
+                        with self._desktop_opening_lock:
+                            self._desktop_opening = None
                 self._saw_hosts(name, args, result)       # N3: the hosts this call brought up
                 if sig is not None and _partial_progress(result):
                     st["calls"][sig] = 1        # F1: a download that moved on is called again, as it asks
