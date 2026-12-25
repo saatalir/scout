@@ -203,6 +203,15 @@ class Refused(Exception):
         self.code = code
 
 
+@dataclass(frozen=True)
+class PointerBounds:
+    """Compare the captured view by value when checking consecutive screen reads."""
+    view: bnd.View
+
+    def __call__(self, x: float, y: float) -> bool:
+        return self.view.allows(x, y)
+
+
 class LocalBackend(Backend):
     """A person's own desktop, bound to one app (the platform-neutral half). `ask(summary)` asks the person (the app
     in front); `on_stop(reason)` is C10's stop for Escape twice; `app` is the task's --app."""
@@ -383,7 +392,7 @@ class LocalBackend(Backend):
     @property
     def pointer_allowed(self) -> Callable[[float, float], bool]:
         """Freeze the binding used for the last element table, in event coordinates."""
-        return (self.last_view or bnd.View(bnd.GONE)).allows
+        return PointerBounds(self.last_view or bnd.View(bnd.GONE))
 
     def _more_view(self, v: bnd.View) -> bnd.View:
         """A platform may show more of the bound app (macOS: its menu bar's titles while it is in front)."""
