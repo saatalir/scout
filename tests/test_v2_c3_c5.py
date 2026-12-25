@@ -2175,3 +2175,42 @@ def test_release_all_with_the_middle_button_held_on_a_terminal_pastes():
     f = term_fake()
     d = drive(f"move 10 700\nhold mouse middle\nmove {centre(TERM)}\nrelease all\npress enter", f, mode="ask")
     assert d.rules[-1] == "unchecked-command" and d.asked, d.rules
+
+
+@pytest.mark.parametrize("text", ["git --git-dir x reset --hard", "git --work-tree w reset --hard",
+                                  "git -C d --namespace n push --force", "git --git-dir=x reset --hard"])
+def test_git_s_own_options_with_a_value_never_hide_the_subcommand(text):
+    """R6: `--git-dir X` is one option and its value, so the subcommand after it is read."""
+    assert g.destructive(text) is not None and g.destructive(text).name == "git-discard", text
+    assert g.destructive("git --git-dir x status") is None
+
+
+WRAPPED = ["ls | xargs rm -rf", "ls | xargs -n 1 rm -rf", "find . -name x | xargs -I{} rm -rf {}",
+           "xargs -0 rm -r", "find . -exec rm -r {} +", r"find . -exec git reset --hard \;",
+           "env FOO=1 rm -r src", "env -u X rm -r src", "nice -n 5 rm -r src", "nice -5 rm -r src",
+           "timeout 5 rm -r src", "bash -c 'rm -rf src'", "eval rm -r src"]
+
+
+@pytest.mark.parametrize("text", WRAPPED)
+def test_a_command_run_through_a_wrapper_is_read(text):
+    """R8: xargs, find -exec, env, nice, timeout, a shell's -c and eval are read through; operands from the input
+    are unknown, so `xargs rm -rf` asks."""
+    assert g.destructive(text) is not None, text
+
+
+@pytest.mark.parametrize("mode", ["auto", "ask", "deny"])
+def test_xargs_rm_rf_asks_on_a_persons_own_desktop_in_every_mode(mode):
+    d = drive('type "ls | xargs rm -rf\\n"', term_fake(), mode=mode)
+    assert d.rules == ["destructive-command"] and d.statuses == ["refused"]
+    assert bool(d.asked) == (mode != "deny")
+
+
+def test_sudo_in_front_of_rm_is_read_the_same_way_and_is_still_denied():
+    assert g.destructive("sudo -u bob rm -r src").name == "rm-recursive"
+    assert g.shell_danger("sudo -u bob rm -r src").name == "sudo"
+
+
+@pytest.mark.parametrize("text", ["ls | xargs rm -f", "nice -n 5 ls", "xargs echo", "find . -exec cat {} +",
+                                  "env FOO=1 make", "timeout 5 rm -rf build"])
+def test_ordinary_commands_through_a_wrapper_still_run(text):
+    assert g.destructive(text) is None, text

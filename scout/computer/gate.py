@@ -131,10 +131,24 @@ _REMOTE_SCRIPT = (
 )
 _ROOTISH = r"(?:/\*?|~/?|\$HOME/?|\$\{HOME\}/?)(?=\s|$|[;&|)])"
 # Where one command of a line ends: a line break, ;, &, |, the start of a substitution ($( or a backquote) and
-# brackets ( ) { }: `rm -- x $(rm -rf /)` is two commands, and each is read. The braces of a parameter expansion
-# (`${HOME}`, `${x:-y}`) are part of its word, never a command's end; what is inside one is still read (a `$(…)` in
+# brackets ( ) and a group's braces { }: `rm -- x $(rm -rf /)` is two commands, and each is read. A brace inside a
+# word (find's `{}`, `xargs -I{}`, `a{b,c}`) is part of the word, and so are the braces of a parameter expansion
+# (`${HOME}`, `${x:-y}`), never a command's end; what is inside one is still read (a `$(…)` in
 # `${x:-$(rm -rf /)}` is a command). `${ ` and `${|` (bash 5.3's command substitutions) start a command.
 COMMAND_END = re.compile(r"\$\(|[\n;&|`(){}]")
+
+
+_WORD_EDGE = " \t\n;&|()"
+
+
+def _group_brace(text: str, i: int) -> bool:
+    """Whether the brace at text[i] opens or closes a group (`{ ls; }`): a word of its own, `{` followed by a
+    space, `}` after a space or a ;. Any other brace is part of a word."""
+    before = text[i - 1] if i else " "
+    after = text[i + 1] if i + 1 < len(text) else " "
+    if text[i] == "{":
+        return before in _WORD_EDGE and after in " \t\n"
+    return before in _WORD_EDGE and after in _WORD_EDGE
 
 
 def commands_in(text: str) -> list[str]:
@@ -158,6 +172,9 @@ def commands_in(text: str) -> list[str]:
         if ch == "}" and braces:
             braces -= 1
             i += 1
+            continue
+        if ch in "{}" and not _group_brace(text, i):
+            i += 1                                  # a word's brace: find's {}, xargs -I{}, a{b,c}
             continue
         if ch in "\n;&|`(){}":
             out.append(text[start:i])
@@ -591,21 +608,81 @@ REGENERATED_FOLDERS = frozenset({
     ".coverage", ".eggs", "_build", "site", ".cache", ".turbo", "DerivedData",
 })
 TEMP_FOLDERS = (("tmp",), ("private", "tmp"), ("var", "tmp"))       # rm -r below one of these stays ordinary
-_PREFIXES = frozenset({"env", "nohup", "time", "command", "exec", "nice", "builtin", "caffeinate", "stdbuf"})
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*+=")
+# A word standing for operands the command gets from its input (xargs, find -exec's {}): never a folder a build
+# makes again, so `xargs rm -rf` asks.
+INPUT_OPERAND = "<operands from input>"
+_KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!"})
+
+
+@dataclass(frozen=True)
+class Wrapper:
+    """A command that runs the command after it (`nice -n 5 rm -r x`): its options, the ones of them whose value is
+    the next word, the operands it takes before the command (timeout's duration, flock's file), and whether the
+    command gets more operands from its input (xargs)."""
+    names: frozenset[str]
+    values: frozenset[str] = frozenset()
+    operands: int = 0
+    from_input: bool = False
+
+
+def _wrapper(*names: str, values: tuple[str, ...] = (), operands: int = 0, from_input: bool = False) -> Wrapper:
+    return Wrapper(frozenset(names), frozenset(values), operands, from_input)
+
+
+# Commands that run another command, read through by `command_words` (another one is one line).
+WRAPPERS: tuple[Wrapper, ...] = (
+    _wrapper("env", values=("-u", "--unset", "-C", "--chdir", "-S", "--split-string")),
+    _wrapper("nohup", "builtin", "setsid", "unbuffer", "busybox", "command", "arch"),
+    _wrapper("exec", values=("-a",)),
+    _wrapper("time", values=("-f", "--format", "-o", "--output")),
+    _wrapper("nice", values=("-n", "--adjustment")),
+    _wrapper("caffeinate", values=("-t", "-w")),
+    _wrapper("stdbuf", values=("-i", "-o", "-e", "--input", "--output", "--error")),
+    _wrapper("ionice", values=("-c", "-n", "-p", "-P", "-u", "--class", "--classdata")),
+    _wrapper("timeout", values=("-s", "--signal", "-k", "--kill-after"), operands=1),
+    _wrapper("chrt", "taskset", operands=1),
+    _wrapper("flock", values=("-w", "--timeout", "-E", "--conflict-exit-code"), operands=1),
+    _wrapper("watch", values=("-n", "--interval", "-d", "--differences", "-q", "--equexit")),
+    _wrapper("sudo", values=("-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group",
+                             "--chdir", "--host", "--prompt", "--role", "--type", "--other-user",
+                             "--command-timeout", "--close-from")),
+    _wrapper("doas", values=("-u", "-C")),
+    _wrapper("xargs", values=("-n", "-I", "-L", "-P", "-d", "-E", "-s", "-a", "--max-args", "--replace",
+                              "--max-lines", "--max-procs", "--delimiter", "--eof", "--max-chars", "--arg-file",
+                              "--process-slot-var"), from_input=True),
+)
+_WRAPPER = {n: w for w in WRAPPERS for n in w.names}
 
 
 def command_words(segment: str) -> tuple[str, list[str]]:
-    """One command's name (its last path part, lower case) and its arguments; leading assignments (X=1), a few
-    wrappers (env, nohup, time …) and their options are skipped."""
+    """One command's name (its last path part, lower case) and its arguments. Leading assignments (X=1), keywords
+    (if, then, do, !) and the commands of WRAPPERS with their options, their options' values and their operands
+    are skipped: `xargs -n 1 rm -rf` is rm -rf, and its operands from the input are one more argument
+    (INPUT_OPERAND)."""
     words = segment.split()
-    i = 0
-    while i < len(words) and (_ASSIGNMENT.match(words[i]) or words[i] in _PREFIXES
-                              or (i and words[i - 1] in _PREFIXES and words[i].startswith("-"))):
+    i, n, from_input = 0, len(words), False
+    while i < n:
+        w = words[i]
+        if _ASSIGNMENT.match(w) or w in _KEYWORDS:
+            i += 1
+            continue
+        wrap = _WRAPPER.get(w.rsplit("/", 1)[-1].lower())
+        if wrap is None:
+            break
         i += 1
-    if i >= len(words):
+        while i < n and words[i].startswith("-") and words[i] != "-":
+            opt = words[i]
+            i += 1
+            if opt == "--":
+                break
+            if opt in wrap.values:
+                i += 1
+        i += wrap.operands
+        from_input = from_input or wrap.from_input
+    if i >= n:
         return "", []
-    return words[i].rsplit("/", 1)[-1].lower(), words[i + 1:]
+    return words[i].rsplit("/", 1)[-1].lower(), words[i + 1:] + ([INPUT_OPERAND] if from_input else [])
 
 
 def _throwaway(word: str) -> bool:
@@ -625,17 +702,36 @@ def _d_rm(args: list[str]) -> bool:
 
 
 _FIND_DELETES = re.compile(r"(?:^|\s)-(?:delete|(?:exec|execdir|ok|okdir)\s++(?:\S*/)?(?:rm|shred|unlink)\b)")
+_FIND_RUNS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 
 
 def _d_find(args: list[str]) -> bool:
-    return bool(_FIND_DELETES.search(" ".join(args)))
+    """find -delete, or a command find runs (-exec …) that is destructive with what find found as its operands."""
+    if _FIND_DELETES.search(" ".join(args)):
+        return True
+    for k, a in enumerate(args):
+        if a in _FIND_RUNS:
+            run: list[str] = []
+            for w in args[k + 1:]:
+                if w in (";", "\\;", "+"):
+                    break
+                run.append(w)
+            if _destructive_words(*command_words(" ".join(run)), extra=[INPUT_OPERAND]):
+                return True
+    return False
+
+
+# git's own options whose value is the next word (`git --git-dir x reset --hard`); with `=` they are one word.
+GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
+                               "--config-env", "--exec-path", "--attr-source", "--list-cmds"})
 
 
 def _git_sub(args: list[str]) -> tuple[str, list[str]]:
-    """git's subcommand and its arguments (git's own options, and -C or -c with their values, skipped)."""
+    """git's subcommand and its arguments (git's own options, and those of GIT_VALUE_OPTIONS with their values,
+    skipped)."""
     i = 0
     while i < len(args) and args[i].startswith("-"):
-        i += 2 if args[i] in ("-C", "-c") else 1
+        i += 2 if args[i] in GIT_VALUE_OPTIONS else 1
     return (args[i], args[i + 1:]) if i < len(args) else ("", [])
 
 
@@ -698,15 +794,40 @@ DESTRUCTIVE_COMMANDS: tuple[Destructive, ...] = (
 )
 
 
+_SHELL_NAME = re.compile(_SHELL, re.I)
+
+
+def _destructive_words(name: str, args: list[str], extra: list[str] = (), depth: int = 0) -> Destructive | None:
+    """The DESTRUCTIVE_COMMANDS entry one command is (its name and arguments, `extra` operands added), or the one a
+    command it hands a string to runs (`sh -c '…'`, `eval …`: read again, at most twice deep)."""
+    args = [*args, *extra]
+    for d in DESTRUCTIVE_COMMANDS:
+        if name in d.commands and d.check(args):
+            return d
+    inner = None
+    if name == "eval":
+        inner = " ".join(args)
+    elif _SHELL_NAME.fullmatch(name) and "-c" in args:
+        inner = " ".join(args[args.index("-c") + 1:])
+    if inner and depth < 2:
+        inner = inner.replace("'", " ").replace('"', " ")
+        for seg in commands_in(inner):
+            hit = _destructive_words(*command_words(seg), depth=depth + 1)
+            if hit:
+                return hit
+    return None
+
+
 def destructive(text: str) -> Destructive | None:
-    """The first DESTRUCTIVE_COMMANDS entry any command of any reading of `text` (`deny_readings`) is, or None."""
+    """The first DESTRUCTIVE_COMMANDS entry any command of any reading of `text` (`deny_readings`) is, or None;
+    a command run through a wrapper (`xargs`, `env`, `nice`, `sudo`, find's -exec: `command_words`) or handed to a
+    shell as a string is read too."""
     if not text:
         return None
     for seg in commands_in(normalize_for_deny(text)):
-        name, args = command_words(seg)
-        for d in DESTRUCTIVE_COMMANDS:
-            if name in d.commands and d.check(args):
-                return d
+        hit = _destructive_words(*command_words(seg))
+        if hit:
+            return hit
     return None
 
 
