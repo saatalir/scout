@@ -640,3 +640,78 @@ def test_the_mac_ax_layer_reads_a_timeout_as_unsure():
     with pytest.raises(lm.Unsure):
         ax.perform("el", "AXPress")
     assert ax.set("el", "AXFocused", True) is False
+
+
+@pytest.mark.parametrize("platform", [x11, mac])
+@pytest.mark.parametrize("room", [False, True])
+def test_hold_needs_a_blank_spot_inside_the_bound_window(platform, room):
+    # The nearest blank pixels are outside the window. Only the optional bottom strip is safe.
+    if platform is x11:
+        tree = fl.two_apps()
+        tree["nodes"]["edframe"]["children"] = ["new"]
+        rect = (0, 0, 800, 500 if room else 600)
+        tree["nodes"]["new"] = node("push button", "Send", rect, interfaces=("Component", "Action"),
+                                     actions=["click"])
+        b, screen, *_ = x11(drive=True, tree=tree)
+        events = screen.s["events"]
+        point = "590 100"
+    else:
+        apps = fm.textedit()
+        win = apps[fm.EDIT].kids[0]
+        rect = (0, 22, 400, 250 if room else 300)
+        win.kids = [fm.n("send", "AXButton", "Send", rect, actions=["AXPress"], AXEnabled=True)]
+        b, *_, inp = mac(drive=True, apps=apps)
+        events = inp.events
+        point = "580 200"  # Retina pixels
+    frame = b.capture(5.0).value
+    turn = c.parse(f"move {point}\nhold mouse\nrelease mouse", coords="pixels",
+                   size=(frame.width, frame.height), elements=table_of(b))
+    assert turn.ok, turn.reasons()
+    asked = []
+
+    def approve_hold_only(summary):
+        asked.append(summary)
+        return len(asked) == 1
+
+    out = Driver(b, ApprovalPolicy("ask"), ask_human=approve_hold_only).run(turn.runnable, frame.mapping)
+    buttons = [e[2] for e in events if e[0] == "button"]
+    if room:
+        assert statuses(out) == ["done", "done", "refused"] and len(asked) == 2
+        assert buttons == [True, False]
+        x, y = b._pointer()
+        assert b.view().allows(x, y) and y >= rect[1] + rect[3]
+    else:
+        assert statuses(out) == ["done", "refused", "skipped"]
+        assert "let go" in out.turn.lines[1].detail
+        assert not asked and not buttons
+
+
+@pytest.mark.parametrize("platform", [x11, mac])
+def test_focus_moves_to_password_after_first_printable_character(platform, monkeypatch):
+    if platform is x11:
+        tree = fl.two_apps()
+        nodes = tree["nodes"]
+        nodes["pw"] = node("password text", "Password", (20, 200, 80, 30), role=40,
+                           interfaces=("Component", "Text", "EditableText"))
+        nodes["edframe"]["children"].append("pw")
+        b, screen, *_ = x11(drive=True, tree=tree)
+    else:
+        apps = fm.textedit()
+        fields = {n.id: n for n in apps[fm.EDIT].kids[0].kids}
+        b, *_, inp = mac(drive=True, apps=apps)
+    send = b._send
+
+    def change_focus(piece):
+        send(piece)
+        if platform is x11:
+            if "focused" in nodes["term"]["states"]:
+                nodes["term"]["states"].remove("focused")
+                nodes["pw"]["states"].append("focused")
+        else:
+            fields["text"].attrs["AXFocused"] = False
+            fields["pw"].attrs["AXFocused"] = True
+
+    monkeypatch.setattr(b, "_send", change_focus)
+    out = drive(b, 'type "ab"')
+    assert statuses(out) == ["refused"] and "password field" in out.turn.lines[0].detail
+    assert (screen.s["typed"] == "a" if platform is x11 else inp.typed() == 1)

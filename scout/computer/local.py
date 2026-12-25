@@ -380,6 +380,11 @@ class LocalBackend(Backend):
         self.last_view = v
         return v
 
+    @property
+    def pointer_allowed(self) -> Callable[[float, float], bool]:
+        """Freeze the binding used for the last element table, in event coordinates."""
+        return (self.last_view or bnd.View(bnd.GONE)).allows
+
     def _more_view(self, v: bnd.View) -> bnd.View:
         """A platform may show more of the bound app (macOS: its menu bar's titles while it is in front)."""
         return v
@@ -433,7 +438,6 @@ class LocalBackend(Backend):
         with self._guard():
             try:
                 self._chords(events)
-                focus_known = False
                 for e in events:
                     for piece in self._pieces(e):
                         why = self._interrupted()
@@ -447,11 +451,8 @@ class LocalBackend(Backend):
                                 raise Cut(f"{view.reason}; {view.fix}")
                         self._aim(e, view)
                         if isinstance(e, (ev.KeyDown, ev.Text)):
-                            if not focus_known:
-                                self._keyboard_check(view, e)
-                            focus_known = isinstance(e, ev.Text) and _plain(piece)
-                        elif not isinstance(e, ev.KeyUp):
-                            focus_known = False                # a click or a move may move the focus
+                            # Even a printable character can advance focus to a different field.
+                            self._keyboard_check(view, e)
                         self._send(piece)
                         self._track(e)
                         why = self._interrupted()
@@ -758,12 +759,6 @@ class LocalBackend(Backend):
 
 def _same_place(a: tuple, b: tuple, slack: float = 1.0) -> bool:
     return all(abs(float(p) - float(q)) <= slack for p, q in zip(a, b))
-
-
-def _plain(piece: Any) -> bool:
-    """A piece of typed text that types one printable character (it does not move the focus as Tab or Return may)."""
-    ch = piece.get("s") if isinstance(piece, dict) else getattr(piece, "text", None)
-    return isinstance(ch, str) and len(ch) == 1 and ch.isprintable()
 
 
 # ------------------------------------------------------------------------------------------------ the desktop
