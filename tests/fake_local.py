@@ -69,10 +69,20 @@ class FakeLocalScreen(FakeScreen):
         self.front_id = front
         self.source: FakeSource | None = None
         self.snapshots = 0
+        self.focus_pid: int | None | str = "front"     # X11's input focus, by the X server: "front" = the front's
+        self.changes = 0                               # structure events on the root (a window mapped, moved…)
 
     def snapshot(self):
         self.snapshots += 1
         return list(self.wins), self.front_id
+
+    def structure_serial(self):
+        return self.changes
+
+    def input_focus_pid(self):
+        if self.focus_pid == "front":
+            return next((w.pid for w in self.wins if w.id == self.front_id), None)
+        return self.focus_pid
 
     def pointer(self):
         return tuple(self.s["pointer"])
@@ -87,7 +97,11 @@ class FakeLocalScreen(FakeScreen):
 
     def button(self, n, press):
         super().button(n, press)
-        self._own("button_down" if press else "button_up")
+        if n in (4, 5, 6, 7):                       # a wheel click: one raw scroll (its release: none)
+            if press:
+                self._own("scroll")
+        else:
+            self._own("button_down" if press else "button_up")
 
     def key(self, sym, press):
         super().key(sym, press)
@@ -143,7 +157,7 @@ class FakeProbe:
 
 def local_backend(*, app: str | None = "gedit", drive: bool = False, windows=None, front=EDITOR_WIN, tree=None,
                   probe: FakeProbe | None = None, ask=None, on_stop=None, own_pids=frozenset(), source_fail=None,
-                  clock: Clock | None = None, cls=None):
+                  clock: Clock | None = None, cls=None, environ=None, run=None):
     """A LocalX11Backend over the fakes, connected. Returns (backend, screen, bus, source, probe, clock)."""
     from scout.computer.local_x11 import LocalX11Backend
     cls = cls or LocalX11Backend
@@ -154,5 +168,5 @@ def local_backend(*, app: str | None = "gedit", drive: bool = False, windows=Non
     screen.source = source
     probe = probe or FakeProbe()
     b = cls(app=app, ask=ask, on_stop=on_stop, drive=drive, screen=screen, bus=bus, source=source,
-                        probe=probe, own_pids=own_pids, clock=clock, sleep=clock.advance)
+                        probe=probe, own_pids=own_pids, clock=clock, sleep=clock.advance, environ=environ, run=run)
     return b, screen, bus, source, probe, clock

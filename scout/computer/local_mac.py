@@ -57,7 +57,8 @@ from . import events as ev
 from . import keys as keytable
 from . import person
 from .backend import CHANGED, Element, Frame, Result
-from .local import (Check, Cut, LocalBackend, LocalError, Refused, ancestors, drive_enabled)
+from .local import (UNKNOWN_FOCUS, Check, Cut, LocalBackend, LocalError, Refused, Unsure, ancestors,  # noqa: F401
+                    drive_enabled, host_pids)
 
 SCOUT_TAG = 0x5C0D7A6C          # in kCGEventSourceUserData of every event Scout posts: the tap knows them as its own
 EXTRA = "mac"
@@ -73,6 +74,7 @@ MAX_NAME = 200
 MAX_ELEMENTS = 150
 WALK_SECONDS = 4.0
 AX_CALL_SECONDS = 1.5           # one accessibility call (AXUIElementSetMessagingTimeout)
+AX_CANNOT_COMPLETE = -25204     # kAXErrorCannotComplete: no answer in time (the action may still have run)
 CAPTURE_SECONDS = 5.0
 MENU_BAR_LEVEL = 24             # kCGMainMenuWindowLevel: a window of another app above it covers the menu bar
 
@@ -152,6 +154,14 @@ HOST_APPS = {                                   # TERM_PROGRAM → the app that 
 }
 
 
+HOST_BUNDLES: dict[str, tuple[str, ...]] = {   # TERM_PROGRAM → the bundles of the apps it can be
+    "Apple_Terminal": ("com.apple.Terminal",), "iTerm.app": ("com.googlecode.iterm2",),
+    "vscode": ("com.microsoft.VSCode", "com.microsoft.VSCodeInsiders", "com.vscodium", "com.todesktop.230313mzl4w4u92"),
+    "WezTerm": ("com.github.wez.wezterm",), "ghostty": ("com.mitchellh.ghostty",),
+    "WarpTerminal": ("dev.warp.Warp-Stable",),
+}
+
+
 def host_app(environ: dict | None = None) -> str:
     """The app whose permissions this process has (the terminal or IDE Scout runs in), in plain words."""
     env = os.environ if environ is None else environ
@@ -192,14 +202,35 @@ class Grants:
         return bool(imported("ApplicationServices").AXIsProcessTrusted())
 
     def screen_recording(self) -> bool:
-        q = imported("Quartz")
-        fn = getattr(q, "CGPreflightScreenCaptureAccess", None)
-        return bool(fn()) if callable(fn) else True         # before macOS 10.15 there was no such permission
+        return _preflight("CGPreflightScreenCaptureAccess")
 
     def input_monitoring(self) -> bool:
-        q = imported("Quartz")
-        fn = getattr(q, "CGPreflightListenEventAccess", None)
-        return bool(fn()) if callable(fn) else True
+        return _preflight("CGPreflightListenEventAccess")
+
+
+def _preflight(name: str) -> bool:
+    """A Quartz preflight call; a check that is not there is no grant (C12 #11: fail closed, never assumed)."""
+    fn = getattr(imported("Quartz"), name, None)
+    return bool(fn()) if callable(fn) else False
+
+
+class SecureInput:
+    """Whether Secure Event Input is on (Carbon's IsSecureEventInputEnabled: a read, never a change). While it is,
+    macOS keeps the keyboard from every event tap: Escape twice could go unheard, so Scout does not act. None: it
+    cannot be read (fail closed: as on)."""
+
+    def __init__(self) -> None:
+        self._fn: Any = None
+
+    def on(self) -> bool | None:
+        try:
+            if self._fn is None:
+                lib = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
+                self._fn = lib.IsSecureEventInputEnabled
+                self._fn.restype = ctypes.c_bool
+            return bool(self._fn())
+        except (OSError, AttributeError):
+            return None
 
 
 # ------------------------------------------------------------------------------------------------ processes
@@ -387,6 +418,11 @@ SYSTEM_SHORTCUTS: tuple[SystemShortcut, ...] = (
     _sys("shows the app's windows in Mission Control", "ctrl", "down"),
     _sys("moves to another Space", "ctrl", "left"),
     _sys("moves to another Space", "ctrl", "right"),
+    _sys("switches the input source (the system's)", "ctrl", "space"),
+    _sys("opens the emoji and symbols viewer (the system's)", "cmd", "ctrl", "space"),
+    _sys("shows the desktop", "f11"),
+    *(_sys("moves the keyboard focus to the menu bar, the Dock, a toolbar or a status menu (the system's "
+           "keyboard navigation)", "ctrl", f"f{n}") for n in range(1, 13)),
 )
 CHORD_KEYS = frozenset({"cmd", "ctrl", "alt"})      # held, they make typed text a shortcut
 
@@ -444,6 +480,7 @@ class TapSource:
         self._stopping = threading.Event()
         self._ready = threading.Event()
         self.error: str | None = None
+        self._lost: str | None = None             # the tap was lost while running (a death, never a quiet end)
 
     def start(self, push: Callable[[person.InputEvent], Any], died: Callable[[str], Any]) -> None:
         q = imported("Quartz")
@@ -462,10 +499,21 @@ class TapSource:
     def _run(self, q: Any, push: Callable[[person.InputEvent], Any], died: Callable[[str], Any]) -> None:
         holder: dict = {}
 
+        def stop_loop() -> None:
+            try:
+                q.CFRunLoopStop(self._loop)
+            except Exception:  # noqa: BLE001
+                pass
+
         def callback(proxy, etype, event, refcon):            # noqa: ANN001 - Quartz's signature
             if etype in (EV_TAP_DISABLED_TIMEOUT, EV_TAP_DISABLED_USER):
-                if holder.get("tap") is not None:
-                    q.CGEventTapEnable(holder["tap"], True)
+                tap = holder.get("tap")
+                if tap is not None:
+                    q.CGEventTapEnable(tap, True)
+                    enabled = getattr(q, "CGEventTapIsEnabled", None)
+                    if not callable(enabled) or not enabled(tap):      # still off: the person is not heard (a stop)
+                        self._lost = "macOS disabled the event tap and it could not be enabled again"
+                        stop_loop()
                 return event
             try:
                 keycode = int(q.CGEventGetIntegerValueField(event, FIELD_KEYCODE)) if etype == EV_KEY_DOWN else None
@@ -494,13 +542,20 @@ class TapSource:
         self._loop = q.CFRunLoopGetCurrent()
         q.CFRunLoopAddSource(self._loop, source, q.kCFRunLoopCommonModes)
         q.CGEventTapEnable(tap, True)
+        problem = tap_problem(q, KEYBOARD_MASK)
+        if problem:
+            self.error = problem
+            self._ready.set()
+            return
         self._ready.set()
         why = "the event tap's run loop ended"
         try:
             q.CFRunLoopRun()
         except Exception as e:  # noqa: BLE001
             why = f"{type(e).__name__}: {e}"
-        if not self._stopping.is_set():
+        if self._lost:
+            why = self._lost
+        if not self._stopping.is_set() or self._lost:
             died(why)
 
     def stop(self) -> None:
@@ -513,6 +568,31 @@ class TapSource:
             self._loop = None
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(1.0)
+
+
+KEYBOARD_MASK = (1 << EV_KEY_DOWN) | (1 << EV_FLAGS)     # what the tap must hear for Escape and the person's keys
+
+
+def tap_problem(q: Any, need: int) -> str | None:
+    """Whether this process's listen-only tap really hears the keyboard (C12 #8): Quartz may clear event bits when
+    the tap is made, so its mask is read back from the system's tap list. None: it does; else why not (fail closed:
+    a list that cannot be read is a problem)."""
+    lister = getattr(q, "CGGetEventTapList", None)
+    if not callable(lister):
+        return "macOS cannot list its event taps (CGGetEventTapList), so whether the tap hears the keyboard is unknown"
+    try:
+        err, taps, count = lister(64, None, None)
+    except Exception as e:  # noqa: BLE001
+        return f"the event taps could not be listed ({type(e).__name__})"
+    if err:
+        return f"the event taps could not be listed (error {err})"
+    mine = [t for t in list(taps or ())[:int(count or 0)]
+            if int(getattr(t, "tappingProcess", -1)) == os.getpid()
+            and int(getattr(t, "options", -1)) == int(q.kCGEventTapOptionListenOnly)]
+    if not any(int(getattr(t, "eventsOfInterest", 0)) & need == need and getattr(t, "enabled", False) for t in mine):
+        return ("the event tap does not hear the keyboard (macOS cleared its key events, or it is disabled): "
+                "Escape twice could go unheard")
+    return None
 
 
 def granted(grants: Any, name: str) -> bool:
@@ -742,10 +822,15 @@ class MacAX:
         return [str(n) for n in names or ()] if err == 0 else []
 
     def perform(self, el: Any, action: str) -> bool:
+        """True: done; False: refused before it ran (an error code that says so). A lost answer (the messaging
+        timeout's kAXErrorCannotComplete, or the call itself failing) raises Unsure: it may have happened."""
         try:
-            return self.a.AXUIElementPerformAction(el, action) == 0
-        except Exception:  # noqa: BLE001
-            return False
+            err = self.a.AXUIElementPerformAction(el, action)
+        except Exception as e:  # noqa: BLE001
+            raise Unsure(f"{action}: {type(e).__name__}") from None
+        if err == AX_CANNOT_COMPLETE:
+            raise Unsure(f"{action}: no answer within {AX_CALL_SECONDS:g} s")
+        return err == 0
 
     def settable(self, el: Any, name: str) -> bool:
         try:
@@ -755,10 +840,22 @@ class MacAX:
         return err == 0 and bool(ok)
 
     def set(self, el: Any, name: str, value: Any) -> bool:
+        """As `perform`: a lost answer raises Unsure."""
         try:
-            return self.a.AXUIElementSetAttributeValue(el, name, value) == 0
+            err = self.a.AXUIElementSetAttributeValue(el, name, value)
+        except Exception as e:  # noqa: BLE001
+            raise Unsure(f"setting {name}: {type(e).__name__}") from None
+        if err == AX_CANNOT_COMPLETE:
+            raise Unsure(f"setting {name}: no answer within {AX_CALL_SECONDS:g} s")
+        return err == 0
+
+    def pid(self, el: Any) -> int | None:
+        """The process an element belongs to (AXUIElementGetPid), or None."""
+        try:
+            err, pid = self.a.AXUIElementGetPid(el, None)
         except Exception:  # noqa: BLE001
-            return False
+            return None
+        return int(pid) if err == 0 else None
 
 
 # AX roles (and subroles) as the role names Scout's gate reads (scout/computer/gate.py ROLE_KINDS) and desk-helper's
@@ -781,6 +878,7 @@ MAC_ROLES: dict[str, str] = {
 }
 TEXT_ROLES = frozenset({"entry", "entry multi line", "search field", "combo box", "terminal"})
 VALUE_IS_NAME = frozenset({"AXStaticText", "AXHeading"})     # their AXValue is the text they show
+LABEL_ROLES = frozenset({"AXStaticText"})                     # what a field's AXTitleUIElement may be read as
 # Apps whose text area is a terminal (Return runs a command): C3's terminal rules apply to it there.
 TERMINAL_APPS = ("terminal", "iterm", "iterm2", "com.apple.terminal", "com.googlecode.iterm2", "warp", "wezterm",
                  "ghostty", "alacritty", "kitty", "hyper")
@@ -825,11 +923,19 @@ class QuartzInput:
     def open(cls) -> "QuartzInput":
         return cls(imported("Quartz"))
 
-    def _post(self, e: Any, flags: int) -> None:
+    def _post(self, e: Any, flags: int, pid: int | None = None) -> None:
+        """Tagged; a keyboard event goes to one process only (`pid`, CGEventPostToPid: never through macOS's own
+        shortcut handling, never to another app); without that call keys are refused (fail closed)."""
         q = self.q
         q.CGEventSetFlags(e, flags)
         q.CGEventSetIntegerValueField(e, FIELD_USER_DATA, SCOUT_TAG)
-        q.CGEventPost(q.kCGHIDEventTap, e)
+        if pid is None:
+            q.CGEventPost(q.kCGHIDEventTap, e)
+            return
+        to_pid = getattr(q, "CGEventPostToPid", None)
+        if not callable(to_pid):
+            raise Cut("this macOS cannot send keys to one app only (no CGEventPostToPid): keys are refused")
+        to_pid(int(pid), e)
 
     def _types(self, button: str) -> tuple[int, int, int, int]:
         q = self.q
@@ -862,17 +968,19 @@ class QuartzInput:
         if not down:
             self._last_up = (button, x, y, now, clicks)
 
-    def key(self, code: int, down: bool, flags: int) -> None:
-        self._post(self.q.CGEventCreateKeyboardEvent(self.source, code, down), flags)
+    def key(self, code: int, down: bool, flags: int, pid: int | None = None) -> None:
+        self._post(self.q.CGEventCreateKeyboardEvent(self.source, code, down), flags, pid)
 
-    def text(self, ch: str, flags: int) -> None:
+    def text(self, ch: str, flags: int, pid: int | None = None) -> None:
         for down in (True, False):
             e = self.q.CGEventCreateKeyboardEvent(self.source, 0, down)
             self.q.CGEventKeyboardSetUnicodeString(e, len(ch.encode("utf-16-le")) // 2, ch)
-            self._post(e, flags)
+            self._post(e, flags, pid)
 
-    def scroll(self, dx: int, dy: int, flags: int) -> None:
+    def scroll(self, dx: int, dy: int, flags: int, at: tuple[float, float] | None = None) -> None:
         e = self.q.CGEventCreateScrollWheelEvent(self.source, self.q.kCGScrollEventUnitLine, 2, int(dy), int(dx))
+        if at is not None:
+            self.q.CGEventSetLocation(e, (float(at[0]), float(at[1])))
         self._post(e, flags)
 
     def pointer(self) -> tuple[float, float]:
@@ -896,9 +1004,11 @@ class LocalMacBackend(LocalBackend):
     platform = "macos"
     disposable = False                    # a person's own desktop, never: C3's terminal rules ask the person
 
-    def __init__(self, *, screen: Any = None, ax: Any = None, input: Any = None, grants: Any = None, **kw: Any):
+    def __init__(self, *, screen: Any = None, ax: Any = None, input: Any = None, grants: Any = None,
+                 secure: Any = None, **kw: Any):
         super().__init__(**kw)
         self.screen, self.ax, self.input, self.grants = screen, ax, input, grants
+        self.secure = secure                  # Secure Event Input (`SecureInput`); made at connect unless given
         self.listed: dict[int, _Listed] = {}
         self.scale = 1.0
         self._terminal = False                # the bound app is a terminal: its text area is one (C3's rules)
@@ -920,15 +1030,12 @@ class LocalMacBackend(LocalBackend):
                              + " to the app that runs Scout; without all three Scout does not use your Mac",
                              " ".join(f"{p.name}: {permission_fix(p, self.environ)}." for p in missing))
         self._drive_setting()
+        self.secure = self.secure or SecureInput()
         self.probe = self.probe or LibprocProbe()
         self.screen = self.screen or QuartzWindows.open()
         self.ax = self.ax or MacAX.open()
         if self.own_pids is None:
-            own = set(ancestors(self.probe))
-            bundle = host_bundle(self.environ)
-            if bundle and callable(getattr(self.screen, "pids_of_bundle", None)):
-                own |= set(self.screen.pids_of_bundle(bundle))       # the app Scout runs in, even when not a parent
-            self.own_pids = frozenset(own)
+            self.own_pids = self._host_pids()
         windows, front = self.screen.snapshot()
         self._bind(windows, front)
         self._start_monitor(lambda: TapSource(clock=self.clock, grants=self.grants))
@@ -937,6 +1044,24 @@ class LocalMacBackend(LocalBackend):
         self._terminal = any(bnd.app_key(n) in {bnd.app_key(t) for t in TERMINAL_APPS}
                              for n in (self.binding.app, *self._aliases()))
 
+    def _host_pids(self) -> frozenset[int]:
+        """Scout's ancestors, the terminals showing its tmux session, and the app Scout runs in even when it is no
+        parent (iTerm, an IDE's terminal behind a detached server): by __CFBundleIdentifier, and by the bundles its
+        TERM_PROGRAM names (`HOST_BUNDLES`). A terminal that names itself but whose app cannot be found is refused
+        (C12 #12: Scout could bind to its own host app)."""
+        own = set(host_pids(self.probe, self.environ, self.run))
+        env = os.environ if self.environ is None else self.environ
+        lookup = getattr(self.screen, "pids_of_bundle", None)
+        bundles = [b for b in (host_bundle(env), *HOST_BUNDLES.get(str(env.get("TERM_PROGRAM", "")), ())) if b]
+        found = {p for b in bundles for p in (lookup(b) if callable(lookup) else [])}
+        term = str(env.get("TERM_PROGRAM", ""))
+        if term and term != "tmux" and not found:
+            raise LocalError(f"Scout runs in a terminal ({host_app(env)}) whose app cannot be found among the running "
+                             "apps: Scout could bind to the app it runs in",
+                             "run Scout from Terminal or iTerm directly (not from a detached server), or start it with "
+                             "__CFBundleIdentifier set to the bundle id of the app it runs in")
+        return frozenset(own | found)
+
     def _aliases(self) -> tuple[str, ...]:
         try:
             windows, _ = self.screen.snapshot()
@@ -944,6 +1069,17 @@ class LocalMacBackend(LocalBackend):
             return ()
         pid = self.binding.process.pid if self.binding else None
         return tuple(a for w in windows if w.pid == pid for a in w.aliases)
+
+    def _interrupted(self) -> str | None:
+        why = super()._interrupted()
+        if why:
+            return why
+        on = self.secure.on() if self.secure is not None else None
+        if on is not False:
+            return ("Secure Event Input is on (a password field, or an app that keeps it on, such as a terminal's "
+                    "Secure Keyboard Entry), or it cannot be read: macOS then hides the keyboard from Scout's monitor, "
+                    "so Escape twice could go unheard and Scout does not act; the person turns it off, then look again")
+        return None
 
     def _describe_more(self) -> str:
         return (" On this Mac the shortcut key is cmd (⌘); the app's menu bar is listed while it is in front "
@@ -967,8 +1103,15 @@ class LocalMacBackend(LocalBackend):
         rects = [r for r, _ in self._menu_items()]
         if not rects:
             return v
-        covers = [w.rect for w in self._last_windows() if w.viewable and w.pid != self.binding.process.pid
-                  and self._level(w.id) > MENU_BAR_LEVEL]
+        # What covers the menu bar, by the real stacking order (C12 #4): every other app's window stacked above the
+        # system's menu bar window, or on a higher level. No menu bar window known: no menu (fail closed).
+        windows = self._last_windows()
+        menu = getattr(self.screen, "menu_bar", None)
+        at = next((i for i, w in enumerate(windows) if w.id == menu), None)
+        if at is None:
+            return v
+        covers = [w.rect for i, w in enumerate(windows) if w.viewable and w.id != menu
+                  and w.pid != self.binding.process.pid and (i > at or self._level(w.id) > MENU_BAR_LEVEL)]
         for c in covers:
             rects = bnd.subtract_all(rects, c)
         return replace(v, keep=v.keep + tuple(rects))
@@ -980,21 +1123,33 @@ class LocalMacBackend(LocalBackend):
         return int((getattr(self.screen, "levels", None) or {}).get(wid, 0))
 
     def _menu_items(self) -> list[tuple[bnd.Rect, Any]]:
-        """The bound app's menu bar items (points) but the first (the Apple menu)."""
+        """The bound app's menu bar items (points), never the Apple menu (`app_menu_items`)."""
         app = self.ax.app(self.binding.process.pid)
         bar = self.ax.attr(app, "AXMenuBar")
         out = []
-        for i, item in enumerate(self.ax.children(bar) if bar is not None else []):
-            if i == 0:
-                continue                           # the Apple menu: the system's, not the app's
+        for item in self._app_menu_items(self.ax.children(bar) if bar is not None else []):
             r = self.ax.rect(item)
             if r is not None and r[2] > 0 and r[3] > 0:
                 out.append(((int(r[0]), int(r[1]), int(math.ceil(r[2])), int(math.ceil(r[3]))), item))
         return out
 
+    def _app_menu_items(self, items: list) -> list:
+        """A menu bar's items without the Apple menu (Shut Down, Log Out: the system's). C12 #4: never told by the
+        order of the children alone: the item titled Apple, the first child and the leftmost item are all left out
+        (whichever the Apple menu is, it is one of them; an app menu left out is only a menu Scout cannot use)."""
+        def left(item: Any) -> float:
+            r = self.ax.rect(item)
+            return r[0] if r is not None else -math.inf
+        out = [it for it in items[1:] if str(self.ax.attr(it, "AXTitle") or "").strip().casefold() != "apple"
+               and str(self.ax.attr(it, "AXIdentifier") or "") != "com.apple.menu.apple"]
+        if out and items:
+            leftmost = min(items, key=left)
+            out = [it for it in out if it is not leftmost]
+        return out
+
     # -- frames (device pixels)
     def _capture(self, timeout: float) -> Frame:
-        with self._lock:
+        with self._guard():
             before = self.view()
             pw, ph = self.screen.pixel_size()
             w_pt, h_pt = self.screen.size()
@@ -1004,13 +1159,16 @@ class LocalMacBackend(LocalBackend):
                 ids.append(menu)
             if ids:
                 data, w, h, row, layout = self.screen.grab(ids, self.binding.process.pid)
+                if (w, h) != (pw, ph):                # one transform for the frame, the table and every target
+                    raise Refused(f"the capture is {w}x{h} but the display is {pw}x{ph} pixels: the frame and the "
+                                  "element table would disagree; look again", "failed")
                 after = self.view()
                 keep = after.keep if before.same(after) else ()      # the windows moved during the grab: nothing
                 rgb = to_rgb(data, w, h, row, layout)
             else:                                   # gone, or no window: a black frame, nothing grabbed at all
                 w, h, keep = pw, ph, ()
                 rgb = bytes(w * h * 3)
-        self.scale = w / w_pt if w_pt else 1.0
+        self.scale = pw / w_pt if w_pt else 1.0          # the display's own scale: `_scale_now`'s
         keep_px = [r for r in (inward(k, self.scale) for k in keep) if r is not None]
         rgb = bnd.mask_rgb(rgb, w, h, keep_px)
         return Frame(png(rgb, w, h), w, h, region=(0.0, 0.0, float(w_pt), float(h_pt)), scale=self.scale)
@@ -1049,7 +1207,7 @@ class LocalMacBackend(LocalBackend):
             name = str(ax.attr(el, "AXValue") or "")
         if not name.strip() and srole in TEXT_ROLES | {"password text"}:
             label = ax.attr(el, "AXTitleUIElement")
-            if label is not None:
+            if label is not None and self._is_label(label):
                 name = str(ax.attr(label, "AXValue") or ax.attr(label, "AXTitle") or "")
             if not name.strip():
                 name = str(ax.attr(el, "AXPlaceholderValue") or "")
@@ -1060,6 +1218,14 @@ class LocalMacBackend(LocalBackend):
         return {"role": srole, "name": " ".join(name.split())[:MAX_NAME], "value": value,
                 "enabled": True if enabled is None else bool(enabled), "focused": bool(ax.attr(el, "AXFocused")),
                 "password": secure, "rect": ax.rect(el), "_ax": role}
+
+    def _is_label(self, el: Any) -> bool:
+        """A field's label is read only when it is a static text of the bound app (C12 #6: a label reference that
+        points at a secure field, or at another app's element, is never read)."""
+        role, subrole = str(self.ax.attr(el, "AXRole") or ""), str(self.ax.attr(el, "AXSubrole") or "")
+        pid_of = getattr(self.ax, "pid", None)
+        return (role in LABEL_ROLES and not is_secure(role, subrole) and callable(pid_of)
+                and pid_of(el) == self.binding.process.pid)
 
     def _walk(self) -> tuple[list[tuple[Any, dict]], str | None]:
         ax = self.ax
@@ -1093,7 +1259,7 @@ class LocalMacBackend(LocalBackend):
                 return True                       # nothing under a password field is walked
             kids = ax.children(el)
             if n["_ax"] == "AXMenuBar":
-                kids = kids[1:]                   # never the Apple menu
+                kids = self._app_menu_items(kids)  # never the Apple menu
             elif n["_ax"] == "AXMenuBarItem" and not ax.attr(el, "AXSelected"):
                 return True                       # a closed menu: its items are not on the screen
             for k in kids:
@@ -1113,7 +1279,7 @@ class LocalMacBackend(LocalBackend):
             self.listed = {}
             return []
         self._scale_now()
-        with self._lock:
+        with self._guard():
             found, partial = self._walk()
             shown = []
             for el, n in found:
@@ -1167,25 +1333,81 @@ class LocalMacBackend(LocalBackend):
     def _press(self, el: Any) -> bool:
         names = self.ax.actions(el)
         action = next((a for a in PRESS_ACTIONS if a in names), None)
-        return action is not None and self.ax.perform(el, action)
+        if action is None:
+            return False
+        self._check_now()                         # the person, the binding: just before the action
+        return self.ax.perform(el, action)
 
     def _focus(self, el: Any) -> bool:
-        return self.ax.settable(el, "AXFocused") and self.ax.set(el, "AXFocused", True)
+        if not self.ax.settable(el, "AXFocused"):
+            return False
+        self._check_now()
+        return self.ax.set(el, "AXFocused", True)
+
+    def _secure(self, el: Any) -> bool:
+        return is_secure(str(self.ax.attr(el, "AXRole") or ""), str(self.ax.attr(el, "AXSubrole") or ""))
 
     def _insert(self, el: Any, text: str, entry: dict) -> str | None:
-        if entry.get("password") or is_secure(str(self.ax.attr(el, "AXRole") or ""),
-                                              str(self.ax.attr(el, "AXSubrole") or "")):
-            return None                           # never (the base refuses typing into one before this)
+        """Text into the element; a secure field (now, or once focused) is a hard refusal: never typed into by any
+        way (C12 #7: None would mean "type through Quartz")."""
+        if entry.get("password") or self._secure(el):
+            raise Refused("typing into a password field is refused", "refused")
         if self.ax.settable(el, "AXSelectedText"):
             if self.ax.settable(el, "AXFocused"):
+                self._check_now()
                 self.ax.set(el, "AXFocused", True)
+                if self._secure(el):              # a field that turns secure when focused
+                    raise Refused("typing into a password field is refused", "refused")
+            self._check_now()
             if self.ax.set(el, "AXSelectedText", text):
                 return "ax-insert"
         if self.ax.settable(el, "AXValue"):
             now = self.ax.attr(el, "AXValue")
+            if self._secure(el):
+                raise Refused("typing into a password field is refused", "refused")
+            self._check_now()
             if self.ax.set(el, "AXValue", (now if isinstance(now, str) else "") + text):
                 return "ax-value"
         return None
+
+    # -- where the keyboard goes
+    def _system_shortcut(self, held: frozenset[str]) -> str | None:
+        sc = system_shortcut(held)
+        return f"is macOS's own shortcut: it {sc.what}" if sc is not None else None
+
+    def _keyboard_problem(self, view: bnd.View) -> str | None:
+        """Keys go to the frontmost app's focused window: the bound app must be frontmost (NSWorkspace) and its
+        focused window (AXFocusedWindow) on what the frame shows of the main display (C12 #9: never a window on a
+        second display, which the frame does not show)."""
+        reader = getattr(self.screen, "front_pid", None)
+        try:
+            front = reader() if callable(reader) else None
+        except Exception:  # noqa: BLE001
+            front = None
+        if front != self.binding.process.pid:
+            return f"{view.app} is not the frontmost app (keys would go to another app): refused"
+        win = self.ax.attr(self.ax.app(self.binding.process.pid), "AXFocusedWindow")
+        r = self.ax.rect(win) if win is not None else None
+        if r is None:
+            return f"{view.app}'s focused window cannot be read, so where keys go is unknown: refused"
+        sx, sy, sw, sh = self._screen_rect()
+        inside = sx <= r[0] and sy <= r[1] and r[0] + r[2] <= sx + sw and r[1] + r[3] <= sy + sh
+        if not inside or not any(bnd.intersect(k, (int(r[0]), int(r[1]), max(1, int(r[2])), max(1, int(r[3]))))
+                                 for k in view.keep):
+            return (f"{view.app}'s focused window is not on what Scout may see (another display, or covered): keys "
+                    "would go there unseen: refused")
+        return None
+
+    def _focused_field(self) -> dict | str | None:
+        el = self.ax.attr(self.ax.app(self.binding.process.pid), "AXFocusedUIElement")
+        if el is None:
+            return None
+        role = str(self.ax.attr(el, "AXRole") or "")
+        r = self.ax.rect(el)
+        if not role or r is None:
+            return UNKNOWN_FOCUS
+        self._scale_now()
+        return {"rect": self._px(r), "password": is_secure(role, str(self.ax.attr(el, "AXSubrole") or ""))}
 
     # -- real events (points)
     def _can_send(self) -> bool:
@@ -1193,17 +1415,9 @@ class LocalMacBackend(LocalBackend):
 
     def _pieces(self, e: ev.Event) -> list[ev.Event]:
         if isinstance(e, ev.Text):                # one character at a time: a pause cuts typing at once
-            held = CHORD_KEYS & set(self._keys)
-            if held and e.text:
-                raise Cut(f"typing while {'+'.join(sorted(held))} is held would press shortcuts, not type: refused "
-                          "(let go first, or press the shortcut on its own line)")
             return [ev.Text(ch) for ch in e.text]
         if isinstance(e, (ev.KeyDown, ev.KeyUp)):
             key_code(e.key)                       # no such key here: Cut, before anything is sent
-            sc = system_shortcut({*self._keys, e.key}) if isinstance(e, ev.KeyDown) else None
-            if sc is not None:
-                raise Cut(f"{'+'.join(sorted(sc.keys))} is macOS's own shortcut: it {sc.what}, outside the app "
-                          "Scout is bound to: refused")
             return [e]
         if isinstance(e, (ev.MouseMove, ev.MouseDown, ev.MouseUp, ev.Scroll)):
             return [e]
@@ -1227,16 +1441,21 @@ class LocalMacBackend(LocalBackend):
             raise Cut("real events are off on your own desktop")
         if isinstance(e, ev.MouseMove):
             inp.move(e.x, e.y, tuple(self._buttons), self._flags())
-        elif isinstance(e, (ev.MouseDown, ev.MouseUp)):
-            x, y = self._pointer_at if self._pointer_at is not None else inp.pointer()
-            inp.button(e.button, isinstance(e, ev.MouseDown), x, y, self._flags())
-        elif isinstance(e, (ev.KeyDown, ev.KeyUp)):
+        elif isinstance(e, ev.MouseDown):           # at the live point `_aim` checked, never a cached one
+            x, y = self._aimed if self._aimed is not None else inp.pointer()
+            inp.button(e.button, True, x, y, self._flags())
+        elif isinstance(e, ev.MouseUp):             # letting go where the pointer is now (no jump)
+            x, y = inp.pointer()
+            inp.button(e.button, False, x, y, self._flags())
+        elif isinstance(e, (ev.KeyDown, ev.KeyUp)):    # keys to the bound app's process only (CGEventPostToPid)
             _, code, shift = key_code(e.key)
-            inp.key(code, isinstance(e, ev.KeyDown), self._flags(e) | (MODIFIER_FLAGS["shift"] if shift else 0))
+            inp.key(code, isinstance(e, ev.KeyDown), self._flags(e) | (MODIFIER_FLAGS["shift"] if shift else 0),
+                    pid=self.binding.process.pid)
         elif isinstance(e, ev.Text):
-            inp.text(e.text, self._flags())
-        elif isinstance(e, ev.Scroll):
-            inp.scroll(e.dx, e.dy, self._flags())
+            inp.text(e.text, self._flags(), pid=self.binding.process.pid)
+        elif isinstance(e, ev.Scroll):              # the scroll event carries the checked point as its location
+            at = self._aimed if self._aimed is not None else inp.pointer()
+            inp.scroll(e.dx, e.dy, self._flags(), at=at)
 
     def _pointer(self) -> tuple[float, float]:
         if self.input is not None:

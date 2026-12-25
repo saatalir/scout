@@ -75,6 +75,9 @@ class FakeMacScreen:
     def snapshot(self):
         return list(self.wins), self.front_id
 
+    def front_pid(self):
+        return next((w.pid for w in self.wins if w.id == self.front_id), None)
+
     def pids_of_bundle(self, bundle: str) -> list[int]:
         return list(self.bundles.get(bundle, []))
 
@@ -133,7 +136,20 @@ class FakeAX:
         self.log["read"].append((el.id, name))
         if name == "AXChildren":
             return list(el.kids)
+        if name in ("AXFocusedUIElement", "AXFocusedWindow") and name not in el.attrs and \
+                el.attrs.get("AXRole") == "AXApplication":
+            return self._first(el, (lambda x: x.attrs.get("AXFocused")) if name == "AXFocusedUIElement" else
+                               (lambda x: x.attrs.get("AXRole") == "AXWindow"))
         return el.attrs.get(name)
+
+    def _first(self, el: Node, test) -> Node | None:
+        for k in el.kids:
+            if test(k):
+                return k
+            found = self._first(k, test)
+            if found is not None:
+                return found
+        return None
 
     def rect(self, el: Node):
         return el.attrs.get("rect")
@@ -161,6 +177,13 @@ class FakeAX:
             el.attrs[name] = value
         return True
 
+    def pid(self, el: Node) -> int | None:
+        """The pid whose tree holds the element."""
+        for pid, top in self.apps.items():
+            if top is el or self._first(top, lambda x: x is el) is not None:
+                return pid
+        return None
+
     def values_read(self, nid: str) -> list[str]:
         return [a for i, a in self.log["read"] if i == nid and a in ("AXValue", "AXSelectedText")]
 
@@ -168,7 +191,7 @@ class FakeAX:
 SECRET = "s3cret-fixture"
 
 
-def textedit(file_open: bool = False, terminal: bool = False) -> dict[int, Node]:
+def textedit(file_open: bool = False, terminal: bool = False, focused: bool = True) -> dict[int, Node]:
     """TextEdit (pid 100): a text area, Save, an odd button with no action, a password field (with something under
     it), a file name field labelled by a static text, a disabled button; its menu bar; Chat (pid 200)."""
     label = n("label", "AXStaticText", rect=(20, 130, 80, 20), AXValue="File name")
@@ -181,7 +204,7 @@ def textedit(file_open: bool = False, terminal: bool = False) -> dict[int, Node]
           AXSelected=file_open, children=[menu])])
     win = n("win", "AXWindow", "Untitled", EDIT_RECT, AXSubrole="AXStandardWindow", children=[
         n("text", "AXTextArea", "", (10, 40, 280, 80), settable=("AXSelectedText", "AXFocused", "AXValue"),
-          AXValue="draft text", AXEnabled=True, AXFocused=terminal),
+          AXValue="draft text", AXEnabled=True, AXFocused=focused or terminal),
         n("save", "AXButton", "Save", (320, 40, 60, 20), actions=["AXPress"], AXEnabled=True),   # under the chat
         n("ok", "AXButton", "OK", (20, 260, 60, 20), actions=["AXPress"], AXEnabled=True),
         n("odd", "AXButton", "Odd", (100, 260, 60, 20), AXEnabled=True),
@@ -200,6 +223,16 @@ def textedit(file_open: bool = False, terminal: bool = False) -> dict[int, Node]
     return {EDIT: edit, CHAT: chat}
 
 
+class FakeSecure:
+    """Secure Event Input: off unless a test turns it on (None: cannot be read)."""
+
+    def __init__(self, on: bool | None = False):
+        self.value = on
+
+    def on(self):
+        return self.value
+
+
 class FakeInput:
     """Quartz input: what was posted (in points, with flags), each seen by the tap as Scout's own (through
     `local_mac.from_quartz` with Scout's tag, as the real tap would)."""
@@ -209,6 +242,8 @@ class FakeInput:
         self.events: list[tuple] = []
         self.pointer_at = (5.0, 5.0)
         self.on_key = None
+        self.pids: list = []                        # the process each keyboard event was sent to
+        self.scrolled_at: list = []                 # each scroll event's location
 
     def _tap(self, etype: int, keycode: int | None = None) -> None:
         got = lm.from_quartz(etype, keycode, lm.SCOUT_TAG, self.clock())
@@ -224,20 +259,23 @@ class FakeInput:
         self.events.append(("button", button, down, x, y, flags))
         self._tap(lm.EV_LEFT_DOWN if down else lm.EV_LEFT_UP)
 
-    def key(self, code, down, flags):
+    def key(self, code, down, flags, pid=None):
         self.events.append(("key", code, down, flags))
+        self.pids.append(pid)
         self._tap(lm.EV_KEY_DOWN if down else lm.EV_KEY_UP, code)
         if self.on_key is not None and down:
             self.on_key(code)
 
-    def text(self, ch, flags):
+    def text(self, ch, flags, pid=None):
         self.events.append(("text", len(ch), flags))
+        self.pids.append(pid)
         self._tap(lm.EV_KEY_DOWN, 0)
         if self.on_key is not None:
             self.on_key(0)
 
-    def scroll(self, dx, dy, flags):
+    def scroll(self, dx, dy, flags, at=None):
         self.events.append(("scroll", dx, dy, flags))
+        self.scrolled_at.append(at)
         self._tap(lm.EV_SCROLL)
 
     def pointer(self):
@@ -249,7 +287,7 @@ class FakeInput:
 
 def mac_backend(*, app: str | None = "TextEdit", drive: bool = False, windows=None, front=EDIT_WIN, apps=None,
                 probe: FakeProbe | None = None, ask=None, on_stop=None, own_pids=frozenset(), source_fail=None,
-                clock: Clock | None = None, grants: FakeGrants | None = None, environ=None, bundles=None, cls=None):
+                clock: Clock | None = None, grants: FakeGrants | None = None, environ=None, bundles=None, cls=None, run=None, secure=None):
     """A LocalMacBackend over the fakes (not yet connected). Returns (backend, screen, ax, source, probe, clock, input)."""
     cls = cls or lm.LocalMacBackend
     clock = clock or Clock()
@@ -260,5 +298,5 @@ def mac_backend(*, app: str | None = "TextEdit", drive: bool = False, windows=No
     inp = FakeInput(source, clock) if drive else None
     b = cls(app=app, ask=ask, on_stop=on_stop, drive=drive, screen=screen, ax=ax, input=inp, source=source,
             probe=probe, own_pids=own_pids, clock=clock, sleep=clock.advance, grants=grants or FakeGrants(),
-            environ=environ if environ is not None else {})
+            environ=environ if environ is not None else {}, run=run, secure=secure or FakeSecure())
     return b, screen, ax, source, probe, clock, inp

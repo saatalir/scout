@@ -49,12 +49,16 @@ from . import events as ev
 from . import person
 from .backend import Element, Frame, Result
 from .desktop_backend import _element, _wire_event, neutral_name  # noqa: F401 (neutral_name: kept for importers)
-from .local import (DRIVE_OFF, LOCAL_DESKTOP_OPEN, OPEN_REFUSED, SETTING, VIEW_RECHECK, Check, Cut,  # noqa: F401
-                    LocalBackend, LocalDesktop, LocalError, Refused, ancestors, drive_enabled)
+from .local import (DRIVE_OFF, LOCAL_DESKTOP_OPEN, OPEN_REFUSED, SETTING, UNKNOWN_FOCUS, Check, Cut,  # noqa: F401
+                    LocalBackend, LocalDesktop, LocalError, Refused, ancestors, drive_enabled, host_pids)
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER_PATH = ROOT / "deploy" / "desktop" / "desk-helper"
 WINDOW_DEPTH = 3                # how deep under a top-level window its client (WM_STATE, _NET_WM_PID) is looked for
+# X events that change which window is where (SubstructureNotify on the root): one during a capture means a window
+# (a pop-up) may have been mapped over the app and gone again between the two snapshots: the frame is black.
+STRUCTURE_EVENTS = ("MapNotify", "UnmapNotify", "ConfigureNotify", "CreateNotify", "DestroyNotify", "ReparentNotify",
+                    "CirculateNotify", "GravityNotify")
 
 
 # ------------------------------------------------------------------------------------------------ libraries
@@ -155,6 +159,8 @@ class X11Local:
     def __init__(self, screen: Any):
         self.x = screen
         self._res: bool | None = None          # the X-Resource extension (a window's owner), once known
+        self._changes = 0                      # structure events seen on the root (`structure_serial`)
+        self._watching = False
 
     @classmethod
     def open(cls, display: str | None = None) -> "X11Local":
@@ -164,10 +170,62 @@ class X11Local:
             raise LocalError(f"python3-xlib is missing ({e})", missing_fix(LIBRARIES[0])) from None
         mod = helper()
         try:
-            return cls(mod.X11Screen(display))
+            local = cls(mod.X11Screen(display))
         except mod.Refusal as e:
             raise LocalError(f"cannot use the X display {display or os.environ.get('DISPLAY')}: {e}",
                              "run Scout inside your X11 session; the X server needs the XTest extension") from None
+        if not local.has_res():
+            raise LocalError("the X server has no X-Resource extension, so which app owns a window cannot be told "
+                             "from what the app itself claims (_NET_WM_PID)",
+                             "Xorg has X-Resource built in: update the X server (a remote X display cannot be used)")
+        local.watch()
+        return local
+
+    def has_res(self) -> bool:
+        try:
+            from Xlib.ext import res
+            self._res = bool(self.x.d.has_extension(res.extname))
+        except Exception:  # noqa: BLE001
+            self._res = False
+        return self._res
+
+    # -- structure changes (C11 #4)
+    def watch(self) -> None:
+        """Listen for SubstructureNotify on the root (on the screen's own connection: only counted, never acted on)."""
+        try:
+            self.x.root.change_attributes(event_mask=self.x.X.SubstructureNotifyMask)
+            self.x.d.sync()
+            self._watching = True
+        except Exception:  # noqa: BLE001 - not watching: `structure_serial` says None (frames black)
+            self._watching = False
+
+    def structure_serial(self) -> int | None:
+        """How many structure events the root has seen so far (every one the server sent before this call: a
+        round trip first), or None when that cannot be known."""
+        if not self._watching:
+            return None
+        X = self.x.X
+        kinds = {getattr(X, n) for n in STRUCTURE_EVENTS if hasattr(X, n)}
+        d = self.x.d
+        try:
+            d.sync()
+            while d.pending_events():
+                if d.next_event().type in kinds:
+                    self._changes += 1
+        except Exception:  # noqa: BLE001
+            return None
+        return self._changes
+
+    def input_focus_pid(self) -> int | None:
+        """The process of the client that holds the X input focus (where keys really go), by X-Resource; None when
+        nothing or the root has it, or the server cannot say."""
+        try:
+            focus = self.x.d.get_input_focus().focus
+        except Exception:  # noqa: BLE001
+            return None
+        if focus is None or isinstance(focus, int) or int(getattr(focus, "id", 0)) == int(self.x.root.id):
+            return None
+        return self._res_pid(focus)
 
     def __getattr__(self, name: str) -> Any:                # size, grab, motion, button, key, keysym, sync …
         return getattr(self.x, name)
@@ -235,11 +293,14 @@ class X11Local:
             client = self._client(top) if viewable else None
             pid = None
             title, app, aliases = "", "", ()
-            if client is not None:
-                raw = self._prop(client, "_NET_WM_PID")
-                pid = int(raw[0]) if raw is not None and len(raw) and int(raw[0]) > 0 else None
-            if viewable and pid is None:                  # a pop-up or a client without _NET_WM_PID: its maker
+            if viewable:
+                # The owner by the X server's own account (X-Resource: the client that made the window), never the
+                # client's word: a _NET_WM_PID that disagrees makes the owner unknown (blacked out, never bound).
                 pid = self._res_pid(client if client is not None else top)
+                raw = self._prop(client, "_NET_WM_PID") if client is not None else None
+                claimed = int(raw[0]) if raw is not None and len(raw) and int(raw[0]) > 0 else None
+                if pid is not None and claimed is not None and claimed != pid:
+                    pid = None
             if client is not None:
                 try:
                     name = self._prop(client, "_NET_WM_NAME") or client.get_wm_name() or ""
@@ -438,6 +499,56 @@ class XInputSource:
             pass
 
 
+def expected_events(piece: dict) -> list[str]:
+    """The raw events the X server reports for one piece Scout posts through XTest (a key may bring Shift with it,
+    a scroll is wheel clicks), by the monitor's kinds: what `PersonMonitor.expect` lets count as Scout's own."""
+    t = piece.get("t")
+    if t == "move":
+        return ["move"] * 2
+    if t in ("down", "up"):
+        return ["button_down" if t == "down" else "button_up"]
+    if t in ("key_down", "key_up"):
+        return [t] * 2
+    if t == "text":
+        return ["key_down", "key_down", "key_up", "key_up"] * max(1, len(str(piece.get("s") or "")))
+    if t == "scroll":
+        clicks = helper().scroll_clicks(int(piece.get("dx", 0)), int(piece.get("dy", 0)))
+        return ["scroll"] * sum(n for _, n in clicks)
+    return []
+
+
+# ------------------------------------------------------------------------------------------------ desktop shortcuts
+@dataclass(frozen=True)
+class SystemShortcut:
+    """A chord the window manager or the X server takes (never the app in front), by the key table's names: the
+    chord holds these keys (and maybe more). Refused before its first key goes down."""
+    keys: frozenset[str]
+    what: str
+
+
+def _sys(what: str, *keys: str) -> SystemShortcut:
+    return SystemShortcut(frozenset(keys), what)
+
+
+SYSTEM_SHORTCUTS: tuple[SystemShortcut, ...] = (
+    _sys("is the window manager's (Super: the overview, the launcher, every Super shortcut)", "cmd"),
+    _sys("switches to another window or app", "alt", "tab"),
+    _sys("switches to another window of the app (the window manager's)", "alt", "`"),
+    _sys("switches to another window", "alt", "escape"),
+    _sys("opens the window menu", "alt", "space"),
+    _sys("opens the desktop's application menu", "ctrl", "escape"),
+    _sys("is the desktop's (a terminal, the lock screen, log out, workspaces, a virtual console, killing the X "
+         "server)", "ctrl", "alt"),
+    *(_sys("is the window manager's (its menu, the run dialog, closing, moving, resizing a window)", "alt", f"f{n}")
+      for n in range(1, 13)),
+)
+
+
+def system_shortcut(held: frozenset[str]) -> SystemShortcut | None:
+    """The first of SYSTEM_SHORTCUTS whose keys are all down."""
+    return next((sc for sc in SYSTEM_SHORTCUTS if sc.keys <= held), None)
+
+
 # ------------------------------------------------------------------------------------------------ the backend
 class LocalX11Backend(LocalBackend):
     """A person's own X11 session, bound to one app (scout/computer/local.py's `LocalBackend` holds what every
@@ -464,12 +575,15 @@ class LocalX11Backend(LocalBackend):
         self._drive_setting()
         self.probe = self.probe or ProcProbe()
         if self.own_pids is None:
-            self.own_pids = ancestors(self.probe)
+            self.own_pids = host_pids(self.probe, self.environ, self.run)
         self.screen = self.screen or X11Local.open()
         self.bus = self.bus or AtspiLocal.open()
         windows, front = self.screen.snapshot()
         chosen = self._bind(windows, front)
         self._start_monitor(lambda: XInputSource(clock=self.clock))
+        # An XTest device's events are Scout's only when Scout posted them (C11 #8): a person's remote-control client
+        # posts through XTest too. Each piece Scout sends is announced to the monitor first (`_send`).
+        self.monitor.match_own = True
         self.helper = helper().Helper(screen=self.screen, bus=BoundBus(self.bus, chosen.process.pid),
                                       clock=self.clock, sleep=self.sleep)
 
@@ -493,6 +607,8 @@ class LocalX11Backend(LocalBackend):
         return [w]
 
     def _send(self, piece: dict) -> None:
+        if self.monitor is not None:
+            self.monitor.expect(expected_events(piece))
         self.helper._post_one(piece)
 
     def _flush(self) -> None:
@@ -514,26 +630,70 @@ class LocalX11Backend(LocalBackend):
     def _press(self, obj: Any) -> bool:
         bus = self.helper.bus
         index = helper().press_index(bus.action_names(obj))
-        return index is not None and bool(bus.do_action(obj, index))
+        if index is None:
+            return False
+        self._check_now()                               # the person, the binding: just before the action
+        return bool(bus.do_action(obj, index))
 
     def _focus(self, obj: Any) -> bool:
+        self._check_now()
         return bool(self.helper.bus.grab_focus(obj))
 
     def _insert(self, obj: Any, text: str, entry: dict) -> str | None:
         bus = self.helper.bus
         n = bus.info(obj)
-        if "EditableText" in n.interfaces and bus.insert_text(obj, text):
-            return "ax-insert"
+        if helper().is_password(n):
+            raise Refused("typing into a password field is refused", "refused")
+        if "EditableText" not in n.interfaces:
+            return None
+        self._check_now()
+        return "ax-insert" if bus.insert_text(obj, text) else None
+
+    def _system_shortcut(self, held: frozenset[str]) -> str | None:
+        sc = system_shortcut(held)
+        return sc.what if sc is not None else None
+
+    def _keyboard_problem(self, view: bnd.View) -> str | None:
+        """X11's own input focus (where keys really go, whatever _NET_ACTIVE_WINDOW says) must be a window of the
+        bound process, by the X server's own account (X-Resource), never a client's word."""
+        reader = getattr(self.screen, "input_focus_pid", None)
+        try:
+            pid = reader() if callable(reader) else None
+        except Exception:  # noqa: BLE001
+            pid = None
+        if pid is None:
+            return "the X server cannot say which client has the keyboard focus: keys are refused"
+        if pid != self.binding.process.pid:
+            return (f"the keyboard focus is in another app's window, not {view.app}'s (keys would go there): refused; "
+                    f"the person brings {view.app} to the front")
         return None
+
+    def _focused_field(self) -> dict | str | None:
+        mod = helper()
+        try:
+            found, partial = self.helper.walk()
+        except mod.Refusal:
+            return UNKNOWN_FOCUS
+        focused = [e for _, e in found if e.get("focused")]
+        if focused:
+            return {"rect": focused[0]["rect"], "password": bool(focused[0].get("password"))}
+        return UNKNOWN_FOCUS if partial else None
 
     # -- the seam
     def _capture(self, timeout: float) -> Frame:
         mod = helper()
-        with self._lock:
+        reader = getattr(self.screen, "structure_serial", None)
+        with self._guard():
+            first = reader() if callable(reader) else None
             before = self.view()
             data, w, h, fmt = self.screen.grab()
             after = self.view()
-        keep = after.keep if before.same(after) else ()      # the windows moved during the grab: nothing shown
+            last = reader() if callable(reader) else None
+        # The root window's pixels are the app's only where no other window was over it during the grab: the windows
+        # the same before and after, and no window mapped, moved or gone in between (a pop-up that came and went).
+        # Unknown: nothing shown (C11 #4).
+        steady = first is not None and first == last
+        keep = after.keep if before.same(after) and steady else ()
         rgb = bnd.mask_rgb(mod.to_rgb(data, w, h, fmt), w, h, keep)
         return Frame(mod.png(rgb, w, h), w, h)
 
@@ -543,19 +703,22 @@ class LocalX11Backend(LocalBackend):
             self.partial = f"{v.reason}; {v.fix}"
             return []
         mod = helper()
-        with self._lock:
+        with self._guard():
             try:
                 got = self.helper.op_elements({})
             except mod.Refusal as e:
                 return Result.fail(f"{self.name}: {e}" + (f"; fix: {e.fix}" if e.fix else ""), e.code)
-            table = []
+            table, hidden_focus = [], False
             for d in got["elements"]:
                 x, y, w, h = d["rect"]
                 if bnd.contains(v.keep, x + w // 2, y + h // 2):
                     table.append(d)
                 else:                                  # covered by another window: not shown, not listed
                     self.helper.listed.pop(d["id"], None)
-        notes = [got.get("partial")] + ([f"{v.reason}: acting is refused until it is"] if not v.acting else [])
+                    hidden_focus = hidden_focus or bool(d.get("focused"))
+        notes = [got.get("partial")] + ([f"{v.reason}: acting is refused until it is"] if not v.acting else []) + \
+            (["the field with the focus is covered by another window: keys are refused until it is shown"]
+             if hidden_focus else [])
         self.partial = "; ".join(n for n in notes if n) or None
         return [_element(d) for d in table]
 

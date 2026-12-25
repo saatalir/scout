@@ -1395,8 +1395,9 @@ def main(argv: list[str] | None = None) -> int:
             given_settings(rec)
             if unattended:
                 # Q2 and rule 18: unattended, a task goes on after a model-timeout pause and never after a hand-off.
-                # Decided before the model server is asked and before anything is written for this run.
-                why = campaign.blocked_reason(rec)
+                # Decided before the model server is asked and before anything is written for this run; the desktop
+                # is the one this run would use (a record without one takes --desktop: C11 #6).
+                why = campaign.blocked_reason(rec, desktop=flags.takes.get("desktop"))
                 if why:
                     return _skip(rec, why, session, given_settings)
         try:
@@ -1527,7 +1528,7 @@ def main(argv: list[str] | None = None) -> int:
                         return _not_now(fresh, why, unattended)
                     given_settings(fresh)
                     if unattended:
-                        why = campaign.blocked_reason(fresh)
+                        why = campaign.blocked_reason(fresh, desktop=again.takes.get("desktop"))
                         if why:
                             return _skip(fresh, why, session, given_settings, held=True)
                     # The run starts: only now are the values fixed per task written. A record without them takes the

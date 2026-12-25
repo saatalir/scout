@@ -126,7 +126,13 @@ def main() -> int:
         r = b.post([ev.MouseMove(x + w / 2, y + h / 2), ev.MouseDown("left"), ev.MouseUp("left")])
         if a.drive:
             line(r.ok, "drive-click", "a real click inside the fixture" if r.ok else r.error)
-            line(not b.monitor.paused, "own-events-ignored", f"{b.monitor.own} of Scout's own events seen, no pause")
+            seen_by = time.monotonic() + 2.0                 # the raw events arrive on the monitor's own thread
+            while b.monitor.own == 0 and time.monotonic() < seen_by:
+                time.sleep(0.05)
+            line(b.monitor.own > 0 and not b.monitor.paused, "own-events-ignored",
+                 f"{b.monitor.own} of Scout's own events seen, no pause" if b.monitor.own else
+                 "none of Scout's own events reached the monitor within 2 s: it cannot be shown that they are told "
+                 "from yours")
             sw, sh = screen.size()
             outside = next(((px, py) for px, py in ((sw - 5, sh - 5), (sw - 5, 5), (5, sh - 5))
                             if not bnd.contains(b.view().keep, px, py)), None)

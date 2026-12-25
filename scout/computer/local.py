@@ -8,7 +8,11 @@
   lets go of what Scout holds, Escape twice stops the run), elements only unless `SCOUT_COMPUTER_DRIVE=yes`, every
   pointer event inside the app's windows, `open` refused, Scout letting go only of what it pressed itself. A
   platform implements the OS hooks (`_snapshot`, `_screen_rect`, `_pieces`, `_send`, `_flush`, `_lookup`, `_press`,
-  `_focus`, `_insert`, `_pointer`, `_to_points`).
+  `_focus`, `_insert`, `_pointer`, `_to_points`, and where keys go: `_system_shortcut`, `_keyboard_problem`,
+  `_focused_field`). Fail closed throughout (the review of 2026-12-25): the binding read again before every event,
+  the live pointer before a click or scroll, the focused field before keys, a whole chord before its first key, the
+  person after every blocking call (a release left pending while the lock is busy), a lost accessibility answer
+  never done again another way.
 - **`LocalDesktop`**, the person's own desktop as the agent opens it (nothing is started or removed), with the
   backend of this platform.
 
@@ -20,19 +24,23 @@ from __future__ import annotations
 
 import importlib
 import os
+import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from . import binding as bnd
 from . import events as ev
+from . import keys as keytable
 from . import person
 from .backend import Backend, Element, Result
 
 SETTING = "SCOUT_COMPUTER_DRIVE"
-VIEW_RECHECK = 0.2              # seconds: during a long post the binding is checked again at least this often
+POINTER_SLACK = 1.0             # points: the live pointer this far from where Scout put it counts as moved
+UNKNOWN_FOCUS = "unknown"       # `_focused_field`: the OS could not say which field has the focus
 
 DRIVE_OFF = ("real pointer and keyboard events are off on your own desktop: Scout acts through accessibility only "
              "(press #N, focus #N, type #N \"…\"). Fix: the person sets SCOUT_COMPUTER_DRIVE=yes in .env to let Scout "
@@ -81,6 +89,43 @@ def ancestors(probe: Any, pid: int | None = None) -> frozenset[int]:
         parent = getattr(probe, "parent", None)
         cur = parent(cur) if callable(parent) else None
     return frozenset(out)
+
+
+TMUX_SECONDS = 5.0
+
+
+def tmux_clients(environ: dict, run: Callable[..., Any] | None = None) -> list[int]:
+    """The pids of the tmux clients attached to the server Scout runs under (the terminals showing it); [] when
+    tmux cannot say."""
+    socket = str(environ.get("TMUX") or "").split(",")[0]
+    cmd = ["tmux", *(["-S", socket] if socket else []), "list-clients", "-F", "#{client_pid}"]
+    try:
+        out = (run or subprocess.run)(cmd, capture_output=True, text=True, timeout=TMUX_SECONDS, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if getattr(out, "returncode", 1) != 0:
+        return []
+    return [int(x) for x in str(out.stdout or "").split() if x.isdigit() and int(x) > 1]
+
+
+def host_pids(probe: Any, environ: dict | None = None, run: Callable[..., Any] | None = None) -> frozenset[int]:
+    """Every process that shows Scout to the person, never bound (C11 #9): Scout's ancestors and, inside tmux, the
+    ancestors of each attached client (a tmux server is a child of no terminal: the terminal that shows Scout is the
+    client's). Fail closed: inside tmux with no client found, or inside GNU screen (which cannot say), LocalError."""
+    env = os.environ if environ is None else environ
+    own = set(ancestors(probe))
+    if env.get("TMUX"):
+        clients = tmux_clients(env, run)
+        if not clients:
+            raise LocalError("Scout runs inside tmux, and the terminal that shows it cannot be found (tmux lists no "
+                             "attached client): Scout could bind to its own terminal",
+                             "attach the tmux session in your terminal first, or run Scout outside tmux")
+        for pid in clients:
+            own |= ancestors(probe, pid)
+    if env.get("STY"):
+        raise LocalError("Scout runs inside GNU screen, which cannot say which terminal shows it: Scout could bind to "
+                         "its own terminal", "run Scout outside screen (an attached tmux session is fine)")
+    return frozenset(own)
 
 
 # ------------------------------------------------------------------------------------------------ the platforms
@@ -141,6 +186,15 @@ class Cut(Exception):
     """A post or an action cut short: the reason (the person, the binding, an aim outside the app)."""
 
 
+class Unsure(Exception):
+    """An accessibility call that may or may not have taken effect (its reply was lost: a timeout, an error after it
+    was sent). Never retried, by that way or another: the model reads the screen again."""
+
+
+MAYBE = ("{what} gave no clear answer ({why}): it may or may not have happened. Nothing else was tried (a click or "
+         "keys could do it twice); read the screen again before going on")
+
+
 class Refused(Exception):
     """An OS layer's refusal of one event or action, with a seam code."""
 
@@ -160,8 +214,10 @@ class LocalBackend(Backend):
                  on_stop: Callable[[str], Any] | None = None, drive: bool | None = None, source: Any = None,
                  probe: Any = None, own_pids: frozenset[int] | None = None, environ: dict | None = None,
                  platform: str | None = None, clock: Callable[[], float] = time.monotonic,
-                 sleep: Callable[[float], Any] = time.sleep, idle_seconds: float = person.IDLE_SECONDS):
+                 sleep: Callable[[float], Any] = time.sleep, idle_seconds: float = person.IDLE_SECONDS,
+                 run: Callable[..., Any] | None = None):
         self.app = app
+        self.run = run                        # subprocess.run for tmux (tests give a fake)
         self.ask = ask or (lambda summary: False)
         self.on_stop = on_stop
         self.drive = drive
@@ -178,8 +234,11 @@ class LocalBackend(Backend):
         self.last_view: bnd.View | None = None
         self._keys: list[str] = []            # what Scout itself holds (key table names), in the order pressed
         self._buttons: list[str] = []
-        self._pointer_at: tuple[float, float] | None = None
+        self._pointer_at: tuple[float, float] | None = None     # where Scout last put the pointer
+        self._aimed: tuple[float, float] | None = None          # the live point a button or scroll was checked at
+        self._acting_at: tuple[float, float] | None = None      # the element an action is on (event units)
         self._lock = threading.RLock()
+        self._release_pending = False         # the person took over while the lock was busy: let go on its exit
 
     # -- connecting
     def connect(self, timeout: float | None = None) -> Result:
@@ -257,14 +316,38 @@ class LocalBackend(Backend):
 
     # -- the person
     def _person_took_over(self) -> None:
-        """At once, from the monitor's thread: let go of what Scout holds (a post in flight lets go itself)."""
-        if self._lock.acquire(blocking=False):
+        """At once, from the monitor's thread: let go of what Scout holds. When an operation holds the lock (a post,
+        a capture, an accessibility call), the release is left pending and served the moment that operation lets go
+        of the lock (`_guard`); the operation itself checks the person again after every blocking call. Where Scout
+        put the pointer is forgotten: the person may have moved it."""
+        self._release_pending = True
+        self._pointer_at = None
+        self._serve_release()
+
+    def _serve_release(self) -> None:
+        """Let go of what Scout holds when a release is pending and the lock is free now (else its holder serves it
+        when it lets go: whoever releases the lock last looks again)."""
+        while self._release_pending:
+            if not self._lock.acquire(blocking=False):
+                return
             try:
-                self._release_own()
-            except Exception:  # noqa: BLE001
-                pass
+                self._release_pending = False
+                try:
+                    self._release_own()
+                except Exception:  # noqa: BLE001
+                    pass
             finally:
                 self._lock.release()
+
+    @contextmanager
+    def _guard(self) -> Iterator[None]:
+        """The backend's lock for one operation; a release the person's input left pending is served on its exit."""
+        self._lock.acquire()
+        try:
+            yield
+        finally:
+            self._lock.release()
+            self._serve_release()
 
     def _person_stopped(self, reason: str) -> None:
         self._person_took_over()
@@ -304,7 +387,7 @@ class LocalBackend(Backend):
     def _may_act(self) -> tuple[bnd.View | None, Result | None]:
         if self.binding is None or self.monitor is None:
             return None, Result.fail(f"{self.name}: not connected", "failed")
-        why = self.monitor.pause_reason()
+        why = self._interrupted()
         if why:
             return None, Result.fail(why, "refused")
         v = self.view()
@@ -314,6 +397,22 @@ class LocalBackend(Backend):
 
     def _interrupted(self) -> str | None:
         return self.monitor.pause_reason() if self.monitor is not None else "not connected"
+
+    def _check_now(self, at: tuple[float, float] | None = None) -> bnd.View:
+        """Just before an accessibility action changes anything (a press, a focus, text set): Cut when the person
+        took over or the run stopped, when the binding no longer allows acting (the app gone or not in front), or
+        when the element (`at`, default the one being acted on) is no longer on what Scout may see of the app."""
+        why = self._interrupted()
+        if why:
+            raise Cut(why)
+        v = self.view()
+        if not v.acting:
+            raise Cut(f"{v.reason}; {v.fix}")
+        at = at if at is not None else self._acting_at
+        if at is not None and not bnd.contains(v.keep, *at):
+            raise Cut(f"the element is no longer on what Scout may see of {v.app} (another window covers it, or it "
+                      "moved); look again")
+        return v
 
     # -- posting real events (SCOUT_COMPUTER_DRIVE=yes only)
     def _post(self, events: list[ev.Event], timeout: float) -> Result | None:
@@ -325,10 +424,16 @@ class LocalBackend(Backend):
         return self._post_checked(events, view, timeout)
 
     def _post_checked(self, events: list[ev.Event], view: bnd.View, timeout: float) -> Result | None:
+        """Post the events one piece at a time. Before anything goes: the whole batch's chords (a desktop-wide
+        shortcut is refused before its first key goes down). Before every piece: the person, the deadline and the
+        binding read again (the app alive and in front, C12 #1), a pointer event aimed (`_aim`: the live pointer for
+        a button or a scroll), and before keys the field with the focus (`_keyboard_check`). After every piece and
+        after the final flush the person again: what was held is let go and the post refused."""
         deadline = self.clock() + timeout
-        checked = self.clock()
-        with self._lock:
+        with self._guard():
             try:
+                self._chords(events)
+                focus_known = False
                 for e in events:
                     for piece in self._pieces(e):
                         why = self._interrupted()
@@ -336,14 +441,26 @@ class LocalBackend(Backend):
                             raise Cut(why)
                         if self.clock() > deadline:
                             raise Cut(f"the events took longer than {timeout:g} s; what Scout held was let go")
-                        if self.clock() - checked >= VIEW_RECHECK:
-                            view, checked = self.view(), self.clock()
+                        if not isinstance(e, (ev.KeyUp, ev.MouseUp)):     # letting go always goes through
+                            view = self.view()
                             if not view.acting:
                                 raise Cut(f"{view.reason}; {view.fix}")
                         self._aim(e, view)
+                        if isinstance(e, (ev.KeyDown, ev.Text)):
+                            if not focus_known:
+                                self._keyboard_check(view, e)
+                            focus_known = isinstance(e, ev.Text) and _plain(piece)
+                        elif not isinstance(e, ev.KeyUp):
+                            focus_known = False                # a click or a move may move the focus
                         self._send(piece)
                         self._track(e)
+                        why = self._interrupted()
+                        if why:
+                            raise Cut(why)
                 self._flush()
+                why = self._interrupted()
+                if why:
+                    raise Cut(why)
             except Cut as c:
                 self._release_own()
                 return Result.fail(str(c), "refused")
@@ -355,18 +472,67 @@ class LocalBackend(Backend):
                 raise
         return None
 
+    def _chords(self, events: list[ev.Event]) -> None:
+        """Every chord the batch makes, with the keys Scout already holds, checked before the first key goes down:
+        a shortcut the desktop or the OS takes (`_system_shortcut`) is refused, and so is typed text while a key that
+        makes it a shortcut is held."""
+        held = set(self._keys)
+        for e in events:
+            if isinstance(e, ev.KeyDown):
+                held.add(e.key)
+                what = self._system_shortcut(frozenset(held))
+                if what:
+                    raise Cut(f"{'+'.join(sorted(held))} {what}, outside the app Scout is bound to: refused")
+            elif isinstance(e, ev.KeyUp):
+                held.discard(e.key)
+            elif isinstance(e, ev.Text) and e.text:
+                chord = keytable.CHORD_MODIFIERS & held
+                if chord:
+                    raise Cut(f"typing while {'+'.join(sorted(chord))} is held would press shortcuts, not type: "
+                              "refused (let go first, or press the shortcut on its own line)")
+
+    def _keyboard_check(self, view: bnd.View, e: ev.Event) -> None:
+        """Keys go only to a field Scout can verify: the platform says the keyboard goes to the bound app
+        (`_keyboard_problem`: X11's input focus, the Mac's focused window), and the bound app's focused field, read
+        now, is not a password field and is on what the frame shows (a field another window covers was not in the
+        table, so the gate could not judge it). A text-entering key needs that field known."""
+        why = self._keyboard_problem(view)
+        if why:
+            raise Cut(why)
+        try:
+            field = self._focused_field()
+        except Exception:  # noqa: BLE001 - unreadable: unknown (fail closed below)
+            field = UNKNOWN_FOCUS
+        if isinstance(field, dict):
+            if field.get("password"):
+                raise Cut("the field with the focus is a password field: keys are refused there")
+            x, y, w, h = self._to_points(field.get("rect") or (0, 0, 0, 0))
+            if not bnd.contains(view.keep, x + w / 2, y + h / 2):
+                raise Cut(f"the field with the focus is not on what Scout may see of {view.app} (another window "
+                          "covers it, or it is off the screen): keys are refused until it is shown")
+            return
+        if isinstance(e, ev.Text) or (isinstance(e, ev.KeyDown) and keytable.enters_text({*self._keys, e.key})):
+            raise Cut(f"which field of {view.app} has the focus cannot be read, so typing is refused (focus #N, or "
+                      "type #N \"…\")")
+
     def _aim(self, e: ev.Event, view: bnd.View) -> None:
-        """A pointer event lands on what the frame shows of the app; releases are always let through (letting go
-        never fails on the aim)."""
+        """A pointer event lands on what the frame shows of the app: a move's target; a button or a scroll at the
+        live pointer (read now, never where Scout last put it), which must still be where Scout put it. Releases
+        are always let through (letting go never fails on the aim)."""
         if isinstance(e, ev.MouseMove):
             if not view.allows(e.x, e.y):
                 raise Cut(f"the point {e.x:g},{e.y:g} is outside {view.app}'s windows (another app or the desktop "
                           "is there): refused")
             return
         if isinstance(e, (ev.MouseDown, ev.Scroll)):
-            at = self._pointer_at if self._pointer_at is not None else self._pointer()
+            at = tuple(float(v) for v in self._pointer())
+            if self._pointer_at is not None and max(abs(at[0] - self._pointer_at[0]),
+                                                    abs(at[1] - self._pointer_at[1])) > POINTER_SLACK:
+                raise Cut("the pointer moved since Scout put it there (the person, or the app): refused; move onto "
+                          "the app again first")
             if not view.allows(*at):
                 raise Cut(f"the pointer is outside {view.app}'s windows: refused (move onto the app first)")
+            self._aimed = at
 
     def _track(self, e: ev.Event) -> None:
         if isinstance(e, ev.MouseMove):
@@ -419,51 +585,92 @@ class LocalBackend(Backend):
         if not bnd.contains(view.keep, cx, cy):
             return Result.fail(f"element #{element.id} is not on what Scout may see of {view.app} (another window "
                                "covers it, or it is off its windows); look again", "refused")
-        with self._lock:
-            found = self._lookup(element)
-            if isinstance(found, Result):
-                return found
-            handle, entry = found
-            if action == "type" and entry.get("password"):
-                return Result.fail("typing into a password field is refused", "refused")
-            if action != "focus" and not entry.get("enabled"):
-                return Result.fail(f"element #{element.id} is disabled", "refused")
-            why = self._interrupted()
-            if why:
-                return Result.fail(why, "refused")
-            if action == "press":
-                if self._safely(self._press, handle):
-                    return Result("ax-press")
-                if not self.drive:
-                    return Result.fail(f"element #{element.id} has no accessibility action to press, and {DRIVE_OFF}",
-                                       "unsupported")
-                return self._click(cx, cy, view, timeout) or Result("pointer-press")
-            focused = bool(self._safely(self._focus, handle))
-            if action == "focus":
-                if focused:
-                    return Result("ax-focus")
-                if not self.drive:
-                    return Result.fail(f"element #{element.id} cannot take the focus through accessibility, and "
-                                       f"{DRIVE_OFF}", "unsupported")
-                return self._click(cx, cy, view, timeout) or Result("pointer-focus")
-            how = self._safely(self._insert, handle, text or "", entry)
-            if how:
-                return Result(how if isinstance(how, str) else "ax-insert")
+        with self._guard():
+            self._acting_at = (cx, cy)
+            try:
+                return self._act_on(element, action, text, timeout, view, cx, cy)
+            except Cut as c:
+                return Result.fail(str(c), "refused")
+            except Refused as r:
+                return Result.fail(str(r), r.code)
+            finally:
+                self._acting_at = None
+
+    def _act_on(self, element: Element, action: str, text: str | None, timeout: float, view: bnd.View,
+                cx: float, cy: float) -> Result:
+        """One element action; every platform hook calls `_check_now` just before it changes anything, and the
+        person is asked again after every hook (an accessibility call blocks)."""
+        found = self._lookup(element)
+        if isinstance(found, Result):
+            return found
+        handle, entry = found
+        if action == "type" and entry.get("password"):
+            return Result.fail("typing into a password field is refused", "refused")
+        if action != "focus" and not entry.get("enabled"):
+            return Result.fail(f"element #{element.id} is disabled", "refused")
+        self._check_now()
+        try:
+            return self._act_by(element, action, text, timeout, view, cx, cy, handle, entry)
+        except Unsure as u:                          # a reply lost: never done again by another way
+            return Result.fail(MAYBE.format(what=f"{action} #{element.id} through accessibility", why=u), "failed")
+
+    def _act_by(self, element: Element, action: str, text: str | None, timeout: float, view: bnd.View,
+                cx: float, cy: float, handle: Any, entry: dict) -> Result:
+        if action == "press":
+            if self._safely(self._press, handle):
+                return Result("ax-press")
+            self._check_now()
             if not self.drive:
-                return Result.fail(f"element #{element.id} takes no text through accessibility, and {DRIVE_OFF}",
+                return Result.fail(f"element #{element.id} has no accessibility action to press, and {DRIVE_OFF}",
                                    "unsupported")
-            if not focused:
-                r = self._click(cx, cy, view, timeout)
-                if r is not None:
-                    return r
-            return self._post_checked([ev.Text(text or "")], view, timeout) or Result("keys-type")
+            return self._click(cx, cy, view, timeout) or Result("pointer-press")
+        focused = bool(self._safely(self._focus, handle))
+        self._check_now()
+        if action == "focus":
+            if focused:
+                return Result("ax-focus")
+            if not self.drive:
+                return Result.fail(f"element #{element.id} cannot take the focus through accessibility, and "
+                                   f"{DRIVE_OFF}", "unsupported")
+            return self._click(cx, cy, view, timeout) or Result("pointer-focus")
+        # The focus moved: the element is read again before any text goes in (still the one judged, not a password
+        # field now: a field may turn secure, or the app may swap it, once focused).
+        again = self._lookup(element)
+        if isinstance(again, Result):
+            return again
+        handle, entry = again
+        if entry.get("password"):
+            return Result.fail("typing into a password field is refused", "refused")
+        how = self._safely(self._insert, handle, text or "", entry)
+        if how:
+            return Result(how if isinstance(how, str) else "ax-insert")
+        self._check_now()
+        if not self.drive:
+            return Result.fail(f"element #{element.id} takes no text through accessibility, and {DRIVE_OFF}",
+                               "unsupported")
+        if not focused:
+            r = self._click(cx, cy, view, timeout)
+            if r is not None:
+                return r
+        field = self._focused_field()               # keys go to the focus: it must be this element, read now
+        x, y, w, h = self._to_points(entry.get("rect") or element.rect)
+        if not isinstance(field, dict) or field.get("password") or \
+                not _same_place(self._to_points(field.get("rect") or (0, 0, 0, 0)), (x, y, w, h)):
+            return Result.fail(f"the field with the focus is not element #{element.id} as judged (or it cannot be "
+                               "read, or it is a password field): nothing was typed; look again", "changed")
+        return self._post_checked([ev.Text(text or "")], view, timeout) or Result("keys-type")
 
     @staticmethod
     def _safely(fn: Callable[..., Any], *args: Any) -> Any:
+        """A platform hook. False or None from it means "no accessible way" (then the pointer or keys, only when
+        driving). A Cut (the person, the binding) or a Refused (a password field) stops the action; any other error
+        is Unsure: the call may have taken effect with its answer lost, so nothing else is tried."""
         try:
             return fn(*args)
-        except Exception:  # noqa: BLE001 - no accessible way: the pointer or keys, only when driving
-            return None
+        except (Cut, Refused, Unsure):
+            raise
+        except Exception as e:  # noqa: BLE001
+            raise Unsure(f"{type(e).__name__}: {str(e)[:120]}") from None
 
     def _click(self, x: float, y: float, view: bnd.View, timeout: float) -> Result | None:
         return self._post_checked([ev.MouseMove(x, y), ev.MouseDown("left"), ev.MouseUp("left")], view, timeout)
@@ -513,6 +720,21 @@ class LocalBackend(Backend):
     def _pointer(self) -> tuple[float, float]:
         raise NotImplementedError
 
+    def _system_shortcut(self, held: frozenset[str]) -> str | None:
+        """What a chord of these keys (key table names) does when the desktop or the OS takes it (never the app),
+        or None."""
+        return None
+
+    def _keyboard_problem(self, view: bnd.View) -> str | None:
+        """Why the keyboard does not go to the bound app now (X11: the input focus is another client's; a Mac: the
+        focused window is not on the main display), or None. The default refuses: a platform must say."""
+        return "this desktop cannot say where the keyboard goes: keys are refused"
+
+    def _focused_field(self) -> dict | str | None:
+        """The bound app's focused element read now ({"rect": capture pixels, "password": bool}), None when none
+        has the focus, UNKNOWN_FOCUS when it cannot be read."""
+        return UNKNOWN_FOCUS
+
     def _to_points(self, rect: tuple) -> tuple[float, float, float, float]:
         """An element's rectangle (capture pixels) in event units (X11: the same; a Retina Mac: points)."""
         x, y, w, h = rect
@@ -529,7 +751,19 @@ class LocalBackend(Backend):
         return False
 
     def _insert(self, handle: Any, text: str, entry: dict) -> str | bool | None:
+        """Text into the element through accessibility: how, or None (no accessible way). A password field raises
+        Refused: it is never typed into, by any way."""
         return None
+
+
+def _same_place(a: tuple, b: tuple, slack: float = 1.0) -> bool:
+    return all(abs(float(p) - float(q)) <= slack for p, q in zip(a, b))
+
+
+def _plain(piece: Any) -> bool:
+    """A piece of typed text that types one printable character (it does not move the focus as Tab or Return may)."""
+    ch = piece.get("s") if isinstance(piece, dict) else getattr(piece, "text", None)
+    return isinstance(ch, str) and len(ch) == 1 and ch.isprintable()
 
 
 # ------------------------------------------------------------------------------------------------ the desktop

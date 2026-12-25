@@ -312,9 +312,7 @@ def test_the_monitor_pauses_on_the_persons_input_and_ignores_scouts_own():
     assert m.feed(person.InputEvent("key_down", clock(), own=True)) == person.IGNORE
     assert m.feed(person.InputEvent("move", clock(), own=True)) == person.IGNORE and not m.paused
     assert m.feed(person.InputEvent("key_up", clock())) == person.IGNORE and not m.paused
-    assert m.feed(person.InputEvent("move", clock())) == person.IGNORE            # one stray move
-    assert m.feed(person.InputEvent("move", clock() + 0.1)) == person.IGNORE
-    assert m.feed(person.InputEvent("move", clock() + 0.2)) == person.PAUSE      # three in 0.25 s
+    assert m.feed(person.InputEvent("move", clock())) == person.PAUSE             # the first move of theirs
     assert m.paused and paused == [1] and "using the computer" in m.pause_reason()
     clock.advance(person.IDLE_SECONDS - 0.1)
     assert m.paused
@@ -766,10 +764,10 @@ def test_x11_windows_by_owner_bottom_to_top_with_the_one_in_front(monkeypatch):
     hidden = _XWin(700, (0, 0, 50, 50), viewable=False, props={"_NET_WM_PID": [CHAT]})
     stranger = _XWin(800, (300, 300, 50, 50))                             # nobody says whose
     root = _XWin(1, (0, 0, W, H), props={"_NET_ACTIVE_WINDOW": [501]}, children=[frame, popup, hidden, stranger])
-    x = _x11(root, _XDisplay(res_pids={600: EDITOR}))
+    x = _x11(root, _XDisplay(res_pids={501: EDITOR, 600: EDITOR}))
     windows, front = x.snapshot()
     assert [w.id for w in windows] == [501, 600, 700, 800]               # bottom to top; a frame by its client
-    assert [w.pid for w in windows] == [EDITOR, EDITOR, None, None]      # the menu by X-Resource; unknown: None
+    assert [w.pid for w in windows] == [EDITOR, EDITOR, None, None]      # owners by X-Resource; unknown: None
     assert windows[0].app == "Gedit" and windows[0].aliases == ("gedit",) and windows[0].title == "notes.txt - gedit"
     assert windows[0].rect == (0, 0, 800, 620) and not windows[2].viewable and front == 501
     b = bnd.Binding("Gedit", bnd.ProcessId(EDITOR, "5000"), "app")
@@ -779,7 +777,7 @@ def test_x11_windows_by_owner_bottom_to_top_with_the_one_in_front(monkeypatch):
     root.props.pop("_NET_ACTIVE_WINDOW")
     x = _x11(root, _XDisplay(res_pids=None, focus=editor_client))
     windows, front = x.snapshot()
-    assert front == 501 and windows[1].pid is None                       # without X-Resource the menu is unknown
+    assert front == 501 and [w.pid for w in windows] == [None] * 4       # without X-Resource: every owner unknown
 
 
 def test_the_input_source_reads_raw_events_and_a_lost_connection_is_a_stop():
