@@ -432,3 +432,98 @@ def test_a_reused_client_tells_the_task_running_now(probing, tmp_path, monkeypat
     first = [e.get("text", "") for e in trace.read(r1.dir) if e.get("kind") == "note"]
     second = [e.get("text", "") for e in trace.read(r2.dir) if e.get("kind") == "note"]
     assert not any(n.startswith("model: next") for n in first) and any(n.startswith("model: next") for n in second)
+
+
+def test_a_switch_during_budget_lookup_keeps_the_selected_models_ceiling(probing, monkeypatch):
+    gw = Gw({"a": {**GOOD, "fields": {"max_output_tokens": 8192}},
+             "b": {**GOOD, "fields": {"max_output_tokens": 1024}}})
+    llm = llm_on(gw, strata_model="a")
+    original = llm.max_output
+    selected, switched = threading.Event(), threading.Event()
+
+    def ceiling(role="planner"):
+        if role == "extractor":
+            selected.set()
+            assert switched.wait(10)
+        return original(role)
+
+    def switch():
+        assert selected.wait(10)
+        llm.switch_from("a")
+        switched.set()
+
+    monkeypatch.setattr(llm, "max_output", ceiling)
+    worker = threading.Thread(target=switch)
+    worker.start()
+    try:
+        chat(llm, "extractor")
+    finally:
+        worker.join(10)
+    assert llm.current_model() == "b"
+    assert gw.asked_of("a", probes=False)[0]["max_tokens"] == 8192
+    assert llm.max_output() == 1024
+
+
+def test_replacement_probes_during_preparation_hold_the_runs_slot(probing, tmp_path, monkeypatch):
+    from scout import engine
+    eng = engine.Engine(tmp_path)
+    monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "1")
+    seen = []
+
+    class Checked(Gw):
+        def __call__(self, request):
+            if request.url.path.endswith("/chat/completions"):
+                seen.append((json.loads(request.content)["model"], eng.in_flight()))
+            return super().__call__(request)
+
+    gw = Checked({"a": {**GOOD, "gone": True}, "b": dict(GOOD)})
+    llm = engine.EngineLLM(llm_on(gw, strata_model="a"), "task", eng, wait=1)
+    assert models.prepare(llm).model == "b"
+    assert set(seen) == {("a", 1), ("b", 1)}
+    assert eng.in_flight() == 0
+
+
+@pytest.mark.parametrize("queued", [False, True])
+def test_location_rebuilds_the_prompt_and_decodes_with_the_replacement(probing, monkeypatch, queued):
+    monkeypatch.delenv("SCOUT_VISION_COORDS", raising=False)
+    gw = Gw({"a": {**GOOD, "coords": "pixels"}, "b": dict(GOOD)})
+    llm = llm_on(gw, strata_model="a")
+    models.prepare(llm)
+    gw.models["a"]["gone"] = True
+    if queued:
+        original = llm.chat
+
+        def switch_before_send(*args, **kwargs):
+            monkeypatch.setattr(llm, "chat", original)
+            llm.switch_from("a")
+            return original(*args, **kwargs)
+        monkeypatch.setattr(llm, "chat", switch_before_send)
+    got = vision.locate(llm, models.spot_png(), "the black square marked test-location")
+    assert got["coords"] == "grid" and models.spot_hit(got)
+    prompts = [b["messages"][-1]["content"][-1]["text"] for b in gw.asked_of("b")
+               if "test-location" in json.dumps(b)]
+    assert len(prompts) == 1 and "0-1000 grid" in prompts[0]
+
+
+def test_location_does_not_resend_an_image_to_a_text_only_replacement(probing, monkeypatch):
+    monkeypatch.delenv("SCOUT_VISION_COORDS", raising=False)
+    gw = Gw({"a": {**GOOD, "gone": True}, "b": {**GOOD, "images": "refuse"}})
+    llm = llm_on(gw, strata_model="a")
+    with pytest.raises(models.ModelSwitched):
+        vision.locate(llm, models.spot_png(), "test-location")
+    assert not gw.asked_of("b", probes=False)
+
+
+@pytest.mark.parametrize("override, expected", [(None, (962, 234)), ("pixels", (752, 293))])
+def test_vision_click_keeps_only_an_explicit_override_on_switch(probing, monkeypatch, override, expected):
+    from test_v2_q9 import FakeScreen
+    monkeypatch.delenv("SCOUT_VISION_COORDS", raising=False)
+    gw = Gw({"a": {**GOOD, "coords": "pixels"}, "b": dict(GOOD)})
+    llm = llm_on(gw, strata_model="a")
+    models.prepare(llm)
+    screen = FakeScreen()
+    tools = vision.VisionTools(llm, lambda: screen, lambda a: True, coords=override)
+    assert tools.coords == "pixels"
+    gw.models["a"]["gone"] = True
+    tools.click({"target": "black square"})
+    assert screen.clicks == [expected]  # 752,293 on a grid maps to 962,234 on the fake 1280x800 screen

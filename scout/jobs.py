@@ -672,8 +672,8 @@ class Supervisor:
         code = self.proc.wait()
         job = self.job()
         ending = None if ended_by_us else judge(outcome_of(job, code, self.proc.pid))
-        if ending is not None and ending.name == "died":
-            self._clean_up(n)               # a crashed run's processes never outlive it into the next attempt
+        if ending is not None and ending.restart:
+            self._clean_up(n, ending.name)   # a killed retry can leave the preceding outage in task.json
 
         def done(j: dict) -> None:
             j["attempts"][-1].update(ended_at=round(time.time(), 3), exit=code,
@@ -682,8 +682,8 @@ class Supervisor:
         self.say(f"attempt {n} exited with {code}" + (f": {ending.name}" if ending else ""))
         return ending
 
-    def _clean_up(self, n: int) -> None:
-        """An attempt that died: whatever is left of its tree (seen under it while it ran, or still in its process
+    def _clean_up(self, n: int, reason: str) -> None:
+        """A restartable attempt: whatever is left of its tree (seen under it while it ran, or still in its process
         group) is ended before the job starts it again or ends (finding N7-4)."""
         if self.tree is None:
             return
@@ -693,7 +693,7 @@ class Supervisor:
             return
         killed = self.tree.kill(wait=float(self.job().get("kill_wait") or KILL_WAIT_SECONDS))
         if killed:
-            self.say(f"attempt {n} died; ended what was left of its process tree: {len(killed)} process(es)")
+            self.say(f"attempt {n} {reason}; ended what was left of its process tree: {len(killed)} process(es)")
 
     def _end_attempt(self, reason: str, who: str) -> None:
         """C10's stop for the run, then its whole process tree killed (at the deadline, on job stop)."""

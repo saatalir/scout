@@ -427,7 +427,7 @@ class ComputerSession:
         description = cmd.description if isinstance(cmd, c.PointAt) else cmd.described.description
         ctx = target.Context(description, situation, look=self._look,
                              inspect=lambda rect, shot: self.capturer.inspect(rect, shot), llm=self.llm,
-                             coords=self.coords)
+                             coords=self._coords)
         try:
             got = target.find(ctx)
         except (Refused, CaptureError) as e:

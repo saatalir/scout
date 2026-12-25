@@ -848,7 +848,7 @@ def prepare(llm: Any, *, role: str = "planner", fingerprint: dict | None = None,
     except CandidateGone as e:
         if not callable(getattr(inner, "switch_from", None)) or inner.settings.router == "litellm":
             raise
-        inner.switch_from(model, e.error)               # publishes the new model and applies its abilities
+        llm.switch_from(model, e.error)                 # keep the run’s engine slot wrapper for replacement probes
         return inner.abilities
     apply(llm, ab)
     return ab

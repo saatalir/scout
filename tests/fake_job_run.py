@@ -97,6 +97,9 @@ def main() -> int:
         jobs.note_task(rec.id)
     else:
         rec = TaskRecord.load(a.task_id)
+    if plan.get("kill_before_save"):
+        _children(plan["children"])
+        os.kill(os.getpid(), signal.SIGKILL)
     rec.status, rec.pause_reason = "running", None
     rec.save()
     with liveness.running(rec.dir):
