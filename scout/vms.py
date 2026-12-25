@@ -459,9 +459,11 @@ def known_hosts_opts(address: str | None) -> list[str]:
     deny = home_path("known_hosts.revoked")
     with _locked(deny):
         _write_atomic(deny, "".join(line + "\n" for line in revoked))
+
     def quoted(path: Path) -> str:
         return f'"{path}"' if " " in str(path) else str(path)
-    return ["-o", "UserKnownHostsFile=" + quoted(known_hosts_path()),
+
+    return ["-o", "HostKeyAlias=" + address, "-o", "UserKnownHostsFile=" + quoted(known_hosts_path()),
             "-o", "GlobalKnownHostsFile=" + quoted(deny), "-o", "KnownHostsCommand=none",
             "-o", "VerifyHostKeyDNS=no", "-o", "UpdateHostKeys=no", "-o", "ControlPath=none"]
 
@@ -655,10 +657,29 @@ bind() {
 }
 bind home "/home/$u"
 bind tailscale /var/lib/tailscale
+cat > /usr/local/sbin/scout-check-mounts <<'CHECK'
+#!/bin/sh
+set -eu
+m=/var/lib/scout-data
+dev=$(readlink -e /dev/disk/by-id/virtio-scout-data)
+[ "$(findmnt -rn -o SOURCE -M "$m")" = "$dev" ]
+[ -f "$m/complete" ]
+read -r u uid gid < "$m/user"
+[ "$(findmnt -rn -o SOURCE -M "/home/$u")" = "$dev[/home]" ]
+[ "$(findmnt -rn -o SOURCE -M /var/lib/tailscale)" = "$dev[/tailscale]" ]
+[ "$(id -u "$u")" = "$uid" ]
+[ "$(id -g "$u")" = "$gid" ]
+for name in subuid subgid; do
+  [ -f "$m/$name" ]
+  [ "$(grep "^$u:" "/etc/$name")" = "$(cat "$m/$name")" ]
+done
+CHECK
+chmod 0755 /usr/local/sbin/scout-check-mounts
 for service in tailscaled scout-xvfb scout-wm scout-vnc scout-novnc "user@$uid"; do
   dir="/etc/systemd/system/$service.service.d"
   mkdir -p "$dir"
   printf '[Unit]\nRequiresMountsFor=%s /home/%s /var/lib/tailscale\n' "$m" "$u" > "$dir/scout-data.conf"
+  printf '[Service]\nExecStartPre=+/usr/local/sbin/scout-check-mounts\n' >> "$dir/scout-data.conf"
 done
 systemctl daemon-reload
 touch /run/scout-mounted
@@ -688,7 +709,7 @@ if [ -n "$dev" ] && [ "$(findmnt -rn -o SOURCE -M "$m")" = "$dev" ] &&
    [ -f "$m/subuid" ] && [ -f "$m/subgid" ] &&
    [ "$(grep "^$u:" /etc/subuid)" = "$(cat "$m/subuid")" ] &&
    [ "$(grep "^$u:" /etc/subgid)" = "$(cat "$m/subgid")" ]; then echo verified=yes; fi
-flock -n /run/scout-move.lock true || echo moving=yes
+[ ! -e /run/scout-move.lock ] || flock -n /run/scout-move.lock true || echo moving=yes
 if [ -f /etc/ssh/ssh_host_ed25519_key.pub ]; then echo "hostkey=$(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)"; else echo hostkey=; fi
 s=$(cat /var/lib/scout-setup/state 2>/dev/null || echo none)
 case "$s" in running*) systemctl is-active --quiet scout-setup || s="interrupted ${s#running }";; esac
@@ -1690,15 +1711,20 @@ def _clean_seed(c: Context) -> None:
     if not item:
         return
     vol = item["volume"]
-    if any(item.get(k) != v for k, v in _scope(c).items()) or _identity(c, vol) != item:
+    if (dict(item, kind="seed") not in _read_state().get("volumes", []) or
+            any(item.get(k) != v for k, v in _scope(c).items())):
+        raise VmError(f"unverified seed {vol}; retained for inspection")
+    if vol not in lv.volumes(s.pool) and not lv.vol_path(s.pool, vol):
+        _update_state(lambda d: d["pending_seeds"].pop(s.name))
+        return
+    if _identity(c, vol) != item:
         raise VmError(f"seed {vol} identity changed; retained for inspection")
     sources = (item["path"], f"{s.pool}/{vol}")
     if lv.state(s.domain) != "missing":
-        for info in _definitions(lv, s.domain):
+        for live, info in enumerate(_definitions(lv, s.domain)):
             disk = info.disk("sda")
             if disk and disk.device == "cdrom" and disk.source in sources:
-                lv.eject(s.domain)
-                break
+                lv.eject(s.domain, live=bool(live))
     for domain in lv.domains():
         for info in _definitions(lv, domain):
             if any(d.source in sources for d in info.disks):
@@ -1735,6 +1761,9 @@ def rebuild(c: Context, why: str) -> str:
     if existing:
         have = _attached(c)
         if not have and lv.agent_ping(s.domain) is None:
+            f = c.facts()
+            if f and (f.data_disk or f.data_label):
+                raise VmError("guest data disk absent from domain definition; keeping both copies")
             _r_move_home(c, "before a rebuild")
             c.reset()
             have = _attached(c)
@@ -1750,6 +1779,7 @@ def rebuild(c: Context, why: str) -> str:
         lost = LOST_WITHOUT_DATA
         lv.vol_create(s.pool, s.data_volume, s.data_gb)
         c.flags["blank"] = _remember(c, s.data_volume, "data")
+    data_id = _identity(c, s.data_volume)
     # the base image, pinned by sha256, cached as a volume of the pool
     cache = hashlib.sha256(json.dumps([_scope(c), s.image.sha256]).encode()).hexdigest()
     image = _read_state().get("images", {}).get(cache)
@@ -1785,7 +1815,7 @@ def rebuild(c: Context, why: str) -> str:
         lv.hv.run(["sh", "-c", SEED_SCRIPT, "scout-seed", lv.uri, s.pool, seed_vol, *tool], data=seed,
                   timeout=c.limit(300.0))
         data_path = lv.vol_path(s.pool, s.data_volume)
-        if not data_path or (existing and _attached(c) != have):
+        if _identity(c, s.data_volume) != data_id or not data_path or (existing and _attached(c) != have):
             raise VmError("data disk changed during staging; old VM retained")
         paths = {os_vol: os_id["path"], s.data_volume: data_path, seed_vol: seed_id["path"]}
         xml = domain_xml(DomainSpec(s.domain, s.memory_mb, s.vcpus, s.pool, os_vol, s.data_volume,
@@ -2026,11 +2056,13 @@ def _run_repair(c: Context, r: Repair, why: str) -> Action:
             busy = live_tasks()
             if busy:
                 raise VmError(f"live tasks use the VM ({', '.join(busy)}); run vm repair after them")
+            facts = c.cache.get("facts")
+            if facts and (facts.moving or (facts.setup.startswith("running") and r.name != "run-setup")):
+                raise VmError("guest maintenance is in progress; wait for it to finish")
             p = _pending(c)
             _write_atomic(p, r.name)
             act = _perform(c, r, why)
-            if (act.outcome != "failed" or r.name not in ("move-home", "run-setup", "rebuild", "bootstrap-agent")
-                    or not c.flags.get("guest_pending")) and not _read_state().get("pending_seeds", {}).get(vm):
+            if not c.flags.get("guest_pending") and not _read_state().get("pending_seeds", {}).get(vm):
                 p.unlink()
             return act
     except VmError as e:

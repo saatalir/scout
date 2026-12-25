@@ -21,6 +21,11 @@ command -v apt-get >/dev/null || { echo "This script needs a Debian or Ubuntu sy
 
 say() { printf '\n== %s\n' "$*"; }
 
+# A migrated VM must have both of its binds before installing or starting anything.
+if [[ -x /usr/local/sbin/scout-check-mounts ]]; then
+  /usr/local/sbin/scout-check-mounts
+fi
+
 say "Packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -q

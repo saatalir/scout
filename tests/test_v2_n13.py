@@ -1144,3 +1144,103 @@ def test_review_volume_paths_with_spaces_and_firmware(lab):
     _, (ctx,) = vms._contexts(None)
     ctx.backend.undefine("browser-vm")
     assert "--keep-nvram" in lab.calls()[0] and "--nvram" not in lab.calls()[0]
+
+
+def test_interrupted_legacy_move_preserves_both_trees(tmp_path):
+    """Run the actual guest shell up to the legacy backup check. No real device or mount."""
+    home = tmp_path / "home/scout"
+    home.mkdir(parents=True)
+    backup = home.with_name("scout.before-data-disk")
+    staged = tmp_path / "var/lib/scout-data/home"
+    for folder in (backup, staged):
+        folder.mkdir(parents=True)
+        (folder / "Cookies").write_text("signed in")
+    script = vms.GUEST_SCRIPTS["move-home"].replace("/home/$u", f"{tmp_path}/home/$u").replace(
+        "/var/lib/", f"{tmp_path}/var/lib/").replace("/run/scout-move.lock", str(tmp_path / "lock"))
+    script = script.replace('[ -b "$dev" ]', "true")
+    stubs = f"""flock() {{ :; }}
+readlink() {{ echo fake; }}
+getent() {{ echo 'scout:x:1:1::{home}:/bin/sh'; }}
+"""
+    r = subprocess.run(["/bin/sh", "-c", stubs + script, "move", "scout", "no"], capture_output=True)
+    assert r.returncode == 4 and b"legacy backup" in r.stderr
+    assert [(folder / "Cookies").read_text() for folder in (backup, staged)] == ["signed in"] * 2
+
+
+def test_mount_script_requires_both_binds_and_restores_subids(tmp_path):
+    """Use a synthetic filesystem and stub all guest system operations."""
+    m = tmp_path / "var/lib/scout-data"
+    for folder in (m / "home", m / "tailscale", tmp_path / "etc", tmp_path / "run", tmp_path / "usr/local/sbin"):
+        folder.mkdir(parents=True)
+    (m / "complete").touch()
+    (m / "user").write_text("scout 1234 1234\n")
+    (tmp_path / "etc/fstab").touch()
+    for name in ("subuid", "subgid"):
+        (m / name).write_text("scout:420000:65536\nscout:520000:1000\n")
+        (tmp_path / "etc" / name).write_text("other:100000:65536\nscout:200000:65536\n")
+    script = vms.DATA_MOUNT.replace('[ -b "$dev" ]', '[ "$dev" = fake ]')
+    for prefix in ("/var/lib/", "/etc", "/home/$u", "/run/", "/usr/local/"):
+        script = script.replace(prefix, str(tmp_path) + prefix)
+    stubs = """readlink() { [ "$FAIL" != device ] && echo fake; }
+getent() { :; }
+id() { echo 1234; }
+systemctl() { :; }
+mountpoint() { return 1; }
+mount() { case "$*" in *tailscale) [ "$FAIL" != bind ];; *) return 0;; esac; }
+findmnt() {
+  case "$*" in
+    *tailscale) if [ "$FAIL" = source ]; then echo other; else echo 'fake[/tailscale]'; fi;;
+    */home/scout) echo 'fake[/home]';;
+    *) echo fake;;
+  esac
+}
+"""
+    for fault in ("device", "bind", "source", ""):
+        result = subprocess.run(["/bin/sh", "-c", stubs + script], env={**os.environ, "FAIL": fault},
+                                capture_output=True, text=True)
+        assert bool(result.returncode) == bool(fault), result.stderr
+        assert (tmp_path / "run/scout-mounted").exists() == (not fault)
+    for name in ("subuid", "subgid"):
+        assert (tmp_path / "etc" / name).read_text() == "other:100000:65536\n" + (m / name).read_text()
+
+
+def test_smoke_uses_only_a_new_browser_home(tmp_path):
+    original = tmp_path / "profiles/smoke/Cookies"
+    original.parent.mkdir(parents=True)
+    original.write_text("signed in")
+    script = (HELPER.parent / "setup.sh").read_text().split('say "Smoke test"')[1].split("if sudo")[0]
+    stubs = """set -eu
+SCOUT_USER=scout
+sudo() {
+    shift 2
+    case "$1" in
+      SCOUT_BROWSER_HOME=*) echo "$1" >> calls;;
+      mktemp) mktemp -d "$PWD/tmp.XXXXXX";;
+      rm) test "$4" != "$PWD"; rm -rf -- "$4";;
+      *) exit 5;;
+    esac
+}
+"""
+    subprocess.run(["/bin/bash", "-c", stubs + script], cwd=tmp_path, check=True)
+    calls = (tmp_path / "calls").read_text().splitlines()
+    assert len(calls) == 2 and calls[0] == calls[1] and "tmp." in calls[0]
+    assert original.read_text() == "signed in" and not list(tmp_path.glob("tmp.*"))
+
+
+def test_seed_reconciliation_keeps_referenced_or_replaced_volume(lab):
+    healthy(lab)
+    _, (ctx,) = vms._contexts(None)
+    seed = lab.hv / "pools/default/pending.iso"
+    seed.write_text("first")
+    vms._remember(ctx, seed.name, "seed")
+    other = lab.dom()
+    other["disks"].append(dict(device="cdrom", target="sda", source=f"default/{seed.name}"))
+    lab.put_dom(other, "another")
+    with pytest.raises(vms.VmError, match="still referenced"):
+        vms._clean_seed(ctx)
+    assert seed.read_text() == "first"
+    seed.rename(seed.with_suffix(".original"))
+    seed.write_text("operator")
+    with pytest.raises(vms.VmError, match="identity changed"):
+        vms._clean_seed(ctx)
+    assert seed.read_text() == "operator" and "vol-delete" not in lab.virsh_verbs()

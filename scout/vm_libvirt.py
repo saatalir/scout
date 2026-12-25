@@ -368,10 +368,8 @@ class Libvirt:
             args.append("--live")
         self.virsh(*args)
 
-    def eject(self, domain: str, target: str = "sda") -> None:
-        self.virsh("change-media", domain, target, "--eject", "--config", "--force")
-        if self.state(domain) == "running":
-            self.virsh("change-media", domain, target, "--eject", "--live", "--force")
+    def eject(self, domain: str, target: str = "sda", *, live: bool = False) -> None:
+        self.virsh("change-media", domain, target, "--eject", "--live" if live else "--config", "--force")
 
     # -- volumes -------------------------------------------------------------------------------------------------------
     def volumes(self, pool: str) -> list[str]:
