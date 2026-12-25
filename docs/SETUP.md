@@ -644,67 +644,99 @@ steps.
 
 ## 5. The browser VM
 
+Choose one installation path. For a libvirt guest that Scout will manage, start at [§5.7](#57-scout-manages-the-vm-itself-v2-n13). For a guest you administer yourself, follow §§5.1–5.6. For later checks and upgrades, keep the [operator guide](../deploy/browser-vm/README.md) handy.
+
+If an agent is helping, give it the intended path, the declared VM name and the checks you want. Keep private keys, tailnet login links, VPN values and browser data out of chat and Git. Review the target, downtime and recovery copies before authorizing a repair or rebuild.
+
 ### 5.1 Create the VM
 
-Create an Ubuntu 24.04 VM on `<strata-host>`, or on any Linux machine on the tailnet:
+Use a dedicated Ubuntu 24.04 guest on a host you control. The shipped libvirt declaration uses x86-64, 2 vCPUs, 8 GiB RAM, a 20 GiB OS disk and the default NAT network. Allow extra space for persistent profiles, container images and backups. Managed installations add a 40 GiB data volume.
 
-| Option | How |
-| --- | --- |
-| GUI | virt-manager or Cockpit: Ubuntu 24.04 Desktop ISO, the libvirt `default` NAT network, the sizes from §2. |
-| Scripted | Appendix A: Ubuntu cloud image plus cloud-init. Headless, and can be rebuilt with one command. |
+- **Installer** — Use virt-manager or Cockpit and create a sudo-capable admin account separate from `scout`. A desktop is optional. Brave uses Xvfb on display `:99`.
+- **Cloud image** — [Appendix A](#appendix-a-headless-vm-with-cloud-init) creates a key-only admin login and a guest-agent channel.
 
-A desktop is optional. Scout's Brave windows run on their own virtual screen (`:99`), never on a desktop session.
+For a manual guest, leave the hypervisor settings empty or set `SCOUT_VM_MANAGE=off`. Set `SCOUT_WHERE=vm`, `SCOUT_VM_HOST` to the guest’s short tailnet name and `SCOUT_TAILNET` to the tailnet DNS suffix in the workstation’s private `.env`. Keep `SCOUT_VM_USER=scout` with the supplied installer. Its paths and services use that account.
 
 ### 5.2 Join the tailnet
 
-Run this inside the VM:
+In the guest, install Tailscale if needed, then join. Replace the example hostname with the short name from §5.1.
 
 ```bash
-curl -fsSL https://tailscale.com/install.sh | sh
-sudo tailscale up --hostname=<browser-vm>      # prints a login link: sign in, then click "Connect"
+curl -fsSL https://tailscale.com/install.sh -o tailscale-install.sh
+# Review the installer before running it.
+sudo sh tailscale-install.sh
+sudo tailscale up --hostname=browser-vm
+tailscale status
 ```
 
-> **Do not add `--ssh`.** If your tailnet's SSH policy uses **check mode**, every new Tailscale SSH connection waits for a browser approval. That stops an unattended Scout run. Scout uses plain OpenSSH with its own key instead, and `setup.sh` sets `tailscale set --ssh=false`.
+Complete the login privately and approve the device if required. Leave Tailscale SSH off. Scout uses OpenSSH with unattended key login. Enable HTTPS certificates and restrict tailnet access to the VM **before setup**. The live view grants control of every window on that display without a VNC password. Setup uses the guest’s HTTPS port 443 for Serve.
 
-If your tailnet requires device approval, approve the VM on the admin console's Machines page.
+### 5.3 Open SSH and install the admin key
 
-### 5.3 Open SSH and install Scout's key
-
-Run this inside the VM. Desktop installs ship without an SSH server:
+On the guest console, ensure the SSH server is running and obtain the fingerprint.
 
 ```bash
 sudo apt update && sudo apt install -y openssh-server
+sudo systemctl enable --now ssh
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
 ```
 
-Then, from the workstation, give your admin user Scout's key. You type that user's password once:
+On the workstation, use your own admin key for bootstrap. Keep Scout’s everyday key separate from sudo access. These Bash variables are examples for §§5.3–5.4. Replace them with your own values. For Appendix A, use the admin key already installed by cloud-init and skip `ssh-copy-id`.
 
 ```bash
-ssh-copy-id -i ~/.ssh/scout_ed25519.pub <vm-admin>@<browser-vm>
+VM=browser-vm
+ADMIN=vm-admin
+ADMIN_KEY="$HOME/.ssh/id_ed25519"
+SCOUT_KEY="$HOME/.ssh/scout_ed25519"
+ssh-keyscan -t ed25519 -- "$VM" | ssh-keygen -lf -
+```
+
+Compare with the console as in §4.3. Only proceed on a match. If password login is unavailable, install the admin public key through the console. Confirm the same fingerprint on the first connection.
+
+```bash
+ssh-copy-id -i "$ADMIN_KEY.pub" "$ADMIN@$VM"
+ssh -i "$ADMIN_KEY" -o IdentitiesOnly=yes -- "$ADMIN@$VM" true
 ```
 
 ### 5.4 Run `setup.sh`
 
-Run this on the workstation. The `authorized_keys` file travels with the setup files, so the `scout` user will accept Scout's key. You type `<vm-admin>`'s sudo password at the prompt:
+From the repository root in the same **workstation Bash shell**, copy the five deployment files and Scout’s public key to a private, fresh directory on the guest. The sibling directory layout matters for the desktop build. On reruns, wait for active tasks to finish first.
 
 ```bash
-cp ~/.ssh/scout_ed25519.pub deploy/browser-vm/authorized_keys
-scp -i ~/.ssh/scout_ed25519 -r deploy/browser-vm <vm-admin>@<browser-vm>:/tmp/ && rm deploy/browser-vm/authorized_keys
-ssh -t -i ~/.ssh/scout_ed25519 <vm-admin>@<browser-vm> sudo bash /tmp/browser-vm/setup.sh
+(
+  set -eu
+  admin_opts=(-i "$ADMIN_KEY" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes)
+  target="$ADMIN@$VM"
+  stage=$(ssh "${admin_opts[@]}" -- "$target" 'mktemp -d /tmp/scout-install.XXXXXXXX')
+  [[ $stage =~ ^/tmp/scout-install[.][[:alnum:]]{8}$ ]] || exit 1
+  ssh "${admin_opts[@]}" -- "$target" "mkdir '$stage/browser-vm' '$stage/desktop'"
+  scp "${admin_opts[@]}" deploy/browser-vm/{setup.sh,scout-browser} "$target:$stage/browser-vm/"
+  scp "${admin_opts[@]}" deploy/desktop/{Containerfile,desktop-entry,desk-helper} "$target:$stage/desktop/"
+  scp "${admin_opts[@]}" "$SCOUT_KEY.pub" "$target:$stage/browser-vm/authorized_keys"
+  ssh -t "${admin_opts[@]}" -- "$target" "sudo bash '$stage/browser-vm/setup.sh'"
+  ssh "${admin_opts[@]}" -- "$target" "rm -r -- '$stage'"
+)
 ```
 
-`setup.sh` needs root and is safe to run again:
+On failure, inspect the output and the staging directory as the admin. Correct the cause and repeat the block. The [installer](../deploy/browser-vm/setup.sh) runs as root and can be rerun.
 
 | Step | What it does | Why |
 | --- | --- | --- |
-| Packages | Installs `xvfb fluxbox x11vnc novnc websockify tor`, Noto and Liberation fonts. | A virtual screen, a window manager, the live view, Tor, and fonts so pages (including Greek and CJK) render correctly. |
+| Packages | Installs OpenSSH, `xvfb fluxbox x11vnc novnc websockify tor`, Noto and Liberation fonts. | A virtual screen, a window manager, the live view, Tor, and fonts so pages (including Greek and CJK) render correctly. |
 | Brave | Adds Brave's signed apt repository and installs `brave-browser`. Skipped if Brave is already installed. | Brave is the default browser. |
-| `scout` user | Creates the user with `~/profiles`, `~/run` and `~/logs`, and installs `authorized_keys`. | Browsers run unprivileged and separate from the admin account. |
+| `scout` user | Creates the user with `~/profiles`, `~/run` and `~/logs`, and appends missing public keys from `authorized_keys`. | Browsers run unprivileged and separate from the admin account. |
 | Helper | Installs the helper into `scout`'s own `~/.local/bin/scout-browser` and makes `/usr/local/bin/scout-browser` a link to it. | Starts, stops and reports profiles; its output is JSON so Scout can parse it. It runs as `scout`, so Scout updates it over its everyday ssh, without root (§5.7). |
-| systemd | Adds `scout-xvfb` (`:99`, 1920×1080), `scout-wm`, `scout-vnc` (loopback `:5900`) and `scout-novnc` (loopback `:6080`), and enables `tor`. | Everything survives a reboot. Nothing listens beyond loopback. |
+| systemd | Adds `scout-xvfb` (`:99`, 1920×1080), `scout-wm`, `scout-vnc` (loopback `:5900`) and `scout-novnc` (loopback `:6080`), and enables `tor`. | These services start on boot. The view and Tor stay on loopback. |
 | Tailscale | Runs `tailscale set --ssh=false` and `tailscale serve --bg --https=443 http://127.0.0.1:6080`. | Publishes the live view to the tailnet only, over HTTPS. |
-| Smoke test | Starts and stops a headless Brave as `scout`. | Proves Brave launches before Scout depends on it. |
+| Desktop | Installs Podman, slirp4netns and uidmap, sets subordinate IDs and lingering, builds `scout-desktop` as `scout` when the sibling files are present. | Disposable sessions run without root. |
+| Smoke tests | Starts and stops headless Brave on port 9399 with a temporary home. If the image exists, starts and stops a disposable desktop by container ID. | Tests launch and cleanup on the guest. |
 
-Expected output ends with a smoke-test result like `{"ok": true, … "ready": true …}` and the live-view address.
+Look for `ready: true`, successful stops and `Done`. Check for warnings about missing desktop files, Tailscale or Serve even if setup exits successfully. Verify the printed live-view URL from a trusted device. In the workstation shell, check the normal guest login and then the intended route with the [operator checks](../deploy/browser-vm/README.md#verify-from-the-workstation).
+
+```bash
+ssh -i "$SCOUT_KEY" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+  -- "scout@$VM" '.local/bin/scout-browser version'
+```
 
 ### 5.5 The helper (`scout-browser`)
 
@@ -715,6 +747,8 @@ scout-browser start <profile> --port N [--browser brave] [--window W,H] [--local
                               [--proxy URL] [--extension DIR]... [--flag=--switch]... [--headless]
 scout-browser stop <profile>
 scout-browser status [profile]
+scout-browser version
+scout-browser desktop-list
 ```
 
 | Property | Detail |
@@ -723,6 +757,10 @@ scout-browser status [profile]
 | Idempotent `start` | If the profile is already running on that port, the helper reports `already_running` and leaves it alone. |
 | Launch | `--remote-debugging-address=127.0.0.1`, `DISPLAY=:99`, in its own process group, so `stop` cleans up every child process. |
 | Output | One JSON object per call: `{"ok": true, …}` or `{"ok": false, "error": …}`. |
+
+**Compatibility.** For `scout-browser` and `/usr/local/bin/scout-browser`, Scout prefers an executable `~/.local/bin/scout-browser`, falling back to the configured helper. A custom path is used as given. Check the effective copy with `version` (SHA-256, Podman and image availability) and `python -m scout doctor`. A manual update uses §5.4. The desktop image has a separate content hash and Scout can rebuild it on demand.
+
+Desktop starts use `--require-id` so an old helper rejects the request before launch. Subsequent operations require the original full `--container-id`. If an old helper rejects these flags, upgrade it. For a parked desktop, use `python -m scout handoffs` and preserve downloads before release. A stopped container loses its contents.
 
 ### 5.6 How Scout attaches
 
@@ -735,64 +773,93 @@ When code calls `open_browser("research")`:
 
 ### 5.7 Scout manages the VM itself (V2 N13)
 
-Once the hypervisor is set up for it, Scout keeps the browser VM working by itself: nothing below needs you again.
+Use this path only for a trusted hypervisor. Libvirt access gives the management account extensive control over guests, including root commands through QEMU’s guest agent. Scout only targets declared domains. Review [config/vms.yaml](../config/vms.yaml) and [config/browsers.yaml](../config/browsers.yaml) together. The CLI name `browser-vm` selects the declaration. `SCOUT_VM_DOMAIN` names the libvirt domain and also affects the default data volume name. `SCOUT_VM_HOST` is the guest’s SSH address.
 
-**What you do once: a user and a key on the hypervisor** (the machine the VM runs on, under libvirt).
+**Prepare the hypervisor.** Use a dedicated key on the workstation. Skip generation if it already exists. Transfer only the public half to the hypervisor admin over a trusted channel.
 
 ```bash
-# on this machine: Scout's own key for the hypervisor (apart from ~/.ssh/scout_ed25519)
-ssh-keygen -t ed25519 -N "" -C "scout-hypervisor" -f ~/.ssh/scout_hypervisor_ed25519
-# on the hypervisor, as an admin: a user in the libvirt group (no sudo needed), with that public key
-sudo useradd --create-home --groups libvirt <hv-user>
-sudo install -d -m 700 -o <hv-user> -g <hv-user> /home/<hv-user>/.ssh
-sudo tee -a /home/<hv-user>/.ssh/authorized_keys < scout_hypervisor_ed25519.pub   # the .pub copied there
-# on this machine: connect once by hand, after comparing the hypervisor's host key fingerprint (as in §4.3)
-ssh -i ~/.ssh/scout_hypervisor_ed25519 -- <hv-user>@<hypervisor> virsh -c qemu:///system list --all
+ssh-keygen -t ed25519 -N "" -C scout-hypervisor -f ~/.ssh/scout_hypervisor_ed25519
 ```
 
-Then in `.env`: `SCOUT_HYPERVISOR_HOST=<hypervisor>`, `SCOUT_HYPERVISOR_USER=<hv-user>`,
-`SCOUT_HYPERVISOR_KEY=~/.ssh/scout_hypervisor_ed25519`, and `SCOUT_VM_DOMAIN=<the VM's libvirt name>` when it is not
-`browser-vm` (`virsh list --all` shows it). If the hypervisor's own ssh is Tailscale SSH in check mode, a browser approval would stop Scout: give Scout plain
-key login instead. Tailscale SSH keeps port 22 on the tailnet, so run OpenSSH's server on another port, key-only and
-for that user only (a drop-in in `/etc/ssh/sshd_config.d/`: `Port 2222`, `PasswordAuthentication no`,
-`AllowUsers <hv-user>`), and name it in your own `~/.ssh/config` (`Host <alias>`, `HostName <hypervisor>`,
-`Port 2222`); `SCOUT_HYPERVISOR_HOST=<alias>`. Record its host key after comparing the fingerprint with the one the
-hypervisor itself shows (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` there). Optional, they widen what Scout can repair: `virt-customize`
-(package `guestfs-tools`) and a seed tool (`cloud-image-utils` or `genisoimage`) on the hypervisor; passwordless
-`sudo` for that user lets virt-customize open disks the libvirt group cannot. Scout finds out what is there and
-chooses its way; it assumes nothing.
+On the hypervisor as admin, for a new account with the copied public key in the current directory:
 
-**Reaching root in a VM made by hand.** Ubuntu's cloud images carry `qemu-guest-agent`, but a domain defined
-without the agent's virtio channel never starts it: Scout adds the channel to the definition and starts the
-domain once again (the `channel` way), then moves `/home/scout` to a data disk in the VM's pool and runs setup.sh
-through the agent. A repair never rebuilds a VM that still works over ssh and has no data disk (a rebuild
-would lose its profiles, the PIA secrets and its tailnet identity); only `python -m scout vm rebuild <name>`
-does. Live, 2026-12-24: a hand-made VM went from no agent to every check OK in about seven minutes, its
-profiles, PIA secrets and tailnet identity kept.
+```bash
+HV_USER=scout-hv
+sudo useradd --create-home --user-group --groups libvirt --shell /bin/bash "$HV_USER"
+sudo install -d -m 700 -o "$HV_USER" -g "$HV_USER" "/home/$HV_USER/.ssh"
+sudo install -m 600 -o "$HV_USER" -g "$HV_USER" scout_hypervisor_ed25519.pub "/home/$HV_USER/.ssh/authorized_keys"
+ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+```
 
-**What Scout does then, by itself** (`SCOUT_VM_MANAGE=auto`, the default; `report` = only say, `off` = nothing).
-The VM is declared in `config/vms.yaml` (memory, vCPUs, the pinned Ubuntu cloud image, a data disk for
-`/home/scout`); Scout touches no other domain. Each check below, in order, and its repair:
+For an existing account, append the key without replacing other entries. Use ordinary OpenSSH. If Tailscale SSH occupies port 22, configure a separate key-only OpenSSH listener and an SSH alias with its host and port. Keep your existing admin access. Verify the host fingerprint as in §4.3 on the actual port. From the workstation, connect once manually and verify the pool, NAT network and domain list.
+
+```bash
+ssh -i ~/.ssh/scout_hypervisor_ed25519 -o IdentitiesOnly=yes -- scout-hv@hypervisor \
+  'virsh -c qemu:///system list --all && virsh -c qemu:///system pool-info default && virsh -c qemu:///system net-info default'
+```
+
+For rebuilds the hypervisor needs `virsh`, `curl`, `sha256sum`, GNU `stat`, `tar` and one of `cloud-localds`, `genisoimage`, `mkisofs` or `xorriso`. Verify that the pool and network are active. Optional `virt-customize` (guestfs-tools) can install the agent offline. Scout tries it directly, then via `sudo -n` if available.
+
+**Start in report mode.** Set these examples in the workstation’s private `.env` alongside the guest settings in §5.1 and key from §4.3. Use your actual SSH alias, account and domain. For a different URI or pool set `SCOUT_LIBVIRT_URI` or `SCOUT_LIBVIRT_POOL`. A private alternate declaration can be selected with `SCOUT_VMS_FILE`.
+
+```dotenv
+SCOUT_VM_MANAGE=report
+SCOUT_HYPERVISOR_HOST=hypervisor
+SCOUT_HYPERVISOR_USER=scout-hv
+SCOUT_HYPERVISOR_KEY=~/.ssh/scout_hypervisor_ed25519
+SCOUT_VM_DOMAIN=browser-vm
+```
+
+```bash
+python -m scout vm status browser-vm
+python -m scout vm repair browser-vm --dry-run
+```
+
+Read each `OK`, `DRIFT` or `UNKNOWN` result. If an expected domain appears missing, check the URI, pool and domain spelling before continuing. A dry run can only plan from current evidence. **Explicit repair can rebuild even in report mode.** Back up the VM disks and private Scout state, save open work and arrange downtime. When ready, run `python -m scout vm repair browser-vm`. Recheck status, doctor and the [browser checks](../deploy/browser-vm/README.md#verify-from-the-workstation). Switch to `auto` if you want startup repairs. `off` disables the VM commands too.
+
+**What repair can change.** Scout repeats checks after each action. When guest-agent recovery fails, Scout skips its fallback rebuild if SSH still works and there is no data disk. An explicit rebuild can still replace it. If the guest agent works, Scout first attempts to migrate its home. If it cannot reach the agent and no data volume exists, the replacement starts empty.
 
 | Check | Repair (each idempotent) |
 | --- | --- |
 | The domain exists and runs | Starts it. Gone: rebuilds it (below) |
 | Memory and vCPUs as declared | Shuts it down (2 minutes, then a hard stop), sets them, starts it |
-| QEMU's guest agent answers (root in the VM, with no password anywhere) | The first way that works: it already answers; `virt-customize` installs it into the shut-down disk (the agent's virtio channel added when missing); a rebuild |
+| Guest agent | Try the installed agent, add a missing virtio channel and restart, then try offline installation with `virt-customize`. Rebuild is the last option when allowed. |
 | The VM's host key | None known: read through the agent and recorded in Scout's own known_hosts (§4.3). A changed key stops: Scout never accepts it |
 | ssh as `scout` with Scout's key, the key in `authorized_keys` | Installs the key as root through the agent |
 | The helper's sha256 | Installs the repository's helper into `scout`'s `~/.local/bin` over Scout's everyday ssh (no root) |
-| `setup.sh`'s packages and services, from this repository's files | Copies `deploy/browser-vm/` and `deploy/desktop/` with Scout's public key as `authorized_keys` (the files of §5.4, checked by their sha256 there) and runs `setup.sh` as root through the agent |
 | `/home/scout` on the data disk | Once: makes and attaches the data disk, stops `scout`'s processes, copies `/home/scout` and the tailnet's state there, checks paths, sizes, modes, owners and symlinks, saves the subordinate UID and GID ranges and mounts both copies over the originals. The OS disk keeps the originals |
+| `setup.sh`'s packages and services, from this repository's files | Copies `deploy/browser-vm/` and `deploy/desktop/` with Scout's public key as `authorized_keys` (the files of §5.4, checked by their sha256 there) and runs `setup.sh` as root through the agent |
 | Scout's ports on the VM's loopback only (rule 6) | Reported, never changed by itself |
 
-**Rebuild** (`python -m scout vm rebuild browser-vm`, or when the VM is gone or nothing else reaches root): a fresh OS
-disk cloned from the pinned image (checked against the pinned SHA-256 after upload and on every cache hit), the **same data
-disk** (so the profiles and their sign-ins, the site profiles, podman's storage with the PIA secrets and the tailnet
-identity survive; Scout reads none of it), and cloud-init with the `scout` user, Scout's public key, the guest agent
-and a host key Scout generated (kept in `$SCOUT_HOME/vm-keys/`, recorded before the first boot); then `setup.sh` runs
-through the agent. Scout retains all OS disks and prior host keys for recovery. Allow space for another OS disk
-per rebuild. The pool must expose file identities and birth times to the hypervisor user through GNU `stat`.
+**Deliberate rebuild.** Use `python -m scout vm rebuild browser-vm` only when replacing the OS is the goal. Ordinary `vm repair` can also rebuild a missing domain or fall back to a rebuild during agent recovery. Check available space for another OS disk, the base image and temporary verification copies. The pool must expose file identities and birth times to the hypervisor user through GNU `stat`.
+
+1. Verify the pinned image by SHA-256 on download, after upload and on cache reuse. Scout stages a new OS disk and a private cloud-init seed. It retains older OS disks and generated host keys for recovery.
+2. Scout installs a new host key from `$SCOUT_HOME/vm-keys/` and records its public key before first boot. Cloud-init provisions the `scout` account, public login key, guest agent and Tailscale. A completed data volume preserves the browser data, rootless Podman secrets and tailnet state. Site profile definitions remain on the workstation. Custom OS changes and a manual admin login do not carry over.
+3. After successful cloud-init and mount checks, repair can run setup through the agent. Verify `vm status` again. A new data volume needs tailnet enrollment and any required PIA secrets. Check the actual tailnet name against `SCOUT_VM_HOST`.
+
+**First enrollment without an admin login.** A fresh managed guest has locked passwords. Use the trusted hypervisor’s guest agent to run `tailscale up` as root. For example, on the hypervisor with the default domain and URI, request a short timeout so the login URL is returned for private use. Replace the hostname and domain as appropriate.
+
+```bash
+virsh -c qemu:///system qemu-agent-command browser-vm \
+  '{"execute":"guest-exec","arguments":{"path":"/usr/bin/tailscale","arg":["up","--hostname=browser-vm","--timeout=10s"],"capture-output":true}}'
+```
+
+Use the returned numeric PID below. Repeat the status request if it reports `exited: false`. Once it exits, decode the captured output locally on the hypervisor. The URL can appear on stderr even when the command times out.
+
+```bash
+PID=1234  # replace with the returned PID
+virsh -c qemu:///system qemu-agent-command browser-vm \
+  "{\"execute\":\"guest-exec-status\",\"arguments\":{\"pid\":$PID}}" |
+  python3 -c 'import base64,json,sys
+r=json.load(sys.stdin)["return"]
+print("exited:", r["exited"])
+for k in ("out-data","err-data"):
+    print(base64.b64decode(r.get(k, "")).decode(errors="replace"))'
+```
+
+Complete login and device approval, then check Serve as in §5.2. If setup finished with a Serve warning, run `tailscale serve --bg --https=443 http://127.0.0.1:6080` as guest root (the same guest-exec request with `"arg":["serve","--bg","--https=443","http://127.0.0.1:6080"]`). Verify the live view independently of VM status.
+
+**Interrupted switch.**
 Before shutdown Scout stages the new OS and saves the previous domain XML, power state and host-key pin
 in the private `$SCOUT_HOME/vms.json` inventory. If the switch is interrupted, run `python -m scout vm repair`.
 Scout checks the replacement disks and restores the previous definition and pin before removing the seed.
@@ -830,51 +897,26 @@ take it exclusively. If a repair timed out while guest work continued, run `pyth
 check that the work ended before starting another task. Failed setup reports its exit code. The detailed
 log stays in the VM at `/var/lib/scout-setup/setup.log` (root only).
 
-**Limits.** Scout never stops, resizes, moves `/home` on, reruns `setup.sh` on or rebuilds a VM a live task uses (it waits, and says so; starting it, keys and the helper go ahead); never
-touches an undeclared domain; never reads, copies out or prints a secret's value or a private key; never opens a
-port beyond the VM's loopback. Every action is one line in `$SCOUT_HOME/vms.log` (what, why, how long, the outcome).
+**Limits.** Scout defers disruptive changes while tasks are live. Starting a guest, installing a key and updating the helper can proceed. Coordinate other workstations separately. Review `$SCOUT_HOME/vms.log` for actions, reasons, durations and outcomes. Keep that file, `vms.json`, `vm-keys/`, `known_hosts` and any `vm-*.pending` marker private.
 
-**When it runs.** At a task's start, when `scout doctor`'s VM probes fail: the repairs run within 15 minutes
-(`vms.STARTUP_REPAIR_SECONDS`), then the probes again. A rebuild never runs from an interactive task's start: the task
-pauses `route-down` with the reason, and `python -m scout vm repair` (or the next unattended session) does it.
-
-```bash
-python -m scout vm status            # every check: OK, DRIFT or UNKNOWN, the evidence, the repair it calls for
-python -m scout vm repair --dry-run  # what it would do, in order; nothing changes
-python -m scout vm repair            # do it (each repair once, the checks again after each)
-python -m scout vm rebuild browser-vm
-```
-
-`python -m scout doctor` shows the drift (`vm-manage`) and the command.
+**When it runs.** In `auto` (the default), a failed or warning VM probe at task startup can trigger repairs within a 15-minute budget. Scout reruns probes after successful repairs. An interactive startup needing a rebuild pauses with `route-down`. Explicit repair or an unattended session can rebuild. `python -m scout doctor` reports drift under `vm-manage`. For an agent reading results, `python -m scout vm status --json` and `python -m scout vm repair --dry-run --json` provide structured output.
 
 ---
 
 ## 6. Browser profiles
 
-Browser settings live in `config/browsers.yaml`, with machine values taken from `.env`:
+[config/browsers.yaml](../config/browsers.yaml) defines hosts, launch settings and search defaults. The default browser is visible Brave at 1280×800, locale `en-US`, timezone `SCOUT_TIMEZONE` or UTC. The search order is DuckDuckGo, Brave Search, then Google, aiming for ten results with up to three pages per engine and pauses of two to five seconds.
 
-```yaml
-hosts:
-  browser-vm:
-    kind: ssh
-    address: ${SCOUT_VM_HOST:-browser-vm}
-    user: ${SCOUT_VM_USER:-scout}
-    identity_file: ${SCOUT_SSH_KEY:-~/.ssh/scout_ed25519}
-    helper: /usr/local/bin/scout-browser
-    live_view: https://${SCOUT_VM_HOST:-browser-vm}.${SCOUT_TAILNET:-example.ts.net}/vnc.html?autoconnect=1&resize=remote
-  local: {kind: local}
+| Profile | Where it runs | DevTools port | Route |
+| --- | --- | --- | --- |
+| `research` | VM | 9301 | Direct from the guest |
+| `research-tor` | VM | 9302 | Guest Tor SOCKS on 9050 |
+| `research-vpn` | VM | 9303 | Automatic VPN base, proxy 9110. Tasks use regional derivatives (§7.4). |
+| `local-research` | Workstation | 9311 | Direct |
+| `local-research-tor` | Workstation | 9312 | Workstation Tor SOCKS on 9050 |
+| `local-test` | Workstation | Dynamic | Headless Chromium, stops on exit |
 
-defaults: {browser: brave, headless: false, window: [1280, 800], locale: en-US,
-           timezone: "${SCOUT_TIMEZONE:-UTC}", proxy: null, extensions: [], flags: [], stop_on_exit: false}
-
-profiles:
-  research:      {host: browser-vm, port: 9301}
-  research-tor:  {host: browser-vm, port: 9302, proxy: socks5://127.0.0.1:9050, timezone: UTC, flags: [...]}
-  local-test:    {host: local, browser: chromium, headless: true, port: 0, stop_on_exit: true}
-
-search: {profile: research, tor_profile: research-tor, tor: "${SCOUT_TOR:-ask}",
-         engines: [duckduckgo, brave, google], results_wanted: 10, max_pages_per_engine: 3, pause_seconds: [2, 5]}
-```
+`SCOUT_WHERE=vm` selects the guest pair. `local` selects the workstation pair. An explicit profile in the diagnostic script selects that profile even if the configured location differs.
 
 **Rules the loader enforces.** A mistake fails at load time with a `ConfigError` that names it.
 
@@ -884,7 +926,7 @@ search: {profile: research, tor_profile: research-tor, tor: "${SCOUT_TOR:-ask}",
 - No two profiles on the same host share a port.
 - The window size is `[W, H]`.
 - Every search engine name is known.
-- `search.tor` is `ask`, `on` or `off`, and `on` requires a `tor_profile`.
+- `search.tor` is `ask`, `on`, `off` or `prefer`, and `on` requires a `tor_profile`.
 
 **Adding a profile:** use one profile per account or site group, each with its own port. A running profile keeps the settings it started with. Stop it to apply changes (§12).
 
@@ -902,9 +944,10 @@ they are not in `config/browsers.yaml`: they live in `$SCOUT_HOME/site-profiles.
 (`SCOUT_SITE_PROFILES_FILE` overrides it). `load_browser_config()` merges them in, so they work like any profile.
 
 ```bash
-python -m scout profile add mybank --site mybank.example [--site mybank-login.example] [--base research]
+python -m scout profile add mybank --site mybank.example --site mybank-login.example --base research
 python -m scout profile list
-python -m scout profile remove mybank        # removes the entry; prints where the browser data is (kept)
+# Later, to remove the definition and keep the data:
+# python -m scout profile remove mybank
 ```
 
 - A site profile is a copy of its **base** profile (proxy, flags, locale, host…) with its own name, its own port
@@ -914,10 +957,7 @@ python -m scout profile remove mybank        # removes the entry; prints where t
 - **Data:** on the VM the helper keeps it in `~/profiles/<name>` (one folder per profile, as for every profile);
   on this machine in `$SCOUT_HOME/site-profiles/<name>` (mode 0700), never in the repository. A site profile based
   on `local-test` stops its browser at the end of a task and keeps its data.
-- **Sites** are kept as typed and matched as the vault matches its domains (§4.5): a page belongs to a site profile
-  when its host is one of its sites or a subdomain of one, over `http` or `https`; the most specific site wins. A
-  site belongs to one site profile per route: one that goes through Tor and one that does not may share it, so a
-  task of either Tor choice has one to move to.
+- **Sites** use the vault’s domain normalization (§4.5). A site includes its subdomains over HTTP or HTTPS. The most specific match wins. Direct, Tor and each VPN region can have separate profiles for the same site.
 - The site-profiles file is checked when it is read (names, sites, base, ports 1024–65535): a mistake stops with
   an error that names the file and the profile.
 
@@ -933,11 +973,7 @@ python -m scout profile remove mybank        # removes the entry; prints where t
 - **By hand:** `python -m scout run --slot mybank "…"` uses that site profile for the whole task. The slot is fixed
   per task, like the Tor choice: on `resume`, `--slot` equal to the record is ignored with a note, a different one
   is an error, and an older record without one takes it.
-- **Tor:** a task never leaves its route. A task with Tor on moves only to a site profile that goes through Tor,
-  and a task with Tor off only to one that does not. When the only site profiles for a page go the other way, the
-  task stays where it is (the tool result says why, and the refusal is kept as a denial hint); adding a site profile
-  for the site based on the profile of its route (`--base research-tor`) unlocks it. A `--slot` whose route is absent from the task’s list, or names no site
-  profile, is refused before the task starts.
+- **Routes** — A move keeps the browser’s host, route and VPN region. If the only matching profile uses another route, the browser stays put and Scout records the reason. Create a separate profile with the appropriate base, such as `--base research-tor`. A slot must name an existing site profile on a listed route. A fixed slot also keeps its VPN region.
 
 **Signing in once:** put the site in the vault and let a task sign in (`sign_in`, §4.6): it moves to the site
 profile (or makes one) first. Or start the site profile and sign in through the live view (on the VM) or the browser
@@ -950,15 +986,18 @@ the task is then already in the site profile, and the sign-in stays there for th
 
 ### 7.1 The switch
 
-| `SCOUT_TOR` | Behaviour |
+For a task, explicit `--routes`, `--tor` or `--no-tor` wins, followed by `SCOUT_ROUTES`, then `SCOUT_TOR`. The user chooses once. A resumed task keeps the recorded list. Agents must ask when no choice is available and must preserve the order and allowed routes.
+
+| `SCOUT_TOR` | Task routes |
 | --- | --- |
-| `ask` (default) | **Scout asks the user before searching:** "Search through Tor? (on/off)". Without an answer, no search runs. |
-| `on` | Every search goes through Tor (`search.tor_profile`). |
-| `off` | Every search goes direct (`search.profile`). |
+| `ask` (default) | Ask once before starting. Without a terminal, supply an explicit choice. |
+| `on` | Tor only |
+| `off` | Direct only |
+| `prefer` | Tor, then direct if allowed by the fallback rules in §7.3 |
 
-**A per-call choice always beats the default.**
+**Standalone web_search and browser_check.py** select one profile. They do not implement a task’s ordered fallback. Without an explicit profile or Tor flag, `prefer` selects Tor first and only for that check. An explicit profile overrides the switch.
 
-In code:
+These are independent examples for an async caller. Supply an async `ask_user` callback or a configured profile where indicated.
 
 ```python
 from scout.tools.search import web_search, TorChoiceRequired
@@ -970,9 +1009,7 @@ await web_search("query")                    # SCOUT_TOR=ask and no ask: raises 
 await web_search("query", profile="jobs")    # an explicit profile overrides the Tor choice
 ```
 
-`SearchOutcome.tor` records whether the search actually went through Tor.
-
-**Contract for agents:** when `SCOUT_TOR=ask`, ask the user **once at the start of a task** and pass the answer (`tor=True/False`) to every search in that task. Never guess, and never turn Tor off without asking.
+`SearchOutcome.tor` identifies a configured Tor profile. Verify the exit separately below.
 
 On the command line:
 
@@ -982,7 +1019,30 @@ python scripts/browser_check.py --tor --search "q"     # Tor on
 python scripts/browser_check.py --no-tor --search "q"  # Tor off
 ```
 
-Without a terminal and without `--tor`/`--no-tor`, the check exits with code 2 rather than guessing.
+In `ask` mode without a terminal, explicit profile or Tor flag, the check exits with code 2.
+
+### 7.2 What the Tor profile does
+
+The `research-tor` profile configures Brave to proxy web requests through the VM’s Tor service.
+
+| Protection | How it is achieved |
+| --- | --- |
+| Traffic exits through Tor | `--proxy-server=socks5://127.0.0.1:9050`. Tor listens on the VM's loopback only. |
+| DNS resolution | `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`: Brave cannot resolve names locally, so every hostname is resolved by the Tor exit. |
+| WebRTC policy | `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` (and the older spelling of the same switch). |
+| Disable QUIC | `--disable-quic`. |
+| Less distinctive | Time zone `UTC`, as Tor Browser does. |
+
+For a proxied profile, `browser_check.py` asks `check.torproject.org` and prints the exit address. It requires a confirmed Tor exit only for proxies containing `:9050`. Keep that output private. Use the dedicated VPN check in §7.4 for PIA.
+
+**What it hides and what it doesn't:**
+
+- It hides the VM's public IP address from the sites visited and from the search engines.
+- It is **not** Tor Browser. Brave's fingerprint isn't uniform across users, and a site can still recognise repeat visits from the same profile.
+- For stronger separation, wipe the profile between tasks (§12).
+- Never sign in to personal accounts in the Tor profile.
+
+**Why not Brave's "Private window with Tor"?** It is a menu feature that automation (CDP) cannot open or drive reliably. The system `tor` service uses the same Tor network and gives Scout full control.
 
 ### 7.3 Routes (V2 N1), route notes (N3) and API recipes (N11)
 
@@ -992,7 +1052,7 @@ A task may list more than one route, in the order to try them: `SCOUT_ROUTES=tor
 | --- | --- | --- |
 | `tor` | SOCKS5 with remote DNS over an SSH tunnel to the tor service of the Tor profile's host | The SOCKS5 greeting through the tunnel (as `scout doctor`); nothing is sent through it |
 | `vpn` | V2 N2: an HTTP proxy (the host name in CONNECT: nothing resolved here) over an SSH tunnel to the VPN container on the VM, which leaves only through PIA (§7.4) | The container ensured (started or pulled when needed, its tunnel up), then one CONNECT through the SSH tunnel to the proxy's own loopback; nothing reaches another site |
-| `direct` | From this machine, with its own address | Nothing to open: always available |
+| `direct` | HTTP tools leave from the workstation. A direct browser leaves from its own host. | Nothing to open: always available |
 
 **How a route is chosen.** Scout opens the listed routes that passed their checks and uses the first one that works for each host. A connection failure or an explicit refusal of Tor or VPN exits can move a GET, HEAD or OPTIONS request to the next listed route. An ambiguous refusal, a bot challenge or a legal restriction stops fallback. A 429 pauses the host across routes for its Retry-After period, or 60 seconds when none is given. A 503 with Retry-After keeps its maintenance delay. An explicit `retry-leads --early` can recheck that outage while a 429 still blocks requests. On direct-only tasks an explicit subscriber-only document counts toward the two-file refusal limit. A bot challenge still stops the host. Scout never automatically retries a POST or follows a redirect that would repeat its body.
 
@@ -1000,7 +1060,7 @@ The task keeps route verdicts in `route_verdicts`. Success lasts six hours and a
 
 A fixed `--slot` may use any route the task lists. The browser stays on the slot’s route and VPN region. If that route fails its startup check, Scout pauses and checks it again on resume. The HTTP tools retain the task’s original route order.
 
-**The browser** goes the first listed route that has a browser profile and passed its check (`research-tor` for tor, `research-vpn` for vpn, `research` for direct), for the whole run. With `SCOUT_WHERE=local` there is no vpn browser profile (the VPN runs on the VM only): the browser takes the next listed route, and the tools' HTTP still goes through the VM's VPN. **The desktop container and your own mailbox (IMAP)** can only go directly: they are used only when the task lists `direct`.
+**The browser** normally uses the first listed route with a profile and a successful check (`research-tor`, a regional derivative of `research-vpn`, or `research`). With `SCOUT_WHERE=local` there is no vpn browser profile (the VPN runs on the VM only): the browser takes the next listed route, and the tools' HTTP still goes through the VM's VPN. **The desktop container and your own mailbox (IMAP)** can only go directly: they are used only when the task lists `direct`.
 
 **Route notes (N3).** When a run ends, what it learned about each host (the route that worked or failed there, a 429's requested spacing, paths that were not there, hosts that refused files) is kept in `$SCOUT_HOME/route-notes.json`, with a confidence that halves with time (a failed route after 3 days, a working one after 14) and is dropped below 0.2. A later task that meets the host (a search result, a page, a download) gets those notes as a hint for the model; a note about a route the task does not list is shown as not usable. Notes are advisory. A historical wait never blocks a new task. Refusals keep their observation time across saves and continuations. Scout removes registered secrets before shortening text and omits notes with sensitive host or path keys.
 
@@ -1041,23 +1101,31 @@ python -m scout recipes forget example.org    # remove them (learnt again from t
 The `vpn` route sends a task's requests through PIA (Private Internet Access). PIA runs on the browser VM in
 containers of its own (gluetun, rootless podman, the image pinned by digest), one per region in use
 (`scout-vpn-<region>`), each in its own network namespace and reachable only as an HTTP proxy on the VM's
-`127.0.0.1` (ports 9110-9199). Scout's tools reach it through an SSH tunnel (as Tor's SOCKS port); the browser runs on
-the VM and uses it directly, in a profile derived per region from `research-vpn` (`research-vpn-<region>`, ports
-9210-9299; the same flags as `research-tor`: no DNS outside the proxy, WebRTC only through it, no QUIC).
+`127.0.0.1`. The automatic proxy uses port 9110. [scout/vpn.py](../scout/vpn.py) reserves 9111–9198 and 7110–7399 for regional proxies, 9211–9298 and 7410–7699 for their DevTools ports. Scout’s tools reach the proxy through SSH. The guest browser uses it directly in a profile derived from `research-vpn`. The VPN flags also remove Chromium’s implicit loopback bypass.
 
-**What you do once: the two credentials.** They are two podman secrets of the VM's Scout user, `openvpn_user` and
-`openvpn_password` (your PIA user name, `p` and digits, and its password). Create each from your own machine; the value
-is typed without echo and sent on ssh's standard input, so it is never on a command line, in a file or in your shell
-history:
+**Create the two Podman secrets once.** Use a private, interactive workstation terminal in the repository root with the Python environment active. This example uses Scout’s configured SSH target, including any managed pin. Check the printed target before typing your PIA username (`p` followed by digits) and password. Each value goes to Podman over SSH stdin. Never paste credentials into chat or put them in `.env`.
 
 ```bash
-read -rs P && printf %s "$P" | ssh -i ~/.ssh/scout_ed25519 -o IdentitiesOnly=yes <scout user>@<vm> podman secret create openvpn_user -; unset P
-read -rs P && printf %s "$P" | ssh -i ~/.ssh/scout_ed25519 -o IdentitiesOnly=yes <scout user>@<vm> podman secret create openvpn_password -; unset P
+python - <<'PYTHON'
+import getpass, subprocess, warnings
+from scout import vpn
+from scout.browser import hosts
+
+warnings.simplefilter("error", getpass.GetPassWarning)
+host = vpn.vpn_host()
+print("Guest:", host.target)
+ssh = ["ssh", *hosts.SSH_OPTS, *host.ssh_opts, "--", host.target]
+subprocess.run([*ssh, "podman secret ls"], check=True, stdin=subprocess.DEVNULL)
+for name in ("openvpn_user", "openvpn_password"):
+    value = getpass.getpass(name + ": ")
+    if not value:
+        raise SystemExit("Empty value, stopping")
+    subprocess.run([*ssh, "podman secret create " + name + " -"], input=value.encode(), check=True)
+    del value
+PYTHON
 ```
 
-To change one: `ssh … podman secret rm openvpn_password`, then the same command again. Scout only checks that both
-names exist (`podman secret ls`); it never reads, writes, passes or prints a value, and gluetun reads them from
-`/run/secrets/` inside its container.
+If one name already exists, create only the missing one by editing the tuple. To rotate a value, first finish tasks and stop and remove affected VPN containers. As the guest’s `scout` user, remove only the intended secret (for example `podman secret rm openvpn_password`) and recreate it before the next task. Scout’s normal VPN checks inspect secret names. Gluetun reads the mounted values inside its container.
 
 **What Scout does by itself.** At the start of a run that lists `vpn` (and before a browser on that route starts),
 Scout chooses the task's region (below) and checks its container: the image is pulled when it is missing (about a
@@ -1098,43 +1166,17 @@ Scout starts one at a time there (a lock on the VM, for every Scout process) and
 another Scout process is using. Each client holds a shared lock on the VM over SSH for each container in use.
 This also protects tasks whose clients have separate Scout homes. Closing the connection releases the lock.
 
-**How to check.**
+**How to check.** Start with `--no-down`. The full test deliberately drops the tunnel. Reserve it for an idle guest.
 
 ```bash
-python scripts/vpn_check.py              # ssh, secrets, image, the region Scout chooses, its container, its tunnel,
-                                         # the exit differs from the VM's own, with tun0 taken down a request fails,
-                                         # and the tunnel comes back in the same country
-python scripts/vpn_check.py --no-down    # the same without taking the tunnel down
-python scripts/vpn_check.py --region "UK London"   # another region
-python -m scout doctor --task <id>       # the vpn probe of a task that lists vpn, in its region (--region: another)
-python -m scout run --routes vpn "…"     # a task that goes only through the VPN
+python scripts/vpn_check.py --no-down
+python scripts/vpn_check.py --no-down --region "UK London"
+python -m scout doctor --task "${TASK_ID:?set TASK_ID to a VPN task ID}"
+# Optional full test on an idle VM
+# python scripts/vpn_check.py
 ```
 
-`vpn_check.py` prints countries, never addresses. To remove a container (Scout starts it again when needed):
-`ssh … podman rm -f scout-vpn-<region>`.
-
-### 7.2 What the Tor profile does
-
-The `research-tor` profile sends **all** of its traffic through the VM's `tor` service.
-
-| Protection | How it is achieved |
-| --- | --- |
-| Traffic exits through Tor | `--proxy-server=socks5://127.0.0.1:9050`. Tor listens on the VM's loopback only. |
-| No DNS leaks | `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`: Brave cannot resolve names locally, so every hostname is resolved by the Tor exit. |
-| No WebRTC leaks | `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` (and the older spelling of the same switch). |
-| No UDP around the proxy | `--disable-quic`. |
-| Less distinctive | Time zone `UTC`, as Tor Browser does. |
-
-For a proxied profile, `browser_check.py` adds an **exit address** step. It asks `check.torproject.org` and fails unless the address is a confirmed Tor exit.
-
-**What it hides and what it doesn't:**
-
-- It hides the VM's public IP address from the sites visited and from the search engines.
-- It is **not** Tor Browser. Brave's fingerprint isn't uniform across users, and a site can still recognise repeat visits from the same profile.
-- For stronger separation, wipe the profile between tasks (§12).
-- Never sign in to personal accounts in the Tor profile.
-
-**Why not Brave's "Private window with Tor"?** It is a menu feature that automation (CDP) cannot open or drive reliably. The system `tor` service uses the same Tor network and gives Scout full control.
+The check reports countries and compares the VPN exit with the VM’s own address. The full test also takes down `tun0`, verifies a request fails and checks recovery in the same country. To inspect containers on the guest as `scout`, use `podman ps -a`. Only after confirming a VPN container is idle, stop it and remove it by its exact name. Scout recreates it when needed.
 
 ---
 
@@ -1840,22 +1882,47 @@ the system temp folder, and the profile, its log and the downloads are in `scrat
 
 ## Appendix A: headless VM with cloud-init
 
-Build a server VM entirely from the command line, with no installer screens. Run this on the VM host as a member of the `libvirt` group; no sudo is needed.
+This is the **manual** alternative to §5.7 for a new x86-64 libvirt guest. It creates a passwordless sudo admin whose SSH key must be separate from Scout’s login key. The OS disk holds all guest state until you arrange separate storage. Back it up before replacing the guest.
+
+On the hypervisor, use a Bash shell with access to `qemu:///system`, `virsh`, `virt-install`, `qemu-img`, `genisoimage`, `curl` and `sha256sum`. Copy only your workstation admin **Ed25519 public** key to `~/vm-admin.pub` on that host. Check the active network, storage pool, domain names and volume names. Stop if the intended names already exist.
 
 ```bash
-V="virsh -c qemu:///system"
-# A storage pool (once)
-$V pool-define-as default dir --target /var/lib/libvirt/images; $V pool-build default
-$V pool-start default; $V pool-autostart default
+virsh -c qemu:///system net-info default
+virsh -c qemu:///system pool-list --all
+virsh -c qemu:///system list --all
+virsh -c qemu:///system vol-list default
+```
 
-mkdir -p ~/scout-vm && cd ~/scout-vm
-curl -fsSLo noble.img https://cloud-images.ubuntu.com/noble/current/noble-server-cloudimg-amd64.img
+Only if there is no default pool and the target directory is suitable, create it once. For an existing inactive pool, start it and inspect its contents before continuing.
 
-cat > meta-data <<EOF
+```bash
+virsh -c qemu:///system pool-define-as default dir --target /var/lib/libvirt/images
+virsh -c qemu:///system pool-build default
+virsh -c qemu:///system pool-start default
+virsh -c qemu:///system pool-autostart default
+```
+
+Set `IMAGE_URL` and `IMAGE_SHA256` in the same shell to the matching `images.ubuntu-24.04.url` and `sha256` from [config/vms.yaml](../config/vms.yaml). This recipe uses the same pinned image as managed rebuilds. It keeps the working directory for inspection and stops if verification fails.
+
+```bash
+(
+  set -eu
+  umask 077
+  : "${IMAGE_URL:?set IMAGE_URL}" "${IMAGE_SHA256:?set IMAGE_SHA256}"
+  work=$(mktemp -d "$HOME/scout-vm.XXXXXXXX")
+  echo "$work"
+  cd "$work"
+  ssh-keygen -lf "$HOME/vm-admin.pub"
+  pub=$(awk 'NR == 1 && $1 == "ssh-ed25519" {print $1, $2}' "$HOME/vm-admin.pub")
+  test -n "$pub"
+  curl -fsSLo disk.qcow2 "$IMAGE_URL"
+  printf '%s  disk.qcow2\n' "$IMAGE_SHA256" | sha256sum -c -
+  qemu-img resize -f qcow2 disk.qcow2 20G
+  cat > meta-data <<EOF
 instance-id: browser-vm-1
 local-hostname: browser-vm
 EOF
-cat > user-data <<EOF
+  cat > user-data <<EOF
 #cloud-config
 hostname: browser-vm
 users:
@@ -1863,36 +1930,36 @@ users:
     groups: [sudo]
     shell: /bin/bash
     sudo: 'ALL=(ALL) NOPASSWD:ALL'
-    ssh_authorized_keys: ['<contents of ~/.ssh/scout_ed25519.pub>']
+    ssh_authorized_keys:
+      - "$pub"
 ssh_pwauth: false
 package_update: true
-packages: [qemu-guest-agent, curl]
+packages: [qemu-guest-agent, openssh-server, curl]
 runcmd:
   - systemctl enable --now qemu-guest-agent
-  - curl -fsSL https://tailscale.com/install.sh | sh
 EOF
-genisoimage -quiet -output seed.iso -volid cidata -joliet -rock user-data meta-data
-
-cp noble.img disk.qcow2 && qemu-img resize -q disk.qcow2 20G
-$V vol-create-as default browser-vm.qcow2 1G --format qcow2 && $V vol-upload --pool default browser-vm.qcow2 disk.qcow2
-$V vol-create-as default browser-vm-seed.iso 1M --format raw && $V vol-upload --pool default browser-vm-seed.iso seed.iso
-
-virt-install --connect qemu:///system --name browser-vm --memory 4096 --vcpus 2 \
-  --disk vol=default/browser-vm.qcow2,bus=virtio --disk vol=default/browser-vm-seed.iso,device=cdrom \
-  --os-variant ubuntu24.04 --network network=default,model=virtio --graphics none --noautoconsole --import \
-  --channel unix,target.type=virtio,target.name=org.qemu.guest_agent.0 --autostart
-
-$V domifaddr browser-vm        # its NAT address (192.168.122.x), reachable from the host
+  genisoimage -quiet -output seed.iso -volid cidata -joliet -rock user-data meta-data
+  v=(virsh -c qemu:///system)
+  "${v[@]}" vol-create-as default browser-vm.qcow2 20G --format qcow2
+  "${v[@]}" vol-upload --pool default browser-vm.qcow2 disk.qcow2
+  "${v[@]}" vol-create-as default browser-vm-seed.iso "$(stat -c %s seed.iso)" --format raw
+  "${v[@]}" vol-upload --pool default browser-vm-seed.iso seed.iso
+  virt-install --connect qemu:///system --name browser-vm --memory 8192 --vcpus 2 \
+    --disk vol=default/browser-vm.qcow2,bus=virtio --disk vol=default/browser-vm-seed.iso,device=cdrom \
+    --os-variant ubuntu24.04 --network network=default,model=virtio --graphics none --noautoconsole --import \
+    --channel unix,target.type=virtio,target.name=org.qemu.guest_agent.0 --autostart
+)
 ```
 
-Then continue from §5.2:
+On the hypervisor, use `virsh -c qemu:///system domifaddr browser-vm` to find the guest’s NAT address once DHCP completes. Check the guest SSH fingerprint in the boot output on the trusted serial console (`virsh -c qemu:///system console browser-vm`, exit with Ctrl+]). If unavailable, read the guest’s public host key through the authenticated guest agent using the §5.7 guest-exec procedure with `"path":"/usr/bin/ssh-keygen","arg":["-lf","/etc/ssh/ssh_host_ed25519_key.pub"]`.
 
-1. Join the tailnet: `sudo tailscale up --hostname=browser-vm`. Until the VM has joined, reach it through the host with `ssh -J <you>@<strata-host> vm-admin@192.168.122.x`.
-2. Run `setup.sh` as `vm-admin`. It has passwordless sudo, so no password prompt.
+From the workstation, use a verified SSH jump host to reach the guest. Set `GUEST_IP` to its NAT address and `JUMP` to your hypervisor SSH alias. Check the presented fingerprint against the trusted one before accepting.
 
-The console is text-only, and the VM accepts SSH keys only until you set a password (`sudo passwd vm-admin`).
+```bash
+ssh -J "$JUMP" -i ~/.ssh/id_ed25519 -o IdentitiesOnly=yes -- "vm-admin@$GUEST_IP"
+```
 
-**Trade-offs compared with a desktop VM:** it uses less RAM (4 GB versus 8 GB) and can be rebuilt with one command. On the other hand, it has no desktop for manual inspection; you see the browsers only through the live view.
+Inside the guest, run `sudo cloud-init status --wait`. If it fails, inspect `/var/log/cloud-init-output.log` privately. Once complete, continue at [§5.2](#52-join-the-tailnet). Verify the same host key again under the tailnet name, skip admin key installation and follow §5.4. The text console has no password login by default. Use the tailnet live view for Brave windows.
 
 ---
 
