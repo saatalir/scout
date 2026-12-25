@@ -1,118 +1,104 @@
 # Online Scout
 
-A local-first web agent. It researches a topic and downloads papers and data, or navigates a site to finish a task such as an application form.
+Give Scout a research question or a list of papers. It searches, reads pages, verifies downloads and saves a report you can inspect or resume. A missing file stays on the task as a lead with a reason. You can also use Scout from another agent through its command-line interface.
 
-**Local-first** means two things:
+[Install](#quick-start) · [Connect an agent](docs/AGENT_INTEGRATION.md) · [Rebuild or restore](docs/REBUILD.md) · [Browser VM](deploy/browser-vm/README.md) · [Operator guide](docs/SETUP.md)
 
-- **Every model call goes to a self-hosted model:** Qwen3.8-Flash-Next served by Strata, on a machine you own.
-- **Every web visit goes through a real browser** on a VM you own. There are no search APIs, no API keys and no cloud services.
+## How it works
 
-| Doc | For |
+```mermaid
+flowchart LR
+    U["You or your agent"] --> S["Scout CLI"]
+    S <--> M["Model endpoint"]
+    S --> H["HTTP tools and public APIs"]
+    S --> B["Local browser or browser VM"]
+    B --> W["Web"]
+    H --> W
+    S --> T["Task record and evidence"]
+    S --> L["Library inbox"]
+    S --> U
+```
+
+You choose the model endpoint, browser location, permitted network routes and approval mode. Scout stores its working state on your machine. The configured model can receive task text, excerpts and screenshots. Websites receive requests, and browser profiles retain sessions. Use a model endpoint and browser environment you trust.
+
+| Goal | Start here |
 | --- | --- |
-| [docs/SETUP.md](docs/SETUP.md) | Building the whole system from scratch, verifying it, and troubleshooting. |
-| [docs/STRATA.md](docs/STRATA.md) | Serving Qwen3.8 with Strata on the GPU server and reaching it over the tailnet. |
-| [AGENTS.md](AGENTS.md) | Coding agents working in this repository: map, invariants, commands, conventions. |
-| [deploy/browser-vm/README.md](deploy/browser-vm/README.md) | Quick reference for the browser VM. |
-
-## Status
-
-| Phase | Scope | State |
-| --- | --- | --- |
-| 0 — feasibility | Connect to Strata; measure whether the local model can carry each agent role | **Done.** The eval gate passes for planner, browser, vision and extractor ([SETUP §9](docs/SETUP.md#9-reference-results)). |
-| Browser layer (Phase 2 work, built early) | Browser profiles on a VM, search with engine fallback, Tor on/off | **Done and verified live.** |
-| 2 — Browser | Page model, browser tools with approval and password gates, downloads, popups, hand-off and resume, playbooks, cookie-banner declining | **Gate G2 passed** (96 % over 3 repeats, 2026-11-18) ([docs/PHASE2.md](docs/PHASE2.md)). |
-| 3 — Vision and desktop | Vision on the browser page (read and act on drawn content, with every gate), a disposable desktop on the VM (rootless podman), playbook promotion from traces | **Gate G3 passed** (97 % over 3 repeats, 2026-11-18) ([docs/PHASE3.md](docs/PHASE3.md)). |
-| 1 — Research Scout | Task record, academic APIs, fetch/download with verification, library hand-off, planner loop, CLI, fixed task eval set, parallel sub-agents | **Gate passed** (96 % over 3 repeats, [docs/PHASE1.md §6](docs/PHASE1.md#6-results)). Parallel sub-agents and claim verification are built; the knowledge-library hand-off waits for the real library inbox. |
-
-## Architecture
-
-```
-workstation (Scout, evals) ──tailnet──▶ <strata-host>: Strata (OpenAI-compatible /v1)
-                           ──SSH─────▶ <browser-vm>: Brave profiles on a virtual screen, tor, live view
-```
+| Check a fact or collect sources | `run` with `--rigor quick` or `standard` |
+| Research a question from independent sources | `--rigor thorough` and the [research rules](docs/RIGOR.md) |
+| Account for every requested document | `--targets` with a [citation list](docs/AGENT_INTEGRATION.md#track-a-list-of-documents) |
+| Continue after a time or step limit | `complete TASK_ID --create-only` to prepare the remaining work |
+| Use a site that requires human attention | `show TASK_ID`, then follow the handoff instructions |
+| Automate a bounded run | [Agent integration](docs/AGENT_INTEGRATION.md) and `job start --help` |
 
 ## Quick start
 
-Do this after the machines exist; see [docs/SETUP.md](docs/SETUP.md) for building them.
+Use macOS or Linux, Python 3.11 or newer, and a checkout of this repository. Python 3.12 is a good starting point. Run commands from the checkout root. The first check needs no model or browser VM.
 
 ```bash
-uv venv --python 3.12 .venv && source .venv/bin/activate
-uv pip install -e ".[dev]" && playwright install chromium
-cp .env.example .env                       # fill in Strata's URL and key, the VM name, the tailnet
-
-python scripts/check_connection.py          # workstation → Strata: chat, tools, images
-pytest                                      # everything offline
-python scripts/browser_check.py --search "hydrogen storage in gas grids"   # asks: Tor on or off?
-python -m evals.run --repeats 3             # the model eval gate
-
-python -m scout run "Find 5 papers since 2023 on hydrogen blending in gas pipelines and download 2 PDFs"
-python -m scout list                        # tasks; `show <id>` / `resume <id>`
-# run and resume first check that the model server answers and lists STRATA_MODEL (else: the cause and the fix);
-# resume keeps the task's Tor choice and approval mode (--tor/--no-tor/--approvals must match the record)
-python -m scout status [<id>]               # live, finished, died on launch, died mid-step; --live exits 0 if a run is live
-python -m scout run --log run.log "…"       # one flushed line per step (tail -f run.log); temp files stay in tasks/<id>/scratch/
-python -m evals.phase_tasks                 # the fixed task eval set (Phase 1 gate)
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[dev]'
+python -m scout --help
+python -m pytest -q -m 'not browser'
 ```
 
-## Layout
+For the full local test suite, install Playwright's Chromium and run `python -m pytest -q`. See the [rebuild guide](docs/REBUILD.md) for a clean installation, dependencies, backups and restore checks.
 
+### Connect a model and browser
+
+1. Copy the example once with `test -e .env || (umask 077 && cp .env.example .env)`. Keep the file private.
+2. Set `STRATA_BASE_URL` to your OpenAI-compatible endpoint including `/v1`, `STRATA_MODEL` to its served model ID or `auto`, and `STRATA_API_KEY` to the value your server expects. The planner needs tool calling. Visual tasks also need image input. See [model setup](docs/STRATA.md).
+3. For the simplest local trial, install Brave and use a graphical session. Set `SCOUT_WHERE=local`, `SCOUT_VM_MANAGE=off` and `SCOUT_APPROVALS=ask`. Playwright's test Chromium and the configured Brave profiles are separate. For isolated browsing, follow the [browser VM guide](deploy/browser-vm/README.md).
+4. Confirm the selected model and inspect the diagnostics. These commands contact configured services.
+
+```bash
+python -m scout models --json
+python -m scout doctor --where local --no-tor
 ```
-scout/config.py         settings from .env (Strata URL, key, pinned model, router)
-scout/llm.py            role-based model client: agents ask for roles, never models
-scout/agent.py          the orchestrator: planner loop over the tools, approval gates, hand-off to a human
-scout/task.py           the task record (saved after every step; pause and resume)
-scout/library.py        hand-off to the knowledge library: output contract, deduplication
-scout/net.py            HTTP for tools, honouring Tor (SSH tunnel to the VM's Tor)
-scout/cli.py            python -m scout run | resume | show | list | status
-scout/browser/          profiles and hosts (config.py), SSH helper + tunnel (hosts.py), CDP sessions (session.py)
-scout/tools/search.py   browser search: DuckDuckGo → Brave Search → Google; Tor on/off (resolve_tor, web_search)
-scout/tools/scrub.py    removes location and session data from captured result pages
-scout/tools/academic.py tier 1: arXiv, OpenAlex, Crossref (no keys)
-scout/hints.py          denial hints: what the safety gates refused, why, and what would unlock it
-scout/subtasks.py       research_subtasks payloads normalised and validated; a part's stop flag and stall timeout
-scout/filecheck.py      the report's claims about saved items checked against the record, the library and the files
-scout/tools/web.py      tier 2: fetch page → Markdown; downloads verified against what they claim (type, size, trailer)
-scripts/                check_connection.py, browser_check.py, render_litellm_config.py
-evals/                  run.py, suites/ (model gate); tasks/tasks.yaml + phase_tasks.py (the fixed task eval set); thresholds.yaml
-config/                 browsers.yaml (profiles, search, Tor), litellm.template.yaml
-deploy/browser-vm/      setup.sh and the scout-browser helper for the browser VM
-deploy/strata-host/     llama-swap template (only if a role ever needs a second engine)
-tests/                  offline tests: browser layer, simulated agent environments, smoke tests vs. a mock server
-docs/SETUP.md           the setup guide
-docs/STRATA.md          serving the model with Strata and publishing it on the tailnet
-docs/PHASE1.md          Phase 1: how a task runs, the library contract, the task eval set and its results
-docs/PHASE2.md          Phase 2: the browser tier, downloads, playbooks, cookie banners
-docs/PHASE3.md          Phase 3: vision, the disposable desktop, playbook promotion
-deploy/desktop/         the desktop container image (built on the VM by setup.sh)
-results/                eval output (not committed)
-tasks/, library-inbox/  task records and the default library inbox (not committed)
-scout/computer/         computer use (V2 Stage 3, the Freefall port): commands.py, keys.py (C1); events.py, backend.py, fake.py (C2); not wired to the agent yet
-LICENSES/               licences of work Scout ports
+
+### Run a small task
+
+This example permits **direct Internet access**, uses a local browser and declines ordinary irreversible submissions. Choose another route if direct access is inappropriate.
+
+```bash
+python -m scout run --where local --routes direct --approvals deny \
+  --max-steps 8 --task-minutes 10 \
+  "Read https://example.org/ and report the page title and source URL."
+python -m scout list
 ```
+
+Use the task ID printed by Scout in place of `TASK_ID`.
+
+```bash
+python -m scout show TASK_ID
+python -m scout status TASK_ID
+python -m scout leads TASK_ID --open
+```
+
+### Before granting more access
+
+- **Approvals default to `auto`.** Use `ask` to review ordinary irreversible actions or `deny` for an initial trial. These modes do not prevent network access, local writes or every account operation. Payments and identity checks require a person. See [approval rules](scout/approvals.py).
+- **Routes are fixed per task.** `--routes tor` allows only Tor. `--routes tor,direct` also allows direct access. The browser and HTTP tools have different routing constraints. Read [network setup](docs/SETUP.md#7-tor-onoff) before choosing.
+- **Browser location and desktop control are separate.** `--where local` selects a browser. `--desktop local` concerns your own desktop. Leave input disabled until you have read the platform requirements in [SETUP](docs/SETUP.md).
+- **Keep credentials out of objectives, flags and logs.** Use `python -m scout vault --help`. Treat saved pages, reports, traces, live-view addresses and downloaded files as private, untrusted material.
+
+## Inspect and recover
+
+| Situation | Command | What it does |
+| --- | --- | --- |
+| Stop the current run | `python -m scout stop TASK_ID` | Requests a graceful stop |
+| Continue an eligible task | `python -m scout resume TASK_ID` | Uses its saved choices |
+| Inspect a blocked route | `python -m scout doctor --task TASK_ID` | Checks the task's configuration |
+| Check a dropped file | `python -m scout handoffs TASK_ID` | Verifies and may file it and close the handoff |
+| Retry due temporary failures | `python -m scout retry-leads TASK_ID --automatable` | Retries eligible leads without a model |
+| Inspect a detached job | `python -m scout job list` | Shows attempts, task and deadline |
+
+## Development and evaluation
+
+Start with [AGENTS.md](AGENTS.md) for the code map and invariants. [REBUILD.md](docs/REBUILD.md) explains how to distinguish installation failures from regressions. [Evaluation instructions](docs/REBUILD.md#measure-a-live-build) cover the model checks and end-to-end gates. The V2 G5 scenarios are implemented. A passing offline suite alone does not establish a live gate result.
+
+[Phase 1](docs/PHASE1.md) · [Browser](docs/PHASE2.md) · [Vision and desktop](docs/PHASE3.md) · [Research rigor](docs/RIGOR.md) · [Roadmap](docs/ROADMAP.md)
 
 ## Credits
 
-`scout/computer/` ports the design of [Freefall](https://github.com/walidboulanouar/freefall) (its command grammar, key names, planned events and backend seam) into Scout's own Python. Freefall is MIT-licensed; its licence is in [LICENSES/freefall-MIT.txt](LICENSES/freefall-MIT.txt), and every ported file carries a credit line.
-
-## Evals
-
-```bash
-python -m evals.run --repeats 3                       # the gate (~15 min with a warm Strata)
-python -m evals.run --suites tool_calling,agent_loop  # a subset
-```
-
-Results go to `results/<timestamp>/`:
-
-- `summary.md`: the gate table, the suite table and per-case detail.
-- `results.jsonl`: one row per case, with traces.
-- `meta.json`: run settings.
-
-| Suite | Measures | Decides role |
-| --- | --- | --- |
-| `tool_calling` | Right tool, schema-valid args, exact values, Greek input, approval before submit, ignoring a prompt injection in a fetched page | planner, browser |
-| `agent_loop` | Two simulated multi-step tasks: a job-application portal and a literature search, with distractors, validation and an approval gate | planner, browser |
-| `extraction` | Page text to JSON, field by field, including a Greek dataset page | extractor |
-| `vision` | Reading text, comparing table values and click grounding on screenshots rendered at 1280×800 | vision |
-| `speed` | Time to first token, decode and prefill rates at 8k and 24k context | step budgets |
-
-The thresholds live in `evals/thresholds.yaml`.
+Scout's computer-use implementation adapts the design of [Freefall](https://github.com/walidboulanouar/freefall). Its [MIT notice](LICENSES/freefall-MIT.txt) is included. The API recipe design draws on [reverse-api-engineer](https://github.com/kalil0321/reverse-api-engineer).
