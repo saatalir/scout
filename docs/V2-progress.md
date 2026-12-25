@@ -178,21 +178,21 @@ GPT Sol reviewed the backlog at high reasoning effort on 2026-12-25. The table b
 | --- | --- | --- |
 | C3/C5 | 11 (3) | merged in `baba7f4`, replay follow-up `cccbf38` |
 | C4 | 14 (3) | merged in `6b438cc` |
-| C6–C8 | 11 (4) | Astra builder |
+| C6–C8 | 11 (4) | merged in `5198411`, observation and lifecycle follow-ups in progress |
 | C9, C10 | 11 (4) | merged in `5d2b840` |
-| C11, C12 | 10 (7), 13 (8) | merged in `cde69f5` |
+| C11, C12 | 10 (7), 13 (8) | merged in `cde69f5`, follow-up `fbe3b5a` |
 | F3 | 11 (3) | merged in `c30edb4` |
-| F1, F2, F4 | 11 (5) | Astra builder |
-| N4–N6 | 15 (3) | merged in `643ef40` |
+| F1, F2, F4 | 11 (5) | merged in `f2ec1c8`, follow-ups `698e7ee` and `bd5f70c` |
+| N4–N6 | 15 (3) | merged in `643ef40`, follow-ups `f1266da` and `e186ff5` |
 | N1/N3, N11 | 10 (3), 12 (4) | Astra builder with N2 |
-| N7, N8 | 13 (3) | Astra builder with N10 |
-| N10 | 10 (1) | Astra builder with N7/N8 |
+| N7, N8 | 13 (3) | merged in `f7ccfbe`, follow-up `a9fa8f1` |
+| N10 | 10 (1) | merged in `f7ccfbe`, follow-up `a9fa8f1` |
 | N12 | 12 (2) | merged in `e917e7c` |
 | N2 | 10 (2) | Astra builder with N1/N3 and N11 |
 | N13 | 15 (8) | Astra builder |
-| G5 | 11 (2) | Astra builder |
+| G5 | 11 (2) | merged in `979af78`, follow-up `6b56ff7` |
 
-The full suite passed on `5d2b840` (3,270 passed, one skipped) and `c30edb4` (3,339 passed, one skipped). After Claude reached its weekly limit, the user chose Astra to continue. The remaining work is offline. Keep the original interrupted worktrees until their uncommitted changes have been accounted for. Run the combined suite before pushing each batch.
+The full suite passed on `5198411` (3,635 passed, one skipped), `5d2b840` (3,270 passed, one skipped) and `c30edb4` (3,339 passed, one skipped). After Claude reached its weekly limit, the user chose Astra to continue. The remaining work is offline. Keep the original interrupted worktrees until their uncommitted changes have been accounted for. Run the combined suite before pushing each batch.
 
 ### Original review requests
 

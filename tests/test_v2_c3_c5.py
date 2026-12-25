@@ -2091,6 +2091,21 @@ def test_replay_refusal_cancels_the_hold_off_the_original_control():
     assert len(ups) == 1 and not _inside(NEXT, ups[0])
 
 
+def test_cleanup_warns_when_a_changed_control_covers_every_release_point():
+    f = fake(NEXT)
+    t = c.parse(f"move {centre(NEXT)}\nhold mouse\nrelease mouse", coords="pixels", size=(W, H),
+                elements=table(NEXT))
+
+    def changed(cmd, situation):
+        if isinstance(cmd, c.ReleaseMouse):
+            f.put(dataclasses.replace(NEXT, rect=(0, 0, W, H)))
+            return "screen changed"
+
+    r = Driver(f, ApprovalPolicy("auto"), sleep=lambda s: None).run(t.runnable, f.frame.mapping, expect=changed)
+    assert not r.ok and "may have activated" in r.text()
+    assert len(_pointer_at_each_up(f)) == 1
+
+
 def test_an_unrefused_hold_still_lets_go_where_it_went_down():
     """R1: with nothing refused and the control unchanged, letting go at the end of the turn moves back to where the
     button went down, as before."""

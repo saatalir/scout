@@ -542,6 +542,8 @@ its pid and its start time, so a later process that reuses the pid is never take
 **Mouse holds and typing on X11 and macOS.** With real input enabled, Scout checks for a blank spot in the
 visible part of the bound app before asking you to approve a `hold mouse`. If it cannot find one, it refuses the
 hold. If you decline the release, Scout looks again for a blank spot inside the app to release the button.
+If the app changes and covers every blank spot, Scout still has to release the button. It warns that the
+release may have activated a control. Check the screen before retrying. Prefer a single click or drag when possible.
 Scout checks the keyboard focus before every character, so if the app moves focus to a password field mid-word,
 Scout stops before sending the next character.
 

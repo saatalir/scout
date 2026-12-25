@@ -148,21 +148,27 @@ class Driver:
                 state["generation"] = gen
             return gen != state["generation"]
 
+        uncertain_release = False
+
         def release_spot() -> tuple[float, float] | None:
             """Where a held button goes up when the executor lets go (R1): back where it went down while that spot
             is unchanged and nothing was refused meanwhile, or when nothing can be pressed there now; otherwise off
-            it, on a spot where nothing can be pressed (a release the person refused is never delivered on top of
-            its target); failing that, the spot found when the hold began."""
+            it, on a spot where nothing can be pressed. If the screen has lost all blank space, the button
+            must still go up. Report that the original fallback is no longer verified."""
+            nonlocal uncertain_release
             down = self.executor.held.pressed_at
             try:
                 now = self.read(mapping, source)
             except Exception:  # noqa: BLE001 - letting go still happens, on the spot kept from the hold
+                uncertain_release = True
                 return state["spare"]
             if down is not None:
                 site = now.at_screen(down)
                 if site == [] or (not state["refused_held"] and _same_site(state["down"], site)):
                     return down
-            return now.free_spot(down) or state["spare"]
+            free = now.free_spot(down)
+            uncertain_release = free is None
+            return free or state["spare"]
 
         def before(cmd: c.Command) -> "LineResult | c.Command | None":
             # Replay and target resolution can refuse a line before the gate sees it.
@@ -269,4 +275,8 @@ class Driver:
             self.executor.release_spot = None
             if pin is not None:
                 pin(None)
+        if uncertain_release:
+            turn.back_error = ((turn.back_error + ". ") if turn.back_error else "") + (
+                "no safe release point could be verified. The button may have activated a control. "
+                "Check the screen before retrying.")
         return DriveResult(turn, rulings)
