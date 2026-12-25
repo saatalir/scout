@@ -1566,19 +1566,26 @@ languages, accents ignored); the record line at the end of every report shows th
 
 **Proof from the file (V2 F3).** When a verified file is filed (`save_to_library` with a download, or a file a
 person dropped for a hand-off), Scout reads what the file says about itself, never what the page or the link said:
-a PDF's first pages (the eight Q6 reads) and its metadata title, an EPUB's metadata (title, ISBN, publisher, date)
+a PDF's first pages (the eight Q6 reads; its metadata title is kept apart, a label, never page text), an EPUB's metadata (title, ISBN, publisher, date)
 and its first documents in reading order (the title and copyright pages), a text file's start. From that text it
-takes the title, the editions (Q6's one reading), the ISBNs (checksums checked; an ISBN-10 is compared as its
-ISBN-13), the imprint (the publisher and the latest year on the copyright line), and any DOI or arXiv id. These are
+takes the title (an EPUB's package title counts unless its title page names another), the editions (Q6's one
+reading, line by line: an advertisement for other books names none of the file's own, "this ninth edition" decides,
+else the undated lines, else the latest of an edition history), the ISBNs (each number read whole, checksums
+checked; an ISBN-10 is compared as its ISBN-13; one on an advertisement's line or beside another edition is not the
+file's own), the imprint (the publisher and the latest year on the copyright line), and the DOI or arXiv id the file
+states as its own (its metadata, arXiv's stamp, a title-block line holding only the identifier; never one it cites).
+Every text is scrubbed of the task's secrets before any note quotes it. These are
 compared with the citation asked for (the title, and the `edition`, `isbn`, `doi` and `arxiv` the model passes,
 which the objective names): each is `confirmed`, `disagrees` (another edition, another ISBN, not the title),
-`unstated` or `unreadable`; a DOI or arXiv id is only ever confirmed, since a paper's first pages cite others. The
+`unresolved` (the file names the one asked and another as its own, and does not say which: flagged), `unstated` or
+`unreadable`; a DOI or arXiv id is only ever confirmed, since a paper's first pages cite others. The
 link's text (`source_label`) is a hint only: it never confirms anything, and a label that names another edition or
 ISBN than the file is flagged as a mislabel. The source class says where the copy came from: `person` (a hand-off
-drop), `preprint`, `repository`, `publisher` (built-in host lists of public, legitimate sites, plus your own lists
+drop), `preprint`, `repository`, `publisher` (built-in lists of named domains of public, legitimate sites, plus your own lists
 in `SCOUT_PREPRINT_HOSTS`, `SCOUT_REPOSITORY_HOSTS`, `SCOUT_PUBLISHER_HOSTS`, which come first), `shadow-library`
 (never listed in the repository: your own `SCOUT_SHADOW_LIBRARY_HOSTS`, or the model's declaration) and `web` (any
-other site). The model may only declare `shadow-library` or `web`, so a declaration lowers trust, never raises it.
+other site). The model may only declare `shadow-library` or `web`, so a declaration lowers trust, never raises it; a host whose
+name only looks like a repository's (`eprints.…`, `repository.…`) is `web`, a hint that never raises trust.
 The confidence is computed in code, by the first rule that applies: **low** when the file disagrees with the
 citation, or when no text could be read from it (a scan without a text layer; it says so); **medium** for an
 unreadable file that matches a hash its source published (F1: the file is what the source published, but its
@@ -1590,7 +1597,9 @@ confirms only part; **low** when it confirms nothing. All of it goes into the it
 `sha256`), and `edition` and `isbn` as the model passed them; the model is told the confidence and any flag at
 once, and every item of the task with a flag or a low confidence is listed in the report under "Proof from the
 files", computed in code. A flagged file is still filed (it passed verification): the flag says it is not the copy
-asked for. A proof that cannot be made never blocks the filing; the item then has no `proof` field.
+asked for. A proof that cannot be made never blocks the filing; the item then has no `proof` field until the same file is
+saved again with the same citation, which writes it. A proof finished after its tool ran out of time is still
+written (the item is filed).
 
 **Denial hints.** Every refusal by a safety gate is kept in the record (`denial_hints`): an approval denied (by
 the person, by the task's `deny` mode, a payment or identity action no person approved, by

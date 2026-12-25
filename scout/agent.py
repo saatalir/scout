@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 import time
 from dataclasses import replace
@@ -24,7 +25,7 @@ import httpx
 
 from . import playbooks
 from .approvals import Action, ApprovalPolicy
-from .library import Item, find_existing, read_front_matter, save_item
+from .library import Item, find_existing, library_dir, norm_arxiv, norm_doi, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
 from . import resilience
@@ -420,6 +421,16 @@ def _finish_reason(r: Any) -> str | None:
         return None
 
 
+def _filecheck():
+    from . import filecheck
+    return filecheck
+
+
+def _proof_module():
+    from . import proof
+    return proof
+
+
 class Scout:
     """One task, run to completion with resilience (docs/ROADMAP.md §1).
 
@@ -787,8 +798,9 @@ class Scout:
         if existing is None:
             existing = find_existing(url=a["url"])
         if existing and existing.get("file"):
+            healed = self._missing_proof(library_dir() / existing["path"], a)
             return {"saved": False, "already_in_library": True, "item": Path(existing["path"]).name, "has_file": True,
-                    "note": DONE_NOTE}
+                    "note": DONE_NOTE, **healed}
         title = a.get("title", "").strip()
         fa = {**a, "expected_title": a.get("expected_title") or (title if a.get("kind") == "paper" else None)}
         out = self._fetch_from_locations(client, fa, self.rec.scratch / "filing")
@@ -857,26 +869,75 @@ class Scout:
             return {"saved": True, "file_attached": True, "item": md.name,
                     "note": "This item was already saved without a file; the verified file is now attached to it.",
                     **self._proof(md, a, file, self.downloads[dp])}
+        healed = self._missing_proof(md, a, self.downloads[dp]) if file is not None else {}
         return {"saved": False, "already_in_library": True, "item": md.name, "has_file": bool(meta.get("file")),
-                "note": DONE_NOTE}
+                "note": DONE_NOTE, **healed}
 
-    def _proof(self, md: Path, a: dict, file: Path | None, d: web.Download | None) -> dict:
+    def _proof(self, md: Path, a: dict, file: Path | None, d: web.Download | None, *,
+               missing_only: bool = False) -> dict:
         """F3: what the file just filed says about itself, against the citation asked for (scout/proof.py),
         written into the item's front matter; the model is told the confidence and any flag. Never blocks a save:
-        a proof that cannot be made is left out and said so."""
-        if file is None or d is None:
+        a proof that cannot be made is left out and said so. The file's text is scrubbed of the task's secrets
+        before any note quotes it (S3). A proof finished after the tool's time ran out is still written (the item is
+        filed; `record_proof` writes it atomically, only while the item holds that file). `missing_only`: the item
+        was filed before without a proof (`_missing_proof`): written only if it still has none."""
+        if file is None or (d is None and not missing_only):
             return {}
         from . import proof
         from .library import record_proof
+        from .redact import lookup
+        from .task import tasks_dir
+        secrets = lookup(tasks_dir() / self.save_task_id) if self.save_task_id else None
+        meta = read_front_matter(md) if d is None else {}
         try:
             p = proof.build(file, proof.Citation(**{k: str(a.get(k) or "").strip()
                                                     for k in ("title", "edition", "isbn", "doi", "arxiv")}),
-                            sha256=d.sha256, url=d.url, declared_class=str(a.get("source_class") or ""),
-                            label=str(a.get("source_label") or ""), published_hash=proof.published_match(d))
-            record_proof(md, p, task_id=self.save_task_id)
+                            sha256=None if missing_only else d.sha256,
+                            url=d.url if d is not None else meta.get("source_url"),
+                            declared_class=str(a.get("source_class") or ""),
+                            label=str(a.get("source_label") or ""),
+                            published_hash=proof.published_match(d) if d is not None
+                            else bool(meta.get("hash_published_by")),
+                            scrub=secrets.scrub if secrets is not None else None)
+            written = record_proof(md, p, task_id=self.save_task_id, only_if_missing=missing_only)
         except Exception as e:  # noqa: BLE001 - the item is filed; its proof is missing, not wrong
             return {"proof": {"error": f"the file's own pages could not be read for proof: {type(e).__name__}"}}
+        if missing_only and not written:
+            return {}
         return {"proof": proof.for_model(p)}
+
+    # The citation fields a proof is made against, and how each is compared (`_same_citation`).
+    CITATION_SAME = {
+        "title": lambda v: re.sub(r"\W+", " ", v.casefold()).strip(),
+        "doi": norm_doi,
+        "arxiv": norm_arxiv,
+        "edition": lambda v: _filecheck().edition_number(v) or re.sub(r"\W+", " ", v.casefold()).strip(),
+        "isbn": lambda v: _proof_module().isbn13(v) or re.sub(r"\W+", "", v),
+    }
+
+    def _same_citation(self, meta: dict, a: dict) -> bool:
+        """Whether a save asks for the citation an item records: every field either of them has, equal in both."""
+        for k, same in self.CITATION_SAME.items():
+            have, want = str(meta.get(k) or "").strip(), str(a.get(k) or "").strip()
+            if (have or want) and (not have or not want or same(have) != same(want)):
+                return False
+        return True
+
+    def _missing_proof(self, md: Path, a: dict, d: web.Download | None = None) -> dict:
+        """F3 review: a save that finds its item already filed, with the same verified file (by sha256) and the same
+        citation but no proof (the first proof failed), writes the proof now, from the file the library holds."""
+        try:
+            meta = read_front_matter(md)
+        except (OSError, ValueError):
+            return {}
+        if meta.get("proof") or not meta.get("file") or not meta.get("sha256"):
+            return {}
+        if d is not None and d.sha256 != meta["sha256"]:
+            return {}
+        stored = md.parent / str(meta["file"])
+        if not stored.is_file() or not self._same_citation(meta, a):
+            return {}
+        return self._proof(md, a, stored, d, missing_only=True)
 
     @property
     def browser(self) -> BrowserRunner:

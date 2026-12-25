@@ -25,6 +25,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -200,6 +201,27 @@ def _commit(lib: Path, stage: Path, folder: Path, entry: dict) -> None:
     _discard_staging(lib)                       # under the save lock: no other save is staging
 
 
+def _write_md(md: Path, text: str) -> None:
+    """Replace an item's Markdown atomically through a temporary file made uniquely in its folder (never a name
+    derived from the item's or its file's: a file named like it is never overwritten), removed if the write fails."""
+    fd, tmp = tempfile.mkstemp(dir=md.parent, prefix=".scout-md-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+        os.replace(tmp, md)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+
+
+def _file_name(name: str, md_name: str) -> str:
+    """The name a verified file is stored under beside its item's Markdown: its own, unless that is the Markdown's
+    own name (in any case: a case-insensitive file system) or one of Scout's temporary names."""
+    if name.lower() != md_name.lower() and not name.startswith(".scout-md-") and not name.endswith(".scout-tmp"):
+        return name
+    return "file-" + name.lstrip(".")
+
+
 def _place_file(file: Path, stored: Path) -> None:
     """Copy a file under a temporary name beside its place, then rename it there: never half a file in the item."""
     tmp = stored.with_name(f".{stored.name}.scout-tmp")
@@ -211,20 +233,27 @@ def _place_file(file: Path, stored: Path) -> None:
         raise
 
 
-def _attach_file(lib: Path, entry: dict, file: Path, digest: str) -> Path:
-    """Give a metadata-only item its verified file (the paper was saved first, its PDF found later)."""
+# Extra fields of the save that attaches a file and describe that file: they replace the item's own. Every other
+# extra field (the citation asked for: edition, ISBN) is carried to the item where it has none.
+FILE_EXTRA = frozenset({"hash_published_by"})
+
+
+def _attach_file(lib: Path, entry: dict, file: Path, digest: str, extra: dict | None = None) -> Path:
+    """Give a metadata-only item its verified file (the paper was saved first, its PDF found later). The save's
+    citation fields (`extra`: edition, ISBN) reach the item's front matter too."""
     md = lib / entry["path"]
-    stored = md.parent / file.name
+    stored = md.parent / _file_name(file.name, md.name)
     old_md = md.read_text()
     _place_file(file, stored)                   # F2: the file whole, or not at all
     try:
         meta = read_front_matter(md)
         body = old_md.split("\n---\n", 1)[-1]
+        for k, v in (extra or {}).items():
+            if v not in (None, [], "") and (k in FILE_EXTRA or meta.get(k) in (None, [], "")):
+                meta[k] = v
         meta.update({"file": stored.name, "sha256": digest,
                      "route": meta.get("route") or route_for(meta.get("source_url"), stored.name)})
-        md_tmp = md.with_name(f".{md.name}.scout-tmp")
-        md_tmp.write_text("---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n" + body)
-        os.replace(md_tmp, md)
+        _write_md(md, "---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n" + body)
         entries = _read_index(lib)
         for e in entries:
             if e.get("path") == entry["path"]:
@@ -233,7 +262,6 @@ def _attach_file(lib: Path, entry: dict, file: Path, digest: str) -> Path:
         tmp.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
         os.replace(tmp, lib / INDEX)
     except BaseException:                       # the item as it was: its .md back, the attached file gone
-        md.with_name(f".{md.name}.scout-tmp").unlink(missing_ok=True)
         md.write_text(old_md)
         stored.unlink(missing_ok=True)
         raise
@@ -255,7 +283,7 @@ def _save_item(item: Item, *, task_id: str, body: str = "", file: Path | None = 
     existing = find_existing(doi=item.doi, arxiv=item.arxiv, url=item.source_url)
     if existing:
         if file and digest and not existing.get("file"):
-            return _attach_file(lib, existing, file, digest), False
+            return _attach_file(lib, existing, file, digest, item.extra), False
         return lib / existing["path"], False
 
     item_id = f"{time.strftime('%Y%m%d')}-{_slug(item.title)}"
@@ -266,9 +294,10 @@ def _save_item(item: Item, *, task_id: str, body: str = "", file: Path | None = 
         n += 1
     stage = _stage(lib)                         # F2: written here first, renamed into place when complete
 
+    md = folder / f"{folder.name}.md"
     stored = None
     if file:
-        stored = stage / file.name
+        stored = stage / _file_name(file.name, md.name)    # never under the item's own Markdown name
         shutil.copy2(file, stored)
 
     meta = {
@@ -289,7 +318,6 @@ def _save_item(item: Item, *, task_id: str, body: str = "", file: Path | None = 
         **item.extra,
     }
     meta = {k: v for k, v in meta.items() if v not in (None, [], "")}
-    md = folder / f"{folder.name}.md"
     (stage / md.name).write_text("---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n\n"
                   + f"# {item.title}\n\n" + (body.strip() + "\n" if body.strip() else ""))
 
@@ -318,10 +346,13 @@ def read_front_matter(md: Path) -> dict:
 
 # -- F3: the proof from the file (scout/proof.py) --------------------------------------------------------------
 
-def record_proof(md: Path, proof: dict, *, task_id: str = "") -> bool:
+def record_proof(md: Path, proof: dict, *, task_id: str = "", only_if_missing: bool = False) -> bool:
     """Write the `proof` field (what the file says about itself, against the citation asked for) into an item's
     front matter. Only when the item's file is the one the proof read (the same sha256); scrubbed like the rest of
-    the item (S3). Returns whether it was written."""
+    the item (S3); through a temporary file made uniquely in the item's folder, so the item's own file is never
+    touched. A proof finished after its tool's time ran out (the item is filed) is written the same way, while the
+    item still holds that file. `only_if_missing`: never over a proof already there. Returns whether it was
+    written."""
     from .redact import lookup
     from .task import tasks_dir
     secrets = lookup(tasks_dir() / task_id) if task_id else None
@@ -332,9 +363,9 @@ def record_proof(md: Path, proof: dict, *, task_id: str = "") -> bool:
         meta = read_front_matter(md)
         if not meta.get("sha256") or meta.get("sha256") != proof.get("sha256"):
             return False
+        if only_if_missing and meta.get("proof"):
+            return False
         body = md.read_text().split("\n---\n", 1)[-1]
         meta["proof"] = proof
-        tmp = md.with_name(md.name + ".tmp")
-        tmp.write_text("---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n" + body)
-        os.replace(tmp, md)
+        _write_md(md, "---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n" + body)
     return True

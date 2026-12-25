@@ -114,7 +114,7 @@ _NAMED.setdefault(ord("'"), []).append("apos")
 
 def char_pattern(c: str) -> str:
     """Every way one character of a secret can appear: itself, percent-encoded (each UTF-8 byte; any depth), + for a
-    space, an HTML character reference (decimal, hex, named), a JSON escape."""
+    space, an HTML character reference (decimal, hex, named), a JSON escape, a Python repr's escaped quote."""
     cp = ord(c)
     # the longest forms first: where two match at one place (an encoded "&" and the start of "&#38;"), the whole
     # form is taken; the regex engine still backtracks to a shorter one when the rest of the secret needs it
@@ -125,7 +125,7 @@ def char_pattern(c: str) -> str:
     else:
         hi, lo = 0xD800 + ((cp - 0x10000) >> 10), 0xDC00 + ((cp - 0x10000) & 0x3FF)
         alts.append(_BSL + "u" + _hex(hi, 4) + _BSL + "u" + _hex(lo, 4))
-    if c in "\"\\/":
+    if c in "\"\\/'":                     # a JSON escape; a Python repr's escaped apostrophe
         alts.append(_BSL + re.escape(c))
     alts.append("".join(_pct(b) for b in c.encode("utf-8")))
     if c == " ":

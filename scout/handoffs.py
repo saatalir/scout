@@ -347,7 +347,10 @@ def _record_proof(rec: Any, md: Path, path: Path, digest: str | None, e: dict, i
     try:
         asked = proof.Citation(title=e.get("title") or "", edition=e.get("edition") or "",
                                isbn=ids.get("isbn") or "", doi=ids.get("doi") or "", arxiv=ids.get("arxiv") or "")
-        record_proof(md, proof.build(path, asked, sha256=digest, origin="person"), task_id=rec.id)
+        from .redact import lookup
+        secrets = lookup(rec.dir)
+        record_proof(md, proof.build(path, asked, sha256=digest, origin="person",
+                                     scrub=secrets.scrub if secrets is not None else None), task_id=rec.id)
     except Exception:  # noqa: BLE001 - the file is filed; its proof is missing, not wrong
         pass
 
