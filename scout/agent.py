@@ -2109,12 +2109,14 @@ class Scout:
         poll = max(0.01, min(1.0, self.sub_stall_seconds / 4))
 
         def work(p: Part) -> None:
+            token = engines.current_part.set(p)
             try:
                 p.result = self._run_sub(p)
             except BaseException as e:  # noqa: BLE001 - a part never takes the parent down
                 p.result = {"part": p.n, "question": p.question, "status": "failed", "saved": 0, "steps": 0,
                             "summary": f"{type(e).__name__}: {e}"[:500]}
             finally:
+                engines.current_part.reset(token)
                 with p.lock:
                     p.done = True
                 changed.set()
@@ -2149,7 +2151,7 @@ class Scout:
                 if p.done:
                     results[p.n] = self._merge_part(p)
                     active.remove(p)
-                elif p.idle() > self.sub_stall_seconds and engines.queued(p.thread.ident if p.thread else None):
+                elif p.idle() > self.sub_stall_seconds and engines.part_queued(p):
                     p.touch()                         # V2 N8: waiting in the engine's queue for a slot is no stall
                 elif p.idle() > self.sub_stall_seconds:
                     given = self._give_up(p)

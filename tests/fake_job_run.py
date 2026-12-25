@@ -64,6 +64,31 @@ def _children(kinds: list[str]) -> None:
 
 def main() -> int:
     plan = _plan()
+    if plan.get("real_cli"):
+        # Exercise the detached child's actual initialisation and resume paths, with no external services.
+        import scout.agent
+
+        class OfflineScout:
+            def __init__(self, rec, approvals, **kwargs):
+                self.rec = rec
+                rec.state["offline_mode"] = approvals.mode
+
+            def run(self):
+                self.rec.status = "done"
+                self.rec.save()
+                return self.rec
+
+        cli.startup_check = lambda: None
+        scout.agent.Scout = OfflineScout
+        if plan.get("interrupt"):
+            note = jobs.note_task
+
+            def interrupt(task_id):
+                note(task_id)
+                os._exit(1)
+
+            jobs.note_task = interrupt
+        return cli.main(sys.argv[1:])
     a = cli.parse_args(sys.argv[1:])                 # the arguments as the real command line reads them
     if plan.get("stubborn"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)

@@ -16,6 +16,7 @@ through (half-open) and closes again on success.
 
 from __future__ import annotations
 
+import contextvars
 import email.utils
 import os
 import random
@@ -292,31 +293,35 @@ class DaemonPool:
     def submit(self, fn: Callable[..., T], *args: Any, **kwargs: Any) -> Future:
         future: Future = Future()
         with self._lock:
+            if self._pending >= 2 * self._max:
+                future.set_exception(DeadlineExceeded("the time-limit pool and its queue are full"))
+                return future
             self._pending += 1
             if self._pending > self._idle and len(self._threads) < self._max:
                 t = threading.Thread(target=self._work, name=f"{self._prefix}_{len(self._threads)}", daemon=True)
                 self._threads.append(t)
                 t.start()
-        self._queue.put((future, fn, args, kwargs))
+        self._queue.put((future, contextvars.copy_context(), fn, args, kwargs))
         return future
 
     def _work(self) -> None:
         while True:
             with self._lock:
                 self._idle += 1
-            future, fn, args, kwargs = self._queue.get()
+            future, context, fn, args, kwargs = self._queue.get()
             with self._lock:
                 self._idle -= 1
                 self._pending -= 1
             if not future.set_running_or_notify_cancel():
                 continue
             try:
-                result = fn(*args, **kwargs)
+                result = context.run(fn, *args, **kwargs)
             except BaseException as e:  # noqa: BLE001 - the caller's future.result() raises it
                 future.set_exception(e)
             else:
                 future.set_result(result)
-            del future, fn, args, kwargs
+                del result
+            del future, context, fn, args, kwargs
 
 
 _POOL: Any = DaemonPool(max_workers=8, thread_name_prefix="scout-limit")

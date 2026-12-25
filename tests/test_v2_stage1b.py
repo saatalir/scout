@@ -14,7 +14,7 @@ import pytest
 
 from scout.tools import web
 from test_phase1 import make_pdf
-from timing import SLOW, TEST_BROWSER_TIMEOUT
+from timing import SLOW, TEST_BROWSER_TIMEOUT, wait_for
 
 
 @pytest.fixture(autouse=True)
@@ -554,25 +554,38 @@ def test_a_part_waiting_in_the_engine_s_queue_is_not_stalled(monkeypatch):
     from scout import engine as engines
     monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "1")
     stall = 2.0 * SLOW          # as the stalled-part test: a part merely slow to start on a loaded machine is not
-    held = threading.Event()    # taken for a stalled one; the queue wait below is three times as long
+    held = threading.Event()    # taken for a stalled one; hold the slot until a part has really waited
+    queued: list[float] = []    # how long a part had waited in the queue, seen while the slot was held
 
     def hold():                                  # another run holds the only slot for longer than the stall limit
         with engines.engine().slot("another-run"):
             held.set()
-            _time.sleep(3 * stall)
+            end = _time.monotonic() + 10 * stall
+            while _time.monotonic() < end:
+                with engines._queued_lock:
+                    since = [_time.monotonic() - t for tid, t in engines._queued.items()
+                             if engines._waiting_parts.get(tid) is not None]
+                if since:
+                    queued.append(max(since))
+                    if queued[-1] > 1.5 * stall:
+                        break
+                _time.sleep(0.02)
 
     class Busy(Parts):
         def chat(self, role, messages, **kw):
             out = super().chat(role, messages, **kw)
             if messages[1]["content"].startswith("Survey") and not held.is_set():
-                threading.Thread(target=hold, daemon=True).start()
+                t = threading.Thread(target=hold, daemon=True)
+                t.start()                        # it asks while this turn holds the slot; served least recently,
+                wait_for(lambda: engines.queued(t.ident) is not None, 10 * SLOW,   # it is granted before any part
+                         what="the other run to wait for the slot")
             return out
 
     llm = Busy({"Survey": [[call("research_subtasks", subtasks=[Q1, Q2])], [call("finish", report="both parts done")]],
                 Q1: [[call("finish", report="nothing found")]], Q2: [[call("finish", report="nothing found")]]})
     rec = Scout(TaskRecord.create("Survey hydrogen storage.", tor=False), llm=llm, client_factory=mock,
                 sub_stall_seconds=stall, model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None)).run()
-    assert held.is_set()
+    assert held.is_set() and queued and max(queued) > stall        # a part really waited past the stall limit
     result = _json.loads(next(m["content"] for m in rec.messages if m["role"] == "tool"))
     assert [p["status"] for p in result["parts"]] == ["done", "done"], result["parts"]
     assert engines.queued(threading.get_ident()) is None

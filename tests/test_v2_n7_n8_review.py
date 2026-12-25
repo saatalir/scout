@@ -421,3 +421,49 @@ def test_the_daemon_pool_is_bounded_and_runs_queued_work_in_turn():
     with pytest.raises(ZeroDivisionError):
         pool.submit(lambda: 1 / 0).result(5)
     assert all(t.daemon for t in pool._threads) and len(pool._threads) == 2
+
+
+def test_detached_cli_recovers_the_task_after_initialisation(plan, monkeypatch):
+    plan({"real_cli": True, "interrupt": True}, {"real_cli": True})
+    monkeypatch.setenv("SCOUT_APPROVALS", "auto")
+    command = cli._job_command(["run", "offline", "--no-tor", "--desktop", "vm", "--approvals", "deny"])
+    job = final(start(command)["id"])
+    assert job["state"] == "done", jobs.log_path(job["id"]).read_text()
+    rec = TaskRecord.load(job["task"])
+    assert rec.approvals == rec.state["offline_mode"] == "deny"
+    assert rec.desktop == "vm" and rec.routes == ["direct"]
+    assert plan.calls()[1][:2] == ["resume", rec.id]
+
+
+def test_override_cannot_race_an_automatic_capacity(tmp_path, monkeypatch):
+    eng = engines.Engine(tmp_path)
+    monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "auto")
+    eng.report_slots(2)
+    with eng.admit("existing", queue=False):
+        monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "3")
+        assert eng.slots() == 2
+        for request in (eng.admit("late", queue=False), eng.slot("late")):
+            with pytest.raises(engines.EngineBusy, match="SCOUT_ENGINE_SLOTS=2"):
+                with request:
+                    pytest.fail("conflicting override admitted")
+
+
+def test_tool_worker_queue_wait_belongs_only_to_its_part(tmp_path, monkeypatch):
+    from scout import resilience
+    monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "1")
+    eng = engines.Engine(tmp_path)
+    part, other = object(), object()
+
+    def tool():
+        with eng.slot("part"):
+            return True
+
+    with eng.slot("another"):
+        token = engines.current_part.set(part)
+        try:
+            future = resilience.start(tool)
+        finally:
+            engines.current_part.reset(token)
+        wait_for(lambda: engines.part_queued(part), 5 * SLOW, what="the tool worker to queue")
+        assert not engines.part_queued(other)
+    assert future.result(5 * SLOW) and not engines.part_queued(part)

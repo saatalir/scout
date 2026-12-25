@@ -299,34 +299,31 @@ REASON_ASK = [{"role": "user", "content": "Reply with the single word: ready"}]
 # A server that refuses tools says so: a word for tools and one for a refusal in one clause. Any other 400 says nothing
 # about tools (Inconclusive: the fallback, never cached). A new wording is one alternative here.
 TOOLS_REFUSED = re.compile(r"(?:\btools?\b|tool_choice|tool[ _]call|function[ _]call)[^\n.]{0,80}(?:not supported|"
-                           r"unsupported|not enabled|disabled|not allowed|requires?\b|invalid|cannot|can't|does not|"
-                           r"doesn't)|(?:not supported|unsupported|does not support|doesn't support|not enabled)"
+                           r"unsupported|not enabled|disabled|not allowed|unavailable for this model)"
+                           r"|(?:not supported|unsupported|does not support|doesn't support|not enabled)"
                            r"[^\n.]{0,80}(?:\btools?\b|tool_choice|function)", re.I)
 # The same for images: a refusal of image input (a model or server without vision). Anything else (an image that
 # could not be decoded this time, a busy preprocessor) is Inconclusive.
 IMAGES_REFUSED = re.compile(r"(?:\bimages?\b|image_url|vision|multimodal|multi-modal|mmproj)[^\n.]{0,80}(?:not supported|"
-                            r"unsupported|not enabled|disabled|not allowed|only supported|does not|doesn't|cannot|"
-                            r"can't)|(?:not supported|unsupported|does not support|doesn't support|not a multimodal|"
+                            r"unsupported|not enabled|disabled|not allowed|unavailable for this model)"
+                            r"|(?:not supported|unsupported|does not support|doesn't support|not a multimodal|"
                             r"not multimodal)[^\n.]{0,80}(?:\bimages?\b|image_url|vision|multimodal|multi-modal)|"
                             r"content must be a string", re.I)
 
 
 def _cut_off(r: Any) -> bool:
-    """The reply ended at its length limit with nothing in it: it says nothing about the ability asked."""
+    """The reply ended at its length limit: it says nothing about the ability asked."""
     try:
         finish = r.raw.choices[0].finish_reason
     except Exception:  # noqa: BLE001 - a test double without the raw reply
         finish = getattr(r, "finish_reason", None)
-    text = getattr(r, "text", None)
-    if text is None:
-        text = getattr(getattr(r, "message", None), "content", "") or ""
-    return finish == "length" and not str(text or "").strip() and not (getattr(r, "tool_calls", None) or [])
+    return finish == "length"
 
 
 def _probe_tools(p: Probing) -> bool:
     """One tiny call with one tool: a tool call back is yes. A plain answer is asked once more with
     tool_choice=required; a server that refuses tools (a 400 naming them) is no. No is only ever definite: a reply
-    cut off by its length limit with nothing in it, or a 400 that names neither tools nor a refusal, is Inconclusive
+    cut off by its length limit, or a 400 that names neither tools nor a refusal, is Inconclusive
     (the fallback, never cached)."""
     import openai
     from . import budgets
@@ -346,7 +343,7 @@ def _probe_tools(p: Probing) -> bool:
             return True
         cut += _cut_off(r)
     if cut:
-        raise Inconclusive("a tools probe reply was cut off by its length limit with nothing in it")
+        raise Inconclusive("a tools probe reply was cut off by its length limit")
     return False
 
 
@@ -369,10 +366,10 @@ def _sees_red(llm: Any, role: str, replies: list | None = None) -> bool:
         {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(_red_png()).decode()}},
         {"type": "text", "text": "What colour is this image? Answer with one word."}]}]
     r = llm.chat(role, msgs, max_tokens=budgets.tokens("image-probe", llm))
+    if _cut_off(r):
+        raise Inconclusive("the image probe's reply was cut off by its length limit")
     if replies is not None and getattr(r, "message", None) is not None:
         replies.append(r.message)
-    if _cut_off(r):
-        raise Inconclusive("the image probe's reply was cut off by its length limit with nothing in it")
     text = getattr(r, "text", None) or getattr(getattr(r, "message", None), "content", "") or ""
     return "red" in str(text).lower()
 
@@ -482,7 +479,7 @@ def _probe_reasons(p: Probing) -> bool:
     if _reasoning(getattr(r, "message", None)):
         return True
     if _cut_off(r):
-        raise Inconclusive("the reasoning probe's reply was cut off by its length limit with nothing in it")
+        raise Inconclusive("the reasoning probe's reply was cut off by its length limit")
     return False
 
 
@@ -609,7 +606,7 @@ def load() -> dict:
 
 # An entry is kept per model and serving endpoint (the base URL): the same model id behind another server may have
 # another chat template. The key is "<model> @ <endpoint>"; an older file's keys (the model id alone, no endpoint)
-# still load: such an entry is used only while no fingerprint is known (a fingerprint now probes again).
+# still load for inspection and removal, but cannot establish which server answered.
 ENDPOINT_SEP = " @ "
 
 
@@ -622,8 +619,7 @@ def model_of_key(key: str) -> str:
 
 
 def cached(model: str, endpoint: str | None = None) -> dict | None:
-    """What models.json holds for `model` at `endpoint` (an older file's entry for the model alone, when there is no
-    entry for the endpoint); with no endpoint, the model's entry wherever it was probed (the newest)."""
+    """The entry for this endpoint, or the newest entry anywhere when inspecting by model alone."""
     try:
         entries = load()
     except (ModelsError, OSError):
@@ -633,7 +629,7 @@ def cached(model: str, endpoint: str | None = None) -> dict | None:
         if found is not None:
             return found
         old = entries.get(model)
-        return old if old is not None and old.get("endpoint") in (None, endpoint) else None
+        return old if old is not None and old.get("endpoint") == endpoint else None
     mine = [v for k, v in entries.items() if model_of_key(k) == model]
     return max(mine, key=lambda v: str(v.get("probed_at") or "")) if mine else None
 
@@ -721,7 +717,7 @@ def diagnostic(e: BaseException, llm: Any = None) -> str:
         except Exception:  # noqa: BLE001 - a settings object without that key
             pass
     keys.add(getattr(getattr(inner, "client", None), "api_key", None))
-    for key in sorted((k for k in keys if isinstance(k, str) and len(k) >= 4 and k.lower() != "none"),
+    for key in sorted((k for k in keys if isinstance(k, str) and k and k != "none"),
                       key=len, reverse=True):
         text = text.replace(key, "[key removed]")
     line = text.splitlines()[0][:120] if text else ""
@@ -904,7 +900,7 @@ def report(settings: Any = None, *, http_client: Any = None, timeout: float = LI
     rows = []
     for o in offers(entries):
         old = every.get(o.id) or {}                       # an older file's entry (no endpoint)
-        k = every.get(entry_key(o.id, s.base_url)) or (old if old.get("endpoint") in (None, s.base_url) else {})
+        k = every.get(entry_key(o.id, s.base_url)) or (old if old.get("endpoint") == s.base_url else {})
         rows.append({"id": o.id, "active": o.active, "picked": bool(chosen and chosen.model == o.id),
                      "abilities": {n: v.get("value") for n, v in (k.get("abilities") or {}).items()},
                      "probed_at": k.get("probed_at"), "fingerprint": k.get("fingerprint"),
