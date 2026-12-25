@@ -165,7 +165,7 @@ TOOLS = [
 from .browser.agent_tools import BROWSER_TOOL_NAMES, BROWSER_TOOLS, BrowserRunner  # noqa: E402
 # Phase 3: vision on the current screen (the browser page, or the desktop). Its gates are in scout/vision.py.
 from .vision import VISION_TOOL_NAMES, VISION_TOOLS, VisionTools  # noqa: E402
-from .desktop import DESKTOP_TOOL_NAMES, DESKTOP_TOOLS, OPEN_SECONDS, Desktop, desktop_name  # noqa: E402
+from .desktop import DESKTOP_TOOL_NAMES, DESKTOP_TOOLS, OPEN_SECONDS, Desktop, copy_download, desktop_name  # noqa: E402
 # V2 C6: computer use on the open desktop (scout/computer/loop.py); offered only while a desktop is open.
 from .computer import loop as computer_loop  # noqa: E402
 from .computer import person as computer_person  # noqa: E402
@@ -520,6 +520,7 @@ class Scout:
         self._desktop_losses = 0
         self._desktop_kept = False                      # left running for a person (a hand-off)
         self._desktop_worker = threading.Lock()
+        self._desktop_cancel: threading.Event | None = None
         self._desktop_lock = threading.Lock()           # C10 review: a desktop started in a tool thread after the
         self._run_ended = False                         # run's end (a stop) is removed, never kept by the task
         self.approvals = approvals or _policy_for(record)              # auto (default) | ask | deny
@@ -1547,13 +1548,10 @@ class Scout:
                     listing, warning = [], f"could not list the desktop's downloads: {e}"[:300]
                 for f in listing:
                     try:
-                        data = d.fetch(f["name"])
+                        got = copy_download(d, f, self.rec.downloads)
                     except Exception as e:  # noqa: BLE001
                         files.append({"file": f["name"], "error": str(e)[:200]})
                         continue
-                    kind = web.sniff_kind(data[:4096], "")
-                    got = web.verify_bytes(data, f"desktop:{d.name}/{f['name']}", "", web.safe_name(f["name"], kind),
-                                           self.rec.downloads, kind=kind, expected_kind="any", names=[f["name"]])
                     files.append({"file": f["name"], **self._register(got)})
             finally:
                 closing = self._close_desktop()
@@ -1757,22 +1755,40 @@ class Scout:
 
     def _desktop_lost(self, cause: str) -> dict:
         """The desktop is gone: open it again once (its state is lost); a second loss closes it."""
+        cancel = self._desktop_cancel
+
+        def cancelled() -> bool:
+            return self._run_over() or (cancel is not None and cancel.is_set())
+
+        stopped = {"error": "The desktop turn stopped. Scout did not keep a replacement desktop."}
+        if cancelled():
+            return stopped
         self._desktop_losses += 1
         url = (self.rec.state.get("desktop") or {}).get("url") or "about:blank"
         self._close_desktop()
         if self._desktop_losses > 1:
             return {"error": f"The desktop was lost again ({cause[:300]}); it is closed. Continue in the browser, or "
                              "hand_to_human."}
+        if cancelled():
+            return stopped
         try:
             d = self._new_desktop()
+            d.cancelled = cancelled
             out = d.start(url)
         except Exception as e:  # noqa: BLE001
             return {"error": f"The desktop was lost ({cause[:300]}) and could not be opened again ({str(e)[:200]}). "
                              "Continue in the browser, or hand_to_human."}
-        self._desktop = d
+        if cancelled():
+            self._dispose_late(d)
+            return stopped
+        if not self._adopt_desktop(d):
+            return stopped
         self.rec.state["desktop"] = {"name": d.name, "url": url}
         losses, started = self._desktop_losses, self._start_computer(d)
         self._desktop_losses = losses
+        if cancelled():
+            self._dispose_late(d)
+            return stopped
         if getattr(d, "local", False) and self._computer is None:       # V2 C11: bound again, or nothing
             self._close_desktop()
             return {"error": f"Your own desktop was lost ({cause[:300]}) and could not be bound again "
@@ -2527,6 +2543,7 @@ class Scout:
             try:
                 if cancel.is_set():
                     raise DeadlineExceeded("desktop turn cancelled")
+                self._desktop_cancel = cancel
                 session = self._computer
                 if session is not None and name in ("computer_act", "run_playbook"):
                     session.driver.executor.stop = cancel
@@ -2534,6 +2551,7 @@ class Scout:
                         cancel.set()
                 return self.call(*args)
             finally:
+                self._desktop_cancel = None
                 self._desktop_worker.release()
 
         try:
@@ -2916,9 +2934,14 @@ class Scout:
         try:
             self._reattach_desktop()                 # V2 C6: a desktop kept for a hand-off (a stop
                                                      # meanwhile is handled below, as in the loop)
+            copies = handoffs.desktop_downloads(rec)
+            self.downloads.update({d.path: d for d in copies})
             news = handoffs.news_for_model(rec)          # S6: files a person dropped, told once
             if news:
                 self._nudge(news)
+                if copies:
+                    self._nudge("Other verified desktop downloads available to save_to_library by download_path: "
+                                + json.dumps([d.path for d in copies]))
             self._show_hints()                                       # Q8: what the gates refused, once per run
             self._show_targets()                                     # N6: the target list, once per task
             self._noprog.know(self._guard_known())                   # N12: targets set after the start are links too

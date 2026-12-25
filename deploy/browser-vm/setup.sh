@@ -178,9 +178,14 @@ trap 'sudo -u "$SCOUT_USER" rm -rf -- "$smoke_home"' EXIT
 sudo -u "$SCOUT_USER" SCOUT_BROWSER_HOME="$smoke_home" scout-browser start smoke --port 9399 --browser brave --headless
 sudo -u "$SCOUT_USER" SCOUT_BROWSER_HOME="$smoke_home" scout-browser stop smoke
 if sudo -u "$SCOUT_USER" XDG_RUNTIME_DIR="/run/user/$(id -u "$SCOUT_USER")" podman image exists scout-desktop; then
-  (cd /tmp && sudo -u "$SCOUT_USER" XDG_RUNTIME_DIR="/run/user/$(id -u "$SCOUT_USER")" \
-     scout-browser desktop-start smoke --url about:blank && \
-   sudo -u "$SCOUT_USER" XDG_RUNTIME_DIR="/run/user/$(id -u "$SCOUT_USER")" scout-browser desktop-stop smoke)
+  (
+    cd /tmp
+    smoke_id=$(sudo -u "$SCOUT_USER" XDG_RUNTIME_DIR="/run/user/$(id -u "$SCOUT_USER")" \
+      scout-browser desktop-start smoke --url about:blank --require-id |
+      python3 -c 'import json,sys; print(json.load(sys.stdin)["container_id"])')
+    sudo -u "$SCOUT_USER" XDG_RUNTIME_DIR="/run/user/$(id -u "$SCOUT_USER")" \
+      scout-browser desktop-stop smoke --container-id "$smoke_id"
+  )
 fi
 
 say "Done"

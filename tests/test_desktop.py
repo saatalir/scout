@@ -124,9 +124,13 @@ def test_helper_refuses_bad_input(vm):
     with pytest.raises(Exception, match="http"):
         d.helper("desktop-start", "t2", "--url", "file:///etc/passwd")
     with pytest.raises(Exception, match="bad file name"):
-        d.helper("desktop-fetch", "t2", "../../etc/passwd")
-    with pytest.raises(Exception, match="unknown key"):
-        d.helper("desktop-act", "t2", "--key", "ctrl+alt+t")
+        d.helper("desktop-fetch", "t2", "../../etc/passwd", "--container-id", "a" * 64)
+    d.start("about:blank")
+    try:
+        with pytest.raises(Exception, match="unknown key"):
+            d.command("desktop-act", "--key", "ctrl+alt+t")
+    finally:
+        d.stop()
     (vm.state / "image").unlink()
     with pytest.raises(Exception, match="setup.sh"):
         d.helper("desktop-start", "t2", "--url", "https://example.org")
@@ -239,6 +243,68 @@ def test_a_missing_or_old_image_is_built_before_the_desktop_starts(vm):
         assert len((vm.state / "builds.log").read_text().splitlines()) == 1
     finally:
         dt.stop()
-    dmod.Desktop(profile(), "t9", notify=lambda s: None).start("https://example.org/")
-    dmod.Desktop(profile(), "t9", notify=lambda s: None).stop()
+    dt.start("https://example.org/")
+    dt.stop()
     assert len((vm.state / "builds.log").read_text().splitlines()) == 1
+
+
+def test_reused_name_never_authorizes_access_or_cleanup(vm):
+    first = dmod.Desktop(profile(), "shared")
+    first.start("about:blank")
+    kept = {"name": first.name, **first.keep()}
+    first.stop()
+    second = dmod.Desktop(profile(), first.name)
+    second.start("about:blank")
+    try:
+        assert first.container != second.container
+        with pytest.raises(dmod.hosts.BrowserHostError, match="already running"):
+            dmod.Desktop(profile(), second.name).start("about:blank")
+        for action in (first.files, first.stop, lambda: dmod.Desktop.adopt(profile(), first.name, kept),
+                       lambda: dmod.Desktop.release_kept("shared", kept)):
+            with pytest.raises(dmod.hosts.BrowserHostError, match="container ID changed"):
+                action()
+        with pytest.raises(dmod.hosts.BrowserHostError, match="missing or invalid"):
+            dmod.Desktop.release_kept("shared", {**kept, "info": {}})
+        assert second.files() == []
+    finally:
+        second.stop()
+    removed = [args[-1] for args in map(json.loads, (vm.state / "calls.log").read_text().splitlines())
+               if args[0] == "rm"]
+    assert removed == [first.container, second.container]
+
+
+def test_file_handoff_preserves_verified_downloads_and_retries_copy_before_removal(vm, monkeypatch):
+    from scout import handoffs
+    from test_phase1 import FakeLLM, mock_client
+    from test_v2_stage2b import HANDOFF, TITLE, handed_over
+    rec = handed_over(**HANDOFF)
+    h = rec.handoffs[0]
+    desk = dmod.Desktop(profile(), dmod.desktop_name(rec.id))
+    desk.start("about:blank")
+    try:
+        rec.state["desktop"] = {"name": desk.name, "kept_for": h["id"], **desk.keep()}
+        rec.save()
+        folder = vm.containers / ("scout-desk-" + desk.name) / "Downloads"
+        (folder / "other.pdf").write_bytes(PDF)
+        (folder / "invalid.pdf").write_bytes(b"<html>Error</html>")
+        (folder / "unfinished.crdownload").write_bytes(b"partial")
+        (Path(h["drop"]) / "work.pdf").write_bytes(make_pdf(TITLE))
+        with monkeypatch.context() as m:
+            def failed_fetch(self, name):
+                raise OSError("copy interrupted")
+            m.setattr(dmod.Desktop, "fetch", failed_fetch)
+            [event], why = handoffs.check_task(rec)
+            assert event["ok"] and why and folder.exists() and not handoffs.open_ones(rec)
+        assert handoffs.check_task(rec) == ([], None)
+        assert not folder.exists() and "desktop" not in rec.state
+        [copy] = handoffs.desktop_downloads(TaskRecord.load(rec.id))
+        assert Path(copy.path).read_bytes() == PDF and copy.verified
+        assert list(rec.downloads.iterdir()) == [Path(copy.path)]
+        model = FakeLLM([[call("finish", report="[done]")]])
+        resumed = Scout(TaskRecord.load(rec.id), llm=model, client_factory=mock_client, verify=False)
+        resumed.run()
+        assert copy.path in resumed.downloads and copy.path in json.dumps(model.seen[0])
+        Path(copy.path).write_bytes(b"changed")
+        assert not handoffs.desktop_downloads(rec)
+    finally:
+        desk.stop()

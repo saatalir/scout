@@ -485,7 +485,7 @@ def test_file_closure_retries_desktop_cleanup_without_reopening_the_hand_off(mon
     (Path(h["drop"]) / "work.pdf").write_bytes(make_pdf(TITLE))
     calls = []
 
-    def release(task_id, identity):
+    def release(task_id, identity, *, before_stop):
         calls.append((task_id, identity))
         if len(calls) == 1:
             raise OSError("VM unavailable")

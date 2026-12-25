@@ -27,6 +27,7 @@ closes). A new field or a new way of closing is one entry.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import re
 import time
 from dataclasses import dataclass
@@ -433,15 +434,47 @@ def _closed_desktop(rec: Any) -> bool:
     return bool(owner and any(h["id"] == owner and h.get("closed_by") == "file" for h in rec.handoffs))
 
 
-def _release_desktop(rec: Any) -> str | None:
+def desktop_downloads(rec: Any) -> list[web.Download]:
+    """Only restore verified copies still in this task's downloads with their original bytes."""
+    downloads = []
+    for saved in rec.state.get("desktop_downloads", []):
+        path = Path(saved["path"])
+        if path.parent != rec.downloads or path.is_symlink() or not path.is_file():
+            continue
+        with path.open("rb") as stream:
+            if saved.get("verified") and hashlib.file_digest(stream, "sha256").hexdigest() == saved["sha256"]:
+                downloads.append(web.Download(**saved))
+    return downloads
+
+
+def _preserve_downloads(rec: Any, desktop: Any) -> None:
+    """Save each successful copy before removal. A transport or disk error leaves the desktop for another check."""
+    from .desktop import copy_download
+    known = {d.sha256 for d in desktop_downloads(rec)}
+    for file in desktop.files():
+        got = copy_download(desktop, file, rec.downloads)
+        if not got.verified or got.sha256 in known or find_existing(sha256=got.sha256):
+            if got.path:
+                Path(got.path).unlink(missing_ok=True)
+            continue
+        rec.state.setdefault("desktop_downloads", []).append(dataclasses.asdict(got))
+        rec.save()
+        known.add(got.sha256)
+
+
+def _release_desktop(rec: Any, *, preserve: bool = False) -> str | None:
     """Under the task lock. On failure keep the identity for another check or explicit cleanup."""
     from .desktop import Desktop
     kept = rec.state["desktop"]
     try:
-        Desktop.release_kept(rec.id, kept)
+        if preserve:
+            Desktop.release_kept(rec.id, kept, before_stop=lambda d: _preserve_downloads(rec, d))
+        else:
+            Desktop.release_kept(rec.id, kept)
     except Exception as e:  # noqa: BLE001 - filing succeeded even if the VM is offline
+        retry = f"handoffs {rec.id}" if preserve else f"handoffs --release-desktop {kept['kept_for']}"
         return (f"could not release the desktop for {kept['kept_for']} ({str(e)[:200]}). "
-                f"Retry with `python -m scout handoffs --release-desktop {kept['kept_for']}`.")
+                f"Retry with `python -m scout {retry}`.")
     rec.state.pop("desktop")
     if rec.state.get("handed_over"):
         rec.state["handed_over"].pop("live_view", None)
@@ -491,7 +524,7 @@ def check(rec: Any) -> list[dict]:
             rec.state.pop("handed_over", None)            # the person's part is done: a resume carries on
         rec.save()
     if _closed_desktop(rec):
-        why = _release_desktop(rec)
+        why = _release_desktop(rec, preserve=True)
         if why and events:
             events[-1]["note"] = " ".join(filter(None, (events[-1].get("note"), why)))
     return events
