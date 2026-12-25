@@ -164,6 +164,9 @@ def compacted(rec, *, titles: list[str], session_n: int) -> str:
         lines += ["", f"## Searches already run ({len(searches)})"]
         lines += [f"- {'[counter] ' if s.get('purpose') == 'counter' else ''}{s['query']} ({s.get('new', 0)} new results)"
                   for s in searches[-LIST_SEARCHES:]]
+    if getattr(rec, "targets", None):           # N6: the target contract outlives the transcript it was told in
+        from .targets import for_model
+        lines += ["", "## The target list", for_model(rec.targets)]
     denied = getattr(rec, "denial_hints", None)
     if denied:                                  # Q8: what the gates refused, so the next session does not retry it
         from .hints import render

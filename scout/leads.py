@@ -34,6 +34,7 @@ from typing import Any, Callable
 import httpx
 
 from .library import norm_arxiv, norm_doi, norm_url
+from .routes import RouteUnavailable
 
 KINDS = ("paper", "file", "page", "dataset")
 NEGATIVES = ("outage", "absent")            # the two kinds of negative; never confused
@@ -635,7 +636,7 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
     of it), on the task's own Tor choice, with no model. A lead that is filed closes; one that fails again is read
     again (its reason, its evidence, its next time; a proven absence closes it). Every replay is a step in the
     record. Returns what happened, one entry per lead."""
-    from .agent import Scout, _partial_progress
+    from .agent import Scout
     from .net import http_client
     now = time.time() if now is None else now
     say = notify or (lambda m: None)
@@ -643,7 +644,32 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
     if not todo:
         return []
     scout = Scout(rec, llm=NoModel(), client_factory=client_factory or http_client)
-    results = []
+    results: list[dict] = []
+    try:
+        _replay(scout, rec, todo, results, say)
+    except RouteUnavailable as e:
+        route_down(rec, e)
+        raise
+    closed = sum(r["status"] == "closed" for r in results)
+    rec.report = (rec.report or "") + (f"\n\n_retry-leads {time.strftime('%Y-%m-%d %H:%M')}: {len(results)} lead(s) "
+                                       f"retried, {closed} closed; the outcomes now: `python -m scout show {rec.id}`._")
+    rec.save()
+    return results
+
+
+def route_down(rec: Any, e: Exception) -> None:
+    """N1 for retry-leads: no route the task lists could be opened. The task waits (route-down) with the verdict
+    that says so (it is in the record's route_verdicts already); its routes stay as they are; saved."""
+    rec.status, rec.pause_reason = "waiting", "route-down"
+    rec.report = (rec.report or "") + (f"\n\n_retry-leads {time.strftime('%Y-%m-%d %H:%M')}: paused, no route of "
+                                       f"this task can be used ({str(e)[:300]}). Scout never takes a route the task "
+                                       f"does not list: check it (`python -m scout doctor --task {rec.id}`), then "
+                                       f"`python -m scout retry-leads {rec.id} --automatable` or resume it._")
+    rec.save()
+
+
+def _replay(scout: Any, rec: Any, todo: list[dict], results: list[dict], say: Callable[[str], None]) -> None:
+    from .agent import _partial_progress
     with scout.client_factory(scout._task_routes()) as client:     # N1: the task's routes and verdicts
         for ld in todo:
             tool, args = ld["replay"]["tool"], dict(ld["replay"]["args"])
@@ -654,9 +680,9 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
                 try:
                     res = scout.call(client, tool, args)
                 except Exception as e:  # noqa: BLE001 - a replay that fails is recorded, never stops the others
-                    res = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
-                    if type(e).__name__ == "TorUnavailable":
+                    if isinstance(e, RouteUnavailable):
                         raise
+                    res = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
                 if not _partial_progress(res):        # F1: a download that moved on is called again
                     break
             ok = isinstance(res, dict) and bool(res.get("saved") or res.get("already_in_library"))
@@ -669,11 +695,6 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
             rec.save()
             say(describe(ld))
             results.append(entry)
-    closed = sum(r["status"] == "closed" for r in results)
-    rec.report = (rec.report or "") + (f"\n\n_retry-leads {time.strftime('%Y-%m-%d %H:%M')}: {len(results)} lead(s) "
-                                       f"retried, {closed} closed; the outcomes now: `python -m scout show {rec.id}`._")
-    rec.save()
-    return results
 
 
 # -- the commands (scout/cli.py hands these over) ------------------------------------------------------------
@@ -743,12 +764,12 @@ def cmd_retry(a: Any) -> int:
             rec.save()
             print(f"Task {rec.id}: no automatable lead is due.")
             return 0
-        from .net import TorUnavailable
         try:
             with liveness.running(rec.dir, steps=len(rec.steps)):
                 out = retry(rec, early=a.early, notify=print)
-        except TorUnavailable as e:
-            print(f"error: Tor is this task's route and it is not available: {e}", file=sys.stderr)
+        except RouteUnavailable as e:            # saved as waiting / route-down with its verdict (route_down)
+            print(f"error: no route of task {rec.id} can be used ({e}); it waits (route-down), its routes "
+                  f"unchanged: `python -m scout doctor --task {rec.id}`", file=sys.stderr)
             return 1
     closed = sum(1 for r in out if r["status"] == "closed")
     print(f"Task {rec.id}: {len(out)} lead(s) retried, {closed} closed.")

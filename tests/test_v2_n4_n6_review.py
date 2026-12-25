@@ -436,3 +436,36 @@ def test_11_the_saved_site_profile_is_carried_unless_the_task_has_a_slot(tmp_pat
     other.slot, other.state["browser_profile"] = "my-slot", "research-site-x"
     other.save()
     assert "browser_profile" not in complete.make(other.id).state
+
+
+# -- 9: retry-leads on a route that cannot be used ----------------------------------------------------------------
+
+def _outage_task(routes_):
+    rec = TaskRecord.create("get the data", routes=routes_)
+    leads.from_fetch(rec, {"url": "https://files.example/data.csv"},
+                     {"seen": [leads.Seen(httpx.ConnectError("down"), "https://files.example/data.csv", "asked")]},
+                     tool="download_file")
+    rec.status, rec.pause_reason = "partial", "step-cap"
+    rec.save()
+    return rec
+
+
+@pytest.mark.parametrize("route", ["vpn", "tor"])
+def test_9_an_unavailable_route_pauses_the_task_route_down_with_its_verdict(route, monkeypatch, capsys):
+    from dataclasses import replace
+
+    import scout.cli
+    from scout import routes
+    from scout.net import TorUnavailable
+    if route == "tor":
+        def down(stack):
+            raise TorUnavailable("the tunnel to tor did not open")
+        monkeypatch.setitem(routes.ROUTES, "tor", replace(routes.ROUTES["tor"], open=down))
+    rec = _outage_task([route])
+    assert scout.cli.main(["retry-leads", rec.id, "--automatable", "--early"]) == 1
+    assert "route-down" in capsys.readouterr().err
+    after = TaskRecord.load(rec.id)
+    assert (after.status, after.pause_reason) == ("waiting", "route-down")
+    assert after.routes == [route] and after.leads[0]["status"] == "open" and after.leads[0]["attempts"] == 1
+    assert any(v["route"] == route and not v["ok"] for v in after.route_verdicts)
+    assert not (after.dir / "run.json").exists()
