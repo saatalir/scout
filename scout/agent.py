@@ -2288,8 +2288,10 @@ class Scout:
     def _where(self) -> "notes.Where":
         """V2 C9: what the run is on now, for the notes: the desktop's window in front and the browser's page."""
         window = self._computer.window() if self._computer is not None else None
-        try:
-            url = self._browser_page_url()
+        try:                                           # a site note only for a page open now (C10 review)
+            b = self._browser
+            opened = getattr(b, "open_url", None) if b is not None else None
+            url = opened() if callable(opened) else self._browser_page_url()
         except Exception:  # noqa: BLE001 - no page known
             url = None
         return notes.Where(app=str(window.get("app") or "") or None if window else None,

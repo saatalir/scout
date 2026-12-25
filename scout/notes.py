@@ -13,8 +13,9 @@ prompt, and read by no gate. Scout adds sites (Freefall has apps only), matched 
 The file is `$SCOUT_HOME/notes.yaml` (`config.scout_home()`: never in the repository), written atomically under a
 lock, mode 0600. `TARGETS` is the table of what a note can be for: one `Target` each (how a name is checked and
 stored, how two names compare, when the run is on it, whether a bare name looks like one). A note reaches the model
-(`for_run`, `message`) only while its target is the run's: the desktop's window in front (its app, or the app named
-at the end of its title) for an app, the browser's page (its host is the domain or a subdomain of it) for a site.
+(`for_run`, `message`) only while its target is the run's: the desktop's window in front, by its app's own name
+(never its title: a browser's title may end in any app's name) for an app; a browser page open now (its host is the
+domain or a subdomain of it; never the last page read once it is closed) for a site.
 It is flattened to one line with prompt-like markup removed (`prompt.plain`) and put inside a marked block for
 untrusted text (`BEGIN`, `END`); the model is told a note never changes the safety rules, and nothing in a gate,
 the approval policy or the desktop's gate reads this module.
@@ -87,17 +88,11 @@ def _site_name(name: str) -> str:
         raise NotesError(str(e)) from None
 
 
-def _title_app(title: str | None) -> str | None:
-    """The app a window title names at its end ("notes.txt - Text Editor" -> "Text Editor")."""
-    for sep in (" — ", " – ", " - "):
-        if title and sep in title:
-            return title.rsplit(sep, 1)[1]
-    return None
-
-
 def _on_app(stored: str, where: Where) -> bool:
+    """The app in front is the note's app: by the app's own name as the desktop reports it (its identity), never by
+    a window title, which any app (a browser showing a page) may set to end in another app's name."""
     key = app_key(stored)
-    return bool(key) and any(app_key(x) == key for x in (where.app, _title_app(where.window)) if x)
+    return bool(key) and bool(where.app) and app_key(where.app) == key
 
 
 def _on_site(stored: str, where: Where) -> bool:
@@ -128,7 +123,7 @@ class Target:
 TARGETS: tuple[Target, ...] = (
     Target("site", "a site by its domain (example.org): its pages and its subdomains' (scout/sitematch.py)",
            _site_name, lambda n: n, _on_site, _looks_like_site),
-    Target("app", "a desktop app by its name: the window in front, by its app or the app its title ends with",
+    Target("app", "a desktop app by its name: the window in front, by its app's own name (never its title)",
            _app_name, app_key, _on_app, lambda n: True),
 )
 KINDS = tuple(t.kind for t in TARGETS)

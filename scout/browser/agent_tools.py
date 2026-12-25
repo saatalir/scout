@@ -915,6 +915,16 @@ class BrowserRunner:
             facts = {}
         return with_frames(facts, page)                 # S2: every frame the browser knows of
 
+    def open_url(self) -> str | None:
+        """The URL of the page open now, or None when no page is open (never the last page read: what C9 tells the
+        model about a site goes only with a page the browser is on)."""
+        try:
+            if self.page is not None and not self.page.is_closed() and self.page.url:
+                return self.page.url
+        except Exception:  # noqa: BLE001 - a page that went away: none open
+            pass
+        return None
+
     def current_url(self) -> str | None:
         """The page the browser is on now (R11): the live page's URL while it is open, else the last page read."""
         try:

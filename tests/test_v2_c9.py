@@ -294,8 +294,8 @@ def _with_notes(*items):
 
 
 def test_a_note_is_sent_only_while_its_app_is_in_front_and_never_saved():
-    _with_notes(("Text Editor", "Save with ctrl+s", None), ("Mail", "Sign with Best", None),
-                ("example.org", "A site note", None))
+    _with_notes(("editor", "Save with ctrl+s", None), ("Text Editor", "Only by its title", None),
+                ("Mail", "Sign with Best", None), ("example.org", "A site note", None))
     desk = Desk(NEW, NAME, SAVE)                     # the window in front: "notes.txt - Text Editor", app "editor"
     script = [[call("desktop_open", url="https://example.org/app")], act("press #3"), [call("desktop_close")],
               [call("finish", report="[done]")]]
@@ -309,7 +309,7 @@ def test_a_note_is_sent_only_while_its_app_is_in_front_and_never_saved():
     for messages in turns[1:3]:                                  # while the editor is in front
         [note] = told(messages)
         body = note.split(notes.BEGIN, 1)[1].split(notes.END, 1)[0].strip()
-        assert body == "- app Text Editor: Save with ctrl+s"        # not Mail's, not the site's
+        assert body == "- app editor: Save with ctrl+s"   # by the app's own name: not its title's, Mail's, the site's
     assert told(turns[3]) == []                                  # the desktop is closed
     assert notes.BEGIN not in json.dumps(rec.messages)           # never in the record
 
@@ -389,3 +389,22 @@ def test_a_key_step_hands_back_when_the_focus_moved_before_the_keys_are_posted(r
     assert not out.get("done"), out
     assert "the focus moved" in json.dumps(out) and 'push button \\"New\\"' in json.dumps(out)
     assert not any(getattr(e, "key", None) == "s" for e in desk.posted)          # no ctrl+s went anywhere
+
+
+def test_notes_go_by_the_app_s_own_name_and_a_page_open_now_never_a_title_or_a_closed_page():
+    _with_notes(("Mail", "Sign with Best", None), ("example.org", "Search is under Tools", None))
+    # a browser window whose title ends in another app's name is the browser, not Mail
+    assert notes.for_run(notes.Where(app="Brave", window="Example page - Mail")) == []
+    assert [n.name for n in notes.for_run(notes.Where(app="Mail", window="Inbox"))] == ["Mail"]
+    llm = FakeLLM([[call("finish", report="[done]")]])
+    rec = TaskRecord.create("Look something up.", tor=False)
+    s = Scout(rec, llm=llm, client_factory=mock_client)
+    from scout.browser.agent_tools import BrowserRunner
+    closed = BrowserRunner.__new__(BrowserRunner)             # its page closed; the last page read was example.org
+    closed.page = SimpleNamespace(is_closed=lambda: True, url="https://example.org/search")
+    closed.view = SimpleNamespace(url="https://example.org/search")
+    closed.close, closed.actions = (lambda: None), []
+    assert closed.current_url() == "https://example.org/search" and closed.open_url() is None
+    s._browser = closed
+    s.run()
+    assert not any(isinstance(m.get("content"), str) and notes.BEGIN in m["content"] for m in llm.seen[0])
