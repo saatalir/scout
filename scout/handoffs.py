@@ -623,4 +623,3 @@ def close_on_resume(rec: Any) -> list[dict]:
     file stay open until a file passes."""
     closed = [close(h, "resume") for h in open_ones(rec) if CLOSINGS["resume"].applies(h)]
     return closed
-

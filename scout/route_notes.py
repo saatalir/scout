@@ -319,4 +319,3 @@ def message(found: dict[str, list[Note]], routes: list[str] | None, now: float |
 def describe(n: Note, now: float | None = None) -> str:
     age = max(0.0, (now if now is not None else time.time()) - n.at) / DAY
     return f"{n.kind}: {n.text} (confidence {n.confidence(now):.2f}, {age:.1f} days old, task {n.task or '-'})"
-

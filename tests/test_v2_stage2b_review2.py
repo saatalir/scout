@@ -580,4 +580,3 @@ def test_a_reason_file_that_is_a_link_is_never_written_through(tmp_path):
     (Path(h["drop"]) / "paper.pdf").write_bytes(b"<html>" + b"x" * 400 + b"</html>")
     [ev] = handoffs.check(rec)
     assert not ev["ok"] and Path(ev["moved_to"]).name == "paper-2.pdf" and not target.exists()
-

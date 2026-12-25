@@ -63,6 +63,6 @@ The reviewer's test notes:
 
 ## When you are done
 
-- The full suite passes: `SCOUT_TEST_SLOW=2 .venv/bin/python -m pytest -q`, or `/Users/gandalf/Documents/online-scout/.venv/bin/python` if your worktree has no `.venv`. About 16 minutes.
+- The full suite passes: `SCOUT_TEST_SLOW=2 .venv/bin/python -m pytest -q`, or `.venv/bin/python` if your worktree has no `.venv`. About 16 minutes.
 - AGENTS.md rows are updated where the behaviour changed: `scout/stop.py`, `scout/notes.py`, `scout/computer/routines.py`.
 - Report: the branch, the last commit, the test count, and one line per finding (fixed, how; or not fixed, why).

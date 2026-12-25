@@ -6,7 +6,13 @@ The orchestrator keeps this file current on `v2` and pushes it whenever it chang
 
 Last updated: 2026-12-25 (V2 backlog reviews and offline fixes).
 
-## State: Stage 2 under way (started 2026-12-22)
+## Current handover
+
+The offline review fixes are merged through `f487474`. Check the latest test results and both remote heads before publishing. The public distribution uses its own history and excludes development briefs, review notes and this log. See [REBUILD.md](REBUILD.md) and [AGENT_INTEGRATION.md](AGENT_INTEGRATION.md) for a clean install, recovery, diagnostics and the calling contract.
+
+G5 still requires a live run. Coordinate engine availability and VM access with the operator first. Install the matching browser helper and restart old VPN browser profiles before validation. Preserve older parked desktops and uncertain disks for manual inspection. Earlier handovers below are historical.
+
+## Stage 2 starting point (2026-12-22)
 
 Stage 1 (Q1–Q9) is merged into `v2` and pushed: group 1 (Q1–Q4) in `fa4c0d7`, Q9 in `ec8d5d6`, group 2 (Q5–Q8) in `5f703f1`; 803 tests pass on `v2`.
 
@@ -127,7 +133,7 @@ Branch `t3/v2-q9-vision-coords`, from `v2` at `7abb66e` (brief: [V2-brief-q9.md]
 
 **Left for the user:** the engine check (the vision suite over 3 repeats under `grid`); the orchestrator runs nothing against the model server.
 
-## If the session stops (updated 2026-12-24, 23:45: the GPUs are the user's; overnight, engine-free work done and merged, `v2` at `6def8ec` (3256 tests): G5's eval tasks (phase 7), the OpenAlex sort menu and Zenodo capture fixes, the VM disk-path fix, local start times. Next with the engine (ask the user first): G4 from scratch on the fixed code, one live run of each phase-7 task, then G5 (phase 7 × 3 and G1–G4). The 20 auto-resume alarms are still paused)
+## Historical handover (2026-12-24)
 
 **What went wrong at 18:21, so it is not repeated.** The alarm fired on time, but a scheduled prompt runs on whatever provider the orchestrator's thread is set to at that moment. The thread had been switched to Antigravity's Opus, whose own quota had run out at about 16:10 (it resets the next morning), so the run failed at once. The Claude limit had refreshed; nothing used it. **The thread must be on the Claude provider when an alarm fires.** Alarms are set every 5 hours until Sunday 2026-12-27, 23:21.
 
@@ -178,18 +184,18 @@ GPT Sol reviewed the backlog at high reasoning effort on 2026-12-25. The table b
 | --- | --- | --- |
 | C3/C5 | 11 (3) | merged in `baba7f4`, replay follow-up `cccbf38` |
 | C4 | 14 (3) | merged in `6b438cc` |
-| C6–C8 | 11 (4) | merged in `5198411`, observation and lifecycle follow-ups in progress |
+| C6–C8 | 11 (4) | merged in `5198411`, follow-ups in `5943013`, `9a90b0b`, `9b5f435` and `66d5138` |
 | C9, C10 | 11 (4) | merged in `5d2b840` |
 | C11, C12 | 10 (7), 13 (8) | merged in `cde69f5`, follow-up `fbe3b5a` |
 | F3 | 11 (3) | merged in `c30edb4` |
 | F1, F2, F4 | 11 (5) | merged in `f2ec1c8`, follow-ups `698e7ee` and `bd5f70c` |
 | N4–N6 | 15 (3) | merged in `643ef40`, follow-ups `f1266da` and `e186ff5` |
-| N1/N3, N11 | 10 (3), 12 (4) | Astra builder with N2 |
+| N1/N3, N11 | 10 (3), 12 (4) | merged in `603d597`, follow-up `f487474` |
 | N7, N8 | 13 (3) | merged in `f7ccfbe`, follow-up `a9fa8f1` |
 | N10 | 10 (1) | merged in `f7ccfbe`, follow-up `a9fa8f1` |
 | N12 | 12 (2) | merged in `e917e7c` |
-| N2 | 10 (2) | Astra builder with N1/N3 and N11 |
-| N13 | 15 (8) | Astra builder |
+| N2 | 10 (2) | merged in `603d597`, follow-up `f487474` |
+| N13 | 15 (8) | merged in `5943013` |
 | G5 | 11 (2) | merged in `979af78`, follow-up `6b56ff7` |
 
 The full suite passed on `5198411` (3,635 passed, one skipped), `5d2b840` (3,270 passed, one skipped) and `c30edb4` (3,339 passed, one skipped). After Claude reached its weekly limit, the user chose Astra to continue. The remaining work is offline. Keep the original interrupted worktrees until their uncommitted changes have been accounted for. Run the combined suite before pushing each batch.

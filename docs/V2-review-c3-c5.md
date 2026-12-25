@@ -64,6 +64,6 @@ Improvements:
 
 ## When you are done
 
-- The full suite passes: `SCOUT_TEST_SLOW=2 .venv/bin/python -m pytest -q`, or `/Users/gandalf/Documents/online-scout/.venv/bin/python` if your worktree has no `.venv`.
+- The full suite passes: `SCOUT_TEST_SLOW=2 .venv/bin/python -m pytest -q`, or `.venv/bin/python` if your worktree has no `.venv`.
 - AGENTS.md's gate and capture rows are updated where the behaviour changed.
 - Report: the branch, the last commit, the test count, and one line per finding.

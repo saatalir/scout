@@ -81,6 +81,6 @@ Unverified (leave unless you can settle it offline): whether killing only the lo
 
 ## When you are done
 
-- The full suite passes: `SCOUT_TEST_SLOW=2 .venv/bin/python -m pytest -q`, or `/Users/gandalf/Documents/online-scout/.venv/bin/python` if your worktree has no `.venv`.
+- The full suite passes: `SCOUT_TEST_SLOW=2 .venv/bin/python -m pytest -q`, or `.venv/bin/python` if your worktree has no `.venv`.
 - AGENTS.md's rows for `deploy/desktop/desk-helper`, `scout/computer/desktop_backend.py` and `scout/desktop.py` are updated.
 - Report: the branch, the last commit, the test count, one line per finding, and whether the image hash changed (it will, if `desk-helper` changed).
