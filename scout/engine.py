@@ -525,10 +525,11 @@ class EngineLLM:
     """A run's model client: every call holds one of the engine's slots while it runs. Everything else is the wrapped
     client's (as redact.ScrubbingLLM)."""
 
-    def __init__(self, inner: Any, run: str, eng: Engine | None = None) -> None:
+    def __init__(self, inner: Any, run: str, eng: Engine | None = None, *, wait: float | None = None) -> None:
         object.__setattr__(self, "_inner", inner)
         object.__setattr__(self, "_run", run)
         object.__setattr__(self, "_engine", eng or engine())
+        object.__setattr__(self, "_wait", wait)        # how long a call waits for a slot (None: SCOUT_ENGINE_WAIT)
 
     @property
     def inner(self) -> Any:
@@ -539,7 +540,7 @@ class EngineLLM:
         return self._engine
 
     def chat(self, role: str, messages: list, *args: Any, **kw: Any) -> Any:
-        with self._engine.slot(self._run) as grant:
+        with self._engine.slot(self._run, wait=self._wait) as grant:
             t0 = time.monotonic()
             try:
                 return self._inner.chat(role, messages, *args, **kw)

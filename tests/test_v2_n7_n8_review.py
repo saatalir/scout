@@ -18,6 +18,7 @@ import scout.agent
 from scout import campaign, cli, engine as engines, jobs, liveness, stop
 from scout.task import TaskRecord
 from test_v2_n7 import FAKE, QUICK, final, gone, plan, start  # noqa: F401 - the fixture
+from test_v2_n10 import pin, probing, server_env  # noqa: F401 - fixtures
 from test_v2_stage1 import StubScout
 from timing import SLOW, wait_for
 
@@ -281,3 +282,76 @@ def test_the_wait_is_bounded_while_another_process_holds_the_file_lock(tmp_path,
     assert eng.in_flight() == 0
     with eng._state() as st:
         assert not st["waiting"] and not st["queue"] and not st["runs"]
+
+
+# -- 11: a busy engine at startup is a wait, never a failed startup check -----------------------------------------------
+
+def test_a_resume_queues_for_the_engine_before_the_startup_check(monkeypatch, stub_scout):
+    rec = TaskRecord.create("x", routes=["direct"])
+    rec.status, rec.pause_reason, rec.approvals = "waiting", "model-timeout", "ask"
+    rec.save()
+    on_engine = []
+
+    def check():
+        with engines.engine()._state() as st:
+            on_engine.append([e.get("task") for e in st["runs"]])
+    monkeypatch.setattr(cli, "startup_check", check)
+    assert cli.main(["resume", rec.id]) == 0
+    assert on_engine == [[rec.id]]                              # admitted first, then the probes
+    with engines.engine()._state() as st:
+        assert st["runs"] == []                                 # and off the engine at the end
+
+
+def test_an_engine_that_stays_busy_gives_the_probes_their_fallbacks_after_one_wait(monkeypatch, tmp_path):
+    from scout import models
+    monkeypatch.setattr(models, "probe", models.real_probe)
+    monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "1")
+    eng = engines.Engine(tmp_path)
+    calls = []
+
+    class Model:
+        def chat(self, *a, **k):
+            calls.append(1)
+            raise AssertionError("no call while the engine is busy")
+    with engines.Engine(tmp_path).slot("another run"):            # another process's view of the same engine
+        t0 = time.monotonic()
+        ab = models.probe(engines.EngineLLM(Model(), "startup check", eng, wait=0.2), "m")
+        assert time.monotonic() - t0 < 0.2 + 1.5 * SLOW               # one wait, not one per ability
+    assert not calls and ab.problem is None
+    assert ab.sources["tools"].startswith("fallback: EngineBusy")
+    assert models.cached("m") is None                                 # asked again next time
+
+
+def test_abilities_the_cache_holds_take_no_slot(monkeypatch, tmp_path):
+    from scout import models
+    monkeypatch.setattr(models, "probe", models.real_probe)
+    monkeypatch.setattr(models, "coords_set", lambda: True)          # the coords probe is skipped, as with the setting
+    models._store("m", {"abilities": {n: {"value": v} for n, v in
+                                      (("tools", True), ("images", True), ("reasons", False))}})
+    monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "1")
+    eng = engines.Engine(tmp_path)
+    with engines.Engine(tmp_path).slot("another run"):            # another process's view of the same engine
+        t0 = time.monotonic()
+        ab = models.probe(engines.EngineLLM(object(), "startup check", eng, wait=5.0), "m")
+        assert time.monotonic() - t0 < 1.0 * SLOW
+    assert ab.values["tools"] is True and ab.sources["tools"] == "cached"
+
+
+def test_the_startup_abilities_probe_waits_for_the_engine_only_for_a_call_it_makes(monkeypatch, server_env, pin,
+                                                                                   probing):
+    from scout import doctor, models
+    from test_v2_n10 import GOOD, Gateway, model_results
+    gw = Gateway({"wanted": dict(GOOD)})
+    assert model_results(gw)["abilities"].status == "OK"              # probed once, and cached
+    asked = len(gw.asked)
+    monkeypatch.setattr(doctor, "ABILITY_SECONDS", 0.3)
+    monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "1")
+    with engines.Engine().slot("another run"):                       # the only slot, held by another run
+        t0 = time.monotonic()
+        r = model_results(gw)["abilities"]
+        assert r.status == "OK" and time.monotonic() - t0 < 3 * SLOW and len(gw.asked) == asked   # the cache
+        models.forget("wanted")
+        r = model_results(gw)["abilities"]
+        assert r.status == "WARN" and "EngineBusy" in r.detail       # a busy engine: the fallbacks, not a FAIL
+    assert len(gw.asked) == asked
+

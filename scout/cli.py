@@ -1373,6 +1373,8 @@ def main(argv: list[str] | None = None) -> int:
     rec, flags = None, None
     locked = False                                    # the campaign session lock, once this process holds it
     steplog = None
+    on_engine = ExitStack()                           # V2 N8: the run's place on the engine, held to its end
+    admitted = False
     # R10: one try/finally from the campaign session lock to the end, so the lock is released on every path (an
     # early return, an error, Ctrl-C in the startup check), and only after a skip note is written.
     try:
@@ -1453,6 +1455,18 @@ def main(argv: list[str] | None = None) -> int:
                   "local) only while you can see it and take over: run that task by hand", file=sys.stderr)
             return 2
         os.environ["SCOUT_DESKTOP"] = desktop
+        if rec is not None:
+            # V2 N8 (review 11): a resume queues for the engine before the startup check, whose probes take slots:
+            # a busy engine is a wait in the queue, never a failed startup check
+            try:
+                on_engine.enter_context(engines.engine().admit(rec.id, queue=True, say=print))
+                admitted = True
+            except engines.EngineBusy as e:
+                if unattended:
+                    return _skip(rec, f"the engine stayed busy: {e}", session, given_settings)
+                print(f"error: task {rec.id}: the engine stayed busy: {e}. Fix: resume it later, or raise "
+                      "SCOUT_ENGINE_QUEUE", file=sys.stderr)
+                return 1
         # Q1: the model server must answer before the first step; for `run` before the record exists.
         _startup["unattended"], _startup["vm_pause"] = bool(unattended), None
         problem = startup_check()
@@ -1510,7 +1524,8 @@ def main(argv: list[str] | None = None) -> int:
         with ExitStack() as live:
             # V2 N8: the run is on the engine while it runs; a resume that would race the runs already on it queues
             try:
-                live.enter_context(engines.engine().admit(rec.id, queue=a.cmd == "resume", say=print))
+                if not admitted:                      # a new task: on the engine now (a run never queues)
+                    live.enter_context(engines.engine().admit(rec.id, queue=a.cmd == "resume", say=print))
             except engines.EngineBusy as e:
                 if unattended:
                     return _skip(rec, f"the engine stayed busy: {e}", session, given_settings)
@@ -1598,6 +1613,7 @@ def main(argv: list[str] | None = None) -> int:
             campaign.release_lock(rec.dir)
         if steplog is not None:
             steplog.close()
+        on_engine.close()
     _print_result(rec)
     return 0 if rec.status in ("done", "paused", "stopped") else 1
 

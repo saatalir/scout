@@ -657,7 +657,7 @@ def _p_abilities(ctx: Context) -> Result:
     missing ones probed now (a few short calls, once per model and engine fingerprint). A model that calls no tools
     is a FAIL (Scout's planner needs them); a probe that failed is a WARN (its fallback holds for this run)."""
     from . import models
-    from .engine import engine
+    from .engine import EngineLLM
     from .llm import LLM
     c = model(ctx)
     s = c.run_settings
@@ -666,8 +666,10 @@ def _p_abilities(ctx: Context) -> Result:
     try:
         llm.use_listing(c.answer.listing)
         key = models.key_for(llm)
-        with engine().slot("startup check", wait=seconds):     # V2 N8: as every model call
-            ab = models.probe(llm, key, fingerprint=ctx.cache.get("fingerprint"))
+        # V2 N8: each probe call takes a slot as every model call does, only when it is made (the cache answers
+        # with none); an engine that stays busy is a probe with no answer (its fallback), never a failure
+        ab = models.probe(EngineLLM(llm, "startup check", wait=seconds), key,
+                          fingerprint=ctx.cache.get("fingerprint"))
     except models.NoModel as e:
         return Result(FAIL, str(e), "load a model in Strata, or set STRATA_MODEL in .env to one it serves")
     finally:

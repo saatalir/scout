@@ -583,10 +583,13 @@ def fingerprint_id(fp: dict | None) -> str | None:
 
 
 def _no_answer(e: BaseException) -> bool:
+    """The model (or the engine) gave no answer: no more probe calls this time. An engine whose slots stayed busy
+    (V2 N8's EngineBusy) is one: its fallbacks hold for this run, the probes are asked again next time."""
     import openai
+    from .engine import EngineBusy
     from .resilience import is_transient
-    return isinstance(e, (openai.APITimeoutError, openai.APIConnectionError, TimeoutError, ConnectionError)) or \
-        is_transient(e)
+    return isinstance(e, (openai.APITimeoutError, openai.APIConnectionError, TimeoutError, ConnectionError,
+                          EngineBusy)) or is_transient(e)
 
 
 def probe(llm: Any, model: str, *, role: str = "planner", fingerprint: dict | None = None,
