@@ -439,7 +439,7 @@ def test_escape_twice_stops_the_run_through_c10(tmp_path):
 # ============================================================================================ the whole path and gates
 def test_the_whole_path_parse_driver_backend_on_the_bound_app():
     b, screen, ax, *_ = connected()
-    s = ComputerSession(b, llm=None, policy=ApprovalPolicy("auto"), coords="pixels",
+    s = ComputerSession(b, llm=Model([]), policy=ApprovalPolicy("auto"), coords="pixels",
                         settings=CaptureSettings(quiet_ms=0, settle_ms=0), clock=lambda: 0.0, sleep=lambda x: None)
     first = s.open()
     assert '"OK"' in first.result["elements"] and "Send to Bob" not in first.result["elements"]
