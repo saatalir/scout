@@ -15,6 +15,7 @@ Every request goes through the client the caller gives (scout.net.http_client(to
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterator
@@ -245,24 +246,42 @@ def refusal(x: Any) -> str | None:
     return None
 
 
+def host_key(host: str) -> str:
+    return "host:" + hashlib.sha256(host.encode()).hexdigest()[:24]
+
+
+def migrate_state(state: dict) -> None:
+    """Older records keyed these maps by free text, which the secret scrubber never touches."""
+    hosts = state.get("refusing_hosts") or {}
+    for host in list(hosts):
+        if not host.startswith("host:"):
+            hosts[host_key(host)] = {**hosts.pop(host), "host": host}
+    downloads = state.get("downloads_in_progress") or {}
+    for url in list(downloads):
+        if isinstance(downloads[url], str):
+            from .fetch import key_for
+            downloads[key_for(url)] = {"next": downloads.pop(url)}
+
+
 class Refusals:
     """The hosts that refused in this task, kept in the task record's state (`refusing_hosts`)."""
 
     def __init__(self, state: dict):
+        migrate_state(state)
         self.hosts: dict = state.setdefault("refusing_hosts", {})
 
     def note(self, url: str, x: Any) -> str | None:
         why = refusal(x)
         host = host_of(url)
         if why and host:
-            h = self.hosts.setdefault(host, {"count": 0, "why": []})
+            h = self.hosts.setdefault(host_key(host), {"host": host, "count": 0, "why": []})
             h["count"] += 1
             if why not in h["why"]:
                 h["why"].append(why)
         return why
 
     def skip(self, url: str) -> str | None:
-        h = self.hosts.get(host_of(url))
+        h = self.hosts.get(host_key(host_of(url)))
         if h and h["count"] >= REFUSALS_BEFORE_SKIP:
             return (f"{host_of(url)} refused {h['count']} times in this task ({', '.join(h['why'])}): not asked "
                     "again in this task")

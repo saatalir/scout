@@ -193,6 +193,8 @@ class TaskRecord:
             self.updated = time.time()
             # S3: the secrets sign_in used in this task never reach the file, nor stay in memory (scout/redact.py)
             # Free text only (scrub_record): never the id, the status, a key, a path or a tool name; incremental.
+            from .tools.locations import migrate_state
+            migrate_state(self.state)
             from .redact import of_record
             secrets = of_record(self)
             if secrets is not None:
@@ -218,6 +220,8 @@ class TaskRecord:
         raw["steps"] = [Step(**s) for s in raw.get("steps", [])]
         tor = raw.pop("tor", None)                 # V2 N1: a record made before routes: its Tor choice
         rec = cls(**raw)
+        from .tools.locations import migrate_state
+        migrate_state(rec.state)
         if rec.routes is None and tor is not None:
             rec.tor = bool(tor)
         return rec

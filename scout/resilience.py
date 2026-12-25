@@ -22,7 +22,7 @@ import os
 import random
 import threading
 import time
-from concurrent.futures import Future
+from concurrent.futures import FIRST_COMPLETED, Future, wait
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from typing import Any, Callable, TypeVar
@@ -199,6 +199,11 @@ class RetryTransport(httpx.BaseTransport):
             raise httpx.ConnectError(f"chaos: {host} is marked down (SCOUT_CHAOS_DOWN)", request=request)
         breaker = self.breakers.get(host)
         start = self.policy.clock()
+        deadline = request.extensions.get("scout_deadline")
+
+        def can_retry(wait: float) -> bool:
+            return (attempt < self.policy.attempts and self.policy.clock() - start + wait <= self.policy.max_elapsed
+                    and (deadline is None or wait < deadline.remaining()))
         # The breaker guards a host across *separate* requests; it is checked before the first try only,
         # so it never cuts short the retry budget of the request already in progress.
         breaker.before(host)
@@ -210,7 +215,7 @@ class RetryTransport(httpx.BaseTransport):
                     raise
                 breaker.failure()
                 wait = self.policy.backoff(attempt)
-                if attempt == self.policy.attempts or self.policy.clock() - start + wait > self.policy.max_elapsed:
+                if not can_retry(wait):
                     raise
                 self._note(f"{host}: {type(exc).__name__}; retry {attempt} in {wait:.1f}s")
                 self.policy.sleep(wait)
@@ -218,7 +223,7 @@ class RetryTransport(httpx.BaseTransport):
             if response.status_code in TRANSIENT_STATUS:
                 breaker.failure()
                 wait = self.policy.backoff(attempt, retry_after_seconds(response.headers))
-                if attempt == self.policy.attempts or self.policy.clock() - start + wait > self.policy.max_elapsed:
+                if not can_retry(wait):
                     return response                     # the caller sees the real status
                 response.close()
                 self._note(f"{host}: HTTP {response.status_code}; retry {attempt} in {wait:.1f}s")
@@ -362,16 +367,51 @@ class StopWaiting(DeadlineExceeded):
     """C10: the run was asked to stop and stopped waiting for a step still running (its result is discarded)."""
 
 
+# A watched save and its caller race for this one decision. Cancellation wins until the
+# library is ready to publish. After that the caller must take the actual result.
+_commit: contextvars.ContextVar[Future | None] = contextvars.ContextVar("commit", default=None)
+_tool_end: contextvars.ContextVar[float | None] = contextvars.ContextVar("tool_end", default=None)
+
+
+def tool_remaining() -> float:
+    end = _tool_end.get()
+    return float("inf") if end is None else max(0.0, end - time.monotonic())
+
+
+def begin_commit() -> None:
+    gate = _commit.get()
+    if gate is not None and (not tool_remaining() or not gate.set_running_or_notify_cancel()):
+        raise DeadlineExceeded("the step ended before publication")
+
+
+def committed(result: dict) -> None:
+    """The durable answer, available if optional proof work outlives the step."""
+    gate = _commit.get()
+    if gate is not None and gate.running():
+        gate.set_result(result)
+
+
 def run_watched(fn: Callable[..., T], args: tuple, seconds: float | None, *, poll: float,
-                stopped: Callable[[], bool], linger: float) -> T:
+                stopped: Callable[[], bool], linger: float, filing: bool = False) -> T:
     """run_with_time_limit that also looks every `poll` seconds whether the run was asked to stop (`stopped()`,
     which may also tell the step to end: a desktop turn's Executor.stop). Once it was, the step gets `linger` seconds
     more to return (a desktop turn letting go of what it holds); then StopWaiting. `seconds` None: no time limit.
     A call still queued for a worker when the run stops, or when the limit passes, is cancelled: it never starts
     later (a step that already started must clean up after itself: `Scout._adopt_desktop`)."""
     import time as _time
-    future = _POOL.submit(fn, *args)
     end = None if seconds is None else _time.monotonic() + seconds
+    gate = Future() if filing else None
+
+    def work():
+        token = _commit.set(gate)
+        clock_token = _tool_end.set(end)
+        try:
+            return fn(*args)
+        finally:
+            _tool_end.reset(clock_token)
+            _commit.reset(token)
+
+    future = _POOL.submit(work)
     asked_at = None
     while True:
         if asked_at is None and stopped():
@@ -381,6 +421,9 @@ def run_watched(fn: Callable[..., T], args: tuple, seconds: float | None, *, pol
         limits = [x for x in (end, None if asked_at is None else asked_at + linger) if x is not None]
         left = min(limits) - _time.monotonic() if limits else None
         if left is not None and left <= 0:
+            if gate is not None and not gate.cancel():
+                done, _ = wait((future, gate), return_when=FIRST_COMPLETED)
+                return future.result() if future in done else gate.result()
             future.cancel()
             if asked_at is not None:
                 raise StopWaiting(f"the run was asked to stop; stopped waiting for this step after {linger:g}s")

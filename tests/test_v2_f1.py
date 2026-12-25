@@ -86,7 +86,7 @@ def test_a_kept_partial_survives_a_new_store_object(srv, tmp_path):
         d = run(c, url, tmp_path, seconds=0.4)
         assert isinstance(d, fetch.Unfinished) and 0 < d.have < len(body)
         kept = fetch.Store(tmp_path / "state").load(url)
-        assert kept.have == d.have and kept.etag == '"v1"' and kept.total == len(body) and kept.ranges == "yes"
+        assert kept.have == d.have and kept.etag == fetch.key_for('"v1"') and kept.total == len(body) and kept.ranges == "yes"
         srv.files["/f.bin"].bytes_per_second = None
         d2 = run(c, url, tmp_path)
     assert d2.verified and Path(d2.path).read_bytes() == body

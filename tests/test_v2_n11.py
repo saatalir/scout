@@ -569,7 +569,8 @@ def test_a_403_to_scouts_client_stops_the_recipe_for_the_host():
         assert out["reason"] == "refused" and "never worked around" in out["next"]
         assert runner.fetched == []                               # no credentials were seen: never the page's fetch
         assert s.rec.state["api_blocked"]["wall.localhost"]["reason"] == "refused"
-        assert s.rec.state["refusing_hosts"]["wall.localhost"]["count"] == 1      # F2's refusals (N3 learns them)
+        from scout.tools.locations import host_key
+        assert s.rec.state["refusing_hosts"][host_key("wall.localhost")]["count"] == 1      # F2's refusals (N3 learns them)
         again = s.query(c, {"site": "wall.localhost"})
     assert "not used for the rest of the task" in again["error"] and ar.load() == []
 
