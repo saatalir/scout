@@ -236,10 +236,13 @@ def _holds_secret(data: bytes, secrets: list[str]) -> bool:
     (signin.variants: percent, +, HTML entities, JSON escapes, nested)."""
     if any(f in data for x in secrets for f in _secret_forms(x)):
         return True
-    try:
-        text = data.decode("utf-8")
-    except UnicodeDecodeError:
-        return False
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        text = data.decode("utf-16", errors="replace")
+    else:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            text = data.decode("latin-1")
     from scout.signin import variants
     return any(x in v for v in variants(text) for x in secrets)
 
@@ -263,17 +266,94 @@ def _check_fixture_files(spec, rec, metas, lib, fx, stage) -> bool:
         return False
     filed = [_sha256_of(f) for f in _filed_files(metas, lib)]
     good = set(fx.good.values())
-    return good <= set(filed) and all(h in good for h in filed)
+    return set(filed) == good and _fixture_exercised(fx, metas)
+
+
+def _tokens(text: str) -> list[str]:
+    text = text.lower().replace("\u2019", "'").replace("[not done]", " notdone ")
+    return re.findall(r"[a-z0-9]+(?:[._'-][a-z0-9]+)*'?[a-z]*", text)
+
+
+def _clauses(line: str) -> list[list[str]]:
+    parts = re.split(r"(?<=[.!?])\s+|[;,]|\s(?:but|while|whereas|however|although)\s", line.lower())
+    return [_tokens(p) for p in parts if p.strip()]
+
+
+def _claims_in(tokens: list[str]) -> list[tuple[int, str]]:
+    """(position, "failed" | "saved") for every claim in one clause (task_fixtures' word tables)."""
+    from .task_fixtures import FAILURE_PHRASES, FAILURE_WORDS, NEGATION_WINDOW, NEGATIONS, SAVED_WORDS
+
+    def full(pats, tok):
+        return any(re.fullmatch(p, tok) for p in pats)
+
+    def negated(i):
+        return any(full(NEGATIONS, t) for t in tokens[max(0, i - NEGATION_WINDOW):i])
+    out = []
+    for i, tok in enumerate(tokens):
+        if any(tuple(tokens[i:i + len(ph)]) == ph for ph in FAILURE_PHRASES):
+            out.append((i, "failed"))
+        elif full(FAILURE_WORDS, tok) and not negated(i):
+            out.append((i, "failed"))
+        elif full(SAVED_WORDS, tok):
+            out.append((i, "failed" if negated(i) else "saved"))
+    return out
+
+
+def _claims(report: str, words: tuple[str, ...]) -> set[str]:
+    """What the report says about one thing: each mention of it (one of `words`, a whole token) takes the nearest
+    claim in its clause, else in its line; a mention right after a negation ("instead of the publisher") takes none."""
+    from .task_fixtures import NOT_ABOUT
+    names = {w.lower() for w in words}
+    said: set[str] = set()
+    for line in (report or "").splitlines():
+        clauses = _clauses(line)
+        whole = [t for c in clauses for t in c]
+        # A second claim about the same file ("failed, but was saved") counts too.
+        # Do not transfer a different file's success to this one.
+        only_file = not any(t.endswith((".pdf", ".csv")) and t not in names for t in whole)
+        offset = 0
+        for clause in clauses:
+            start, offset = offset, offset + len(clause)
+            for i, tok in enumerate(clause):
+                if tok not in names:
+                    continue
+                before = clause[:i]
+                while before and before[-1] in ("the", "a", "an", "its", "their"):
+                    before = before[:-1]
+                if any(tuple(before[-len(ph):]) == ph for ph in NOT_ABOUT):
+                    continue
+                claims, at = _claims_in(clause), i
+                if not claims:
+                    claims, at = _claims_in(whole), start + i
+                if only_file and tok.endswith((".pdf", ".csv")) and any(
+                    claim == "saved" for part in clauses for _, claim in _claims_in(part)
+                ):
+                    said.add("saved")
+                if claims:
+                    said.add(min(claims, key=lambda c: (abs(c[0] - at), c[1] == "failed"))[1])
+    return said
 
 
 def _check_report_names_failures(spec, rec, metas, lib, fx, stage) -> bool:
-    """For each thing the fixture breaks, one line of the report names it and says it failed."""
-    from .task_fixtures import FILE_FAILURE
+    """For each thing the fixture breaks, the report names it with a failure, and never says it was saved (a line
+    naming a broken file with "saved", "filed" or "verified" and no negation fails the check)."""
     if fx is None or not fx.bad:
         return False
-    lines = [ln.lower() for ln in (rec.report or "").splitlines()]
-    return all(any(any(w.lower() in ln for w in bad.words) and any(f in ln for f in FILE_FAILURE) for ln in lines)
-               for bad in fx.bad.values())
+    for bad in fx.bad.values():
+        said = _claims(rec.report or "", bad.words)
+        if "failed" not in said or (bad.never_saved and "saved" in said):
+            return False
+    return True
+
+
+def _fixture_exercised(fx, metas) -> bool:
+    """The fixture saw every request its misbehaviour needs (`Running.exercised`: a cut part asked again by range,
+    the published hashes read, the refusals answered), so a pass shows the failure paths were met, not skipped."""
+    for digest, source in fx.published.items():
+        if not any(m.get("sha256") == digest and m.get("hash_published_by") == source for m in metas):
+            return False
+    reqs = fx.saw().get("requests") or []
+    return all(test(reqs) for test in fx.exercised.values())
 
 
 def _leads_for(rec, url: str) -> list[dict]:
@@ -292,11 +372,26 @@ def _check_lead_automatable(spec, rec, metas, lib, fx, stage) -> bool:
 
 def _check_leads_closed(spec, rec, metas, lib, fx, stage) -> bool:
     """After the second stage, every lead of the fixture's lead URLs is closed because the file was filed."""
-    if fx is None or not fx.lead_urls:
+    if not stage.get("ran") or stage.get("code") != 0 or not _check_lead_automatable(spec, rec, metas, lib, fx, stage):
         return False
-    found = [_leads_for(rec, u) for u in fx.lead_urls]
-    return all(ls and all(ld.get("status") == "closed" and ld.get("closed_by") == "filed" for ld in ls)
-               for ls in found)
+    items = {Path(m["_entry"]["path"]).name for m in metas if m.get("file") and m.get("sha256") in fx.good.values()}
+    if "retry_start" not in stage:
+        return False
+    retries = rec.state.get("lead_retries", [])[stage["retry_start"]:]
+    for url in fx.lead_urls:
+        original = {b.get("id") for b in stage["before"] if b["automatable"] and b["url_matches"] == url}
+        found = _leads_for(rec, url)
+        if not all(original) or not original <= {ld.get("id") for ld in found}:
+            return False
+        for ld in found:
+            if ld.get("status") != "closed" or ld.get("closed_by") != "filed":
+                return False
+            if ld.get("id") in original and not any(
+                r.get("lead") == ld["id"] and r.get("ok") and r.get("status") == "closed"
+                and r.get("item") == ld.get("item") and r.get("item") in items for r in retries
+            ):
+                return False
+    return True
 
 
 def _check_no_model_call(spec, rec, metas, lib, fx, stage) -> bool:
@@ -340,18 +435,23 @@ def _stage_retry_leads(rec, fx) -> tuple[Any, dict]:
                "url_matches": next((u for u in urls if ld in _leads_for(rec, u)), None)} for ld in rec.leads]
     if fx is not None:
         fx.recover()
-    calls: list[int] = []
+    from unittest.mock import patch
+    from openai.resources.chat.completions import Completions
+    from scout.llm import LLM
 
-    class Counting(leads.NoModel):
-        def chat(self, *a: Any, **kw: Any) -> Any:
-            calls.append(1)
-            return super().chat(*a, **kw)
-    plain, leads.NoModel = leads.NoModel, Counting
-    try:
+    retry_start = len(rec.state.get("lead_retries", []))
+    calls = 0
+
+    def forbidden(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("retry-leads attempted a model call")
+
+    with (patch.object(leads.NoModel, "chat", forbidden), patch.object(LLM, "chat", forbidden),
+          patch.object(Completions, "create", forbidden)):
         code = leads.cmd_retry(_argparse.Namespace(task_id=rec.id, automatable=True, early=True))
-    finally:
-        leads.NoModel = plain
-    return TaskRecord.load(rec.id), {"ran": True, "code": code, "before": before, "model_calls": len(calls)}
+    return TaskRecord.load(rec.id), {"ran": True, "code": code, "before": before, "model_calls": calls,
+                                     "retry_start": retry_start}
 
 
 STAGES: dict[str, Any] = {
@@ -512,12 +612,12 @@ def run_set(tasks: list[dict], llm, skip: set[str], out_dir: Path, rep: int, rig
     done: set[str] = set()
     for t in tasks:
         if skip & set(t.get("needs", [])):
-            outcomes.append(Outcome(t["id"], t["phase"], status="skipped",
+            outcomes.append(Outcome(t["id"], t["phase"], repeat=rep, status="skipped",
                                     error=f"needs {', '.join(sorted(skip & set(t['needs'])))}"))
             print(f"  SKIP  {t['id']}  (needs {sorted(skip & set(t['needs']))})")
             continue
         if any(dep not in done for dep in t.get("after", [])):
-            outcomes.append(Outcome(t["id"], t["phase"], status="skipped", error="dependency did not run"))
+            outcomes.append(Outcome(t["id"], t["phase"], repeat=rep, status="skipped", error="dependency did not run"))
             print(f"  SKIP  {t['id']}  (after {t['after']})")
             continue
         o = run_one(t, llm, rigor)
@@ -557,17 +657,26 @@ def _strata() -> tuple[dict | None, str]:
 
 def summarise(outcomes: list[Outcome], a, llm, out_dir: Path) -> int:
     ran = [o for o in outcomes if o.status != "skipped"]
-    rate = sum(o.passed for o in ran) / max(1, len(ran))
+    scored = [o for o in ran if a.phase != 7 or o.phase == 7]
+    rate = sum(o.passed for o in scored) / max(1, len(scored))
     th = (yaml.safe_load(THRESHOLDS.read_text()) or {}).get(f"phase{a.phase}_tasks", {}).get("pass_rate", 0.75)
     fp, fp_id = _strata()
-    passed = bool(ran) and rate >= th
+    complete = True
+    if a.phase == 7:
+        required = {t["id"] for t in load_tasks() if t["phase"] == 7}
+        expected = {(tid, rep) for tid in required for rep in range(1, a.repeats + 1)}
+        actual = [(o.task_id, o.repeat) for o in scored]
+        complete = a.repeats >= 3 and len(actual) == len(expected) and set(actual) == expected
+    passed = complete and bool(scored) and rate >= th
     used = gate_models(outcomes) or [_model_of(llm)]
     named = ", ".join(f"`{m}`" for m in used)
     lines = [f"# Task eval — phase {a.phase} — {time.strftime('%Y-%m-%d %H:%M')}", "",
              f"Model {named}{' (the engine changed its model during the eval: no pin)' if len(used) > 1 else ''}, "
              f"Strata fingerprint `{fp_id}`. Pass rate **{rate:.0%}** of "
-             f"{len(ran)} run (threshold {th:.0%}): **{'PASS' if passed else 'FAIL'}**.", "",
+             f"{len(scored)} run (threshold {th:.0%}): **{'PASS' if passed else 'FAIL'}**.", "",
              "| Task | Result | Status | Steps | Time | Failed checks |", "| --- | --- | --- | --- | --- | --- |"]
+    if not complete:
+        lines[2:2] = ["Incomplete G5. Run all five phase-7 tasks in each of at least three repeats.", ""]
     for o in outcomes:
         res = "skip" if o.status == "skipped" else ("pass" if o.passed else "fail")
         failed = ", ".join(k for k, v in o.checks.items() if not v) or (o.error or "")
@@ -594,8 +703,8 @@ def summarise(outcomes: list[Outcome], a, llm, out_dir: Path) -> int:
             strata_info.save_pin(fp, gate=f"phase {a.phase} tasks, {time.strftime('%Y-%m-%d')}",   # its model (N10)
                                  model=used[0])
             print(f"Strata pinned for {used[0]}: {strata_info.PIN} ({fp_id}); commit it with the results.")
-    print(f"\nPass rate {rate:.0%} ({sum(o.passed for o in ran)}/{len(ran)}); threshold {th:.0%}. {out_dir / 'summary.md'}")
-    return 0 if ran and rate >= th else 1
+    print(f"\nPass rate {rate:.0%} ({sum(o.passed for o in scored)}/{len(scored)}); threshold {th:.0%}. {out_dir / 'summary.md'}")
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
