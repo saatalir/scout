@@ -6,19 +6,23 @@ in its record (`TaskRecord.vpn_region`) when the vpn route is first opened for i
 last, so a resumed task, its sign-ins and its site profiles keep one exit country; gluetun's reconnects stay inside
 the region (`SERVER_REGIONS`): a reconnect changes the server, never the country. `REGION_RULES`, one ordered table
 (the first that applies decides; its meaning is said in the run's note): `setting` (SCOUT_VPN_REGION: the person's
-override), `record`, `asked` (the model asked before the route opened), `near` (PIA's region in the VM's own country,
-else the nearest by `REGIONS`; the VM's location is learnt once by one direct request from the VM to `ECHO_URL` and
-kept in `$SCOUT_HOME/vpn.json`, never in the repository), `any` (gluetun's automatic choice, then fixed for the task
-from the country gluetun reports). The model may ask for another region (`request_region`, the tool `vpn_region`,
+override), `record`, `slot` (the task's --slot is a site profile of one region), `asked` (the model asked before the
+route opened), `near` (PIA's region in the VM's own country, else the nearest by `REGIONS`; the VM's location is
+learnt once by one direct request from the VM to `ECHO_URL` and kept in `$SCOUT_HOME/vpn.json` only, never in the
+repository, a record or a trace), `any` (gluetun's automatic container connects, and the country it reports gives the
+region: `learn_region`; the task then uses that region's own container). The vpn is never ready without a concrete
+region (`ready`). The model may ask for another region (`request_region`, the tool `vpn_region`,
 offered only while the task lists vpn): recorded with its reason, at most `MAX_REGION_CHANGES` a task, an unknown
 name refused with the closest known ones. It never changes the routes or skips a gate; a site that refuses the VPN
 is N1's verdict (the next listed route), never a reason to hop regions.
 
 **The containers.** One per region in use (`container_name`: `scout-vpn-<slug>`, the automatic one `scout-vpn-auto`),
-each its proxy on the VM's 127.0.0.1 at its own port (`port_for`: from `PROXY_PORTS`, by the region's place in
-`REGIONS`; nothing else uses that range), at most `MAX_VPN_CONTAINERS`: when another is needed, one no live task
-uses (`liveness`) is removed, a stopped one first, then the least recently used (`$SCOUT_HOME/vpn.json`), never one
-a live task uses (then the route cannot be used now: the task's other listed routes, or `route-down`). The browser
+each its proxy on the VM's 127.0.0.1 at its own port (`port_for`: every region the pinned image knows has its own
+stable ports by its place in `REGION_ORDER`, only ever appended to; nothing else uses them), at most
+`MAX_VPN_CONTAINERS`: one `ensure` at a time on the VM for every Scout process (`vm_lock`), and when another
+container is needed one nobody uses (`owners`: live tasks, and live processes holding a reservation, `reserve`) is
+removed, a stopped one first, then the least recently used (`$SCOUT_HOME/vpn.json`), never one in use (then the
+route cannot be used now: the task's other listed routes, or `route-down`). The browser
 profile of a region is derived from `research-vpn` (`derive_profiles`, merged by `load_browser_config` before the
 site profiles: its own browser port from `BROWSER_PORTS`, its proxy port the region's). Scout manages the containers
 itself, with plain `podman` over ssh as the VM's Scout user (rootless, no sudo; rule 8: `hosts.SSH_OPTS`, the target
@@ -622,18 +626,34 @@ def learn_region(host: Any, seconds: float | None = None) -> Region:
         time.sleep(POLL_SECONDS)
 
 
-def request_region(rec: Any, name: str, reason: str) -> dict:
-    """The model's request for another region for its task (the tool `vpn_region`). Recorded with its reason and
-    fixed again; at most MAX_REGION_CHANGES a task; an unknown name refused with the closest known ones; the person's
-    SCOUT_VPN_REGION wins. Never changes the routes or a gate."""
+# A reason that says the site refuses the VPN (or a bot check) is no reason for another region: a region change is
+# never a way past a block (rule 10). The structural guard is the route verdict (per host, every region): this only
+# says so at once. Plain words, read in lower case.
+BLOCK_REASONS = re.compile(r"\b(block(s|ed|ing)?|refus(e|es|ed|ing)|forbidden|denied|banned|403|429|captcha|bot[- ]"
+                           r"?(check|detect\w*)|detect(s|ed)? (the )?vpn|vpn (is )?(detected|not allowed)|"
+                           r"rate[- ]limit\w*)\b", re.I)
+
+
+def request_region(rec: Any, name: str, reason: str, prepare: Callable[[str], Any] | None = None) -> dict:
+    """The model's request for another region for its task (the tool `vpn_region`). Checked (an unknown name is
+    refused with the closest known ones; at most MAX_REGION_CHANGES a task; the person's SCOUT_VPN_REGION wins; a
+    reason that speaks of a block is refused: never a way past one), then, once the task's route is open,
+    `prepare(region)` makes the new region ready (its container up, the browser moved); only when it returns is the
+    change recorded and counted (finding of 2026-12-25: a switch that failed still counted, and left the HTTP client
+    and the browser in two regions). Its return value is said in the answer's `browser`. Never changes the routes
+    or a gate."""
     from .routes import VPN
     if VPN not in (rec.routes or ()):
         return {"error": "this task does not list the vpn route: its region does not apply"}
     reason = " ".join(str(reason or "").split())[:300]
     if not reason:
         return {"error": "say why (a page that is not available in this country, content about one country)"}
-    r = known(name)
-    if r is None:
+    if BLOCK_REASONS.search(reason):
+        return {"error": "a region change is not a way past a block: a site that refuses the VPN (or shows a bot "
+                         "check) is handled by the task's routes (the next listed one), or reported, or handed to "
+                         "a person; ask for another region only for content of another country"}
+    found = canonical(name)
+    if found is None:
         return {"error": f"no PIA region {str(name)[:40]!r}; the closest known ones: {', '.join(closest(name))}"}
     try:
         over = setting()
@@ -642,23 +662,33 @@ def request_region(rec: Any, name: str, reason: str) -> dict:
     if over:
         return {"error": f"the person set {REGION_VAR}={over}, which wins over a request: the region stays {over}"}
     current = rec.vpn_region or (rec.state.get("vpn_region_asked") or {}).get("region")
-    if current and current.lower() == r.name.lower():
-        return {"region": r.name, "changed": False, "note": "the task already exits there"}
+    if current and current.lower() == found.lower():
+        return {"region": found, "changed": False, "note": "the task already exits there"}
     changes = rec.state.setdefault("vpn_region_changes", [])
     if len(changes) >= MAX_REGION_CHANGES:
         return {"error": f"the region was changed {len(changes)} times in this task already (at most "
                          f"{MAX_REGION_CHANGES}); it stays {current}"}
+    done = None
+    if rec.vpn_region and prepare is not None:
+        try:
+            done = prepare(found)
+        except (VpnUnavailable, ValueError) as e:
+            return {"error": f"the region stays {current}: {found} cannot be used now ({str(e)[:300]})",
+                    "changed": False}
     at = round(time.time(), 3)
-    changes.append({"from": current, "to": r.name, "reason": reason, "at": at})
+    changes.append({"from": current, "to": found, "reason": reason, "at": at})
     if rec.vpn_region:
-        rec.vpn_region = r.name
-        rec.state["vpn_region"] = {"region": r.name, "rule": "asked", "why": reason[:200], "at": at}
+        rec.vpn_region = found
+        rec.state["vpn_region"] = {"region": found, "rule": "asked", "why": reason[:200], "at": at}
     else:
-        rec.state["vpn_region_asked"] = {"region": r.name, "reason": reason, "at": at}
-    return {"region": r.name, "was": current, "changed": True,
-            "changes_left": MAX_REGION_CHANGES - len(changes),
-            "note": f"the task's vpn requests now leave from {r.country_name}; the routes and every gate stay as they "
-                    "are (a site that refuses the VPN is the next listed route, not another region)"}
+        rec.state["vpn_region_asked"] = {"region": found, "reason": reason, "at": at}
+    r = known(found)
+    out = {"region": found, "was": current, "changed": True, "changes_left": MAX_REGION_CHANGES - len(changes),
+           "note": f"the task's vpn requests now leave from {r.country_name if r else found}; the routes and every "
+                   "gate stay as they are (a site that refuses the VPN is the next listed route, not another region)"}
+    if done:
+        out["browser"] = str(done)
+    return out
 
 
 VPN_REGION_TOOL = {"type": "function", "function": {

@@ -1079,6 +1079,55 @@ def test_a_region_change_moves_an_open_vpn_browser(vm):
     assert out["changed"] and moved == ["research-vpn-jp-tokyo"] and "moved to research-vpn-jp-tokyo" in out["browser"]
 
 
+def test_a_region_switch_that_fails_changes_nothing(vm):
+    """Finding 5: Frankfurt to France hit a capacity error, and still said `changed: true` and used a change; the
+    HTTP client went to France while the browser stayed in Frankfurt."""
+    rec = record(["vpn"], browser_route="vpn")
+    rec.vpn_region = "DE Frankfurt"
+    s = scout.agent.Scout(rec, llm=FakeLLM([]), client_factory=mock_client)
+    moved = []
+    s._browser = SimpleNamespace(profile="research-vpn-de-frankfurt", switch=lambda to: moved.append(to))
+    vm.says("auth")                                                     # France's container will not connect
+    out = s._vpn_region({"region": "France", "reason": "a French catalogue"})
+    assert "error" in out and not out.get("changed") and "stays DE Frankfurt" in out["error"]
+    assert rec.vpn_region == "DE Frankfurt" and rec.state.get("vpn_region_changes", []) == [] and moved == []
+    t = vpn.RegionTransport(None, rec, vm.host, lambda t: None)
+    assert t.region() == "DE Frankfurt"                                 # HTTP stays with the browser
+    vm.says("ok")
+    out = s._vpn_region({"region": "France", "reason": "a French catalogue"})
+    assert out["changed"] and moved == ["research-vpn-france"] and rec.vpn_region == "France"
+    assert len(rec.state["vpn_region_changes"]) == 1
+
+
+def test_a_site_that_refused_the_vpn_browser_is_not_retried_from_another_region(vm, spy):
+    """Finding 2: a 403 in Frankfurt, an accepted switch to France, a second navigation to the same host."""
+    rec = record(["vpn", "direct"], browser_route="vpn")
+    rec.vpn_region = "DE Frankfurt"
+    s = scout.agent.Scout(rec, llm=FakeLLM([]), client_factory=mock_client)
+    opened = []
+
+    def call(name, a, approve=None):
+        opened.append(a["url"])
+        return {"url": a["url"], "title": "Access denied", "http_status": 403}
+    s._browser = SimpleNamespace(profile="research-vpn-de-frankfurt", call=call, page=None,
+                                 view=SimpleNamespace(url="https://shop.example/denied", title="Denied", text="x"),
+                                 switch=lambda to: None)
+    s._browser_call("browser_open", {"url": "https://shop.example/item"})
+    assert routes.verdicts_of(rec).bad("shop.example", "vpn")
+    assert "region change is not a way past a block" in s._vpn_region(
+        {"region": "France", "reason": "the site blocks VPN exits in Germany"})["error"]
+    assert s._vpn_region({"region": "France", "reason": "French content"})["changed"]   # allowed, and yet:
+    out = s._browser_call("browser_open", {"url": "https://shop.example/other"})
+    assert "refused this task's vpn route" in out["error"] and "fetch_page" in out["error"]
+    assert opened == ["https://shop.example/item"]                      # never opened again on the vpn
+    with net.http_client(net.TaskRoutes(["vpn", "direct"], routes.verdicts_of(rec), rec), **FAST) as c:
+        assert c.get("http://shop.example/x").json() == {"route": "direct"}   # the next listed route
+    alone = record(["vpn"], browser_route="vpn")
+    routes.verdicts_of(alone).record("shop.example", "vpn", False, "403")
+    s2 = scout.agent.Scout(alone, llm=FakeLLM([]), client_factory=mock_client)
+    assert "hand_to_human" in s2._vpn_refused_host("https://shop.example/")["error"]
+
+
 def test_web_search_on_the_vpn_route_uses_the_region_s_profile(vm):
     asked = []
 

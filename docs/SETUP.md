@@ -1008,14 +1008,21 @@ health check reconnects by itself, usually within a minute or two.
 resumed task, its sign-ins and its site profiles keep one exit country; gluetun's reconnects stay inside the region
 (a reconnect changes the server, never the country). The run's start says which region and why. The rules, the first
 that applies deciding: your `SCOUT_VPN_REGION` (one PIA region name, e.g. `SCOUT_VPN_REGION="DE Frankfurt"`: your
-override, it always wins); the task's own region; a region the model asked for before the route first opened; PIA's
-region in the VM's own country, else the nearest one (Scout learns the VM's country once, by one request from the VM
-to an address-echo service; only the country and a rounded position are kept, in `$SCOUT_HOME/vpn.json`); else
-gluetun's own choice, then fixed for the task from the country it connected in. **The model may ask for another
-region** (the tool `vpn_region`, only in a task that lists vpn): when a page says it is not available in the current
-country, or the task is about one country's content; at most 2 changes a task, each recorded with its reason; never
-a way around a site that refuses the VPN (that is the next listed route). A name gluetun does not know is reported
-with PIA's choices in the container's log (`podman logs scout-vpn-<region>` on the VM).
+override, it always wins; any of the 215 names the pinned gluetun image knows, case ignored, else it is refused with
+the closest names); the task's own region; the region of the task's `--slot` (a site profile based on one region's
+profile); a region the model asked for before the route first opened; PIA's region in the VM's own country, else the
+nearest one (Scout learns the VM's country once, by one request from the VM to an address-echo service; only the
+country and a rounded position are kept, in `$SCOUT_HOME/vpn.json`, never in a task's record: it says "chosen by
+proximity"); else gluetun's automatic choice connects once, and the country it reports gives the task's region, whose
+own container is then used (a task never runs on the automatic container, whose country changes at each reconnect).
+Every region has its own two ports on the VM, for good. **The model may ask for another region** (the tool
+`vpn_region`, only in a task that lists vpn, never in a sub-agent): when a page says it is not available in the
+current country, or the task is about one country's content; at most 2 changes a task, each recorded with its reason,
+and counted only once the new region's container is up and the browser moved there. Never a way around a site that
+refuses the VPN: a 403, 429 or 451 to the vpn browser marks the host, the browser does not open it again on the vpn in
+any region, and the other tools take the task's next listed route for it. At most 3 VPN containers run on the VM;
+Scout starts one at a time there (a lock on the VM, for every Scout process) and never removes one a live task or
+another Scout process is using.
 
 **How to check.**
 
