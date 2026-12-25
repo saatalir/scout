@@ -165,11 +165,36 @@ STAGING = ".scout-staging"
 PENDING = ".scout-pending.json"
 
 
+LOCK_SECONDS = 2.0
+
+
+@contextlib.contextmanager
+def _exclusive(lib: Path):
+    """Bound both waits so a stalled publication cannot also stall the final report."""
+    end = time.monotonic() + LOCK_SECONDS
+    message = "Library busy. Check pending saves and retry after the current writer finishes."
+    if not _SAVE_LOCK.acquire(timeout=LOCK_SECONDS):
+        raise TimeoutError(message)
+    try:
+        with open(lib / ".scout-lock", "a") as lock:
+            while True:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        raise TimeoutError(message) from None
+                    time.sleep(min(left, 0.05))
+            yield
+    finally:
+        _SAVE_LOCK.release()
+
+
 @contextlib.contextmanager
 def _locked(lib: Path):
     """Serialise readers and writers across processes, including recovery before deduplication."""
-    with _SAVE_LOCK, open(lib / ".scout-lock", "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
+    with _exclusive(lib):
         pending = lib / PENDING
         if pending.exists():
             transaction = json.loads(pending.read_text())

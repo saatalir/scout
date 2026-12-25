@@ -361,3 +361,30 @@ def test_stalled_publication_reports_uncertainty_and_can_finish_later(monkeypatc
         release.set()
         assert done.wait(10)
     assert library.find_existing(url=URL)["title"] == "Sample"
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_busy_library_does_not_block_target_settlement(monkeypatch, local):
+    import fcntl
+    from scout import targets
+
+    monkeypatch.setattr(library, "LOCK_SECONDS", 0.02)
+    with library._SAVE_LOCK if local else open(library.library_dir() / ".scout-lock", "a") as lock:
+        if not local:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        with pytest.raises(TimeoutError, match="Library busy"):
+            library.index_entries()
+        assert targets._library() == []
+    assert library.index_entries() == []
+
+
+def test_complete_timestamp_only_partial_is_restarted(tmp_path):
+    store = fetch.Store(tmp_path)
+    partial = fetch.Partial(URL, total=len(CSV), last_modified="old", final_key=fetch.key_for(URL), ranges="yes")
+    store.write(partial, CSV)
+    partial.have = len(CSV)
+    store.save(partial)
+    assert store.load(URL).have == 0
+    partial.etag = fetch.key_for('"stable"')
+    store.save(partial)
+    assert store.load(URL).have == len(CSV)

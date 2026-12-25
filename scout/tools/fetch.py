@@ -132,7 +132,9 @@ class Store:
             return None
         if p.have and p.have == p.total:
             # Interrupted before final verification. A redirected sidecar needs the real final URL.
-            if p.final_key != key_for(url):
+            # A pre-upgrade download may already have joined different versions
+            # on a timestamp alone. Never skip continuity checks on a complete part.
+            if p.final_key != key_for(url) or not (p.etag or p.digests):
                 return Partial.fresh(url, p)
             p.final_url = url
         size = part.stat().st_size if part.exists() else 0
