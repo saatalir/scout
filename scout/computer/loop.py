@@ -19,8 +19,8 @@ LICENSES/freefall-MIT.txt): the table listed as `#N role "name" @X,Y` in the coo
   asked once per run with one tiny image); otherwise the vision role describes a changed frame and the table carries
   the rest. Only the newest `FRAMES_KEPT` frames stay in the conversation (the agent replaces older ones by a line).
 - **Facts for the gate** (`gate.Facts`): the window in front, from the backend; a CAPTCHA, from the element names
-  (`gate.table_shows_captcha`, in `Situation.read`) or, when a changed frame has no elements to judge by, from the
-  vision role (asked once for that frame, not on every line).
+  (`gate.table_shows_captcha`, in `Situation.read`) or from the vision role on the masked frame
+  before input (a definite answer is cached for identical pixels).
 - **C7's questions** (scout/computer/questions.py) are asked only where their answer changes something: `step_done`
   when the model writes `done`, `needs_replan` after `STALE_TURNS` turns in a row that changed nothing or were
   refused, `risk` for a press on a control whose name says nothing that would run without the person.
@@ -30,7 +30,7 @@ LICENSES/freefall-MIT.txt): the table listed as `#N role "name" @X,Y` in the coo
   agent opens a new desktop once and tells the model its state is lost.
 
 Model calls a turn: the planner's own turn, plus at most one vision description (a changed frame, a planner that
-does not read images), one CAPTCHA look (a changed frame with no elements), one or two locates per described target
+does not read images), a CAPTCHA look per distinct screen before input, one or two locates per described target
 not found in the table, and a question when one is due.
 """
 
@@ -238,6 +238,7 @@ class ComputerSession:
         self._checked_frame: bytes | None = None
         self.captcha = False
         self._turn_shot: Shot | None = None
+        self._risk_shot: Shot | None = None
 
     # -- facts for the gate
     def _facts(self) -> g.Facts:
@@ -271,27 +272,25 @@ class ComputerSession:
         return screen(self.gate.clean(front.get("title") or front.get("app"), 80))
 
     # -- observing
+    def _capture(self, *, observe: bool = False, force: bool = False) -> tuple[Shot, g.Situation, Shot | None]:
+        """Bracket the pixels with complete table reads on one connection. A later table alone may
+        already have lost the password dialog that was visible in the capture."""
+        before = g.Situation.read(self.backend, None)
+        shot = self.capturer.frame(force=force, fresh=True) if observe else self.capturer.look()
+        after = g.Situation.read(self.backend, None)
+        # A transient dialog may have opened and closed between the two reads.
+        stable = before == after and after.complete and self.capturer.grab().frame == shot.source.frame
+        safe = self._masked(shot, after.elements, after.partial) if stable else None
+        return shot, after, safe
+
     def observe(self, *, force: bool = False) -> Observation:
         try:
-            shot = self.capturer.frame(force=force or bool(self.last and self.last.withheld), fresh=True)
+            shot, current, safe = self._capture(observe=True, force=force or bool(self.last and self.last.withheld))
         except CaptureError as e:
             raise DesktopLost(str(e)) from None
-        r = self.backend.elements(10.0)
-        if not r.ok:
-            r = self.backend.elements(10.0)
-        table = list(r.value) if r.ok else None
-        partial = getattr(self.backend, "partial", None)
-        text, listed, cut = listing(shot, table, self.coords, partial, self.gate.clean)
-        safe = self._masked(shot, table, partial)
-        captcha = g.table_shows_captcha(table)
-        if safe is not None:
-            if table == []:
-                captcha = self._captcha(safe)
-            elif self._checked_frame != safe.source.digest:
-                self.captcha = False
-                self._checked_frame = None
-            else:
-                captcha = captcha or self.captcha
+        table = list(current.elements) if current.readable else None
+        text, listed, cut = listing(shot, table, self.coords, current.partial, self.gate.clean)
+        captcha = current.captcha or (safe is not None and self._captcha(safe))
         if safe is None:
             # Keep only geometry for commands. Even a new image consumer cannot see the withheld pixels.
             source = dataclasses.replace(shot.source.light(), frame=dataclasses.replace(shot.source.frame, png=b""))
@@ -323,7 +322,7 @@ class ComputerSession:
             return None
 
     def _captcha(self, shot: Shot) -> bool:
-        """Only an explicit no clears a screen with no accessible elements."""
+        """Only an explicit no clears the visual check, even when the toolbar is accessible."""
         key = shot.source.digest
         if self._checked_frame != key:
             try:
@@ -335,24 +334,26 @@ class ComputerSession:
             self.captcha = answer != "no"
         return self.captcha
 
-    def _check_screen(self, situation: g.Situation) -> g.Situation:
-        if situation.elements != ():
-            return dataclasses.replace(situation, captcha=True) if self.captcha else situation
-        try:
-            shot = self._look()
-            blocked = self._captcha(shot)
-            if not blocked:
-                # A look may have waited on a model. Bind its answer to the same pixels and connection.
-                now = self.driver.read(situation.mapping, situation.source)
-                blocked = now != situation or self.capturer.grab().digest != shot.source.digest
-        except (Refused, CaptureError):
-            blocked = True
-        return dataclasses.replace(situation, captcha=situation.captcha or blocked)
+    def _check_screen(self, situation: g.Situation) -> tuple[g.Situation, bytes | None]:
+        """Keep the masked image for review and bind the decision to the full capture."""
+        self._risk_shot = None
+        if not situation.captcha and situation.complete:
+            try:
+                raw, current, safe = self._capture()
+                if (safe is not None and current.elements == situation.elements
+                        and current.generation == situation.generation and raw.capture == situation.source
+                        and not self._captcha(safe)):
+                    # Vision may have waited on a model. Compare raw with raw, even with masked fields.
+                    now = self.driver.read(situation.mapping, situation.source)
+                    if now == situation and self.capturer.grab().frame == raw.source.frame:
+                        self._risk_shot = safe
+                        return situation, raw.source.digest
+            except (Refused, CaptureError):
+                pass
+        return dataclasses.replace(situation, captcha=True), None
 
     def _look(self) -> Shot:
-        shot = self.capturer.look()
-        r = self.backend.elements(10.0)
-        safe = self._masked(shot, r.value if r.ok else None, getattr(self.backend, "partial", None))
+        _, _, safe = self._capture()
         if safe is None:
             raise Refused("the screenshot cannot be masked safely; look again")
         return safe
@@ -488,7 +489,7 @@ class ComputerSession:
                  "control": screen(f"{self.gate.clean(el.role, 40)} with no name, at {el.rect}"),
                  "window": screen(self.gate.clean(s.app, 80)),
                  "text around it": screen("; ".join(self.gate.clean(n, 80) for n in s.around(el)), 800)}
-        shot = self.last.shot if self.last is not None and not self.last.withheld else None
+        shot = self._risk_shot
         image = shot.png if shot is not None and self.reads_images("extractor") else None
         self.calls["risk"] += 1
         a = questions.ask(self.llm, "risk", facts, image)

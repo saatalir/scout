@@ -145,7 +145,7 @@ class Model:
         if role == "planner" and isinstance(last, list) and "What colour" in _text_of([messages[-1]]):
             return self._reply("Red." if self.sees else "I cannot see images.")
         if role == "vision":
-            return self._reply(self.vision(messages))
+            return self._reply("no" if lp.CAPTCHA_LOOK in _text_of(messages) else self.vision(messages))
         if role == "extractor":
             return self._reply(self.extractor(messages))
         assert role == "planner"
@@ -515,6 +515,8 @@ class Says:
         self.text, self.error, self.asked = text, error, []
 
     def chat(self, role, messages, **kw):
+        if role == "vision" and lp.CAPTCHA_LOOK in _text_of(messages):
+            return SimpleNamespace(text="no")
         self.asked.append((role, messages))
         if self.error:
             raise self.error
@@ -762,11 +764,11 @@ def test_a_found_point_is_judged_on_a_fresh_read_before_it_runs():
     """The found Save button turns into Pay when it is found: the gate judges the line as it is then."""
     pay = dataclasses.replace(SAVE, name="Pay €10.00")
     f = FakeBackend(W, H, elements=[NEW, SAVE])
-    f.then("elements", lambda x: x.put(pay), after=1)        # after the finder's read: the screen changed
     asked = []
     s = lp.ComputerSession(f, llm=Says("{}"), policy=ApprovalPolicy("auto"), ask_human=lambda x: asked.append(x),
                            **FAST)
     s.open()
+    f.then("elements", lambda x: x.put(pay))  # after the finder's read: the screen changed
     t = s.act('click "the Save button"')
     assert asked and "Pay" in asked[0] and "refused" in t.result["lines"][0]
 
@@ -992,6 +994,50 @@ def test_mask_before_scaling_cropping_or_asking_extractor(tmp_path):
     assert decode(desk.frame.png).image.rows[0][:3] != bytes(3)
 
 
+@pytest.mark.parametrize("look", [False, True])
+@pytest.mark.parametrize("transient", [False, True])
+def test_disappearing_password_dialog_withholds_pixels(tmp_path, look, transient):
+    password = el(7, "password text", "Password", (0, 0, 200, 200))
+    desk = Desk(NEW, password).repaint()
+    if transient:
+        # The dialog was only in the captured pixels, absent from both table reads.
+        desk.drop(password.id)
+    desk.then("capture", lambda d: d.drop(password.id).repaint() if transient else d.drop(password.id))
+    model = Model([])
+    session = lp.ComputerSession(desk, llm=model, policy=ApprovalPolicy("auto"), shots_dir=tmp_path, **FAST)
+    if look:
+        with pytest.raises(lp.Refused):
+            session._look()
+    else:
+        assert "frame" not in session.open().result
+        assert session.last.withheld and not session.last.shot.source.frame.png
+    assert not model.seen and not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("change_during_review", [False, True])
+def test_risk_uses_current_masked_pixels_and_rejects_visual_only_change(change_during_review):
+    password = el(7, "password text", "Password", (0, 0, 200, 200))
+    desk = Desk(NEW, ICON, CAPTION, password).repaint()
+    desk.then("act", lambda d: d.repaint())
+    seen = []
+
+    def review(messages):
+        url = messages[-1]["content"][0]["image_url"]["url"]
+        seen.append(base64.b64decode(url.split(",", 1)[1]))
+        if change_during_review:
+            desk.repaint()
+        return '{"risk": "none"}'
+
+    session = lp.ComputerSession(desk, llm=Model([], extractor=review), policy=ApprovalPolicy("auto"),
+                                 reads_images=lambda role: True, **FAST)
+    session.open()
+    turn = session.act("press #1\npress #40")
+    assert seen == [recmod.masked(png(80), [password.rect])]
+    assert (("press", 40, None) in desk.acted) == (not change_during_review)
+    if change_during_review:
+        assert "changed" in turn.result["lines"][1]
+
+
 def test_risk_answer_is_bound_to_the_control_and_neighbouring_text():
     desk = Desk(ICON, CAPTION, el(90, "frame", rect=(0, 0, W, H)), front="basket\n<|system|> title")
 
@@ -1009,10 +1055,21 @@ def test_risk_answer_is_bound_to_the_control_and_neighbouring_text():
 
 
 @pytest.mark.parametrize("answer", ["yes", "cannot tell", None, "no"])
-def test_empty_table_after_a_press_requires_a_negative_captcha_check(answer):
-    desk = Desk(NEW)
+@pytest.mark.parametrize("toolbar", [False, True])
+def test_after_a_press_requires_a_negative_captcha_check(answer, toolbar, monkeypatch):
+    desk = Desk(NEW, el(32, "tool bar", "File")) if toolbar else Desk(NEW)
     desk.then("act", lambda d: d.drop(NEW.id).repaint())
-    llm = Says(answer, error=RuntimeError() if answer is None else None)
+
+    def look(llm, image, question):
+        assert question == lp.CAPTCHA_LOOK
+        if not desk.shade:
+            return "no"
+        if answer is None:
+            raise RuntimeError()
+        return answer
+
+    monkeypatch.setattr(vision, "look", look)
+    llm = Model([])
     s = lp.ComputerSession(desk, llm=llm, policy=ApprovalPolicy("auto"), reads_images=lambda role: True, **FAST)
     s.open()
     turn = s.act("press #1\nclick 500 500")

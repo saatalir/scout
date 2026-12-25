@@ -384,7 +384,7 @@ def test_a_key_step_hands_back_when_the_focus_moved_before_the_keys_are_posted(r
     (routine_dir / "key-only.yaml").write_text(yaml.safe_dump(key_only))
     desk = Desk(NEW, NAME, SAVE)
     desk.focus(NAME.id)
-    desk.then("elements", lambda b: b.focus(NEW.id))             # after the screen was read: the focus moves
+    desk.then("elements", lambda b: b.focus(NEW.id), after=1)    # after both reads around the opening frame
     rec, _, _ = _replay(key_only, desk, {})
     out = tool_results(rec)[1]
     assert not out.get("done"), out

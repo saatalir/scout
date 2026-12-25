@@ -422,7 +422,7 @@ def test_escape_twice_stops_the_run_through_c10_and_lets_go(tmp_path):
 def test_a_turn_waits_for_the_person_and_then_runs_nothing_written_for_the_old_screen():
     b, screen, bus, source, _, clock = local_backend(drive=False)
     assert b.connect().ok
-    s = ComputerSession(b, llm=None, policy=ApprovalPolicy("auto"), coords="pixels",
+    s = ComputerSession(b, llm=Model([]), policy=ApprovalPolicy("auto"), coords="pixels",
                         settings=CaptureSettings(quiet_ms=0, settle_ms=0), clock=lambda: 0.0, sleep=lambda x: None)
     s.open()
     new = next(e for e in s.last.listed.values() if e.name == "New")
@@ -455,7 +455,7 @@ def test_the_whole_path_parse_driver_backend_on_the_bound_app():
     a press goes through the gate and the backend to an accessibility action, the window named is the app's."""
     b, screen, bus, *_ = local_backend(drive=False)
     assert b.connect().ok
-    s = ComputerSession(b, llm=None, policy=ApprovalPolicy("auto"), coords="pixels",
+    s = ComputerSession(b, llm=Model([]), policy=ApprovalPolicy("auto"), coords="pixels",
                         settings=CaptureSettings(quiet_ms=0, settle_ms=0), clock=lambda: 0.0, sleep=lambda x: None)
     first = s.open()
     assert "Send to Bob" not in first.result["elements"] and '"New"' in first.result["elements"]

@@ -86,7 +86,9 @@ class Driver:
     `point "…"`: it returns the line to run instead (the same command with a point), the line itself (point:
     found, nothing to post), or a LineResult that refuses it. A line it replaced is judged on a fresh read, like any
     other, before it runs. `review(line, verdict)` (C7's risk question) may only add a question to the person:
-    the gate applies what it returns (`Gate.decide`), never a removal.
+    the gate applies what it returns (`Gate.decide`), never a removal. `check_screen(situation)` supplies the
+    visual CAPTCHA verdict and the full capture digest. After a risk question both the situation and that
+    digest must still match before input.
 
     A line the person approved is judged again on a fresh read once they answered: it runs only when the answer
     is the same (the same rule and class, the same action, the same elements under every press site and the same
@@ -107,7 +109,7 @@ class Driver:
                  on_denial: Callable[..., Any] | None = None, timeout: float = OP_TIMEOUT,
                  sleep: Callable[[float], Any] | None = None,
                  resolve: Callable[[c.Command, Situation], "c.Command | LineResult"] | None = None,
-                 check_screen: Callable[[Situation], Situation] | None = None,
+                 check_screen: Callable[[Situation], tuple[Situation, bytes | None]] | None = None,
                  review: Callable[..., str | None] | None = None):
         self.backend, self.policy = backend, policy
         self.gate = gate or Gate()
@@ -228,17 +230,19 @@ class Driver:
                 reviewed = answer is not None   # "none" is an extractor answer, None means no question
                 return answer
 
+            pixels = None
             if self.check_screen and self.gate.line(cmd, state["situation"], held).acting:
-                state["situation"] = self.check_screen(state["situation"])
+                state["situation"], pixels = self.check_screen(state["situation"])
                 if renewed():
                     return LineResult(cmd.line, cmd.shown(), "refused", RECONNECTED)
             ruling = self.gate.decide(cmd, state["situation"], self.policy, held=state["held"],
                                       ask_human=ask, on_denial=self.on_denial, review=review if self.review else None)
             if ruling.runs and (asked or reviewed):
                 now = self.read(mapping, source)
+                current_pixels = None
                 if self.check_screen:
-                    now = self.check_screen(now)
-                if ((reviewed and now != state["situation"])
+                    now, current_pixels = self.check_screen(now)
+                if ((reviewed and (now != state["situation"] or current_pixels != pixels))
                         or not self.gate.unchanged(cmd, state["situation"], now, state["held"])):
                     ruling = Ruling(ruling.verdict, False, f"refused: {CHANGED_WHILE_WAITING}")
                 state["situation"] = now
