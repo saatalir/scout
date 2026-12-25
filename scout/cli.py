@@ -856,11 +856,22 @@ def _job_parsers(sub: Any) -> None:
     sv.add_argument("job_id")
 
 
+def _load_env() -> None:
+    """The settings in .env, as a run reads them (never overriding what the environment already says)."""
+    from dotenv import load_dotenv
+    load_dotenv(ROOT / ".env", override=False)
+
+
 def _job_command(command: list[str]) -> list[str]:
     """A job's command, checked as `main` would read it, before anything starts (P0.9: a bad flag found at once, not
-    by a restart). JobError with the fix."""
+    by a restart). JobError with the fix. The settings are read with .env loaded first, as the job's detached run
+    will read them (it inherits them): a value only in .env is checked here too. A new task's approval mode is
+    written into the command (`--approvals`, from the setting when not given), so every attempt and restart of the
+    job carries the mode the person had when they started it."""
     from . import jobs
     from . import routes as routing
+    from .approvals import setting as approvals_setting
+    _load_env()
     cmd = list(command)
     if cmd[:1] == ["--"]:
         cmd = cmd[1:]
@@ -889,6 +900,11 @@ def _job_command(command: list[str]) -> list[str]:
     if desktop == "local":            # C11, rule 18: Scout acts on your own desktop only while you can see it
         raise jobs.JobError("a job runs with no one watching, and Scout acts on your own desktop (--desktop local) "
                             "only while you can see it and take over: run that task by hand")
+    if cmd[0] == "run" and parsed.approvals is None:
+        try:
+            cmd += ["--approvals", approvals_setting()]   # finding N7-1: fixed now, never the environment's later
+        except ValueError as e:
+            raise jobs.JobError(str(e)) from None
     if cmd[0] == "resume" and not parsed.unattended:
         cmd.append("--unattended")    # no terminal: a task waiting for a person is skipped, never resumed
     return cmd
@@ -1306,8 +1322,7 @@ def main(argv: list[str] | None = None) -> int:
 
     from .agent import Scout     # imported late: the model client is not needed for list/show
     from .evidence import normalize_rigor
-    from dotenv import load_dotenv
-    load_dotenv(ROOT / ".env", override=False)
+    _load_env()
     # A new task takes --rigor, else SCOUT_RIGOR, else quick; a resumed one keeps its level unless --rigor is given.
     level = a.rigor or (os.environ.get("SCOUT_RIGOR") if a.cmd == "run" else None)
     try:
@@ -1329,6 +1344,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     from . import engine as engines
     bad_engine = engines.settings_problem()           # V2 N8: before anything is made
+    if not bad_engine:
+        try:
+            bad_engine = engines.engine().conflict()  # one capacity for every run on the engine (review N8-8)
+        except OSError as e:
+            bad_engine = f"the engine's file in SCOUT_HOME cannot be used: {e}"
     if bad_engine:
         print(f"error: {bad_engine}", file=sys.stderr)
         return 2
@@ -1353,6 +1373,8 @@ def main(argv: list[str] | None = None) -> int:
     rec, flags = None, None
     locked = False                                    # the campaign session lock, once this process holds it
     steplog = None
+    on_engine = ExitStack()                           # V2 N8: the run's place on the engine, held to its end
+    admitted = False
     # R10: one try/finally from the campaign session lock to the end, so the lock is released on every path (an
     # early return, an error, Ctrl-C in the startup check), and only after a skip note is written.
     try:
@@ -1428,7 +1450,24 @@ def main(argv: list[str] | None = None) -> int:
             print("error: --app names the app of your own desktop: it needs --desktop local (and a name)",
                   file=sys.stderr)
             return 2
+        from . import jobs
+        if desktop == "local" and os.environ.get(jobs.JOB_ENV):   # C11, rule 18: checked again in the job's run
+            print("error: this run is a job's (no one watching), and Scout acts on your own desktop (--desktop "
+                  "local) only while you can see it and take over: run that task by hand", file=sys.stderr)
+            return 2
         os.environ["SCOUT_DESKTOP"] = desktop
+        if rec is not None:
+            # V2 N8 (review 11): a resume queues for the engine before the startup check, whose probes take slots:
+            # a busy engine is a wait in the queue, never a failed startup check
+            try:
+                on_engine.enter_context(engines.engine().admit(rec.id, queue=True, say=print))
+                admitted = True
+            except engines.EngineBusy as e:
+                if unattended:
+                    return _skip(rec, f"the engine stayed busy: {e}", session, given_settings)
+                print(f"error: task {rec.id}: the engine stayed busy: {e}. Fix: resume it later, or raise "
+                      "SCOUT_ENGINE_QUEUE", file=sys.stderr)
+                return 1
         # Q1: the model server must answer before the first step; for `run` before the record exists.
         _startup["unattended"], _startup["vm_pause"] = bool(unattended), None
         problem = startup_check()
@@ -1453,12 +1492,13 @@ def main(argv: list[str] | None = None) -> int:
             if _slot_refused(a.slot, _browser_goes_tor(routes)):   # S1: before the record exists
                 return 2
             rec = TaskRecord.create(a.objective, routes=routes)
-            from . import jobs
-            jobs.note_task(rec.id)                    # V2 N7: in a job, its restarts resume this task
             rec.slot = a.slot
             rec.desktop, rec.app = desktop, app
             rec.targets = targets or []
+            rec.approvals = task_mode
             given_settings(rec)
+            rec.save()                                # the values fixed per task are on disk before a job can
+            jobs.note_task(rec.id)                    # resume it (V2 N7: its restarts resume this task)
         # a campaign task keeps its session length: a plain `resume` runs its next session
         minutes = session or rec.state.get("campaign", {}).get("session_minutes")
         if minutes:
@@ -1485,7 +1525,8 @@ def main(argv: list[str] | None = None) -> int:
         with ExitStack() as live:
             # V2 N8: the run is on the engine while it runs; a resume that would race the runs already on it queues
             try:
-                live.enter_context(engines.engine().admit(rec.id, queue=a.cmd == "resume", say=print))
+                if not admitted:                      # a new task: on the engine now (a run never queues)
+                    live.enter_context(engines.engine().admit(rec.id, queue=a.cmd == "resume", say=print))
             except engines.EngineBusy as e:
                 if unattended:
                     return _skip(rec, f"the engine stayed busy: {e}", session, given_settings)
@@ -1573,6 +1614,7 @@ def main(argv: list[str] | None = None) -> int:
             campaign.release_lock(rec.dir)
         if steplog is not None:
             steplog.close()
+        on_engine.close()
     _print_result(rec)
     return 0 if rec.status in ("done", "paused", "stopped") else 1
 

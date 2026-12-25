@@ -470,18 +470,35 @@ def terminate(info: dict, *, kill: Callable[[int, int], Any] | None = None,
     return SENT
 
 
+def same_run(info: dict | None, expect: dict) -> bool:
+    """run.json names the run `expect` describes: every key `expect` gives (the run_id, a pid, a start time; V2 N7's
+    jobs pass what jobs.run_identity copies) is the same, whitespace in text aside."""
+    if not info:
+        return False
+
+    def norm(v: Any) -> Any:
+        return " ".join(v.split()) if isinstance(v, str) else v
+    return all(norm(info.get(k)) == norm(v) for k, v in expect.items())
+
+
 def request_stop(rec: Any, *, reason: str | None = None, who_: str | None = None, grace: float = GRACE_SECONDS,
                  wait: bool = True, say: Callable[[str], Any] = lambda line: None,
                  sleep: Callable[[float], Any] = time.sleep, kill: Callable[[int, int], Any] | None = None,
-                 **terminate_kw: Any) -> Outcome:
+                 expect: dict | None = None, **terminate_kw: Any) -> Outcome:
     """Ask the live run of `rec` to stop; StopError when there is none here. Waits up to `grace` for it to end, then
     sends SIGTERM to that exact process (`terminate`) and waits as long again. A process whose identity cannot be
-    verified (no start time recorded) is never signalled: the stop stays cooperative and the wait goes on."""
+    verified (no start time recorded) is never signalled: the stop stays cooperative and the wait goes on.
+    `expect` (V2 N7, a job's stop): the run it is for (its run_id, pid and start time, as jobs.run_identity copies
+    them); a run.json that names another run is refused, and the request written names the run expected (its
+    run_id), so a run started since never takes it."""
     parent = (getattr(rec, "state", None) or {}).get("parent")
     if parent:
         raise StopError(f"task {rec.id} is a part (a sub-agent) of task {parent}: it runs in its parent's process. "
                         f"Stop the parent with `python -m scout stop {parent}`; its parts stop with it")
     info = liveness.read(rec.dir)
+    if expect is not None and not same_run(info, expect):
+        raise StopError(f"task {rec.id}: the run to stop (pid {expect.get('pid')}) is no longer the task's run; "
+                        "another run is not stopped")
     kind, detail = liveness.classify(rec)
     if kind == liveness.UNKNOWN:
         raise StopError(f"task {rec.id} runs on another host ({(info or {}).get('host')}): stop it there with "
