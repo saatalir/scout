@@ -451,6 +451,23 @@ def test_the_driver_ends_the_turn_when_a_read_comes_from_another_connection():
     assert not [e for e in f.posted if isinstance(e, ev.Text)]
 
 
+def test_replay_rechecks_the_connection_after_a_note():
+    f = FakeBackend(elements=[b.Element(1, "entry", "Box", rect=(0, 0, 100, 30), focused=True)])
+    f.generation = 1
+    real = f.elements
+
+    def elements(timeout=10.0):
+        f.generation += 1
+        return real(timeout)
+
+    f.elements = elements
+    turn = c.parse('note "ready"\ntype "x"', coords="pixels", size=(1280, 800), elements=b.table(list(f.table.values())))
+    out = Driver(f, ApprovalPolicy("auto"), sleep=lambda s: None).run(
+        turn.runnable, ev.Mapping.identity(1280, 800), expect=lambda cmd, situation: None)
+    assert not out.ok and RECONNECTED in out.text()
+    assert not [e for e in f.posted if isinstance(e, ev.Text)]
+
+
 def test_an_action_on_a_renewed_connection_is_refused_by_the_pin(vm):
     bk = vm.backend()
     assert bk.post([ev.KeyDown("shift")], 10).ok and bk.generation == 1

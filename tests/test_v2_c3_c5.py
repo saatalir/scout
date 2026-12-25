@@ -2079,6 +2079,18 @@ def test_a_refused_release_on_the_control_it_went_down_on_is_not_delivered_there
     assert ups and not any(_inside(SEND, p) for p in ups)
 
 
+def test_replay_refusal_cancels_the_hold_off_the_original_control():
+    f = fake(NEXT, SEND)
+    t = c.parse(f"move {centre(NEXT)}\nhold mouse\nrelease mouse", coords="pixels", size=(W, H),
+                elements=table(NEXT, SEND))
+    r = Driver(f, ApprovalPolicy("auto"), sleep=lambda s: None).run(
+        t.runnable, f.frame.mapping,
+        expect=lambda cmd, situation: "replay mismatch" if isinstance(cmd, c.ReleaseMouse) else None)
+    assert [x.status for x in r.turn.lines] == ["done", "done", "refused"]
+    ups = _pointer_at_each_up(f)
+    assert len(ups) == 1 and not _inside(NEXT, ups[0])
+
+
 def test_an_unrefused_hold_still_lets_go_where_it_went_down():
     """R1: with nothing refused and the control unchanged, letting go at the end of the turn moves back to where the
     button went down, as before."""

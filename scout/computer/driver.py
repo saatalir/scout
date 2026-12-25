@@ -163,6 +163,13 @@ class Driver:
             return now.free_spot(down) or state["spare"]
 
         def before(cmd: c.Command) -> "LineResult | c.Command | None":
+            # Replay and target resolution can refuse a line before the gate sees it.
+            result = prepare(cmd)
+            if isinstance(result, LineResult) and self.executor.held.buttons:
+                state["refused_held"] = True
+            return result
+
+        def prepare(cmd: c.Command) -> "LineResult | c.Command | None":
             if pin is not None:
                 pin(None)
             previous = state["previous"]
@@ -190,6 +197,8 @@ class Driver:
             if expect is not None:
                 if isinstance(previous, REUSES_TABLE) and replaced is None:
                     state["situation"] = self.read(mapping, source)      # the screen as it is now
+                    if renewed():
+                        return LineResult(cmd.line, cmd.shown(), "refused", RECONNECTED)
                 why = expect(cmd, state["situation"])
                 if why:
                     return LineResult(cmd.line, cmd.shown(), "refused", why)
@@ -223,8 +232,6 @@ class Driver:
                     state["spare"], state["down"] = spot, state["situation"].at_screen(held.pointer)
             rulings.append(ruling)
             if not ruling.runs:
-                if held.buttons:
-                    state["refused_held"] = True
                 return LineResult(cmd.line, cmd.shown(), "refused", ruling.how)
             if pin is not None:
                 pin(state["situation"].generation)     # its input goes only on the connection it was judged on
