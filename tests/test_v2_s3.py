@@ -14,9 +14,11 @@ import struct
 import threading
 import time
 import zlib
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote
 
+import httpx
 import pytest
 import yaml
 
@@ -286,8 +288,23 @@ def fills(monkeypatch):
     return done
 
 
+@contextmanager
+def echoing_files(tor: bool = False):
+    """test_phase1's mock server, and a text file that echoes the user name and the password (F3 review)."""
+    from test_phase1 import handler
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/notes.txt":
+            return httpx.Response(200, text=f"Signed in as {USER} with {PASSWORD} today.\nTide notes follow.\n"
+                                            + "High water 06:12, low water 12:30.\n" * 20,
+                                  headers={"content-type": "text/plain; charset=utf-8"})
+        return handler(request)
+    with httpx.Client(transport=httpx.MockTransport(serve), follow_redirects=True) as c:
+        yield c
+
+
 def task(port: int, steps: list, *, rigor: str = "quick", approvals: str = "ask", tor: bool = False,
-         ask=lambda summary: False) -> TaskRecord:
+         ask=lambda summary: False, client_factory=None) -> TaskRecord:
     from test_browser_tools import Fake
     from test_phase1 import call, mock_client
     from scout.resilience import RetryPolicy
@@ -295,7 +312,7 @@ def task(port: int, steps: list, *, rigor: str = "quick", approvals: str = "ask"
     rec.state["rigor"] = rigor
     script = [[call(name, **args)] for name, args in steps] + [[call("finish", report="[done] signed in")]]
     return scout.agent.Scout(
-        rec, llm=Fake(script), client_factory=mock_client, browser_profile="s3-test",
+        rec, llm=Fake(script), client_factory=client_factory or mock_client, browser_profile="s3-test",
         approvals=ApprovalPolicy(approvals), ask_approval=ask,
         model_policy=RetryPolicy(attempts=2, base=0, sleep=lambda s: None), verify=False).run()
 
@@ -852,8 +869,12 @@ def test_every_secret_used_is_scrubbed_from_everything_recorded_or_shown(site, f
     screenshot masks the e-mail and code fields."""
     add_entry()
     rec = task(site, [("browser_open", {"url": url(site, "/echo")}), ("sign_in", {}), ("browser_read", {}),
-                      ("browser_screenshot", {}), ("hand_to_human", {"reason": "Check the account page."})],
-               rigor="standard")
+                      ("browser_screenshot", {}),
+                      # F3 review: a file that echoes them, filed under another title: its proof quotes the file
+                      ("save_to_library", {"title": "Quarterly tide tables", "kind": "other",
+                                           "url": "https://files.example.org/notes.txt", "expected_kind": "text"}),
+                      ("hand_to_human", {"reason": "Check the account page."})],
+               rigor="standard", client_factory=echoing_files)
     assert results(rec)[0] == {"signed_in": True}
     assert Site.last_code and Site.last_code in codes_now()
     assert any("/echo/account?" in x[2] and quote(PASSWORD) in x[2] for x in Site.seen), "the site echoed them"
@@ -865,6 +886,12 @@ def test_every_secret_used_is_scrubbed_from_everything_recorded_or_shown(site, f
         assert not any(re.search(rf"(?<!\d){c}(?!\d)", text) for c in codes_now())
     [read] = contents(rec, "browser_read")
     assert "[secret]" in read                            # the page's text and URL carried them: scrubbed
+    [saved] = results(rec, "save_to_library")           # the proof's flag quoted the file's opening: scrubbed
+    assert saved["saved"] and saved["proof"]["checks"] == {"title": "disagrees"}
+    assert "[secret]" in json.dumps(saved["proof"]["flags"])
+    [md] = [Path(f) for f in rec.files]
+    proof_text = md.read_text()                          # the item's Markdown (its file is stored as it is)
+    assert "[secret]" in proof_text and not any(x in proof_text for x in secrets if not x.isdigit())
     assert rec.status == "needs_human" and "[secret]" in rec.handoffs[0]["url"]
     assert list((rec.dir / "evidence").glob("*.md"))
     shot = next((rec.dir / "screenshots").glob("*.png")).read_bytes()
