@@ -520,8 +520,8 @@ def resume_argv(job: dict) -> list[str] | None:
 def run_limit_minutes() -> float | None:
     """In a job's run (JOB_ENV set): the minutes left before the job's deadline, less the grace and the kill wait,
     so the run writes its report before the job ends it (the CLI passes it to the run as a hard limit: it bounds
-    the run's own budget and its stretch, and never lengthens it). None outside a job, or when the job's record
-    cannot be read."""
+    the run's own budget and its stretch, and never lengthens it); 0 when nothing is left. None outside a job, or
+    when the job's record cannot be read."""
     job_id = os.environ.get(JOB_ENV, "")
     if not job_id:
         return None
@@ -531,7 +531,7 @@ def run_limit_minutes() -> float | None:
             - float(job.get("kill_wait") or KILL_WAIT_SECONDS)
     except (JobError, KeyError, TypeError, ValueError, OSError):
         return None
-    return max(0.5, left / 60)
+    return max(0.0, left) / 60          # never more than is left (no floor: a floor would pass the deadline)
 
 
 def outcome_of(job: dict, exit_code: int | None, pid: int) -> Outcome:

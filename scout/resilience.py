@@ -263,7 +263,11 @@ class Deadline:
         return self.remaining() <= 0
 
     def fraction_used(self) -> float:
-        return 0.0 if self.seconds is None else min(1.0, (self.clock() - self.started) / self.seconds)
+        if self.seconds is None:
+            return 0.0
+        if self.seconds <= 0:                   # no time at all (a job's run with nothing left): all of it used
+            return 1.0
+        return min(1.0, (self.clock() - self.started) / self.seconds)
 
     def check(self, what: str = "task") -> None:
         if self.expired:

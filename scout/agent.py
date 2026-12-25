@@ -2156,7 +2156,9 @@ class Scout:
         d = self.deadline
         if d.seconds is None:
             return
-        if self.session_minutes:                       # the session's box
+        if self.session_minutes:                       # the session's box, within the person's cap when given
+            if cap_minutes is not None and not self.rec.state.get("parent"):
+                d.seconds = min(d.seconds, cap_minutes * 60)
             d.cap = d.seconds
         elif self.rec.state.get("parent"):             # a sub-agent: up to what its parent left for parts
             d.cap = max(d.seconds, cap_minutes * 60) if cap_minutes is not None else d.seconds * engines.STRETCH_MAX

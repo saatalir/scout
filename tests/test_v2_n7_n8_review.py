@@ -355,3 +355,33 @@ def test_the_startup_abilities_probe_waits_for_the_engine_only_for_a_call_it_mak
         assert r.status == "WARN" and "EngineBusy" in r.detail       # a busy engine: the fallbacks, not a FAIL
     assert len(gw.asked) == asked
 
+
+
+# -- 12: no cap calculation passes the budget asked for ---------------------------------------------------------------
+
+def test_a_session_within_a_smaller_task_cap_takes_the_smaller(monkeypatch):
+    from scout.agent import Scout
+    from test_phase1 import FakeLLM, mock_client
+    s = Scout(TaskRecord.create("x", tor=False), llm=FakeLLM([]), client_factory=mock_client, session_minutes=60,
+              task_cap_minutes=5)
+    assert s.deadline.seconds == s.deadline.cap == 300
+    s = Scout(TaskRecord.create("y", tor=False), llm=FakeLLM([]), client_factory=mock_client, session_minutes=10,
+              task_cap_minutes=50)
+    assert s.deadline.seconds == s.deadline.cap == 600
+
+
+def test_a_job_s_run_gets_no_more_than_the_time_left(monkeypatch):
+    job = a_job(deadline_at=time.time() + 9 + 60 + 5, limits={**QUICK, "grace": 60.0}, kill_wait=5.0)
+    monkeypatch.setenv(jobs.JOB_ENV, job["id"])
+    assert 0 < jobs.run_limit_minutes() * 60 <= 9
+    jobs.update(job["id"], lambda j: j.__setitem__("deadline_at", time.time() + 10))
+    assert jobs.run_limit_minutes() == 0
+
+
+def test_a_run_with_no_time_left_ends_short_and_never_crashes():
+    from scout.agent import Scout
+    from test_phase1 import FakeLLM, mock_client
+    rec = Scout(TaskRecord.create("x", tor=False), llm=FakeLLM([]), client_factory=mock_client,
+                hard_limit_minutes=0.0).run()
+    assert rec.pause_reason == "wall" and rec.status != "running"     # out of time: the job's ended-short
+    assert jobs.judge(jobs.Outcome(1, rec.status, rec.pause_reason)).name == "ended-short"
