@@ -2258,3 +2258,37 @@ def test_the_linear_substitution_check_reads_as_freefalls_pattern():
                                           for _ in range(20000)]
     wrong = [t for t in texts if bool(full.search(t)) != g._fetched_script(t)]
     assert not wrong, wrong[:10]
+
+
+def _with_text(png: bytes, n: int) -> bytes:
+    """The PNG with a tEXt chunk of its own after IHDR: the same pixels, other bytes."""
+    import struct
+    import zlib
+    data = b"Comment\x00frame " + str(n).encode()
+    chunk = struct.pack(">I", len(data)) + b"tEXt" + data + struct.pack(">I", zlib.crc32(b"tEXt" + data))
+    return png[:33] + chunk + png[33:]
+
+
+def test_a_blinking_cursor_settles_whatever_the_png_bytes_say():
+    """R11: each frame carries another tEXt chunk; the two pixel states are compared decoded."""
+    off_img, on_img = picture(1280, 800), picture(1280, 800, boxes=[(300, 200, 8, 16, (0, 0, 0))])
+    frames = [Frame(_with_text(cap.encode(on_img if i % 2 == 0 else off_img), i), 1280, 800) for i in range(40)]
+    fake = FakeBackend()
+    fake.frame = frame_of(off_img)
+    c5, clock = capturer(fake, poll_ms=100, quiet_ms=300, settle_ms=3000)
+    c5.frame()
+    fake.show(*frames)
+    shot = c5.frame()
+    assert shot.settled and clock.t < 1.5
+
+
+def test_a_capture_region_that_moves_is_never_taken_for_a_blink():
+    """R11: the same two pictures, but every other frame mapped elsewhere on the screen: not a blinking cursor."""
+    off_img, on_img = picture(1280, 800), picture(1280, 800, boxes=[(300, 200, 8, 16, (0, 0, 0))])
+    r1, r2 = (0.0, 0.0, 1280.0, 800.0), (1280.0, 0.0, 1280.0, 800.0)
+    fake = FakeBackend()
+    fake.frame = frame_of(off_img, region=r1)
+    c5, clock = capturer(fake, poll_ms=100, quiet_ms=300, settle_ms=1000)
+    c5.frame()
+    fake.show(*([frame_of(on_img, region=r1), frame_of(off_img, region=r2)] * 20))
+    assert not c5.frame().settled
