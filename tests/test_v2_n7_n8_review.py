@@ -192,3 +192,86 @@ def test_a_resume_job_records_the_task_id_even_after_an_option(plan):
     job = final(job["id"])
     assert job["state"] == "done" and len(job["attempts"]) == 1, job
     assert TaskRecord.load(rec.id).status == "done"
+
+
+# -- 8: one capacity for every process on the engine ------------------------------------------------------------------
+
+def test_two_processes_with_different_slot_settings_share_one_capacity(tmp_path, monkeypatch):
+    monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "1")
+    one = engines.Engine(tmp_path)
+    with one.slot("run-a"):
+        monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "2")         # another process, set otherwise
+        two = engines.Engine(tmp_path)
+        assert two.slots() == 1
+        with pytest.raises(engines.EngineBusy):
+            with two.slot("run-b", wait=0.2):
+                pass
+        assert "SCOUT_ENGINE_SLOTS=1" in two.conflict()
+        assert one.in_flight() == 1
+    assert two.conflict() is None                               # nothing on the engine: any setting goes
+    with two.slot("run-b"):
+        monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "1")
+        with pytest.raises(engines.EngineBusy):                 # the one-slot process never makes it two
+            with one.slot("run-a", wait=0.2):
+                pass
+
+
+def test_a_run_whose_slot_setting_conflicts_with_the_engine_in_use_is_refused(monkeypatch, stub_scout, capsys):
+    monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "1")
+    with engines.engine().slot("another run"):
+        monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "3")
+        assert cli.main(["run", "x", "--no-tor"]) == 2
+    assert "SCOUT_ENGINE_SLOTS=1" in capsys.readouterr().err and not stub_scout.made
+
+
+# -- 9: a dead run's ticket under this process's pid -----------------------------------------------------------------
+
+def test_a_ticket_with_this_pid_and_another_start_time_is_a_dead_run_s(tmp_path, monkeypatch):
+    monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "1")
+    eng = engines.Engine(tmp_path)
+    with eng._state() as st:
+        st["runs"].append({"pid": os.getpid(), "started": "Mon Jan  1 00:00:00 2001", "host": liveness.host(),
+                           "task": "a dead run", "id": "run-old"})
+        st["holders"].append({"pid": os.getpid(), "started": "Mon Jan  1 00:00:00 2001", "host": liveness.host(),
+                              "thread": threading.get_ident(), "run": "a dead run", "id": "old-1"})
+    with eng.admit("t", queue=True, wait=0.5):
+        with eng.slot("t", wait=0.5) as grant:
+            assert grant.slots == 1
+    with eng._state() as st:
+        assert not st["runs"] and not st["holders"]
+
+
+# -- 10: a stuck holder of the file's lock never stretches a wait ------------------------------------------------------
+
+@pytest.mark.parametrize("what", ["slot", "admit"])
+def test_the_wait_is_bounded_while_another_process_holds_the_file_lock(tmp_path, monkeypatch, what):
+    monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "1")
+    eng = engines.Engine(tmp_path)
+    eng.in_flight()                                             # the files exist
+    held, release = threading.Event(), threading.Event()
+
+    def stuck():
+        with open(tmp_path / engines.LOCK, "a+") as f:          # its own open file: another holder to flock
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            held.set()
+            release.wait(10)
+            fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    t = threading.Thread(target=stuck, daemon=True)
+    t.start()
+    held.wait(5)
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(engines.EngineBusy):
+            if what == "slot":
+                with eng.slot("run-a", wait=0.05):
+                    pass
+            else:
+                with eng.admit("t", queue=True, wait=0.05):
+                    pass
+        assert time.monotonic() - t0 < 0.05 + engines.CLEANUP_SECONDS + 0.5 * SLOW
+    finally:
+        release.set()
+        t.join(5)
+    assert eng.in_flight() == 0
+    with eng._state() as st:
+        assert not st["waiting"] and not st["queue"] and not st["runs"]

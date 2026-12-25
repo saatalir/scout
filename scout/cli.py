@@ -1344,6 +1344,11 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     from . import engine as engines
     bad_engine = engines.settings_problem()           # V2 N8: before anything is made
+    if not bad_engine:
+        try:
+            bad_engine = engines.engine().conflict()  # one capacity for every run on the engine (review N8-8)
+        except OSError as e:
+            bad_engine = f"the engine's file in SCOUT_HOME cannot be used: {e}"
     if bad_engine:
         print(f"error: {bad_engine}", file=sys.stderr)
         return 2

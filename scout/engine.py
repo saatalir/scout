@@ -44,6 +44,8 @@ SUB_PARALLEL_DEFAULT = 2       # before any turn was measured
 POLL_FIRST, POLL_MAX = 0.01, 0.25   # a waiting call looks again after this, growing to at most this
 ALIVE_SECONDS = 2.0            # another process's liveness (a `ps`) is asked again after this
 SERVED_KEPT = 200              # runs remembered for fairness
+LOCK_POLL = 0.005              # a timed wait for the file's lock looks again after this
+CLEANUP_SECONDS = 2.0          # how long taking a ticket back (after EngineBusy) may wait for the file's lock
 
 
 class EngineBusy(Exception):
@@ -52,6 +54,10 @@ class EngineBusy(Exception):
     def __init__(self, message: str, waited: float):
         super().__init__(message)
         self.waited = waited
+
+
+class _LockBusy(Exception):
+    """The engine file's lock was not free before the deadline (another process holds it, maybe stuck)."""
 
 
 # -- the settings ---------------------------------------------------------------------------------------------------
@@ -142,6 +148,11 @@ def _next() -> int:
         return next(_counter)
 
 
+# Tickets of this process given up (EngineBusy) that could not be taken out of the file then (its lock was not
+# free): never alive, so whoever holds the lock next drops them.
+_abandoned: set[str] = set()
+
+
 def _own() -> dict:
     return {"pid": os.getpid(), "started": liveness.own_start(), "host": liveness.host()}
 
@@ -150,8 +161,14 @@ def _entry_alive(e: dict) -> bool:
     """A ticket's process (and, in this process, its thread) is still there. Another host's: kept (unknown)."""
     if e.get("host") != liveness.host():
         return True
+    if e.get("id") in _abandoned:
+        return False
     pid = e.get("pid")
     if pid == os.getpid():
+        # this pid, but another process if it started at another time (a dead run's ticket, its pid reused by us)
+        mine, theirs = liveness.own_start(), " ".join(str(e.get("started") or "").split())
+        if mine and theirs and theirs != mine:
+            return False
         thread = e.get("thread")
         return thread is None or any(t.ident == thread for t in threading.enumerate())
     if not liveness.pid_exists(pid):
@@ -195,12 +212,30 @@ class Engine:
         from .config import scout_home
         return scout_home()
 
+    @staticmethod
+    def _lock(fd: int, deadline: float | None) -> None:
+        """The file's lock; with a deadline (time.monotonic()), _LockBusy once it passes (one try at least)."""
+        if deadline is None:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            return
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise _LockBusy() from None
+                time.sleep(min(LOCK_POLL, left))
+
     @contextmanager
-    def _state(self) -> Iterator[dict]:
+    def _state(self, deadline: float | None = None) -> Iterator[dict]:
+        """The shared state, under the file's lock. `deadline` (time.monotonic()): _LockBusy when the lock is not
+        free by then, so a process stuck holding it never stretches a wait past its setting."""
         folder = self.folder
         folder.mkdir(parents=True, exist_ok=True)
         with open(folder / LOCK, "a+") as f:
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+            self._lock(f.fileno(), deadline)
             try:
                 try:
                     state = json.loads((folder / FILE).read_text())
@@ -231,17 +266,55 @@ class Engine:
             state[k] = [e for e in state[k] if isinstance(e, dict) and _entry_alive(e)]
 
     # -- how many ----------------------------------------------------------------------------------------------------
-    def slots(self, state: dict | None = None) -> int:
-        given = setting("SCOUT_ENGINE_SLOTS")
-        if given is not None:
-            return given
-        if state is None:
-            with self._state() as st:
-                return self.slots(st)
+    # One capacity for every process (finding N8-8): a ticket or run taken with SCOUT_ENGINE_SLOTS set carries it
+    # (`set`), and while any such entry is live the smallest of them is the capacity for everyone; otherwise the
+    # setting of the process asking, else what the fingerprint reported, else DEFAULT_SLOTS. A run whose own
+    # setting differs from the capacity in use is refused before it starts (`conflict`).
+    @staticmethod
+    def _pins(state: dict) -> list[int]:
+        return [e["set"] for k in ("holders", "waiting", "runs", "queue") for e in state[k]
+                if isinstance(e.get("set"), int) and not isinstance(e.get("set"), bool) and 1 <= e["set"] <= 64]
+
+    @staticmethod
+    def _auto(state: dict) -> int:
         reported = (state.get("reported") or {}).get("slots")
         if isinstance(reported, int) and not isinstance(reported, bool) and 1 <= reported <= 64:
             return reported
         return DEFAULT_SLOTS
+
+    def slots(self, state: dict | None = None) -> int:
+        if state is None:
+            with self._state() as st:
+                return self.slots(st)
+        pins = self._pins(state)
+        if pins:
+            return min(pins)
+        given = setting("SCOUT_ENGINE_SLOTS")
+        return given if given is not None else self._auto(state)
+
+    def conflict(self) -> str | None:
+        """This process's SCOUT_ENGINE_SLOTS against the capacity the runs on the engine use now: the problem and the
+        fix when they differ (the CLI refuses the run), else None."""
+        given = setting("SCOUT_ENGINE_SLOTS")
+        if given is None:
+            return None
+        with self._state() as st:
+            live = st["holders"] + st["waiting"] + st["runs"] + st["queue"]
+            if not live:
+                return None
+            pins = self._pins(st)
+            in_use = min(pins) if pins else self._auto(st)
+            on = sorted({str(e.get("task") or e.get("run") or "?") for e in live})
+        if given == in_use:
+            return None
+        return (f"SCOUT_ENGINE_SLOTS={given}, but the engine is in use with {in_use} slot(s) (by {', '.join(on)}). "
+                f"Fix: set SCOUT_ENGINE_SLOTS={in_use} (or leave it empty when it was reported), or wait until those "
+                "runs end")
+
+    @staticmethod
+    def _pin(entry: dict) -> dict:
+        given = setting("SCOUT_ENGINE_SLOTS")
+        return {**entry, "set": given} if given is not None else entry
 
     def report_slots(self, n: Any) -> None:
         """What the Strata fingerprint says (`total_slots`), for every process on this machine."""
@@ -282,16 +355,21 @@ class Engine:
                 self._local.depth -= 1
             return
         limit = setting("SCOUT_ENGINE_WAIT") if wait is None else wait
-        ticket = {**_own(), "thread": threading.get_ident(), "run": str(run or ""),
-                  "id": f"{os.getpid()}-{threading.get_ident()}-{_next()}", "asked": round(time.time(), 3)}
+        ticket = self._pin({**_own(), "thread": threading.get_ident(), "run": str(run or ""),
+                            "id": f"{os.getpid()}-{threading.get_ident()}-{_next()}", "asked": round(time.time(), 3)})
         t0 = time.monotonic()
-        with self._state() as st:
-            st["seq"] = int(st.get("seq") or 0) + 1
-            ticket["seq"] = st["seq"]
-            st["waiting"].append(ticket)
-            self._grant(st)
-            granted = any(e.get("id") == ticket["id"] for e in st["holders"])
-            slots = self.slots(st)
+        deadline = t0 + limit                   # one absolute deadline: the file's lock, every grant (finding N8-10)
+        try:
+            with self._state(deadline) as st:
+                st["seq"] = int(st.get("seq") or 0) + 1
+                ticket["seq"] = st["seq"]
+                st["waiting"].append(ticket)
+                self._grant(st)
+                granted = any(e.get("id") == ticket["id"] for e in st["holders"])
+                slots = self.slots(st)
+        except _LockBusy:
+            waited = time.monotonic() - t0
+            raise EngineBusy(self._busy_text(waited), waited) from None
         at_once = granted                       # no wait at all: nothing lost (the file's own lock is not a wait)
         poll = POLL_FIRST
         me = threading.get_ident()
@@ -305,14 +383,19 @@ class Engine:
                     raise EngineBusy(self._busy_text(waited), waited)
                 self.sleep(min(poll, max(0.0, limit - waited)))
                 poll = min(POLL_MAX, poll * 1.5)
-                with self._state() as st:
-                    if not any(e.get("id") == ticket["id"] for e in st["waiting"] + st["holders"]):
-                        st["waiting"].append(ticket)     # dropped (a damaged file was rebuilt): asked again
-                    self._grant(st)
-                    granted = any(e.get("id") == ticket["id"] for e in st["holders"])
-                    slots = self.slots(st)
+                try:
+                    with self._state(deadline) as st:
+                        if time.monotonic() > deadline:
+                            continue                     # the wait is over: no grant now (raised above)
+                        if not any(e.get("id") == ticket["id"] for e in st["waiting"] + st["holders"]):
+                            st["waiting"].append(ticket)     # dropped (a damaged file was rebuilt): asked again
+                        self._grant(st)
+                        granted = any(e.get("id") == ticket["id"] for e in st["holders"])
+                        slots = self.slots(st)
+                except _LockBusy:
+                    continue                             # the deadline passed waiting for the lock: raised above
         except BaseException:
-            self._drop(ticket["id"])
+            self._give_back(ticket["id"])
             raise
         finally:
             with _queued_lock:
@@ -324,16 +407,29 @@ class Engine:
             self._local.depth = 0
             self._drop(ticket["id"])
 
-    def _drop(self, ticket_id: str) -> None:
-        with self._state() as st:
+    def _drop(self, ticket_id: str, deadline: float | None = None) -> None:
+        with self._state(deadline) as st:
             st["waiting"] = [e for e in st["waiting"] if e.get("id") != ticket_id]
             st["holders"] = [e for e in st["holders"] if e.get("id") != ticket_id]
             self._grant(st)
 
+    def _give_back(self, ticket_id: str) -> None:
+        """Take a ticket back after EngineBusy or an interruption, waiting at most CLEANUP_SECONDS for the lock: a
+        ticket left in the file is marked abandoned, never alive, and dropped by whoever holds the lock next."""
+        _abandoned.add(ticket_id)
+        try:
+            self._drop(ticket_id, time.monotonic() + CLEANUP_SECONDS)
+        except _LockBusy:
+            pass
+
     def _busy_text(self, waited: float) -> str:
-        with self._state() as st:
-            runs = sorted({e.get("run") or "?" for e in st["holders"]})
-            slots = self.slots(st)
+        try:
+            with self._state(time.monotonic() + CLEANUP_SECONDS) as st:
+                runs = sorted({e.get("run") or "?" for e in st["holders"]})
+                slots = self.slots(st)
+        except _LockBusy:
+            return (f"the engine was busy for {waited:.0f} s (its file's lock, {self.folder / LOCK}, was held by "
+                    "another process all that time); SCOUT_ENGINE_WAIT is how long a call waits")
         return (f"the engine was busy for {waited:.0f} s ({slots} slot(s), held by {', '.join(runs) or 'nobody now'}); "
                 "SCOUT_ENGINE_WAIT is how long a call waits")
 
@@ -344,24 +440,37 @@ class Engine:
         """The run of `task` is on the engine for the block. `queue` (a resume): while as many runs as the slots are
         on it, wait in turn, at most `wait` seconds (default SCOUT_ENGINE_QUEUE); EngineBusy then."""
         limit = setting("SCOUT_ENGINE_QUEUE") if wait is None else wait
-        ticket = {**_own(), "task": str(task), "id": f"run-{os.getpid()}-{_next()}", "asked": round(time.time(), 3)}
+        ticket = self._pin({**_own(), "task": str(task), "id": f"run-{os.getpid()}-{_next()}",
+                            "asked": round(time.time(), 3)})
         t0 = time.monotonic()
+        deadline = t0 + limit                   # one absolute deadline: the file's lock, every admission (N8-10)
         told = False
+        on: list = []
+        slots = DEFAULT_SLOTS
+        tries = 0
         try:
             while True:
-                with self._state() as st:
-                    mine = [e for e in st["queue"] if e.get("id") == ticket["id"]]
-                    first = not st["queue"] or (st["queue"][0].get("id") == ticket["id"])
-                    if not queue or (len(st["runs"]) < self.slots(st) and first):
-                        st["queue"] = [e for e in st["queue"] if e.get("id") != ticket["id"]]
-                        st["runs"].append({**ticket, "admitted": round(time.time(), 3)})
-                        break
-                    if not mine:
-                        st["queue"].append(ticket)
-                    ahead = [e.get("task") for e in st["queue"]][:[e.get("id") for e in st["queue"]].index(
-                        ticket["id"])]
-                    on = [e.get("task") for e in st["runs"]]
-                    slots = self.slots(st)
+                tries += 1
+                try:
+                    with self._state(deadline) as st:
+                        mine = [e for e in st["queue"] if e.get("id") == ticket["id"]]
+                        first = not st["queue"] or (st["queue"][0].get("id") == ticket["id"])
+                        late = tries > 1 and time.monotonic() > deadline
+                        if not late and (not queue or (len(st["runs"]) < self.slots({**st, "runs": st["runs"] +
+                                                                                       [ticket]}) and first)):
+                            st["queue"] = [e for e in st["queue"] if e.get("id") != ticket["id"]]
+                            st["runs"].append({**ticket, "admitted": round(time.time(), 3)})
+                            break
+                        if not mine:
+                            st["queue"].append(ticket)
+                        ahead = [e.get("task") for e in st["queue"]][:[e.get("id") for e in st["queue"]].index(
+                            ticket["id"])]
+                        on = [e.get("task") for e in st["runs"]]
+                        slots = self.slots(st)
+                except _LockBusy:              # the deadline passed while another process held the file's lock
+                    waited = time.monotonic() - t0
+                    raise EngineBusy(f"the engine's file lock ({self.folder / LOCK}) was held by another process for "
+                                     f"{waited:.0f} s; SCOUT_ENGINE_QUEUE is how long a resume waits", waited) from None
                 if not told:
                     say(f"Task {task}: queued for the engine ({slots} slot(s); on it: {', '.join(on) or '-'}"
                         + (f"; ahead: {', '.join(ahead)}" if ahead else "") + f"); waits up to {limit / 60:.0f} min")
@@ -373,8 +482,12 @@ class Engine:
                                      "waits", waited)
                 self.sleep(min(POLL_MAX * 4, max(0.0, limit - waited)))
         except BaseException:
-            with self._state() as st:
-                st["queue"] = [e for e in st["queue"] if e.get("id") != ticket["id"]]
+            _abandoned.add(ticket["id"])
+            try:
+                with self._state(time.monotonic() + CLEANUP_SECONDS) as st:
+                    st["queue"] = [e for e in st["queue"] if e.get("id") != ticket["id"]]
+            except _LockBusy:
+                pass                            # abandoned: never alive, dropped by whoever holds the lock next
             raise
         if told:
             say(f"Task {task}: the engine has room now (after {time.monotonic() - t0:.0f} s)")
