@@ -3,8 +3,10 @@ task that holds only what is missing: the targets without an outcome (N6: those 
 the open leads (N4), or, for a task without targets or leads, the parts its report marked not done. It carries the
 denial hints (Q8: `hints.carry`) and the route log (`CARRIED_STATE`: the hosts that refused, so they are not asked
 again), keeps the old task's values fixed per task (the Tor choice, the approval mode, the site profile, the desktop,
-the rigor), and names what the old task filed so it is never fetched again. The two tasks name each other in their
-records: `state["completes"]` in the new one, `state["completed_by"]` in the old one.
+the rigor; the site profile its browser last moved to), and names what the old task filed so it is never fetched
+again; an open lead whose thing is filed by now (by the task or in the library) is closed, not carried. The two tasks
+name each other in their records: `state["completes"]` in the new one, `state["completed_by"]` in the old one. All of
+it happens under the old task's lock, and the new record is published only whole and linked (`make`, `_recover`).
 
 Then the new task runs as `resume` runs it (the same startup check, liveness, lock and gates); `--create-only`
 makes the record and stops.

@@ -4,9 +4,10 @@ it is read; an error names the file, the entry and the fix, and nothing is made.
 
 The report then gives exactly one outcome per target, computed in code from the task record (never from what the
 model wrote): `filed` (the library item; also an item the library already held), `negative` (an outage to retry,
-or a proven absence: N4's negatives) or `lead` (N4's open lead and its reason). A target with no outcome is a lead
-"not tried", written into the record (`settle`) so `scout complete` (N5) carries it. Each outcome names the route the
-task used.
+or a proven absence of every identifier the target has: N4's negatives) or `lead` (N4's open lead and its reason). A
+target with no outcome is a lead "not tried", written into the record (`settle`, which never changes a lead that was
+tried) so `scout complete` (N5) carries it. Each outcome names the route the file or the failure came by (N1's
+verdicts), when the record says.
 
 A target file:
 
@@ -19,7 +20,8 @@ A target file:
         citation: "Hydrogen blending in gas grids, IEA report 2021, doi:10.1787/abcd"   # free text: ids read from it
 
 Tables: FIELDS (an entry's fields: a new one is one entry), CITATION_FIELDS (the fields of a citation mapping),
-MATCHES (how a target is recognised in an item or a lead: the shared identifiers decide, then the URL, then the title).
+`matches` (how a target is recognised in an item, a library entry or a lead: an explicit conflict says no, then the
+shared identifiers decide, then the URL, then the title).
 """
 
 from __future__ import annotations
