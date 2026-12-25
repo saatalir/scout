@@ -119,6 +119,7 @@ def vm(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}/usr/bin{os.pathsep}/bin")
     monkeypatch.setenv("FAKE_PODMAN_DIR", str(state))
     monkeypatch.setenv("FAKE_SSH_ARGV", str(argv_log))
+    monkeypatch.setenv("FAKE_SSH_HOME", str(tmp_path / "vm-home"))     # the VM's home (its VPN lock): never ours
     monkeypatch.setenv("FAKE_VPN_SAYS", "ok")
     monkeypatch.setenv("FAKE_VM_LOCATION", DE)
     monkeypatch.delenv("SCOUT_VPN_REGION", raising=False)
@@ -469,11 +470,36 @@ def test_any_when_nothing_is_known_then_fixed_from_the_country_gluetun_reports(v
     c = vpn.choose(rec, vm.host)
     assert (c.region, c.rule) == (None, "any")
     notes = []
-    assert vpn.ready(rec, vm.host, notes.append) is None                  # the automatic container connected
-    assert vm.running() == ["scout-vpn-auto"]
+    assert vpn.ready(rec, vm.host, notes.append) == "DE Frankfurt"     # the automatic one told where; then its own
+    assert vm.running() == ["scout-vpn-auto", "scout-vpn-de-frankfurt"]
     assert rec.vpn_region == "DE Frankfurt" and rec.state["vpn_region"]["rule"] == "any"
     assert any("connected in Germany" in n for n in notes)
     no_secret_in(*notes)
+
+
+def test_the_vpn_is_never_ready_on_the_automatic_container_and_checks_the_proxy_it_uses(vm, monkeypatch):
+    """Finding 7: a healthy automatic container with no public-address line yet served requests with no region; with
+    a Germany line the start check passed on the automatic proxy, and opening Frankfurt then failed."""
+    monkeypatch.delenv("FAKE_VM_LOCATION")
+    monkeypatch.setattr(vpn, "UP_SECONDS", 0.3)
+    vm.says("noip")
+    rec = record(["vpn"])
+    with pytest.raises(vpn.VpnError, match="did not say .* in which country"):
+        vpn.ready(rec, vm.host, lambda t: None)
+    assert rec.vpn_region is None
+    with pytest.raises(routes.RouteUnavailable):
+        with net.http_client(net.TaskRoutes(["vpn"], routes.Verdicts(), rec), **FAST) as c:
+            c.get("http://a.example/")
+    assert vm.proxy(None).seen == [] and rec.vpn_region is None          # nothing served without a region
+    t = vpn.RegionTransport(None, record(["vpn"]), vm.host, lambda t: None)
+    with pytest.raises(httpx.ConnectError, match="no vpn region"):
+        t.handle_request(httpx.Request("GET", "http://a.example/"))
+    vm.says("ok")
+    monkeypatch.setenv("FAKE_VPN_COUNTRY", "Germany")
+    fresh = TaskRecord.create("q", routes=["vpn"])
+    assert routes.real_start_check(fresh) == {"vpn": None} and fresh.vpn_region == "DE Frankfurt"
+    assert vm.proxy("DE Frankfurt").seen == [("CONNECT", vpn.PROBE_TARGET)]   # the proxy the task will use
+    assert vm.proxy(None).seen == []
 
 
 def test_the_record_keeps_its_region_across_a_resume(vm, monkeypatch):
@@ -707,6 +733,77 @@ def test_at_the_limit_with_every_container_in_use_the_route_cannot_be_used_now(v
     rec = scout.agent.Scout(record(["vpn"]), llm=FakeLLM([[call("finish", report="x")]]),
                             client_factory=lambda r: mock_client()).run()
     assert rec.status == "waiting" and rec.pause_reason == "route-down" and "at most 3" in rec.report
+
+
+CHILD = """
+import sys, json
+sys.path.insert(0, {root!r})
+from scout import vpn
+try:
+    print(json.dumps({{"ok": vpn.ensure(vpn.vpn_host(), {region!r}, lambda t: None)}}))
+except vpn.VpnError as e:
+    print(json.dumps({{"error": str(e)}}))
+"""
+
+
+def ensure_in_another_process(region: str):
+    import subprocess
+    return subprocess.Popen([sys.executable, "-c", CHILD.format(root=str(ROOT), region=region)],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ))
+
+
+def answer(proc) -> dict:
+    out, err = proc.communicate(timeout=120)
+    assert proc.returncode == 0, err.decode()
+    return json.loads(out.decode().strip().splitlines()[-1])
+
+
+def test_two_scout_processes_never_exceed_the_container_limit(vm):
+    """Finding 3: the lock was per process; two processes on one inventory each started a container (4 of 3)."""
+    (vm.state / "pulled.txt").write_text(vpn.IMAGE + "\n")
+    for region in ("Japan", "IT Milano"):
+        seed(vm, vpn.container_name(region))
+        r = record(["vpn"])
+        r.vpn_region = region
+        live(r)
+    vm.mp.setenv("FAKE_PODMAN_PS_DELAY", "1")         # both read the inventory before either starts (without a lock)
+    a, b = ensure_in_another_process("France"), ensure_in_another_process("UK London")
+    got = [answer(a), answer(b)]
+    assert len(vm.running()) == vpn.MAX_VPN_CONTAINERS
+    assert sorted("ok" in g for g in got) == [False, True]
+    assert "at most 3" in next(g["error"] for g in got if "error" in g)
+
+
+def test_a_container_being_started_by_another_process_is_never_evicted(vm):
+    """Finding 4: the start ensured the container before the task's region was saved, so liveness did not protect
+    it yet (scout-vpn-auto was evicted during the startup of another task)."""
+    (vm.state / "pulled.txt").write_text(vpn.IMAGE + "\n")
+    for region in ("Japan", "IT Milano"):
+        seed(vm, vpn.container_name(region))
+        r = record(["vpn"])
+        r.vpn_region = region
+        live(r)
+    vpn.ensure(vm.host, None, lambda t: None)          # this process starts a task: its region is not saved yet
+    got = answer(ensure_in_another_process("France"))
+    assert "at most 3" in got["error"] and "process" in got["error"]
+    assert "scout-vpn-auto" in vm.running() and "scout-vpn-france" not in vm.running()
+    vpn.release(vm.host, "scout-vpn-auto")             # once this process lets it go, it may be taken
+    assert "ok" in answer(ensure_in_another_process("France"))
+    assert "scout-vpn-auto" not in vm.running()
+
+
+def test_a_running_container_of_another_configuration_is_not_replaced_under_a_live_task(vm):
+    """Finding 4: the replacement path ran `podman rm -f` on a running container whose live owner was visible."""
+    (vm.state / "pulled.txt").write_text(vpn.IMAGE + "\n")
+    seed(vm, "scout-vpn-de-frankfurt")                 # label "x": another configuration, running
+    owner = record(["vpn"])
+    owner.vpn_region = "DE Frankfurt"
+    live(owner)
+    with pytest.raises(vpn.VpnError, match=f"task {owner.id} uses it now"):
+        vpn.ensure(vm.host, "DE Frankfurt", lambda t: None, task="another-task")
+    assert not vm.ran("rm") and not vm.ran("run")
+    assert vpn.ensure(vm.host, "DE Frankfurt", lambda t: None, task=owner.id) == "restarted"   # its own task may
+    assert vpn.state(vm.host, region="DE Frankfurt").current
 
 
 # -- failures ------------------------------------------------------------------------------------------------------
