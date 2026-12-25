@@ -239,6 +239,8 @@ How to work
   site in the vault call sign_in (Scout fills it; you never see the credentials); otherwise use hand_to_human.
   A file behind a signed-in page: browser_download (click its link). A click that opens a new tab continues
   there; browser_back returns. When Scout names a playbook for the objective, start with run_playbook.
+  For a sorted or ranked listing, when Scout reports a JSON API and api_query is available, use it before
+  paging through the listing. Call it with no parameters to keep the page's current filters and sort.
 - Vision: when a page says "visual" (a chart, map or widget drawn rather than written), or what you need is not in
   its elements and text, use vision_look to read the screen and vision_click / vision_type to act on what you
   describe. Prefer element ids whenever the element is listed. Only when the real browser cannot do a step (a
@@ -1246,10 +1248,10 @@ class Scout:
             url = b.current_url() or ""
         except Exception:  # noqa: BLE001 - a hint never breaks a tool
             return out
-        text = api_recipes.hint(calls)
+        text = api_recipes.hint(self.api.eligible_calls(calls)) if calls else None
         if text and self.__dict__.get("_api_hinted") != url:
             self.__dict__["_api_hinted"] = url
-            out = {**out, "api": text}
+            out = {"api": text, **out}  # before long listings are clipped by _short
         return out
 
     def _tool_names(self) -> set[str]:

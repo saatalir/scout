@@ -1126,8 +1126,14 @@ replayed on the task's routes. Verification and replay use **GET only**. Direct 
 authentication and stop at the first response, including redirects. A 401 on a call that originally carried
 credentials can trigger a same-origin request inside Scout's own page. Both paths reject redirects. Bot checks
 and refusals stop API use of the host for the task. Rate limits expire after the current wait.
-Capture and replay accept up to 16,000,000 decoded bytes per answer. For passive capture, Scout skips compressed,
-chunked and unknown-length responses because the browser would have to buffer the whole decoded body.
+Capture and replay accept up to 16,000,000 decoded bytes per answer. Scout reads identity responses with a
+bounded Content-Length through Playwright. For compressed, chunked or unknown-length fetch and XHR GETs,
+Scout counts Chromium's decoded bytes and reads the completed answer from the bounded inspector buffer only
+when it fits. Missing headers, failed loads, evicted bodies and size mismatches are skipped. Passive capture
+makes no extra request. Each runner keeps at most two listing observers, detaching the oldest as popups open.
+Scout hints at `api_query` only for eligible GETs returning lists of objects. The hint precedes long page listings
+so it survives clipping. For ranked results, calling `api_query` without parameters keeps the filters and sort
+of the latest matching request, even when an earlier request finishes later.
 Replay reads a bounded stream and keeps rate-limit headers even for oversized answers.
 Scout keeps captures with their original
 document and reuses the values from one matching listing request before applying explicit parameter changes.

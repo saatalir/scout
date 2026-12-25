@@ -35,6 +35,7 @@ not the browser's network (and not through Tor).
 from __future__ import annotations
 
 import asyncio
+import itertools
 import os
 import re
 import threading
@@ -51,7 +52,7 @@ from playwright.async_api import TimeoutError as PWTimeout
 from .. import api_recipes
 from ..approvals import Action, FormFacts, needs_person, page_action, passive
 from ..tools import web
-from . import hosts
+from . import api_capture, hosts
 from .config import BrowserConfig, load_browser_config
 from .page import PageView, locator_for, snapshot
 from .session import open_browser
@@ -443,7 +444,9 @@ class BrowserRunner:
         self._api_pending: set[Any] = set()
         self._api_slots = asyncio.Semaphore(api_recipes.MAX_CAPTURES)
         self._api_documents: dict[int, object] = {}
-        self._api_requests: dict[Any, object] = {}
+        self._api_requests: dict[Any, tuple[object, int]] = {}
+        self._api_order = itertools.count()  # one start sequence across Playwright requests and CDP request ids
+        self._api_observers = api_capture.Observers()
         self._api_inflight: set[Any] = set()         # script requests (xhr, fetch) not finished yet
         self._api_replayed: set[str] = set()         # URLs Scout itself called from the page (never captured)
 
@@ -462,14 +465,26 @@ class BrowserRunner:
             return
         self._watched.add(id(page))
 
+        observers = self._api_observers
+
         def on_popup(p):
+            if observers.closed:
+                return
             self._own.add(id(p))                     # opened from one of Scout's pages: Scout's too (R10)
             self._popups.append((page, p))
             self._watch(p)
+            observers.schedule(self, p)
+
+        def on_close(*_):
+            self._api_documents.pop(id(page), None)
+            observers.removed(page)
+
         page.on("popup", on_popup)
+        page.on("close", on_close)
         page.on("dialog", self._on_dialog)
         page.on("download", lambda d: self._downloads.append(d))
-        page.on("request", lambda req: self._api_navigation(page, req))      # V2 N11: the page's JSON calls
+        page.on("request", lambda req: not observers.closed and self._api_navigation(page, req))
+
         def finished(req):
             self._api_requests.pop(req, None)
             self._api_inflight.discard(req)
@@ -477,20 +492,27 @@ class BrowserRunner:
         page.on("requestfailed", finished)
 
         def on_response(resp):
-            document = self._api_requests.pop(resp.request, None)
-            if document is None or len(self._api_pending) >= api_recipes.MAX_CALLS_PER_PAGE:
+            if observers.closed:
                 return
+            start = self._api_requests.pop(resp.request, None)
+            if start is None or len(self._api_pending) >= api_recipes.MAX_CALLS_PER_PAGE:
+                return
+
+            document, order = start
 
             async def capture():
                 async with self._api_slots:
                     if self._api_documents.get(id(page)) is document:
-                        await self._api_response(page, resp, document)
-            fut = asyncio.ensure_future(capture())
-            self._api_pending.add(fut)
-            fut.add_done_callback(self._api_pending.discard)
+                        await self._api_response(page, resp, document, order)
+            self._api_schedule(capture())
         page.on("response", on_response)
 
     # -- V2 N11: the JSON calls of Scout's own pages ------------------------------------------------------------
+    def _api_schedule(self, capture: Awaitable) -> None:
+        fut = asyncio.ensure_future(capture)
+        self._api_pending.add(fut)
+        fut.add_done_callback(self._api_pending.discard)
+
     def _api_navigation(self, page: Any, req: Any) -> None:
         """A new document in a page's main frame: its captured calls start again."""
         try:
@@ -498,12 +520,12 @@ class BrowserRunner:
                 self._api_documents[id(page)] = object()
                 self.api_capture.reset(id(page), req.url)
             elif req.resource_type in ("xhr", "fetch"):
-                self._api_requests[req] = self._api_documents.setdefault(id(page), object())
+                self._api_requests[req] = self._api_documents.setdefault(id(page), object()), next(self._api_order)
                 self._api_inflight.add(req)
         except Exception:  # noqa: BLE001 - capture never breaks the page
             pass
 
-    async def _api_response(self, page: Any, resp: Any, document: object) -> None:
+    async def _api_response(self, page: Any, resp: Any, document: object, order: int = 0) -> None:
         """One answer to a script's request of one of Scout's own pages (never a user's tab): kept when it is JSON,
         through api_recipes.clean_call (credentials dropped, a secret of the task: not kept)."""
         try:
@@ -518,8 +540,7 @@ class BrowserRunner:
             length = resp.headers.get("content-length", "")
             # Playwright body() buffers the whole decoded response. Only identity responses
             # with a known wire length have an upper bound before that call.
-            if (not length.isdigit() or resp.headers.get("transfer-encoding")
-                    or resp.headers.get("content-encoding", "identity").lower() != "identity"):
+            if not api_capture.bounded_identity(resp.headers):
                 return
             if int(length) > api_recipes.MAX_RESPONSE_BYTES:
                 self.api_capture.oversized(id(page))
@@ -528,9 +549,12 @@ class BrowserRunner:
             headers = await req.all_headers()
             if self._api_documents.get(id(page)) is not document:
                 return
+            # The two event streams can arrive in batches. Compare browser start times, using the
+            # local request sequence only to break ties within a batch.
+            start = req.timing["startTime"]
             self.api_capture.add(id(page), page_url=page.url, method=req.method, url=req.url, headers=headers,
                                  post=req.post_data_buffer, status=resp.status, content_type=ctype, payload=body,
-                                 secrets=self.api_secrets)
+                                 secrets=self.api_secrets, request_order=(start, order))
         except Exception:  # noqa: BLE001 - a page that went away, a body that cannot be read: nothing kept
             pass
 
@@ -624,6 +648,7 @@ class BrowserRunner:
             self.page = await self.session.new_page()
             self._own.add(id(self.page))
             self._watch(self.page)
+        await self._api_observers.observe(self, self.page)
         if self.guards or self.refused_navigation:
             if not await self._guard_page(self.page) and self.refused_navigation:
                 raise ValueError("the VPN browser could not guard navigation redirects")
@@ -1164,6 +1189,7 @@ class BrowserRunner:
         if opener is not None and not opener.is_closed():
             await page.close()
             self.page = opener
+            await self._api_observers.observe(self, opener)
             return {"note": "Closed the tab or popup; back on the page that opened it.", **await self._read()}
         resp = await page.go_back(wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
         if resp is None and page.url in ("about:blank", ""):
@@ -1187,6 +1213,15 @@ class BrowserRunner:
     def screen(self) -> "BrowserScreen":
         return BrowserScreen(self)
 
+    async def _stop_capture(self) -> None:
+        self._api_documents.clear()
+        await self._api_observers.close()
+        for task in self._api_pending:
+            task.cancel()
+        await asyncio.gather(*self._api_pending, return_exceptions=True)
+        self._api_inflight.clear()
+        self._api_requests.clear()
+
     def switch(self, profile: str) -> str:
         """V2 S1: move the session to another profile (a site profile). The current session ends as at the end of a
         task: only Scout's own tabs are closed (rule 9), and a browser that stops on exit is stopped. The next tool
@@ -1194,6 +1229,7 @@ class BrowserRunner:
         left = self.profile
 
         async def _close():
+            await self._stop_capture()
             if self.stack:
                 await self.stack.aclose()
         if self.session is not None:
@@ -1204,14 +1240,15 @@ class BrowserRunner:
         self._consent_tried, self.dialogs = set(), []
         self._guard_ctx, self._guard_routes, self._guard_pages = None, set(), {}   # S3: on the next context again
         self._own = set()
+        self._api_observers = api_capture.Observers()
         self._api_documents.clear()
-        self._api_requests.clear()
         self.api_capture.clear()                     # V2 N11: another profile's pages
         self.profile = profile
         return left
 
     def close(self) -> None:
         async def _close():
+            await self._stop_capture()
             if self.stack:
                 await self.stack.aclose()
         try:
