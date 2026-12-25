@@ -212,7 +212,7 @@ ssh-keyscan -t ed25519 -- <browser-vm> | ssh-keygen -lf -
 
 Only if they are the same, connect once by hand and answer `yes` (`ssh -i ~/.ssh/scout_ed25519 -- scout@<browser-vm> true`); that writes the key into `~/.ssh/known_hosts`, and Scout's runs use it from then on. After a reinstall (a changed key), remove the old one first with `ssh-keygen -R <browser-vm>`, only after the same comparison. `python -m scout doctor` prints these commands with the real names (§11.1).
 
-**A VM Scout manages (§5.7) needs none of this.** When no key at all is known for it, Scout reads its host key through the guest agent (the hypervisor's channel, which already controls the VM) and records it; when Scout rebuilds it, Scout generates the VM's host key itself and records it before the first boot. Both go into Scout's own `$SCOUT_HOME/known_hosts`, which Scout passes beside yours (`-o UserKnownHostsFile=~/.ssh/known_hosts ~/.ssh/known_hosts2 $SCOUT_HOME/known_hosts`); your `~/.ssh/known_hosts` is never changed. A key that changed in any other way still stops Scout, as above.
+**A VM Scout manages (§5.7) needs none of this.** When no key at all is known for it, Scout reads its host key through the guest agent (the hypervisor's channel, which already controls the VM) and records it; when Scout rebuilds it, Scout generates the VM's host key itself and records it before the first boot. Both go into Scout's own `$SCOUT_HOME/known_hosts`, which is the sole source of trusted keys for a pinned address. Scout also passes the `@revoked` entries from the default user and system known-hosts files. It never changes your files. A key that changed in any other way still stops Scout, as above.
 
 ---
 
@@ -756,8 +756,8 @@ chooses its way; it assumes nothing.
 
 **Reaching root in a VM made by hand.** Ubuntu's cloud images carry `qemu-guest-agent`, but a domain defined
 without the agent's virtio channel never starts it: Scout adds the channel to the definition and starts the
-domain once again (the `channel` way), then runs setup.sh and moves `/home/scout` to a data disk in the VM's
-pool through the agent. A repair never rebuilds a VM that still works over ssh and has no data disk (a rebuild
+domain once again (the `channel` way), then moves `/home/scout` to a data disk in the VM's pool and runs setup.sh
+through the agent. A repair never rebuilds a VM that still works over ssh and has no data disk (a rebuild
 would lose its profiles, the PIA secrets and its tailnet identity); only `python -m scout vm rebuild <name>`
 does. Live, 2026-12-24: a hand-made VM went from no agent to every check OK in about seven minutes, its
 profiles, PIA secrets and tailnet identity kept.
@@ -775,18 +775,35 @@ The VM is declared in `config/vms.yaml` (memory, vCPUs, the pinned Ubuntu cloud 
 | ssh as `scout` with Scout's key, the key in `authorized_keys` | Installs the key as root through the agent |
 | The helper's sha256 | Installs the repository's helper into `scout`'s `~/.local/bin` over Scout's everyday ssh (no root) |
 | `setup.sh`'s packages and services, from this repository's files | Copies `deploy/browser-vm/` and `deploy/desktop/` with Scout's public key as `authorized_keys` (the files of §5.4, checked by their sha256 there) and runs `setup.sh` as root through the agent |
-| `/home/scout` on the data disk | Once: makes and attaches the data disk, stops `scout`'s processes, copies `/home/scout` and the tailnet's state there, compares (paths, sizes, modes, owners), writes fstab, compares again, then removes the old copy |
+| `/home/scout` on the data disk | Once: makes and attaches the data disk, stops `scout`'s processes, copies `/home/scout` and the tailnet's state there, checks paths, sizes, modes, owners and symlinks, saves the subordinate UID and GID ranges and mounts both copies over the originals. The OS disk keeps the originals |
 | Scout's ports on the VM's loopback only (rule 6) | Reported, never changed by itself |
 
 **Rebuild** (`python -m scout vm rebuild browser-vm`, or when the VM is gone or nothing else reaches root): a fresh OS
-disk cloned from the pinned image (downloaded once on the hypervisor and checked by its sha256), the **same data
+disk cloned from the pinned image (checked against the pinned SHA-256 after upload and on every cache hit), the **same data
 disk** (so the profiles and their sign-ins, the site profiles, podman's storage with the PIA secrets and the tailnet
 identity survive; Scout reads none of it), and cloud-init with the `scout` user, Scout's public key, the guest agent
 and a host key Scout generated (kept in `$SCOUT_HOME/vm-keys/`, recorded before the first boot); then `setup.sh` runs
-through the agent. The old OS disk is kept (Scout deletes only its own older ones). A VM without a data disk gets one
-first while it can still be reached; one that cannot be reached at all is rebuilt with an empty data disk, and Scout
-says what was lost: the PIA secrets (your one step again, §7.4) and the tailnet identity (`sudo tailscale up` on the
-new VM's console).
+through the agent. Scout retains all OS disks and prior host keys for recovery. Allow space for another OS disk
+per rebuild. The pool must expose file identities and birth times to the hypervisor user through GNU `stat`.
+Scout stages the new OS before shutdown and restores the previous definition and pin on a failed first boot.
+The build requires successful cloud-init and both mounts. Only the uniquely named seed recorded in
+`$SCOUT_HOME/vms.json` is removed, after checking ownership and live and persistent domain references.
+A failed cleanup is reported and retried by `vm repair`. Treat a retained seed as private key material.
+
+**Migration and recovery.** Both live and persistent definitions must point at the declared pool volume.
+Only a disk created for the move can be formatted. A completed move has a `complete` marker on the disk,
+verified home and Tailscale bind sources and matching subordinate ID ranges. Scout can finish a staged switch
+if the originals still match. An older installation with both binds intact can record its mappings with
+`vm repair`. If a backup from an interrupted older migration exists, or Scout cannot verify both copies,
+keep both disks and inspect them before continuing. An attached disk alone never proves a move finished.
+An unreachable guest with an attached disk needs its guest agent restored before a rebuild. A missing domain
+can boot from a completed data disk. With no data disk and no reachable guest a rebuild starts fresh, keeping
+the old OS volume for recovery. Rejoin the tailnet and restore the PIA secrets (§7.4) if needed.
+
+**Concurrent use.** Task registration holds a shared browser VM lease until the run ends. Disruptive repairs
+take it exclusively. If a repair timed out while guest work continued, run `python -m scout vm repair` to
+check that the work ended before starting another task. Failed setup reports its exit code. The detailed
+log stays in the VM at `/var/lib/scout-setup/setup.log` (root only).
 
 **Limits.** Scout never stops, resizes, moves `/home` on, reruns `setup.sh` on or rebuilds a VM a live task uses (it waits, and says so; starting it, keys and the helper go ahead); never
 touches an undeclared domain; never reads, copies out or prints a secret's value or a private key; never opens a

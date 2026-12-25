@@ -124,11 +124,13 @@ def remove(folder: Path, *, force: bool = False) -> None:
 @contextmanager
 def running(folder: Path, *, steps: int = 0, argv: list[str] | None = None) -> Iterator[dict]:
     """run.json for as long as the block runs; removed however it ends (return, exception, KeyboardInterrupt)."""
-    info = write(folder, steps=steps, argv=argv)
-    try:
-        yield info
-    finally:
-        remove(folder)
+    from .vms import use_lease
+    with use_lease():
+        info = write(folder, steps=steps, argv=argv)
+        try:
+            yield info
+        finally:
+            remove(folder)
 
 
 def alive(info: dict) -> bool | None:

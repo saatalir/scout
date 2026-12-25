@@ -785,9 +785,13 @@ def cmd_retry(a: Any) -> int:
             rec.save()
             print(f"Task {rec.id}: no automatable lead is due.")
             return 0
+        from .vms import VmError
         try:
             with liveness.running(rec.dir, steps=len(rec.steps)):
                 out = retry(rec, early=a.early, notify=print)
+        except VmError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
         except RouteUnavailable as e:            # saved as waiting / route-down with its verdict (route_down)
             print(f"error: no route of task {rec.id} can be used ({e}); it waits (route-down), its routes "
                   f"unchanged: `python -m scout doctor --task {rec.id}`", file=sys.stderr)

@@ -58,8 +58,8 @@ def parse_vol_list(text: str) -> list[str]:
         row = ln.strip()
         if not row:
             continue
-        name, sep, path = row.rpartition(" ")
-        names.append(name.strip() if sep and path.startswith("/") else row)
+        name, sep, path = row.partition(" /")
+        names.append(name.strip() if sep else row)
     return names
 
 
@@ -306,8 +306,9 @@ class Libvirt:
                                   "there)")
         return r.stdout.decode(errors="replace").strip().splitlines()[0].strip() if r.stdout.strip() else "unknown"
 
-    def info(self, domain: str) -> DomainInfo:
-        return parse_domain(self.virsh("dumpxml", "--inactive", domain).stdout.decode(errors="replace"))
+    def info(self, domain: str, *, live: bool = False) -> DomainInfo:
+        opts = [] if live else ["--inactive"]
+        return parse_domain(self.virsh("dumpxml", *opts, domain).stdout.decode(errors="replace"))
 
     # -- power -----------------------------------------------------------------------------------------------------
     def start(self, domain: str) -> None:
@@ -350,7 +351,7 @@ class Libvirt:
 
     def undefine(self, domain: str) -> None:
         """The definition only: every volume stays (the data disk above all)."""
-        self.virsh("undefine", domain, "--nvram", check=False)
+        self.virsh("undefine", domain, "--keep-nvram", check=False)
         if self.state(domain) != "missing":
             self.virsh("undefine", domain)
 
@@ -367,10 +368,8 @@ class Libvirt:
             args.append("--live")
         self.virsh(*args)
 
-    def eject(self, domain: str, target: str = "sda") -> None:
-        self.virsh("change-media", domain, target, "--eject", "--config", "--force", check=False)
-        if self.state(domain) == "running":
-            self.virsh("change-media", domain, target, "--eject", "--live", "--force", check=False)
+    def eject(self, domain: str, target: str = "sda", *, live: bool = False) -> None:
+        self.virsh("change-media", domain, target, "--eject", "--live" if live else "--config", "--force")
 
     # -- volumes -------------------------------------------------------------------------------------------------------
     def volumes(self, pool: str) -> list[str]:
@@ -393,7 +392,7 @@ class Libvirt:
         self.virsh("vol-resize", "--pool", pool, volume, f"{size_gb}G")
 
     def vol_delete(self, pool: str, volume: str) -> None:
-        self.virsh("vol-delete", "--pool", pool, volume, check=False)
+        self.virsh("vol-delete", "--pool", pool, volume)
 
     # -- the guest agent -------------------------------------------------------------------------------------------------
     def agent(self, domain: str, command: dict, *, timeout: float = 20.0) -> Any:
