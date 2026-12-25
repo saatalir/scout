@@ -194,6 +194,16 @@ Reviewed later by Gemini Neon, oldest first; each review is a fresh `delegate_ta
 
 Merges go into `v2` one at a time, each after the full suite passes on the merge.
 
+**The Claude 5-hour limit stopped most fix builders at about 00:20 on 2026-12-25.** Twelve Opus builders in parallel used it up in about 20 minutes. Their WIP commits are kept on their branches (`t3/fix-*`, `t3/f3-*`); G5's and N13's had none yet.
+
+Since the reset at 03:20, builders are resumed in batches of about four, each in its own thread and worktree (a `t3_thread_send` to the builder's child thread: "continue where you left off"):
+- **First batch:** C9/C10, C3/C5, C4, F3.
+- **Then:** N12 (nearly done; it needs only its report), N2, N4–N6, G5, N13.
+- C11+C12, N7/N8 and N10 did not report failing.
+- **After those:** the queued C6–C8, F1/F2/F4 and N1/N3+N11.
+
+There are about 110 worktrees under `~/.t3/worktrees/online-scout/`: prune the merged ones after this wave.
+
 | Package | Range to review | Brief | Merged | Reviewed |
 | --- | --- | --- | --- | --- |
 | C3/C5 second fix round | `5dafafb..b2e0bfe` | [V2-brief-c3-c5-fixes2.md](V2-brief-c3-c5-fixes2.md) | `841c44b` | no. Also look at: `xargs rm -rf` is not a destructive command; `echo 'rm -rf ~'` is denied (harmless false positive); `rm -rf ~/proj` is denied in every mode (a top home folder) |
