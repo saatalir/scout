@@ -428,6 +428,42 @@ def check_file(rec: Any, h: dict, src: Path) -> dict:
     return {"ok": True, "file": src.name, "item": str(md), "note": note}
 
 
+def _closed_desktop(rec: Any) -> bool:
+    owner = (rec.state.get("desktop") or {}).get("kept_for")
+    return bool(owner and any(h["id"] == owner and h.get("closed_by") == "file" for h in rec.handoffs))
+
+
+def _release_desktop(rec: Any) -> str | None:
+    """Under the task lock. On failure keep the identity for another check or explicit cleanup."""
+    from .desktop import Desktop
+    kept = rec.state["desktop"]
+    try:
+        Desktop.release_kept(rec.id, kept)
+    except Exception as e:  # noqa: BLE001 - filing succeeded even if the VM is offline
+        return (f"could not release the desktop for {kept['kept_for']} ({str(e)[:200]}). "
+                f"Retry with `python -m scout handoffs --release-desktop {kept['kept_for']}`.")
+    rec.state.pop("desktop")
+    if rec.state.get("handed_over"):
+        rec.state["handed_over"].pop("live_view", None)
+    rec.save()
+    return None
+
+
+def release_desktop(rec: Any, handoff_id: str) -> str | None:
+    """Explicit cleanup of a parked desktop. Leave the hand-off and its drop folder alone."""
+    from .task import TaskRecord, task_lock
+    with task_lock(rec.dir):
+        fresh = TaskRecord.load(rec.id)
+        kind, detail = liveness.classify(fresh)
+        if kind in (liveness.LIVE, liveness.UNKNOWN):
+            return f"task {rec.id} is {kind} ({detail})"
+        if (fresh.state.get("desktop") or {}).get("kept_for") != handoff_id:
+            return f"no desktop kept for {handoff_id}"
+        why = _release_desktop(fresh)
+        _refresh(rec, fresh)
+        return why
+
+
 def check(rec: Any) -> list[dict]:
     """Check the drop folders of the task's open hand-offs that expect a file. Files that pass are filed and close
     their hand-off; files that fail are refused. When a task that waited for a person has no hand-off left open, it
@@ -454,6 +490,10 @@ def check(rec: Any) -> list[dict]:
             rec.status, rec.pause_reason = "paused", None
             rec.state.pop("handed_over", None)            # the person's part is done: a resume carries on
         rec.save()
+    if _closed_desktop(rec):
+        why = _release_desktop(rec)
+        if why and events:
+            events[-1]["note"] = " ".join(filter(None, (events[-1].get("note"), why)))
     return events
 
 
@@ -471,7 +511,7 @@ def check_task(rec: Any) -> tuple[list[dict], str | None]:
     lock liveness is asked again (and sees the run.json written under it) and the record is read again from disk.
     The caller's `rec` is refreshed from disk afterwards."""
     from .task import task_lock
-    if not any(expects_file(h) for h in open_ones(rec)):
+    if not _closed_desktop(rec) and not any(expects_file(h) for h in open_ones(rec)):
         return [], None
     kind, detail = liveness.classify(rec)
     if kind in (liveness.LIVE, liveness.UNKNOWN):
@@ -491,8 +531,10 @@ def check_locked(rec: Any) -> tuple[list[dict], str | None]:
         fresh = TaskRecord.load(rec.id)
     except (OSError, ValueError):
         return [], f"task {rec.id}: its record could not be read now"
-    events = check(fresh) if any(expects_file(h) for h in open_ones(fresh)) else []
+    events = check(fresh)
     _refresh(rec, fresh)
+    if _closed_desktop(rec):
+        return events, f"desktop cleanup still pending for {rec.id}. Retry with `python -m scout handoffs {rec.id}`."
     return events, None
 
 

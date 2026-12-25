@@ -331,9 +331,14 @@ class Desktop:
         tunnel = self.tunnel
         pid = tunnel.pid if tunnel is not None and tunnel.poll() is None else None
         from .liveness import process_start
-        return {"info": {k: self.info.get(k) for k in ("view_port", "width", "height")},
+        started = process_start(pid) if pid else None
+        if not pid and self.adopted_tunnel:
+            old_pid, old_start = self.adopted_tunnel
+            if process_start(old_pid) == old_start:
+                pid, started = old_pid, old_start
+        return {"profile": self.profile.name, "info": {k: self.info.get(k) for k in ("view_port", "width", "height")},
                 "live_view": self.live_view, "local_port": getattr(self, "local_port", None), "tunnel_pid": pid,
-                "tunnel_started": process_start(pid) if pid else None}
+                "tunnel_started": started}
 
     @classmethod
     def adopt(cls, profile: Profile, name: str, kept: dict, notify: Callable[[str], Any] = _say) -> "Desktop":
@@ -356,6 +361,20 @@ class Desktop:
             d._open_tunnel()
         return d
 
+    @classmethod
+    def release_kept(cls, task_id: str, kept: dict) -> None:
+        """Remove only this task's container and original tunnel, without opening a new tunnel."""
+        from .browser.config import load_browser_config
+        name = desktop_name(task_id)
+        if kept.get("name") != name:
+            raise ValueError("the kept desktop name does not match the task")
+        cfg = load_browser_config()
+        d = cls(cfg.profile(kept.get("profile") or cfg.search.profile), name)
+        pid, started = kept.get("tunnel_pid"), kept.get("tunnel_started")
+        if pid and started:
+            d.adopted_tunnel = (int(pid), started)
+        d.stop()
+
     def _end_adopted_tunnel(self) -> None:
         """Let go of a tunnel an earlier run of this task left for a person: only that same process (pid and start
         time checked again just before)."""
@@ -365,12 +384,15 @@ class Desktop:
             return
         import os
         import signal
-        from .liveness import process_start
+        from .liveness import pid_exists, process_start
         pid, started = adopted
-        if process_start(pid) == started:
+        current = process_start(pid)
+        if current is None and pid_exists(pid):
+            raise OSError("the live view tunnel's start time could not be checked")
+        if current == started:
             try:
                 os.kill(pid, signal.SIGTERM)
-            except OSError:
+            except ProcessLookupError:
                 pass
 
     def screen(self) -> "DesktopScreen":

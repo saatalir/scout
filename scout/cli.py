@@ -518,13 +518,20 @@ def _handoffs(a) -> int:
     if only and not any(h.get("id") == only for h in recs[0].handoffs):
         print(f"error: task {recs[0].id} has no hand-off {only!r}", file=sys.stderr)
         return 2
+    if a.release_desktop:
+        if not only:
+            print("error: --release-desktop needs one hand-off id", file=sys.stderr)
+            return 2
+        why = handoffs.release_desktop(recs[0], only)
+        print(why or f"Released the desktop for {only}.")
+        return 1 if why else 0
     shown = 0
     for r in recs:
-        if not handoffs.open_ones(r):
+        if not handoffs.open_ones(r) and not handoffs._closed_desktop(r):
             continue
         events, why = handoffs.check_task(r)
         if why:
-            print(f"note: {why}; its record is left alone.")
+            print(f"note: {why}" + ("" if events else "; its record is left alone."))
         _print_drops(events)
         if events and r.status == "paused" and not handoffs.open_ones(r):
             print(f"Task {r.id} no longer waits for a person: continue with `python -m scout resume {r.id}`.")
@@ -1093,6 +1100,7 @@ def build_parser() -> argparse.ArgumentParser:
     fg.add_argument("--no-tor", dest="tor", action="store_false")
     fch.add_argument("--routes", metavar="LIST", default=None, help="the routes to use, in order (V2 N1)")
     hof = sub.add_parser("handoffs", help="check the drop folders of open hand-offs, then list them (S6)")
+    hof.add_argument("--release-desktop", action="store_true", help="remove the desktop kept for one hand-off id")
     hof.add_argument("task_id", nargs="?", help="a task id, or a hand-off id (<task id>-h<n>)")
     show = sub.add_parser("show", help="print a task record")
     show.add_argument("task_id")

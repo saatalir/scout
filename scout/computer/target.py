@@ -15,7 +15,7 @@ cannot decide: the next one is asked):
 2. `vision`: the vision role locates it twice (`vision.locate`): on the whole frame, then on a full-resolution crop
    around the first answer (C5's `Capturer.inspect`; the crop's own mapping takes the second answer back to the
    screen). The second answer decides. When the two disagree by more than the crop allows (`REFINE_TOLERANCE` of the
-   crop's size), or the element there agrees neither with what the vision role read nor with the description
+   crop's size), or the element there disagrees with what the vision role read or with the description
    (`vision.labels_agree`), it is a miss that says what was found instead.
 
 A CAPTCHA is refused: a description that names one, or a vision answer that reports one, is a miss with
@@ -200,7 +200,7 @@ def by_vision(ctx: Context) -> Found | Miss | None:
     named = [e for e in here if e.name.strip()] if isinstance(here, list) else []
     if named:
         said = [t for t in (label, vision._target_label(ctx.description)) if t.strip()]
-        if said and not any(vision.labels_agree(t, e.name) for t in said for e in named):
+        if not all(vision.labels_agree(t, named[0].name) for t in said):
             return Miss(f"the vision role found {label or ctx.description!r} at pixel {back}, but the element there "
                         f"is {g.describe(named[0])}: nothing was done; describe the target differently, or use #N",
                         calls=ctx.calls)

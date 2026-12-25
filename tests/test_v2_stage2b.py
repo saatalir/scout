@@ -473,3 +473,40 @@ def test_the_tables_are_one_entry_per_case():
         handoffs.close({"id": "x", "expected_file": {}}, "resume")       # a file hand-off closes only by a file
     with pytest.raises(ValueError):
         handoffs.close({"id": "x"}, "magic")
+
+
+def test_file_closure_retries_desktop_cleanup_without_reopening_the_hand_off(monkeypatch):
+    from scout.desktop import Desktop, desktop_name
+    rec = handed_over(**HANDOFF)
+    h = rec.handoffs[0]
+    kept = {"kept_for": h["id"], "name": desktop_name(rec.id), "tunnel_pid": 222, "tunnel_started": "start"}
+    rec.state["desktop"] = kept
+    rec.save()
+    (Path(h["drop"]) / "work.pdf").write_bytes(make_pdf(TITLE))
+    calls = []
+
+    def release(task_id, identity):
+        calls.append((task_id, identity))
+        if len(calls) == 1:
+            raise OSError("VM unavailable")
+
+    monkeypatch.setattr(Desktop, "release_kept", release)
+    [event], why = handoffs.check_task(rec)
+    assert event["ok"] and why and rec.status == "paused" and rec.state["desktop"] == kept
+    assert not handoffs.open_ones(rec)
+    assert handoffs.check_task(rec) == ([], None)
+    assert calls == [(rec.id, kept)] * 2 and "desktop" not in TaskRecord.load(rec.id).state
+
+
+def test_release_only_the_named_parked_desktop(monkeypatch):
+    from scout.desktop import Desktop, desktop_name
+    rec = handed_over(reason="Sign in")
+    h = rec.handoffs[0]
+    rec.state["desktop"] = {"kept_for": h["id"], "name": desktop_name(rec.id)}
+    rec.save()
+    calls = []
+    monkeypatch.setattr(Desktop, "release_kept", lambda task, info: calls.append(task))
+    assert scout.cli.main(["handoffs", "--release-desktop", rec.id]) == 2 and not calls
+    assert scout.cli.main(["handoffs", "--release-desktop", h["id"]]) == 0 and calls == [rec.id]
+    fresh = TaskRecord.load(rec.id)
+    assert "desktop" not in fresh.state and handoffs.open_ones(fresh)

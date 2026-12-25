@@ -107,6 +107,7 @@ class Driver:
                  on_denial: Callable[..., Any] | None = None, timeout: float = OP_TIMEOUT,
                  sleep: Callable[[float], Any] | None = None,
                  resolve: Callable[[c.Command, Situation], "c.Command | LineResult"] | None = None,
+                 check_screen: Callable[[Situation], Situation] | None = None,
                  review: Callable[..., str | None] | None = None):
         self.backend, self.policy = backend, policy
         self.gate = gate or Gate()
@@ -115,6 +116,7 @@ class Driver:
         self.facts = facts or Facts
         self.ask_human = ask_human
         self.timeout = timeout
+        self.check_screen = check_screen
         self.resolve, self.review = resolve, review
 
     def _executor_denied(self, gate: str, refused: str) -> None:
@@ -167,7 +169,8 @@ class Driver:
                 pin(None)
             previous = state["previous"]
             state["previous"] = cmd
-            if state["situation"] is None or not isinstance(previous, REUSES_TABLE):
+            if (state["situation"] is None or not isinstance(previous, REUSES_TABLE)
+                    or (self.resolve and isinstance(previous, c.PointAt))):  # a locate can wait on vision
                 state["situation"] = self.read(mapping, source)
             if renewed():
                 return LineResult(cmd.line, cmd.shown(), "refused", RECONNECTED)
@@ -198,6 +201,8 @@ class Driver:
             asked: list[bool] = []
 
             def ask(summary: str) -> bool:
+                if self.executor.stop.is_set():
+                    return False
                 started = clock()
                 try:
                     answer = bool(self.ask_human(summary))
@@ -206,11 +211,26 @@ class Driver:
                 asked.append(answer)
                 return answer
 
+            reviewed = False
+
+            def review(line, verdict):
+                nonlocal reviewed
+                answer = self.review(line, verdict)
+                reviewed = answer is not None   # "none" is an extractor answer, None means no question
+                return answer
+
+            if self.check_screen and self.gate.line(cmd, state["situation"], held).acting:
+                state["situation"] = self.check_screen(state["situation"])
+                if renewed():
+                    return LineResult(cmd.line, cmd.shown(), "refused", RECONNECTED)
             ruling = self.gate.decide(cmd, state["situation"], self.policy, held=state["held"],
-                                      ask_human=ask, on_denial=self.on_denial, review=self.review)
-            if ruling.runs and asked:
+                                      ask_human=ask, on_denial=self.on_denial, review=review if self.review else None)
+            if ruling.runs and (asked or reviewed):
                 now = self.read(mapping, source)
-                if not self.gate.unchanged(cmd, state["situation"], now, state["held"]):
+                if self.check_screen:
+                    now = self.check_screen(now)
+                if ((reviewed and now != state["situation"])
+                        or not self.gate.unchanged(cmd, state["situation"], now, state["held"])):
                     ruling = Ruling(ruling.verdict, False, f"refused: {CHANGED_WHILE_WAITING}")
                 state["situation"] = now
                 if ruling.runs and renewed():
