@@ -16,6 +16,7 @@ timeouts and retries are its `Route` entry's.
 
 from __future__ import annotations
 
+import re
 import socket
 import subprocess
 import time
@@ -96,6 +97,28 @@ def _breakers(route: str) -> Breakers | None:
     return None if route == routes_mod.DIRECT else ROUTE_BREAKERS.setdefault(route, Breakers())
 
 
+def _denial_text(response: httpx.Response) -> str:
+    """Only classify a short, bounded 403. A possible challenge always keeps the host-wide stop."""
+    length = response.headers.get("content-length", "")
+    if (response.status_code != 403 or not length.isdigit() or int(length) > 65536
+            or "content-encoding" in response.headers or "transfer-encoding" in response.headers):
+        return ""
+    text = response.read().decode("utf-8", "replace")
+    if re.search(r"captcha|challenge|turnstile|verify.*human|not a robot|bot check", text, re.I):
+        return ""
+    return text
+
+
+def route_refusal(response: httpx.Response, route: str) -> bool:
+    """Only a short, explicit route denial can justify taking the next route. Ambiguity stops here."""
+    if route == routes_mod.DIRECT:
+        return False
+    text = _denial_text(response)
+    return bool(re.search(rf"\bno {route} (?:exits?|connections?|proxies)\b|"
+                          rf"\b{route}\b.{{0,40}}\b(blocked|forbidden|not allowed|denied)\b|"
+                          rf"\b(block|reject|deny|refuse)s?\b.{{0,40}}\b{route}\b", text, re.I))
+
+
 class RouteTransport(httpx.BaseTransport):
     """V2 N1: per request, the first listed route not known to be bad for the host (routes.Verdicts.order); each
     answer is a verdict (a refusal status or a connection failure: failed; any other answer below 500: worked). A
@@ -104,25 +127,77 @@ class RouteTransport(httpx.BaseTransport):
 
     def __init__(self, order: list[str], opened: dict[str, httpx.BaseTransport], verdicts: routes_mod.Verdicts):
         self.order, self.opened, self.verdicts = order, opened, verdicts
+        self.tor_proxy: str | None = None
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         host = request.url.host
-        tries = [r for r in self.verdicts.order(self.order, host) if r in self.opened]
+        tries = [r for r in self.verdicts.order(self.order, host)
+                 if r in self.opened and not self.verdicts.unavailable(r)]
+        if not tries:
+            raise routes_mod.unavailable_error(self.order, {
+                r: (self.verdicts.unavailable(r) or {}).get("evidence") for r in self.order})
+        once = request.extensions.get("scout_once")
+        unsafe = request.method not in routes_mod.SAFE_METHODS
+        # httpx carries extensions across redirect hops. Never repeat an unsafe request automatically.
+        if unsafe and request.extensions.get("scout_sent"):
+            raise httpx.RequestError("refusing to resend an unsafe request after a redirect", request=request)
+        if unsafe:
+            request.extensions["scout_sent"] = True
+        for row in self.verdicts.current(host):
+            if row["host"] != host:
+                continue
+            if row.get("stop"):
+                return httpx.Response(row["stop"], headers={"Retry-After": str(max(1, int(
+                    row["until"] - self.verdicts.clock() + 1)))} if row["stop"] in (429, 503) else {},
+                    text=row["evidence"], request=request)
+            if row["route"] == routes_mod.VPN and row.get("refused"):
+                tries = [r for r in tries if r != routes_mod.VPN]
+        if not tries:
+            return httpx.Response(403, text="the host refused the VPN route", request=request)
         for i, name in enumerate(tries):
-            more = i + 1 < len(tries) and request.method in routes_mod.SAFE_METHODS
+            more = i + 1 < len(tries) and not unsafe and not once
             try:
                 response = self.opened[name].handle_request(request)
             except (httpx.TransportError, CircuitOpen) as exc:
+                if (name == routes_mod.TOR and self.tor_proxy and isinstance(exc, (httpx.ConnectError,
+                        httpx.ConnectTimeout, httpx.ProxyError))):
+                    problem = routes_mod.socks_greets(self.tor_proxy)
+                    if problem:
+                        self.verdicts.record(routes_mod.ANY_HOST, name, False, problem)
+                        if more:
+                            continue
+                        if len(tries) == 1:
+                            raise TorUnavailable(f"Tor SOCKS tunnel lost: {problem}") from exc
+                        raise
                 self.verdicts.record(host, name, False, f"{type(exc).__name__}: {exc}")
                 if more:
                     continue
                 raise
             status = response.status_code
+            if once:
+                response.headers.pop("set-cookie", None)
+            wait = retry_after_seconds(response.headers)
+            challenge = response.headers.get("cf-mitigated", "").lower() == "challenge"
+            if status == 429 or challenge or (status >= 400 and wait is not None):
+                evidence = f"HTTP {status}" + (" bot challenge" if challenge else "")
+                if wait is not None:
+                    evidence += f" (Retry-After {wait:g} s)"
+                hold = None if challenge else (60 if wait is None else wait)
+                stop = 403 if challenge else (503 if status == 503 else 429)
+                self.verdicts.record(host, name, False, evidence, seconds=hold, stop=stop)
+                return response
             if status in routes_mod.REFUSAL_STATUS:
-                wait = retry_after_seconds(response.headers) if status == 429 else None
-                self.verdicts.record(host, name, False, f"HTTP {status}"
-                                     + (f" (Retry-After {wait:g} s)" if wait is not None else ""))
-                if more:
+                # A subscriber-only document is a file refusal. F2 counts it toward its two-file
+                # limit. Never use a different route, or generalise this exception to a challenge.
+                if (self.order == [routes_mod.DIRECT] and request.method == "GET" and not once
+                        and re.search(r"\b(?:document|article|file|content)\b.{0,60}\bsubscribers? only\b",
+                                      _denial_text(response), re.I)):
+                    self.verdicts.record(host, name, False, "HTTP 403 subscriber-only file", refused=True)
+                    return response
+                attributable = not once and route_refusal(response, name)
+                self.verdicts.record(host, name, False, f"HTTP {status}", refused=True,
+                                     stop=None if attributable else status)
+                if more and attributable:
                     response.close()
                     continue
             elif status < 500:
@@ -167,6 +242,7 @@ def http_client(routes: Any = None, *, tor: bool | None = None, on_retry: Callab
     verdicts = verdicts if verdicts is not None else routes_mod.Verdicts()
     with ExitStack() as stack:
         opened: dict[str, httpx.BaseTransport] = {}
+        tor_url = None
         problems: dict[str, str | None] = {}
         for i, name in enumerate(names):
             route = routes_mod.ROUTES[name]
@@ -181,15 +257,35 @@ def http_client(routes: Any = None, *, tor: bool | None = None, on_retry: Callab
                 verdicts.record(routes_mod.ANY_HOST, name, False, str(e))
                 problems[name] = str(e)
                 continue
+            if name == routes_mod.TOR and isinstance(proxy, str):
+                tor_url = proxy
             inner = proxy if isinstance(proxy, httpx.BaseTransport) else _inner(proxy)    # N2: vpn's own transport
             opened[name] = RetryTransport(inner, policy or _policy(route, last=i == len(names) - 1),
                                           breakers=_breakers(name), on_retry=on_retry)
         if not opened:
             raise routes_mod.unavailable_error(names, problems)
         timeout = max((routes_mod.ROUTES[n].timeout for n in opened), key=lambda t: t.read or 0)
+        transport = RouteTransport(names, opened, verdicts)
+        transport.tor_proxy = tor_url
         with httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=timeout, follow_redirects=True,
-                          transport=RouteTransport(names, opened, verdicts)) as c:
+                          transport=transport) as c:
             yield c
+
+
+@contextmanager
+def recipe_request(client: httpx.Client, url: str) -> Iterator[httpx.Response]:
+    """One anonymous GET on the task transport, with no redirects, retries or route fallback."""
+    request = httpx.Request("GET", url, headers={"Accept": "application/json",
+                            "User-Agent": client.headers.get("User-Agent", USER_AGENT)},
+                            extensions={"scout_once": True})
+    try:
+        response = client.send(request, auth=None, stream=True, follow_redirects=False)
+        try:
+            yield response
+        finally:
+            response.close()
+    except httpx.HTTPError as e:
+        raise OSError(type(e).__name__) from e
 
 
 @dataclass

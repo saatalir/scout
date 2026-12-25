@@ -42,6 +42,7 @@ from urllib.parse import unquote, urlparse, urlunparse
 import httpx
 
 from .. import redact
+from ..routes import RouteUnavailable
 from ..resilience import Deadline, RetryPolicy
 from . import web
 
@@ -294,6 +295,8 @@ def _sidecar(ctx: HashContext) -> list[dict]:
                 if len(body) + len(chunk) > SIDECAR_MAX:
                     return []
                 body.extend(chunk)
+    except RouteUnavailable:
+        raise
     except Exception:  # noqa: BLE001 - a hash file is a best effort; its absence proves nothing
         return []
     if b"<" in body[:200]:
@@ -542,7 +545,7 @@ class _Call:
             t0 = time.monotonic()
             try:
                 part = _ask_part(self.client, self.url, ask_from, end)
-            except Skipped:
+            except (Skipped, RouteUnavailable):
                 raise
             except Exception as e:  # noqa: BLE001 - after the central retries: keep what is there
                 return self.stopped(f"the host stopped answering at byte {start} ({type(e).__name__}: "
@@ -641,6 +644,8 @@ class _Call:
         start = self.p.have
         try:
             part = web.fetch_range(self.client, self.url, start, start + CHUNK_BYTES - 1)
+        except (Skipped, RouteUnavailable):
+            raise
         except Exception as e:  # noqa: BLE001
             self.notes.append(f"{problem}; asking for the bytes after {start} failed ({type(e).__name__})")
             return None

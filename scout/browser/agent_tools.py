@@ -60,7 +60,8 @@ SUBMIT_WORDS = re.compile(
     r"\b(submit|send|pay|purchase|buy|checkout|check out|confirm|apply|sign up|register|delete|remove|"
     # "order", but not a sort control: "Order: newest", "order by", "sort order", "change the order"
     r"(?<!change the )(?<!change )(?<!sort )(?<!sorting )(?<!reverse )(?<!ascending )(?<!descending )"
-    r"order(?!\s*(?:by\b|:|\(|-\s*(?:asc|desc)))|"
+    r"order(?!\s*(?:by\b|(?:[:(-]\s*)(?:best matches(?:\. change the order)?|most cited|newest|oldest|"
+    r"relevance|date|ascending|descending|asc|desc)\)?\s*$))|"
     r"publish|post|book|reserve|subscribe|place order|transfer|accept terms)\b", re.I)
 NAV_TIMEOUT_MS = 45000
 DOWNLOAD_WAIT_S = 60          # a download can take a while to start (generated reports)
@@ -428,6 +429,8 @@ class BrowserRunner:
         self._consent_tried: set[str] = set()        # page URLs where a banner was already handled (B6)
         self.on_denial: Callable[..., None] | None = None   # Q8: set by the agent; told when a gate here refuses
         self.secret_domains: tuple[str, ...] = ()    # S3: set by the agent: the domains sign_in used in this task
+        self._navigation_denial: dict | None = None
+        self.refused_navigation: Callable[[str], dict | None] | None = None
         self.guards: list[Any] = []                  # S3: request guards (signin.RequestGuard), for the whole task
         self._guard_ctx: Any = None                  # the context the guards' routes are on
         self._guard_routes: set[int] = set()
@@ -438,6 +441,9 @@ class BrowserRunner:
         self.api_capture = api_recipes.Capture()
         self.api_secrets: Any = None
         self._api_pending: set[Any] = set()
+        self._api_slots = asyncio.Semaphore(api_recipes.MAX_CAPTURES)
+        self._api_documents: dict[int, object] = {}
+        self._api_requests: dict[Any, object] = {}
         self._api_inflight: set[Any] = set()         # script requests (xhr, fetch) not finished yet
         self._api_replayed: set[str] = set()         # URLs Scout itself called from the page (never captured)
 
@@ -464,11 +470,22 @@ class BrowserRunner:
         page.on("dialog", self._on_dialog)
         page.on("download", lambda d: self._downloads.append(d))
         page.on("request", lambda req: self._api_navigation(page, req))      # V2 N11: the page's JSON calls
-        page.on("requestfinished", lambda req: self._api_inflight.discard(req))
-        page.on("requestfailed", lambda req: self._api_inflight.discard(req))
+        def finished(req):
+            self._api_requests.pop(req, None)
+            self._api_inflight.discard(req)
+        page.on("requestfinished", finished)
+        page.on("requestfailed", finished)
 
         def on_response(resp):
-            fut = asyncio.ensure_future(self._api_response(page, resp))
+            document = self._api_requests.pop(resp.request, None)
+            if document is None or len(self._api_pending) >= api_recipes.MAX_CALLS_PER_PAGE:
+                return
+
+            async def capture():
+                async with self._api_slots:
+                    if self._api_documents.get(id(page)) is document:
+                        await self._api_response(page, resp, document)
+            fut = asyncio.ensure_future(capture())
             self._api_pending.add(fut)
             fut.add_done_callback(self._api_pending.discard)
         page.on("response", on_response)
@@ -478,13 +495,15 @@ class BrowserRunner:
         """A new document in a page's main frame: its captured calls start again."""
         try:
             if req.is_navigation_request() and req.frame == page.main_frame:
+                self._api_documents[id(page)] = object()
                 self.api_capture.reset(id(page), req.url)
             elif req.resource_type in ("xhr", "fetch"):
+                self._api_requests[req] = self._api_documents.setdefault(id(page), object())
                 self._api_inflight.add(req)
         except Exception:  # noqa: BLE001 - capture never breaks the page
             pass
 
-    async def _api_response(self, page: Any, resp: Any) -> None:
+    async def _api_response(self, page: Any, resp: Any, document: object) -> None:
         """One answer to a script's request of one of Scout's own pages (never a user's tab): kept when it is JSON,
         through api_recipes.clean_call (credentials dropped, a secret of the task: not kept)."""
         try:
@@ -497,10 +516,18 @@ class BrowserRunner:
             if not api_recipes.JSON_TYPE.search(ctype):
                 return
             length = resp.headers.get("content-length", "")
-            if length.isdigit() and int(length) > api_recipes.MAX_RESPONSE_BYTES:
+            # Playwright body() buffers the whole decoded response. Only identity responses
+            # with a known wire length have an upper bound before that call.
+            if (not length.isdigit() or resp.headers.get("transfer-encoding")
+                    or resp.headers.get("content-encoding", "identity").lower() != "identity"):
+                return
+            if int(length) > api_recipes.MAX_RESPONSE_BYTES:
+                self.api_capture.oversized(id(page))
                 return
             body = await resp.body()
             headers = await req.all_headers()
+            if self._api_documents.get(id(page)) is not document:
+                return
             self.api_capture.add(id(page), page_url=page.url, method=req.method, url=req.url, headers=headers,
                                  post=req.post_data_buffer, status=resp.status, content_type=ctype, payload=body,
                                  secrets=self.api_secrets)
@@ -553,7 +580,7 @@ class BrowserRunner:
             self._api_replayed.add(url)
             try:
                 return await page.evaluate(api_recipes.PAGE_FETCH_JS,
-                                           [url, method, body, ctype, api_recipes.REPLY_CHARS])
+                                           [url, method, body, ctype, api_recipes.MAX_RESPONSE_BYTES])
             except PWError as e:
                 return {"error": f"the page could not call it: {str(e).splitlines()[0][:160]}"}
         return self.run(go(), timeout=90)
@@ -577,6 +604,10 @@ class BrowserRunner:
     def run(self, coro: Awaitable[Any], timeout: float = 180) -> Any:
         return asyncio.run_coroutine_threadsafe(coro, self.loop).result(timeout)
 
+    def start(self) -> None:
+        """Open a real session and a guarded tab before committing a region change."""
+        self.run(self._ensure())
+
     async def _ensure(self):
         if self.page is None or self.page.is_closed():
             if self.session is None:
@@ -588,13 +619,14 @@ class BrowserRunner:
                     await self.setup(self.session.context)
                 if self.session.profile.host.kind != "local":
                     await self._remote_downloads()
-                if self.guards:
+                if self.guards or self.refused_navigation:
                     await self._install_guards()
             self.page = await self.session.new_page()
             self._own.add(id(self.page))
             self._watch(self.page)
-            if self.guards:
-                await self._guard_page(self.page)
+        if self.guards or self.refused_navigation:
+            if not await self._guard_page(self.page) and self.refused_navigation:
+                raise ValueError("the VPN browser could not guard navigation redirects")
         return self.page
 
     # -- S3: the request guards, for the rest of the task, on every context and every page ----------------------
@@ -716,6 +748,14 @@ class BrowserRunner:
             abort = any(g.judge(url, req.get("headers") or {}, body) for g in list(self.guards))
         except Exception:  # noqa: BLE001
             abort = self._off_guards(url)
+        if ev.get("resourceType") == "Document" and self.refused_navigation:
+            try:
+                denied = self.refused_navigation(url)
+                if denied:
+                    self._navigation_denial = denied
+                    abort = True
+            except Exception:
+                abort = True
         try:
             if abort:
                 await cdp.send("Fetch.failRequest", {"requestId": ev["requestId"], "errorReason": "BlockedByClient"})
@@ -852,6 +892,7 @@ class BrowserRunner:
         last: Exception | None = None
         for attempt in range(3):                      # B3: navigation retries
             try:
+                self._navigation_denial = None
                 resp = await page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
                 out = await self._read(opened=True)
                 if resp is not None and resp.status >= 400:
@@ -859,6 +900,8 @@ class BrowserRunner:
                 return out
             except (PWTimeout, PWError) as e:
                 last = e
+                if self._navigation_denial:
+                    return self._navigation_denial
                 if "net::ERR_NAME_NOT_RESOLVED" in str(e) or "Invalid URL" in str(e):
                     break                              # permanent
                 await asyncio.sleep(2 * (attempt + 1))
@@ -1161,6 +1204,8 @@ class BrowserRunner:
         self._consent_tried, self.dialogs = set(), []
         self._guard_ctx, self._guard_routes, self._guard_pages = None, set(), {}   # S3: on the next context again
         self._own = set()
+        self._api_documents.clear()
+        self._api_requests.clear()
         self.api_capture.clear()                     # V2 N11: another profile's pages
         self.profile = profile
         return left

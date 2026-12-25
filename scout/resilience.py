@@ -197,6 +197,8 @@ class RetryTransport(httpx.BaseTransport):
         # Fault injection for resilience evals: SCOUT_CHAOS_DOWN="api.openalex.org,…" makes those hosts unreachable.
         if host in {h.strip() for h in os.environ.get("SCOUT_CHAOS_DOWN", "").split(",") if h.strip()}:
             raise httpx.ConnectError(f"chaos: {host} is marked down (SCOUT_CHAOS_DOWN)", request=request)
+        from .routes import SAFE_METHODS
+        once = request.method not in SAFE_METHODS or request.extensions.get("scout_once")
         breaker = self.breakers.get(host)
         start = self.policy.clock()
         deadline = request.extensions.get("scout_deadline")
@@ -211,7 +213,7 @@ class RetryTransport(httpx.BaseTransport):
             try:
                 response = self.inner.handle_request(request)
             except Exception as exc:  # noqa: BLE001
-                if not is_transient(exc):
+                if once or not is_transient(exc):
                     raise
                 breaker.failure()
                 wait = self.policy.backoff(attempt)
@@ -220,6 +222,9 @@ class RetryTransport(httpx.BaseTransport):
                 self._note(f"{host}: {type(exc).__name__}; retry {attempt} in {wait:.1f}s")
                 self.policy.sleep(wait)
                 continue
+            if (once or response.status_code == 429 or response.headers.get("cf-mitigated", "").lower() == "challenge"
+                    or "retry-after" in response.headers):
+                return response
             if response.status_code in TRANSIENT_STATUS:
                 breaker.failure()
                 wait = self.policy.backoff(attempt, retry_after_seconds(response.headers))

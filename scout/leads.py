@@ -643,6 +643,13 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
     todo = [ld for ld in open_ones(rec) if automatable(ld) and (early or due(ld, now))]
     if not todo:
         return []
+    if early:
+        # An explicit early retry can recheck a service outage. A rate limit, challenge
+        # or site refusal remains in force, even for an outage lead on that same host.
+        outages = {urlparse_host(ld.get("url")) for ld in todo if ld.get("reason") == "outage"}
+        for row in rec.route_verdicts:
+            if row.get("stop") == 503 and row.get("host") in outages:
+                row["until"] = 0
     if early and rec.state.get("retry_leads_pause") and rec.pause_reason == "route-down":
         # Re-open the routes that failed to start, preserving every site-specific refusal.
         from .routes import ANY_HOST
@@ -652,6 +659,12 @@ def retry(rec: Any, *, now: float | None = None, early: bool = False, client_fac
     scout = Scout(rec, llm=NoModel(), client_factory=client_factory or http_client)
     results: list[dict] = []
     try:
+        from . import routes
+        # A fresh client opens every usable route. Recheck only those a previous run would skip.
+        verdicts = routes.verdicts_of(rec)
+        held = [name for name in rec.routes or () if verdicts.unavailable(name)]
+        if held and client_factory is None:
+            routes.check_routes(held, verdicts, rec)
         _replay(scout, rec, todo, results, say)
     except RouteUnavailable as e:
         route_down(rec, e)

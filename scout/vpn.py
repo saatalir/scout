@@ -6,19 +6,23 @@ in its record (`TaskRecord.vpn_region`) when the vpn route is first opened for i
 last, so a resumed task, its sign-ins and its site profiles keep one exit country; gluetun's reconnects stay inside
 the region (`SERVER_REGIONS`): a reconnect changes the server, never the country. `REGION_RULES`, one ordered table
 (the first that applies decides; its meaning is said in the run's note): `setting` (SCOUT_VPN_REGION: the person's
-override), `record`, `asked` (the model asked before the route opened), `near` (PIA's region in the VM's own country,
-else the nearest by `REGIONS`; the VM's location is learnt once by one direct request from the VM to `ECHO_URL` and
-kept in `$SCOUT_HOME/vpn.json`, never in the repository), `any` (gluetun's automatic choice, then fixed for the task
-from the country gluetun reports). The model may ask for another region (`request_region`, the tool `vpn_region`,
+override), `record`, `slot` (the task's --slot is a site profile of one region), `asked` (the model asked before the
+route opened), `near` (PIA's region in the VM's own country, else the nearest by `REGIONS`; the VM's location is
+learnt once by one direct request from the VM to `ECHO_URL` and kept in `$SCOUT_HOME/vpn.json` only, never in the
+repository, a record or a trace), `any` (gluetun's automatic container connects, and the country it reports gives the
+region: `learn_region`; the task then uses that region's own container). The vpn is never ready without a concrete
+region (`ready`). The model may ask for another region (`request_region`, the tool `vpn_region`,
 offered only while the task lists vpn): recorded with its reason, at most `MAX_REGION_CHANGES` a task, an unknown
 name refused with the closest known ones. It never changes the routes or skips a gate; a site that refuses the VPN
 is N1's verdict (the next listed route), never a reason to hop regions.
 
 **The containers.** One per region in use (`container_name`: `scout-vpn-<slug>`, the automatic one `scout-vpn-auto`),
-each its proxy on the VM's 127.0.0.1 at its own port (`port_for`: from `PROXY_PORTS`, by the region's place in
-`REGIONS`; nothing else uses that range), at most `MAX_VPN_CONTAINERS`: when another is needed, one no live task
-uses (`liveness`) is removed, a stopped one first, then the least recently used (`$SCOUT_HOME/vpn.json`), never one
-a live task uses (then the route cannot be used now: the task's other listed routes, or `route-down`). The browser
+each its proxy on the VM's 127.0.0.1 at its own port (`port_for`: every region the pinned image knows has its own
+stable ports by its place in `REGION_ORDER`, only ever appended to; nothing else uses them), at most
+`MAX_VPN_CONTAINERS`: one `ensure` at a time on the VM for every Scout process (`vm_lock`), and when another
+container is needed one nobody uses (`owners`: live tasks, and live processes holding a reservation, `reserve`) is
+removed, a stopped one first, then the least recently used (`$SCOUT_HOME/vpn.json`), never one in use (then the
+route cannot be used now: the task's other listed routes, or `route-down`). The browser
 profile of a region is derived from `research-vpn` (`derive_profiles`, merged by `load_browser_config` before the
 site profiles: its own browser port from `BROWSER_PORTS`, its proxy port the region's). Scout manages the containers
 itself, with plain `podman` over ssh as the VM's Scout user (rootless, no sudo; rule 8: `hosts.SSH_OPTS`, the target
@@ -76,9 +80,15 @@ PREFIX = "scout-vpn"                                # every container of the rou
 IMAGE = ("docker.io/qmcgaw/gluetun@sha256:6de0e8b9654e44b83eb74b78777b5d8acd05d157362bdd990086745a7412a468")
 CONTAINER_PORT = 8888       # gluetun's HTTP proxy inside its namespace (its 8000, 9999 and 53 are never published)
 # Ports on the VM's 127.0.0.1. Nothing else Scout runs there uses them: the profiles' 9301-9312, site profiles from
-# 9400, Tor's 9050, the desktops' live views 6100-6199 (`test_the_port_ranges_collide_with_nothing`).
-PROXY_PORTS = range(9110, 9200)     # 9110: the automatic one; 9111 + a region's place in REGIONS; the last: an override
-BROWSER_PORTS = range(9210, 9300)   # the derived browser profiles, by the same places (the automatic: research-vpn's)
+# 9400, Tor's 9050, the desktops' live views 6100-6199 (`test_the_port_ranges_collide_with_nothing`). Every region
+# has its own two ports for good, by its place in REGION_ORDER (below): the blocks are read in order, and REGION_ORDER
+# is only ever appended to, so no region's ports move when another is added. 9199 and 9299 stay unused (before
+# 2026-12-25 every override shared them).
+AUTO_PROXY_PORT = 9110              # the automatic container's (research-vpn's own proxy)
+PROXY_BLOCKS = (range(9111, 9199), range(7110, 7400))      # the regions' proxies, by their places in REGION_ORDER
+BROWSER_BLOCKS = (range(9211, 9299), range(7410, 7700))    # the derived browser profiles, by the same places
+PROXY_PORTS = (AUTO_PROXY_PORT,) + tuple(p for b in PROXY_BLOCKS for p in b)
+BROWSER_PORTS = tuple(p for b in BROWSER_BLOCKS for p in b)
 SECRETS = ("openvpn_user", "openvpn_password")      # podman secrets of the VM's Scout user; values never read
 LABEL = "scout.vpn.config"
 REGION_VAR = "SCOUT_VPN_REGION"
@@ -98,6 +108,9 @@ POLL_SECONDS = 2.0
 CHECK_SECONDS = 8.0         # the proxy's answer through the tunnel
 TUNNEL_SECONDS = 15.0
 LEARN_SECONDS = 30.0        # the VM's one direct request for its own location
+RESERVE_SECONDS = 1800.0    # a process's reservation of a container holds this long after its last use
+LOCK_SECONDS = 900.0        # waiting for another Scout's ensure on the VM (a pull and a tunnel coming up)
+VM_LOCK_FILE = ".local/state/scout-vpn.lock"   # in the VM's Scout user's home: one ensure at a time on the VM
 FRESH_SECONDS = 300.0       # an ensure that passed is trusted this long in this process (ensure_cached)
 LOG_LINES = 80              # the tail of gluetun's log read for a failure's cause (matched, never shown)
 PROBE_TARGET = "127.0.0.1:1"   # what the check's CONNECT asks for: a closed port on the proxy's own loopback
@@ -155,6 +168,49 @@ REGIONS: tuple[Region, ...] = (
 )
 BY_NAME = {r.name.lower(): r for r in REGIONS}
 
+# Every PIA region the pinned gluetun image knows (tests/fixtures/gluetun-pia-regions.txt), in a fixed order that is
+# ONLY EVER APPENDED TO: a region's place here gives its proxy and browser ports for good (PROXY_BLOCKS,
+# BROWSER_BLOCKS), so moving or inserting a name would move the ports of every region after it. A name a newer image
+# adds goes at the end; a name it drops stays (its ports stay taken). SCOUT_VPN_REGION and the model's request take
+# any of these names; REGIONS holds those with a country and a position (for `near` and a country asked by name).
+REGION_ORDER: tuple[str, ...] = (
+    # REGIONS' fifty, at the places they had before this table (proxies 9111-9160, browsers 9211-9260)
+    'DE Frankfurt', 'DE Berlin', 'UK London', 'UK Manchester', 'France', 'Netherlands', 'Belgium', 'Luxembourg',
+    'Switzerland', 'Austria', 'IT Milano', 'ES Madrid', 'Portugal', 'Ireland', 'Denmark', 'Norway', 'SE Stockholm',
+    'FI Helsinki', 'Poland', 'Czech Republic', 'Hungary', 'Romania', 'Bulgaria', 'Greece', 'Estonia', 'Latvia',
+    'Lithuania', 'Iceland', 'US East', 'US New York', 'US Chicago', 'US Texas', 'US Florida', 'US West', 'US Seattle',
+    'CA Toronto', 'CA Montreal', 'CA Vancouver', 'Mexico', 'Brazil', 'JP Tokyo', 'Singapore', 'Hong Kong', 'India',
+    'AU Sydney', 'AU Melbourne', 'New Zealand', 'South Africa', 'Israel', 'Turkey',
+    # the rest of the pinned image's names (2026-12-25), sorted once; a name a newer image adds goes after them
+    'AR Streaming Optimized', 'AT Streaming Optimized', 'AU Adelaide', 'AU Brisbane', 'AU Perth', 'AU Woolloomooloo',
+    'Albania', 'Algeria', 'Andorra', 'Argentina', 'Armenia', 'Australia Streaming Optimized', 'Azerbaijan',
+    'BE Streaming Optimized', 'BR Streaming Optimized', 'Bahamas', 'Bangladesh', 'Belarus', 'Bermuda', 'Bhutan',
+    'Bolivia', 'Bosnia and Herzegovina', 'Brunei', 'CA Ontario', 'CA Ontario Streaming Optimized',
+    'CH Streaming Optimized', 'CL Streaming Optimized', 'Cambodia', 'Cayman Islands', 'Chile', 'China', 'Colombia',
+    'Costa Rica', 'Croatia', 'Cuba', 'Cyprus', 'DE Germany Streaming Optimized', 'DK Streaming Optimized',
+    'Dominican Republic', 'ES Streaming Optimized', 'ES Valencia', 'Ecuador', 'Egypt', 'FI Streaming Optimized',
+    'FR Streaming Optimized', 'Georgia', 'Ghana', 'Greenland', 'Guam', 'Guatemala', 'HU Streaming Optimized',
+    'Honduras', 'IL Streaming Optimized', 'IT Naples', 'IT Streaming Optimized', 'Indonesia', 'Isle of Man',
+    'JP Streaming Optimized', 'Jamaica', 'Jersey', 'KR Streaming Optimized', 'Kazakhstan', 'Kenya',
+    'LT Streaming Optimized', 'LU Streaming Optimized', 'Laos', 'Lebanon', 'Liechtenstein', 'MX Streaming Optimized',
+    'Macao', 'Malaysia', 'Malta', 'Moldova', 'Monaco', 'Mongolia', 'Montenegro', 'Morocco', 'Myanmar',
+    'NL Netherlands Streaming Optimized', 'NZ Streaming Optimized', 'Nepal', 'Nigeria', 'North Macedonia',
+    'PL Streaming Optimized', 'PT Streaming Optimized', 'Pakistan', 'Panama', 'Peru', 'Philippines', 'Puerto Rico',
+    'Qatar', 'RO Streaming Optimized', 'RS Streaming Optimized', 'SE Streaming Optimized', 'SG Streaming Optimized',
+    'SK Streaming Optimized', 'Saudi Arabia', 'Serbia', 'Slovakia', 'Slovenia', 'South Korea', 'Sri Lanka',
+    'TW Streaming Optimized', 'Taiwan', 'Thailand', 'Trinidad and Tobago', 'UK Southampton', 'UK Streaming Optimized',
+    'UK Tottenham', 'US Alabama', 'US Alaska', 'US Arkansas', 'US Atlanta', 'US Baltimore', 'US Brooklyn',
+    'US California', 'US Connecticut', 'US Denver', 'US East Streaming Optimized', 'US Honolulu', 'US Houston',
+    'US Idaho', 'US Indiana', 'US Iowa', 'US Kansas', 'US Kentucky', 'US Las Vegas', 'US Louisiana', 'US Maine',
+    'US Massachusetts', 'US Michigan', 'US Minnesota', 'US Mississippi', 'US Missouri', 'US Montana', 'US Nebraska',
+    'US New Hampshire', 'US New Mexico', 'US North Carolina', 'US North Dakota', 'US Ohio', 'US Oklahoma',
+    'US Oregon', 'US Pennsylvania', 'US Rhode Island', 'US Salt Lake City', 'US Silicon Valley', 'US South Carolina',
+    'US South Dakota', 'US Tennessee', 'US Vermont', 'US Virginia', 'US Washington DC', 'US West Streaming Optimized',
+    'US West Virginia', 'US Wilmington', 'US Wisconsin', 'US Wyoming', 'Ukraine', 'United Arab Emirates', 'Uruguay',
+    'Uzbekistan', 'Venezuela', 'Vietnam', 'ZA Streaming Optimized',
+)
+SUPPORTED = {n.lower(): n for n in REGION_ORDER}
+
 
 def slug(region: str | None) -> str:
     """A region as a container and profile name part: lower case, letters and digits, `-` between."""
@@ -171,18 +227,36 @@ def known(name: str | None) -> Region | None:
                                                                             r.country_name.lower())), None)
 
 
+def supported(name: str | None) -> str | None:
+    """A region name as the pinned gluetun image writes it (REGION_ORDER, case ignored), or None."""
+    return SUPPORTED.get((name or "").strip().lower())
+
+
+def canonical(name: str | None) -> str | None:
+    """A region as gluetun names it: a name the pinned image knows, or a country by name or code (its first region
+    in REGIONS); None when neither."""
+    r = known(name)
+    return r.name if r is not None else supported(name)
+
+
 def closest(name: str, n: int = 3) -> list[str]:
     """The known regions nearest to a name: a country's (by name or code), else the closest spellings."""
     text = (name or "").strip().lower()
     by_country = [r.name for r in REGIONS if text in (r.country.lower(), r.country_name.lower())]
     if by_country:
         return by_country[:n]
-    return difflib.get_close_matches((name or "").strip(), [r.name for r in REGIONS], n=n, cutoff=0.4) or \
-        [r.name for r in REGIONS[:n]]
+    words: dict[str, str] = {}                    # a spelling -> the region it stands for (a country: its first)
+    for r in REGIONS:
+        words.setdefault(r.country_name.lower(), r.name)
+    for r in REGION_ORDER:
+        words.setdefault(r.lower(), r)
+    found = difflib.get_close_matches(text, list(words), n=n * 2, cutoff=0.4)
+    return list(dict.fromkeys(words[w] for w in found))[:n] or [r.name for r in REGIONS[:n]]
 
 
 def setting() -> str | None:
-    """SCOUT_VPN_REGION: the person's override (one plain region name), or None. Anything else is a VpnError."""
+    """SCOUT_VPN_REGION: the person's override (one region the pinned image knows, REGION_ORDER), as gluetun writes
+    it, or None. Anything else is a VpnError with the closest names."""
     raw = os.environ.get(REGION_VAR, "").strip()
     if not raw:
         return None
@@ -190,21 +264,34 @@ def setting() -> str | None:
         raise VpnError(f"{REGION_VAR}={raw[:40]!r} is not a plain region name; fix: one PIA region as gluetun names "
                        f"it (letters, spaces, dots, hyphens; e.g. {REGION_VAR}=\"DE Frankfurt\"), or leave it empty "
                        "for Scout to choose")
-    return raw
+    name = supported(raw)
+    if name is None:
+        raise VpnError(f"{REGION_VAR}={raw[:40]!r} is no PIA region the pinned gluetun image knows; fix: one of "
+                       f"{', '.join(closest(raw))} (scout/vpn.py REGION_ORDER lists them all), or leave it empty for "
+                       "Scout to choose")
+    return name
+
+
+def _place(region: str) -> int:
+    name = supported(region)
+    if name is None:
+        raise VpnError(f"no PIA region {str(region)[:40]!r} the pinned gluetun image knows; fix: one of "
+                       f"{', '.join(closest(str(region)))}")
+    return REGION_ORDER.index(name)
 
 
 def port_for(region: str | None) -> int:
-    """The region's proxy port on the VM's 127.0.0.1: the automatic container's first, then each known region's by its
-    place in REGIONS, the last for an override REGIONS does not hold."""
+    """The region's proxy port on the VM's 127.0.0.1: the automatic container's AUTO_PROXY_PORT, else the region's
+    own by its place in REGION_ORDER (stable: the order is only appended to). A name the image does not know: a
+    VpnError."""
     if not region:
-        return PROXY_PORTS[0]
-    r = known(region)
-    return PROXY_PORTS[1 + REGIONS.index(r)] if r else PROXY_PORTS[-1]
+        return AUTO_PROXY_PORT
+    return PROXY_PORTS[1 + _place(region)]
 
 
 def browser_port_for(region: str) -> int:
-    r = known(region)
-    return BROWSER_PORTS[1 + REGIONS.index(r)] if r else BROWSER_PORTS[-1]
+    """The DevTools port of the region's derived browser profile, by the same place."""
+    return BROWSER_PORTS[_place(region)]
 
 
 def container_name(region: str | None) -> str:
@@ -289,6 +376,56 @@ def _used(host: Any, name: str) -> None:
 
 def last_used(host: Any) -> dict[str, float]:
     return dict(_read().get("used", {}).get(_host_key(host), {}))
+
+
+def reserve(host: Any, name: str) -> None:
+    """This process uses a container (or is about to start it): no automatic removal takes it while the process
+    lives and for RESERVE_SECONDS after its last use, which bridges the time before the task's record is saved with
+    its region (liveness, `in_use_by_live_tasks`, then protects it). In $SCOUT_HOME/vpn.json, keyed by pid and the
+    process's start time (a reused pid never holds one)."""
+    from . import liveness
+    me = {"start": liveness.own_start(), "at": round(time.time(), 3)}
+
+    def change(d: dict) -> None:
+        d.setdefault("reserved", {}).setdefault(_host_key(host), {}).setdefault(name, {})[str(os.getpid())] = me
+    try:
+        _update(change)
+    except OSError as e:
+        raise VpnError(f"cannot reserve the VPN container {name}: {e}; check SCOUT_HOME permissions") from e
+
+
+def release(host: Any, name: str) -> None:
+    """This process no longer needs the container (the automatic one, once the task's region is learnt)."""
+    with _ENSURE_LOCK:
+        _drop_lease(host, name)
+
+    def change(d: dict) -> None:
+        (d.get("reserved", {}).get(_host_key(host), {}).get(name) or {}).pop(str(os.getpid()), None)
+    try:
+        _update(change)
+    except OSError:
+        pass
+
+
+def reserved(host: Any, *, others_only: bool = False) -> dict[str, list[int]]:
+    """{container name: [pid, …]} of the live processes on this machine holding a fresh reservation (`reserve`);
+    `others_only`: not this process's."""
+    from . import liveness
+    now, out = time.time(), {}
+    for name, holders in (_read().get("reserved", {}).get(_host_key(host), {}) or {}).items():
+        for pid_text, h in (holders or {}).items():
+            try:
+                pid = int(pid_text)
+            except ValueError:
+                continue
+            if others_only and pid == os.getpid():
+                continue
+            if now - float((h or {}).get("at") or 0) > RESERVE_SECONDS:
+                continue
+            if pid != os.getpid() and (not h.get("start") or liveness.process_start(pid) != h.get("start")):
+                continue
+            out.setdefault(name, []).append(pid)
+    return out
 
 
 # -- the VM's own location (the `near` rule) ------------------------------------------------------------------------
@@ -399,6 +536,20 @@ def _by_record(c: RuleContext):
     return r, "kept in the task's record" + (f" (chosen by {last['rule']})" if last.get("rule") else "")
 
 
+def _by_slot(c: RuleContext):
+    """The task's --slot is a site profile based on one region's profile: that region (its sign-ins live there)."""
+    slot = getattr(c.rec, "slot", None) if c.rec is not None else None
+    if not slot:
+        return None
+    try:
+        from .browser.config import load_browser_config
+        p = load_browser_config().profiles.get(slot)
+    except Exception:  # noqa: BLE001 - a config that cannot be read: the browser itself says what is wrong
+        return None
+    region = supported(p.vpn_region) if p is not None and p.vpn_region else None
+    return (region, f"the task's site profile {slot} exits there") if region else None
+
+
 def _by_asked(c: RuleContext):
     asked = (c.rec.state.get("vpn_region_asked") or {}) if c.rec is not None else {}
     r = asked.get("region")
@@ -411,8 +562,8 @@ def _by_near(c: RuleContext):
     r = nearest(loc) if loc else None
     if r is None:
         return None
-    how = "the VM's own country" if r.country == loc.get("country") else f"the nearest to the VM ({loc['country']})"
-    return r.name, f"{how}: the exit looks like the VM's own place"
+    # Only the region chosen and how: the VM's own country stays in $SCOUT_HOME/vpn.json (never the record or trace)
+    return r.name, "the region nearest to the VM, chosen by proximity: the exit looks like the VM's own place"
 
 
 def _by_any(c: RuleContext):
@@ -423,6 +574,8 @@ def _by_any(c: RuleContext):
 REGION_RULES: tuple[RegionRule, ...] = (
     RegionRule("setting", "SCOUT_VPN_REGION is set: the person's override wins", _by_setting),
     RegionRule("record", "the task already has a region: it keeps it from its first run to its last", _by_record),
+    RegionRule("slot", "the task's --slot is a site profile of one region: its sign-ins live in that region",
+               _by_slot),
     RegionRule("asked", "the model asked for a region before the vpn route first opened for the task", _by_asked),
     RegionRule("near", "PIA's region in the VM's own country, else the nearest one (the VM's location, learnt once)",
                _by_near),
@@ -443,7 +596,7 @@ def choose(rec: Any, host: Any, *, learn: bool = True) -> Choice:
 
 def fix(rec: Any, choice: Choice) -> bool:
     """The choice kept in the task's record when it has none yet (the person's override replaces it; the automatic
-    choice is fixed later, from the country gluetun reports: `fix_from_log`). True when the record changed."""
+    choice never reaches here: `ready` learns its country first, `learn_region`). True when the record changed."""
     if rec is None or not choice.region or getattr(rec, "vpn_region", None) == choice.region:
         return False
     if rec.vpn_region and choice.rule != "setting":
@@ -455,29 +608,55 @@ def fix(rec: Any, choice: Choice) -> bool:
     return True
 
 
-def fix_from_log(rec: Any, host: Any) -> str | None:
-    """After the automatic container connected: the task's region from the country gluetun reports."""
-    if rec is None or getattr(rec, "vpn_region", None):
-        return None
-    r = region_from_log(state(host, container_name(None), with_log=True).log)
-    if r is None:
-        return None
-    fix(rec, Choice(r.name, "any", f"gluetun connected in {r.country_name}"))
-    return r.name
+def learn_region(host: Any, seconds: float | None = None) -> Region:
+    """After the automatic container connected: the region of the country gluetun reports (its public-address line;
+    the address is never kept), waited for within UP_SECONDS. No such line, or a country REGIONS has no region for:
+    a VpnError (the route is not ready: a task never runs on the automatic container, whose country changes at
+    every reconnect)."""
+    limit = UP_SECONDS if seconds is None else seconds
+    end = time.monotonic() + limit
+    while True:
+        st = state(host, container_name(None), with_log=True)
+        r = region_from_log(st.log)
+        if r is not None:
+            return r
+        if any(PUBLIC_IP_LINE.search(line) for line in st.log):
+            raise VpnError("gluetun connected in a country Scout has no region for, so the task's region cannot be "
+                           f"fixed; fix: set {REGION_VAR} to a PIA region (scout/vpn.py REGION_ORDER)")
+        if time.monotonic() >= end:
+            raise VpnError(f"gluetun did not say within {limit:.0f} s in which country it connected, so the task's "
+                           f"region cannot be fixed; fix: set {REGION_VAR}, or try again")
+        time.sleep(POLL_SECONDS)
 
 
-def request_region(rec: Any, name: str, reason: str) -> dict:
-    """The model's request for another region for its task (the tool `vpn_region`). Recorded with its reason and
-    fixed again; at most MAX_REGION_CHANGES a task; an unknown name refused with the closest known ones; the person's
-    SCOUT_VPN_REGION wins. Never changes the routes or a gate."""
+# A reason that says the site refuses the VPN (or a bot check) is no reason for another region: a region change is
+# never a way past a block (rule 10). The structural guard is the route verdict (per host, every region): this only
+# says so at once. Plain words, read in lower case.
+BLOCK_REASONS = re.compile(r"\b(block(s|ed|ing)?|refus(e|es|ed|ing)|forbidden|denied|banned|403|429|captcha|bot[- ]"
+                           r"?(check|detect\w*)|detect(s|ed)? (the )?vpn|vpn (is )?(detected|not allowed)|"
+                           r"rate[- ]limit\w*)\b", re.I)
+
+
+def request_region(rec: Any, name: str, reason: str, prepare: Callable[[str], Any] | None = None) -> dict:
+    """The model's request for another region for its task (the tool `vpn_region`). Checked (an unknown name is
+    refused with the closest known ones; at most MAX_REGION_CHANGES a task; the person's SCOUT_VPN_REGION wins; a
+    reason that speaks of a block is refused: never a way past one), then, once the task's route is open,
+    `prepare(region)` makes the new region ready (its container up, the browser moved); only when it returns is the
+    change recorded and counted (finding of 2026-12-25: a switch that failed still counted, and left the HTTP client
+    and the browser in two regions). Its return value is said in the answer's `browser`. Never changes the routes
+    or a gate."""
     from .routes import VPN
     if VPN not in (rec.routes or ()):
         return {"error": "this task does not list the vpn route: its region does not apply"}
     reason = " ".join(str(reason or "").split())[:300]
     if not reason:
         return {"error": "say why (a page that is not available in this country, content about one country)"}
-    r = known(name)
-    if r is None:
+    if BLOCK_REASONS.search(reason):
+        return {"error": "a region change is not a way past a block: a site that refuses the VPN (or shows a bot "
+                         "check) is handled by the task's routes (the next listed one), or reported, or handed to "
+                         "a person; ask for another region only for content of another country"}
+    found = canonical(name)
+    if found is None:
         return {"error": f"no PIA region {str(name)[:40]!r}; the closest known ones: {', '.join(closest(name))}"}
     try:
         over = setting()
@@ -486,23 +665,33 @@ def request_region(rec: Any, name: str, reason: str) -> dict:
     if over:
         return {"error": f"the person set {REGION_VAR}={over}, which wins over a request: the region stays {over}"}
     current = rec.vpn_region or (rec.state.get("vpn_region_asked") or {}).get("region")
-    if current and current.lower() == r.name.lower():
-        return {"region": r.name, "changed": False, "note": "the task already exits there"}
+    if current and current.lower() == found.lower():
+        return {"region": found, "changed": False, "note": "the task already exits there"}
     changes = rec.state.setdefault("vpn_region_changes", [])
     if len(changes) >= MAX_REGION_CHANGES:
         return {"error": f"the region was changed {len(changes)} times in this task already (at most "
                          f"{MAX_REGION_CHANGES}); it stays {current}"}
+    done = None
+    if rec.vpn_region and prepare is not None:
+        try:
+            done = prepare(found)
+        except (VpnUnavailable, ValueError) as e:
+            return {"error": f"the region stays {current}: {found} cannot be used now ({str(e)[:300]})",
+                    "changed": False}
     at = round(time.time(), 3)
-    changes.append({"from": current, "to": r.name, "reason": reason, "at": at})
+    changes.append({"from": current, "to": found, "reason": reason, "at": at})
     if rec.vpn_region:
-        rec.vpn_region = r.name
-        rec.state["vpn_region"] = {"region": r.name, "rule": "asked", "why": reason[:200], "at": at}
+        rec.vpn_region = found
+        rec.state["vpn_region"] = {"region": found, "rule": "asked", "why": reason[:200], "at": at}
     else:
-        rec.state["vpn_region_asked"] = {"region": r.name, "reason": reason, "at": at}
-    return {"region": r.name, "was": current, "changed": True,
-            "changes_left": MAX_REGION_CHANGES - len(changes),
-            "note": f"the task's vpn requests now leave from {r.country_name}; the routes and every gate stay as they "
-                    "are (a site that refuses the VPN is the next listed route, not another region)"}
+        rec.state["vpn_region_asked"] = {"region": found, "reason": reason, "at": at}
+    r = known(found)
+    out = {"region": found, "was": current, "changed": True, "changes_left": MAX_REGION_CHANGES - len(changes),
+           "note": f"the task's vpn requests now leave from {r.country_name if r else found}; the routes and every "
+                   "gate stay as they are (a site that refuses the VPN is the next listed route, not another region)"}
+    if done:
+        out["browser"] = str(done)
+    return out
 
 
 VPN_REGION_TOOL = {"type": "function", "function": {
@@ -518,11 +707,22 @@ VPN_REGION_TOOL = {"type": "function", "function": {
 
 # -- the derived browser profiles -----------------------------------------------------------------------------------
 
+def derived_name(base: str, region: str) -> str:
+    name = f"{base}-{slug(region)}"
+    if len(name) <= 40:
+        return name
+    return name[:29] + "-" + hashlib.sha256(name.encode()).hexdigest()[:10]
+
+
 def derive_profiles(cfg: Any) -> Any:
-    """The browser config with one profile per region derived from the vpn profile (`research-vpn-<slug>`: its own
-    browser port from BROWSER_PORTS, its proxy port the region's, `vpn_region` set), and one for SCOUT_VPN_REGION
-    when REGIONS does not hold it. The vpn profile itself is the automatic container's (its proxy port must be
-    PROXY_PORTS[0]). Nothing when no vpn profile is configured."""
+    """The browser config with one profile per region the pinned image knows (REGION_ORDER), derived from the vpn
+    profile (`research-vpn-<slug>`: its own browser port, its proxy port the region's, `vpn_region` set), whatever
+    SCOUT_VPN_REGION says now: a site profile or a task saved for one region still finds its profile. The vpn
+    profile itself is the automatic container's (its proxy: AUTO_PROXY_PORT). Nothing when no vpn profile is
+    configured. A configured profile that has a derived profile's name, or a port of the vpn's on the VM, is a
+    ConfigError naming the file: a derived profile is never skipped or replaced (finding of 2026-12-25: an
+    unproxied `research-vpn-de-frankfurt` was taken for the region's)."""
+    from .browser.config import ConfigError
     names = cfg.search.vpn_profiles
     if not names or names[0] not in cfg.profiles:
         return cfg
@@ -530,19 +730,20 @@ def derive_profiles(cfg: Any) -> Any:
     proxy = urlparse(base.proxy or "")
     if proxy.scheme != "http" or proxy.hostname != "127.0.0.1":
         return cfg
-    regions = [r.name for r in REGIONS]
-    try:
-        over = setting()
-    except VpnError:
-        over = None
-    if over and not known(over):
-        regions.append(over)
+    source = getattr(cfg, "source", "config/browsers.yaml")
+    ours = set(PROXY_PORTS) | set(BROWSER_PORTS)
+    for p in cfg.profiles.values():
+        if p.host.name == base.host.name and p.port in ours:
+            raise ConfigError(f"{source}: profile {p.name}: port {p.port} on {p.host.name} is one of the vpn "
+                              f"route's (proxies and region browsers: scout/vpn.py PROXY_BLOCKS, BROWSER_BLOCKS); "
+                              "fix: give it another port")
     profiles = dict(cfg.profiles)
     derived = []
-    for region in regions:
-        name = f"{base.name}-{slug(region)}"[:40]
+    for region in REGION_ORDER:
+        name = derived_name(base.name, region)
         if name in profiles:
-            continue
+            raise ConfigError(f"{source}: profile {name}: that name is the one Scout derives for the vpn region "
+                              f"{region} (its proxy the region's VPN container); fix: rename the profile")
         profiles[name] = dataclasses.replace(base, name=name, port=browser_port_for(region),
                                              proxy=f"http://127.0.0.1:{port_for(region)}", vpn_region=region)
         derived.append(name)
@@ -550,17 +751,42 @@ def derive_profiles(cfg: Any) -> Any:
     return dataclasses.replace(cfg, profiles=profiles, search=search)
 
 
+def profile_problem(cfg: Any, name: str, region: str | None) -> str | None:
+    """Before a browser on the vpn route starts: None when the profile is the region's (derived for it, or a site
+    profile based on one; the automatic one's for None), goes the vpn route and its proxy is the region's container
+    on the VM's 127.0.0.1. Else why it must not start (a vpn browser without the region's proxy never starts)."""
+    from .site_profiles import profile_route
+    p = cfg.profiles.get(name)
+    if p is None:
+        return f"no browser profile {name}"
+    if profile_route(cfg, name) != "vpn":
+        return f"the profile {name} does not go the vpn route"
+    want = supported(region) if region else None
+    if region and want is None:
+        return f"the task's region {str(region)[:40]!r} is no PIA region the pinned gluetun image knows"
+    if (p.vpn_region or None) != want:
+        return (f"the profile {name} exits in {p.vpn_region or 'the automatic region'}, and this task in "
+                f"{want or 'the automatic region'}")
+    proxy = f"http://127.0.0.1:{port_for(want)}"
+    if (p.proxy or "") != proxy:
+        return f"the profile {name} has the proxy {p.proxy or 'none'}, not the region's {proxy}"
+    return None
+
+
 def profile_for(cfg: Any, region: str | None) -> str:
-    """The browser profile of a region: the derived one, or the vpn profile itself for the automatic choice."""
+    """The browser profile of a region: the derived one, or the vpn profile itself for the automatic choice; checked
+    by `profile_problem` (a VpnError when it is not the region's)."""
     names = cfg.search.vpn_profiles
     if not names:
         raise VpnError("config/browsers.yaml names no search.vpn_profile; fix: set search.vpn_profile: research-vpn")
-    if not region:
-        return names[0]
-    name = f"{names[0]}-{slug(region)}"[:40]
+    name = derived_name(names[0], region) if region else names[0]
     if name not in cfg.profiles:
         raise VpnError(f"no browser profile for the region {region}; fix: check that search.vpn_profile's proxy is "
-                       f"http://127.0.0.1:{PROXY_PORTS[0]}")
+                       f"http://127.0.0.1:{AUTO_PROXY_PORT}")
+    problem = profile_problem(cfg, name, region)
+    if problem:
+        raise VpnError(f"the vpn browser is not started: {problem}; fix: check config/browsers.yaml's "
+                       "search.vpn_profile and its proxy")
     return name
 
 
@@ -736,7 +962,7 @@ def state(host: Any, name: str | None = None, *, region: str | None = None, with
     """A container on the VM (`name`, else the region's), and every scout-vpn container, in one ssh call."""
     name = name or container_name(region)
     if region is None and name != container_name(None):
-        region = next((r.name for r in REGIONS if container_name(r.name) == name), None)
+        region = next((r for r in REGION_ORDER if container_name(r) == name), None)
     script_args = [IMAGE, name, LABEL, "yes" if with_log else "no", str(LOG_LINES), PREFIX]
     r = _ssh(host, ["sh", "-c", STATE_SCRIPT, "scout-vpn", *script_args], timeout=timeout)
     if r.returncode == 255:
@@ -823,7 +1049,8 @@ def stop(host: Any, region: str | None = None, *, name: str | None = None) -> No
     r = _ssh(host, ["podman", "rm", "-f", "--ignore", name], timeout=RUN_SECONDS)
     if r.returncode != 0:
         raise _failed(host, f"removing the VPN container {name} failed", r.stderr.decode(errors="replace"), name)
-    forget()
+    with _ENSURE_LOCK:
+        _drop_lease(host, name)
 
 
 def wait_up(host: Any, region: str | None, seconds: float | None = None) -> State:
@@ -849,11 +1076,11 @@ def wait_up(host: Any, region: str | None, seconds: float | None = None) -> Stat
         time.sleep(POLL_SECONDS)
 
 
-def in_use_by_live_tasks() -> dict[str, str]:
-    """{container name: task id} of the regions live tasks on this machine use (run.json alive, liveness)."""
+def live_owners() -> dict[str, set[str]]:
+    """{container name: {task id, …}} of the regions live tasks on this machine use (run.json alive, liveness)."""
     from . import liveness
     from .task import TaskRecord, tasks_dir
-    out: dict[str, str] = {}
+    out: dict[str, set[str]] = {}
     root = tasks_dir()
     if not root.is_dir():
         return out
@@ -866,8 +1093,26 @@ def in_use_by_live_tasks() -> dict[str, str]:
         except (OSError, ValueError, TypeError):
             continue
         if "vpn" in (rec.routes or ()):
-            out.setdefault(container_name(getattr(rec, "vpn_region", None)), rec.id)
+            out.setdefault(container_name(getattr(rec, "vpn_region", None)), set()).add(rec.id)
     return out
+
+
+def in_use_by_live_tasks() -> dict[str, str]:
+    """{container name: a task id} of the regions live tasks on this machine use."""
+    return {name: sorted(ids)[0] for name, ids in live_owners().items()}
+
+
+def owners(host: Any, name: str, *, task: str | None = None, others_only: bool = False) -> list[str]:
+    """Who uses a container now, for every automatic removal: live tasks (but `task`, the one asking) and live
+    processes holding a reservation (`others_only`: but this one). Empty: it may be removed."""
+    who = [f"task {t}" for t in sorted(live_owners().get(name, set()) - {task})]
+    who += [f"process {p}" for p in reserved(host, others_only=others_only).get(name, [])]
+    if not who:
+        if others_only:
+            _drop_lease(host, name)  # under the VM inventory lock, before checking for other clients
+        if _leased_elsewhere(host, name):
+            who.append("another Scout process on the VM")
+    return who
 
 
 def make_room(host: Any, st: State, notify: Callable[[str], Any]) -> None:
@@ -876,38 +1121,142 @@ def make_room(host: Any, st: State, notify: Callable[[str], Any]) -> None:
     others = {n: s for n, s in st.others.items() if n != st.name}
     if len(others) < MAX_VPN_CONTAINERS:
         return
-    busy = in_use_by_live_tasks()
+    busy = {n: owners(host, n) for n in others}
     used = last_used(host)
-    free = sorted((n for n in others if n not in busy),
+    free = sorted((n for n in others if not busy[n]),
                   key=lambda n: (others[n] == "running", used.get(n, 0.0)))
     need = len(others) - MAX_VPN_CONTAINERS + 1
     if len(free) < need:
+        who = sorted({w for ws in busy.values() for w in ws})
         raise VpnError(f"the VM already runs {len(others)} VPN containers (at most {MAX_VPN_CONTAINERS}) and live "
-                       f"tasks use them ({', '.join(sorted(set(busy.values())))}); fix: wait until one of them ends, "
+                       f"tasks use them ({', '.join(who)}); fix: wait until one of them ends, "
                        "or run this task in one of their regions (SCOUT_VPN_REGION)")
     for name in free[:need]:
         notify(f"removing the VPN container {name} (no live task uses it) to make room for {st.name}")
         stop(host, name=name)
 
 
-def ensure(host: Any, region: str | None = None, notify: Callable[[str], Any] | None = None) -> str:
+LOCK_OPEN = ("import fcntl,os,sys\n"
+             f"p=os.path.join(os.path.expanduser('~'),{VM_LOCK_FILE!r})\n"
+             "os.makedirs(os.path.dirname(p),mode=0o700,exist_ok=True)\n"
+             "fd=os.open(p,os.O_CREAT|os.O_RDWR,0o600)\n"
+             )
+LOCK_CODE = (LOCK_OPEN +
+             "fcntl.flock(fd,fcntl.LOCK_EX)\n"
+             "print('locked',flush=True)\n"
+             "sys.stdin.read()\n")
+
+
+@contextmanager
+def vm_lock(host: Any, timeout: float | None = None, *, shared: str | None = None) -> Iterator[subprocess.Popen]:
+    """One ensure at a time on the VM, for every Scout process on every machine (the inventory, the removals and the
+    start under it; finding of 2026-12-25: two processes each started a fourth container): an flock on the VM, held
+    by a small python3 over ssh (rule 8) until its standard input closes. A holder that dies (ssh lost) releases it
+    by itself. Waiting longer than LOCK_SECONDS is a VpnError."""
+    import select
+    limit = LOCK_SECONDS if timeout is None else timeout
+    code = LOCK_CODE
+    if shared:
+        code = code.replace(VM_LOCK_FILE, _lease_path(shared)).replace("LOCK_EX", "LOCK_SH")
+    argv = ["ssh", *hosts.SSH_OPTS, *host.ssh_opts, "--", host.target, shlex.join(["python3", "-c", code])]
+    try:
+        proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except OSError as e:
+        raise VpnError(f"ssh could not be started ({e}); fix: install OpenSSH's client") from None
+    try:
+        got, end = b"", time.monotonic() + limit
+        while b"\n" not in got:
+            left = end - time.monotonic()
+            if left <= 0:
+                raise VpnError(f"another Scout has held the VPN lock on the VM for over {limit:.0f} s (it is "
+                               "starting a VPN container); fix: try again in a few minutes")
+            ready_fds, _, _ = select.select([proc.stdout], [], [], min(left, 1.0))
+            if ready_fds:
+                chunk = os.read(proc.stdout.fileno(), 64)
+                if not chunk:
+                    err = (proc.stderr.read() or b"").decode(errors="replace").strip()
+                    raise VpnError(f"the VPN lock on the VM could not be taken ({err[-300:] or 'ssh ended'}); fix: "
+                                   "run `python -m scout doctor`")
+                got += chunk
+        if got.strip() != b"locked":
+            raise VpnError("the VPN lock on the VM answered something else; fix: run `python -m scout doctor`")
+        yield proc
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            proc.wait(10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(5)
+
+
+# Every client takes a shared per-container lock while still holding the VM inventory
+# lock. Only the inventory lock holder may check for an exclusive lock and remove.
+_LEASES: dict[tuple[str, str], tuple[ExitStack, subprocess.Popen]] = {}
+
+
+def _lease_path(name: str) -> str:
+    return VM_LOCK_FILE + "." + hashlib.sha256(name.encode()).hexdigest()
+
+
+def _leased_elsewhere(host: Any, name: str) -> bool:
+    code = LOCK_OPEN.replace(VM_LOCK_FILE, _lease_path(name)) + (
+        "try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)\n"
+        "except BlockingIOError: sys.exit(3)\n")
+    result = _ssh(host, ["python3", "-c", code], timeout=LOCK_SECONDS)
+    if result.returncode not in (0, 3):
+        raise VpnError("cannot check VPN use on the VM; run python -m scout doctor")
+    return result.returncode == 3
+
+
+def _drop_lease(host: Any, name: str) -> None:
+    key = host.target, name
+    with _LOCK:
+        _ENSURED.pop(key, None)
+    held = _LEASES.pop(key, None)
+    if held:
+        held[0].close()
+
+
+def _hold_lease(host: Any, name: str) -> None:
+    key = host.target, name
+    if key in _LEASES and _LEASES[key][1].poll() is None:
+        return
+    _drop_lease(host, name)
+    stack = ExitStack()
+    proc = stack.enter_context(vm_lock(host, shared=name))
+    _LEASES[key] = stack, proc
+
+
+def ensure(host: Any, region: str | None = None, notify: Callable[[str], Any] | None = None, *,
+           task: str | None = None) -> str:
     """A region's container (None: the automatic one) running with the current configuration and its tunnel up.
     What was done: "current" (nothing), "started", "restarted" (another configuration, or stopped), "pulled" (the
     image first). A VpnError names the cause and the fix. One at a time in this process."""
-    with _ENSURE_LOCK:
-        return _ensure(host, region, notify or _say)
+    with _ENSURE_LOCK, vm_lock(host):
+        return _ensure(host, region, notify or _say, task)
 
 
-def _ensure(host: Any, region: str | None, notify: Callable[[str], Any]) -> str:
+def _ensure(host: Any, region: str | None, notify: Callable[[str], Any], task: str | None = None) -> str:
     st = state(host, region=region)
     if st.missing_secrets:
         raise VpnError(f"the VPN's credentials are not on the VM: no podman secret {' or '.join(st.missing_secrets)} "
                        f"for the Scout user; fix: {secret_fix(host, st.missing_secrets)}")
+    reserve(host, st.name)                 # before anything: no other Scout's make_room takes it from now on
     if st.running and st.current:
         if not st.up:
             wait_up(host, region)          # gluetun reconnects by itself, inside its region
         _remember(host, region)
         return "current"
+    if st.status != "missing":             # even a stopped container may belong to a live task
+        who = owners(host, st.name, task=task, others_only=True)
+        if who:
+            raise VpnError(f"the VPN container {st.name} needs replacement, and {', '.join(who)} "
+                           "uses it now: Scout does not remove it under them; fix: wait until it ends (then it is "
+                           "started again with the current configuration), or run `python -m scout stop` on it")
     done = "started" if st.status == "missing" else "restarted"
     if not st.image:
         pull(host, notify)
@@ -933,26 +1282,36 @@ _ENSURE_LOCK = threading.RLock()
 
 def _remember(host: Any, region: str | None) -> None:
     name = container_name(region)
+    _hold_lease(host, name)
     with _LOCK:
         _ENSURED[(host.target, name)] = (time.monotonic(), config_label(region))
     _used(host, name)
+    reserve(host, name)
 
 
 def forget() -> None:
-    with _LOCK:
-        _ENSURED.clear()
+    with _ENSURE_LOCK:
+        with _LOCK:
+            _ENSURED.clear()
+        for stack, _ in _LEASES.values():
+            stack.close()
+        _LEASES.clear()
 
 
-def ensure_cached(host: Any, region: str | None = None, notify: Callable[[str], Any] | None = None) -> str:
+def ensure_cached(host: Any, region: str | None = None, notify: Callable[[str], Any] | None = None, *,
+                  task: str | None = None) -> str:
     """`ensure`, unless one passed for this host, region and configuration less than FRESH_SECONDS ago (each HTTP
     client of a task opens the route: one ssh call each would add up). When the tunnel went down since, requests
     through it fail and the verdicts say so."""
     with _ENSURE_LOCK:
         with _LOCK:
             seen = _ENSURED.get((host.target, container_name(region)))
-        if seen and seen[1] == config_label(region) and time.monotonic() - seen[0] < FRESH_SECONDS:
+        lease = _LEASES.get((host.target, container_name(region)))
+        if (seen and lease and lease[1].poll() is None and seen[1] == config_label(region)
+                and time.monotonic() - seen[0] < FRESH_SECONDS):
+            reserve(host, container_name(region))          # still used by this process
             return "current"
-        return ensure(host, region, notify)
+        return ensure(host, region, notify, task=task)
 
 
 # -- where the containers run, the tunnel and the check -------------------------------------------------------------
@@ -993,7 +1352,7 @@ def _wait_port(port: int, proc: subprocess.Popen, timeout: float = TUNNEL_SECOND
 def proxy_url(host: Any, port: int | None = None) -> Iterator[str]:
     """An HTTP proxy URL on this machine that reaches a proxy port of the VM's 127.0.0.1 through an SSH tunnel."""
     local = hosts.free_port()
-    remote = PROXY_PORTS[0] if port is None else port
+    remote = AUTO_PROXY_PORT if port is None else port
     proc = subprocess.Popen(
         ["ssh", *hosts.SSH_OPTS, *host.ssh_opts, "-N", "-o", "ExitOnForwardFailure=yes",
          "-L", f"127.0.0.1:{local}:127.0.0.1:{remote}", "--", host.target],
@@ -1025,18 +1384,22 @@ def connect_check(url: str, timeout: float = CHECK_SECONDS) -> str | None:
     return "the proxy answered nothing" if not reply else "it did not answer as an HTTP proxy"
 
 
-def ready(rec: Any, host: Any, notify: Callable[[str], Any] | None = None, *, cached: bool = True) -> str | None:
-    """The task's region chosen (REGION_RULES) and fixed in its record, its container ensured; the automatic one
-    fixes the region afterwards from the country gluetun reports. Returns the region in use (None: automatic)."""
+def ready(rec: Any, host: Any, notify: Callable[[str], Any] | None = None, *, cached: bool = True) -> str:
+    """The task's region chosen (REGION_RULES), its container ensured, then the region fixed in its record. With no
+    rule but `any`, the automatic container connects first and the region is the country gluetun reports
+    (`learn_region`); that region's own container is then the one used. Returns the concrete region in use: the vpn
+    is never ready without one, and the region returned is the one whose proxy the task uses."""
     notify = notify or _say
+    task = getattr(rec, "id", None)
+    ens = ensure_cached if cached else ensure
     choice = choose(rec, host)
-    (ensure_cached if cached else ensure)(host, choice.region, notify)
-    changed = fix(rec, choice)
     if choice.region is None:
-        found = fix_from_log(rec, host)
-        if found:
-            changed = True
-            notify(f"gluetun connected in {known(found).country_name}: the task's region is now {found}")
+        ens(host, None, notify, task=task)
+        found = learn_region(host)
+        release(host, container_name(None))           # the automatic container was only asked where it went
+        choice = Choice(found.name, "any", f"gluetun's automatic choice connected in {found.country_name}")
+    ens(host, choice.region, notify, task=task)
+    changed = fix(rec, choice)
     if changed or (rec is None and _said.add_once(choice.said())):
         notify(choice.said())
     return choice.region
@@ -1050,7 +1413,7 @@ class RegionTransport(httpx.BaseTransport):
     def __init__(self, stack: ExitStack, rec: Any, host: Any, notify: Callable[[str], Any]):
         self.stack, self.rec, self.host, self.notify = stack, rec, host, notify
         self.inner: dict[str, httpx.BaseTransport] = {}
-        self.fixed: str | None = None            # the region chosen when the client opened (no task, or automatic)
+        self.fixed: str | None = None            # the region `ready` gave when the client opened (no task)
         self.lock = threading.Lock()
 
     def region(self) -> str | None:
@@ -1074,7 +1437,10 @@ class RegionTransport(httpx.BaseTransport):
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         try:
-            t = self.open(self.region())
+            region = self.region()
+            if not region:                  # never the automatic container: its country changes at each reconnect
+                raise VpnError("the task has no vpn region fixed yet")
+            t = self.open(region)
         except VpnUnavailable as e:
             raise httpx.ConnectError(f"the vpn route cannot be used now: {e}", request=request) from None
         return t.handle_request(request)

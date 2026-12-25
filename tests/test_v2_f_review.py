@@ -388,3 +388,17 @@ def test_complete_timestamp_only_partial_is_restarted(tmp_path):
     partial.etag = fetch.key_for('"stable"')
     store.save(partial)
     assert store.load(URL).have == len(CSV)
+
+
+def test_tor_loss_during_range_reads_propagates(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from scout.net import TorUnavailable
+
+    def down(*args):
+        raise TorUnavailable("tunnel closed")
+
+    monkeypatch.setattr(fetch.web, "fetch_range", down)
+    with pytest.raises(TorUnavailable):
+        fetch.fetch(None, URL, tmp_path, state_dir=tmp_path / "parts")
+    with pytest.raises(TorUnavailable):
+        fetch._Call.more_after(SimpleNamespace(client=None, url=URL, p=SimpleNamespace(have=12)), "no trailer")

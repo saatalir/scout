@@ -17,7 +17,7 @@ desktop's use `pulled.txt` ($FAKE_PODMAN_PULL_FAIL: the pull prints that and fai
 NAME` prints `<status>|<label>` (status: the container's `status` file, default running; label: its `--label`);
 `healthcheck run NAME` and `logs --tail N NAME` follow $FAKE_VPN_SAYS: ok (healthy; the log says the tunnel is up),
 auth (AUTH_FAILED), region (the region is not valid; the container exits), notun (`run` fails on /dev/net/tun),
-slow (never up), nohealth (no health check defined; the log decides), late (healthy from the 3rd check on).
+slow (never up), noip (healthy, no public-address line yet), nohealth (no health check defined; the log decides), late (healthy from the 3rd check on).
 Every log names a fake public address, which Scout must never show. `calls.log` gets one line per command.
 """
 import json
@@ -68,6 +68,8 @@ VPN_LOGS = {
                "not valid, choices available are DE Frankfurt, UK London"],
     "slow": ["[openvpn] TCP/UDP: Preparing socket", "[openvpn] Attempting to establish TCP connection with "
              "198.51.100.9:443"],
+    "noip": ["[openvpn] TUN/TAP device tun0 opened", "[openvpn] Initialization Sequence Completed",
+             "[healthcheck] healthy!"],
     "nohealth": ["[openvpn] Initialization Sequence Completed",
                  f"[ip getter] Public IP address is 203.0.113.77 ({COUNTRY})"],
 }
@@ -107,7 +109,7 @@ if cmd == "healthcheck":
         sys.exit(125)
     n = int((d / "checks").read_text()) + 1 if (d / "checks").exists() else 1
     (d / "checks").write_text(str(n))
-    healthy = VPN_SAYS == "ok" or (VPN_SAYS == "late" and n >= 3)
+    healthy = VPN_SAYS in ("ok", "noip") or (VPN_SAYS == "late" and n >= 3)
     print("healthy" if healthy else "unhealthy")
     sys.exit(0 if healthy else 1)
 if cmd == "logs":
@@ -145,6 +147,9 @@ if cmd == "build":
     print("COMMIT " + args[args.index("-t") + 1])
     sys.exit(0)
 if cmd == "ps":
+    if os.environ.get("FAKE_PODMAN_PS_DELAY"):    # the inventory takes a while: two Scouts read it at once
+        import time
+        time.sleep(float(os.environ["FAKE_PODMAN_PS_DELAY"]))
     names = sorted(p.name for p in CONTAINERS.iterdir()) if CONTAINERS.exists() else []
     want = name_filter()
     names = [n for n in names if want is None or n == want]

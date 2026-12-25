@@ -156,3 +156,51 @@ def test_routes_show_and_forget(capsys):
 def test_the_file_is_never_in_the_repository():
     from scout.config import ROOT
     assert ROOT.resolve() not in rn.path().parents
+
+
+def test_dead_paths_and_refusal_keys_never_keep_secret_prefixes():
+    from scout import redact
+    from scout.tools.locations import Refusals
+    rec = TaskRecord.create("Read a page", tor=False)
+    secrets = redact.attach(rec)
+    password, user = "long-credential-" + "7" * 250, "private-user-902"
+    secrets.add(password, "password")
+    secrets.add(user, "username")
+    v = routes.verdicts_of(rec)
+    v.dead_path("safe.example", "/" + password, 404)
+    from scout import progress
+    guard = Scout(rec, llm=FakeLLM([]))._noprog
+    guard.judge(progress.Call("browser_open", {"url": "https://safe.example/b/" + password},
+                              {"http_status": 404}, False), step=1)
+    v.record(user + ".example", "direct", False, password)
+    url = f"https://{user}.example/"
+    refusal = type("Failure", (), {"http_status": 403})()
+    for _ in range(2):
+        Refusals(rec.state).note(url, refusal)
+    assert not rn.learn(rec)
+    rec.save()
+    assert Refusals(rec.state).skip(url)
+    assert not rn.learn(rec)
+    text = (rec.dir / "task.json").read_text()
+    assert "long-credential-" not in text and user not in text
+
+
+def test_saving_a_legacy_refusal_does_not_refresh_it():
+    rec = TaskRecord.create("Read a page", tor=False)
+    rec.state["refusing_hosts"] = {"old.example": {"count": 2, "why": ["HTTP 403"]}}
+    rec.updated = time.time() - 30 * DAY
+    first = rn.learn(rec)[0]
+    rec.save()
+    assert rn.learn(TaskRecord.load(rec.id))[0].at == first.at
+
+
+def test_legacy_hidden_refusal_is_still_enforced_without_publishing_a_hash():
+    from scout.tools.locations import Refusals, host_key
+    rec = TaskRecord.create("Read a page", tor=False)
+    host = "private.example"
+    rec.state["refusing_hosts"] = {Refusals.hidden(host): {"count": 2, "why": ["HTTP 403"]}}
+    rec.save()
+    again = TaskRecord.load(rec.id)
+    assert host_key(host) in again.state["refusing_hosts"]
+    assert Refusals(again.state).skip("https://" + host + "/")
+    assert not rn.learn(again)
