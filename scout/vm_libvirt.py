@@ -202,7 +202,7 @@ class DomainSpec:
     vcpus: int
     pool: str
     os_volume: str
-    data_volume: str
+    data_volume: str | None             # first build attaches a fresh disk after cloud-init
     seed_volume: str | None
     network: str
     arch: str = "x86_64"
@@ -224,6 +224,9 @@ def domain_xml(s: DomainSpec) -> str:
     cloud-init seed as a cdrom, one virtio NIC on the declared network, the guest agent's channel, a serial console
     and no graphics. Nothing listens anywhere: the VM's own services bind its loopback (rule 6)."""
     q = _xml_attr
+    data = ("    " + _disk(s, s.data_volume, "<driver name='qemu' type='qcow2'/>{source}"
+                          f"<target dev='vdb' bus='virtio'/><serial>{DATA_SERIAL}</serial>") + "\n"
+            if s.data_volume else "")
     seed = ("    " + _disk(s, s.seed_volume, "<driver name='qemu' type='raw'/>{source}<target dev='sda' bus='sata'/>"
                                          "<readonly/>", "cdrom") + "\n" if s.seed_volume else "")
     kib = s.memory_mb * 1024
@@ -242,8 +245,7 @@ def domain_xml(s: DomainSpec) -> str:
   <on_crash>destroy</on_crash>
   <devices>
     {_disk(s, s.os_volume, "<driver name='qemu' type='qcow2'/>{source}<target dev='vda' bus='virtio'/>")}
-    {_disk(s, s.data_volume, f"<driver name='qemu' type='qcow2'/>{{source}}<target dev='vdb' bus='virtio'/><serial>{DATA_SERIAL}</serial>")}
-{seed}    <interface type='network'><source network={q(s.network)}/><model type='virtio'/></interface>
+{data}{seed}    <interface type='network'><source network={q(s.network)}/><model type='virtio'/></interface>
     <channel type='unix'><target type='virtio' name='{AGENT_CHANNEL}'/></channel>
     <serial type='pty'/>
     <console type='pty'/>

@@ -785,7 +785,11 @@ identity survive; Scout reads none of it), and cloud-init with the `scout` user,
 and a host key Scout generated (kept in `$SCOUT_HOME/vm-keys/`, recorded before the first boot); then `setup.sh` runs
 through the agent. Scout retains all OS disks and prior host keys for recovery. Allow space for another OS disk
 per rebuild. The pool must expose file identities and birth times to the hypervisor user through GNU `stat`.
-Scout stages the new OS before shutdown and restores the previous definition and pin on a failed first boot.
+Before shutdown Scout stages the new OS and saves the previous domain XML, power state and host-key pin
+in the private `$SCOUT_HOME/vms.json` inventory. If the switch is interrupted, run `python -m scout vm repair`.
+Scout checks the replacement disks and restores the previous definition and pin before removing the seed.
+If recovery cannot be verified, keep the inventory, pending marker, disks and seed together for inspection.
+After a verified boot, a cleanup failure alone leaves the new VM in place.
 The build requires successful cloud-init and both mounts. Only the uniquely named seed recorded in
 `$SCOUT_HOME/vms.json` is removed, after checking ownership and live and persistent domain references.
 A failed cleanup is reported and retried by `vm repair`. Treat a retained seed as private key material.
@@ -797,7 +801,10 @@ if the originals still match. An older installation with both binds intact can r
 `vm repair`. If a backup from an interrupted older migration exists, or Scout cannot verify both copies,
 keep both disks and inspect them before continuing. An attached disk alone never proves a move finished.
 An unreachable guest with an attached disk needs its guest agent restored before a rebuild. A missing domain
-can boot from a completed data disk. With no data disk and no reachable guest a rebuild starts fresh, keeping
+can boot from a completed data disk. On a fresh build Scout creates and attaches the data disk only after
+cloud-init succeeds. Retry a failed image fetch with `vm repair`. If an earlier attempt left an unverified
+volume, preserve it and check its contents before moving it aside or restoring a completed disk. Scout
+never assumes a previously recorded volume is blank. With no data disk and no reachable guest a rebuild starts fresh, keeping
 the old OS volume for recovery. Rejoin the tailnet and restore the PIA secrets (§7.4) if needed.
 
 **Concurrent use.** Task registration holds a shared browser VM lease until the run ends. Disruptive repairs

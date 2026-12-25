@@ -1252,3 +1252,83 @@ def test_unreadable_pin_never_falls_back_to_other_keys(tmp_path, monkeypatch):
     monkeypatch.setenv("SCOUT_HOME", str(file))
     opts = vms.known_hosts_opts("vm-a")
     assert {"UserKnownHostsFile=none", "GlobalKnownHostsFile=none", "KnownHostsCommand=none"} <= set(opts)
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_interrupted_switch_recovers_before_seed_cleanup(lab, monkeypatch, pinned):
+    healthy(lab)
+    lab.tool("cloud-localds")
+    vms.record_host_key("vm-a", HOSTKEY_A, "browser-vm", "original")
+    original, data = lab.dom(), lab.data()
+
+    def interrupted(*args):
+        raise KeyboardInterrupt
+
+    # Leave only durable state after define, before the first boot or any unwind.
+    with monkeypatch.context() as m:
+        if pinned:
+            m.setattr(Libvirt, "start", interrupted)
+        else:
+            m.setattr(vms, "record_host_key", interrupted)
+        m.setattr(vms, "_rollback", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            vms.repair(force_rebuild=True)
+    state = vms._read_state()
+    journal = state["rebuilds"]["browser-vm"]
+    seed = Path(journal["seed"]["path"])
+    assert seed.exists() and lab.dom()["state"] == "shut off"
+    assert original["disks"][0]["source"] in journal["xml"]
+    assert journal["generated"] != HOSTKEY_A
+    assert vms.known_key("vm-a") == (journal["generated"] if pinned else HOSTKEY_A)
+    replacement = lab.dom()
+    changed = lab.dom()
+    changed["disks"][0]["source"] = original["disks"][0]["source"]
+    lab.put_dom(changed)
+    assert "unexpected domain" in vms.repair()[0].problem
+    assert lab.dom() == changed and seed.exists()
+    lab.put_dom(replacement)
+    with monkeypatch.context() as m:
+        def fail_restore(*args):
+            raise vms.VmError("cannot restore definition")
+        m.setattr(Libvirt, "define", fail_restore)
+        assert "cannot restore definition" in vms.repair()[0].problem
+    assert seed.exists() and vms._read_state()["rebuilds"]["browser-vm"] == journal
+    with pytest.raises(vms.VmError, match="maintenance"):
+        with vms.use_lease():
+            pass
+    assert not vms.repair()[0].problem
+    assert lab.dom()["disks"] == original["disks"] and lab.dom()["state"] == "running"
+    assert lab.data() == data and vms.known_key("vm-a") == HOSTKEY_A
+    assert not seed.exists() and not vms._read_state()["rebuilds"]
+    with vms.use_lease():
+        pass
+
+
+def test_first_build_after_failed_image_fetch_creates_data_only_after_boot(lab):
+    healthy(lab)
+    lab.tool("cloud-localds")
+    _no_data_disk(lab)
+    (lab.hv / "domains/browser-vm.json").unlink()
+    image = lab.tmp / "images/test.img"
+    image.write_bytes(b"bad image")
+    data = lab.hv / "pools/default/browser-vm-data.qcow2"
+    assert "not the pinned" in vms.repair()[0].actions[0].detail
+    assert not data.exists()
+    image.write_bytes(IMAGE)
+    result = vms.repair()[0]
+    assert result.actions[0].outcome == "ok", result.lines()
+    assert lab.data()["complete"] and lab.guest()["home_on_data"]
+
+
+def test_first_build_never_formats_an_uncertain_disk(lab):
+    healthy(lab)
+    lab.tool("cloud-localds")
+    (lab.hv / "domains/browser-vm.json").unlink()
+    data = lab.hv / "pools/default/browser-vm-data.qcow2"
+    data.write_bytes(b'{"unknown": "keep"}')
+    _, (ctx,) = vms._contexts(None)
+    vms._remember(ctx, data.name, "data")
+    result = vms.repair()[0]
+    assert "mount" in result.actions[0].detail
+    assert data.read_bytes() == b'{"unknown": "keep"}'
+    assert not (lab.hv / "domains/browser-vm.json").exists()

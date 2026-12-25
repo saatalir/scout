@@ -318,6 +318,8 @@ def _write_atomic(p: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, p)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -529,7 +531,9 @@ def _pending(c: Context) -> Path:
 def _reconcile(c: Context) -> None:
     """A client's timeout does not stop guest-exec or a detached systemd unit."""
     p = _pending(c)
-    if not p.exists() and not _read_state().get("pending_seeds", {}).get(c.spec.name):
+    inventory = _read_state()
+    recovery = inventory.get("rebuilds", {}).get(c.spec.name)
+    if not p.exists() and not recovery and not inventory.get("pending_seeds", {}).get(c.spec.name):
         return
     with use_lease(maintenance=True):
         if live_tasks():
@@ -539,6 +543,8 @@ def _reconcile(c: Context) -> None:
                 f = c.facts()
                 if not f or f.moving or f.setup.startswith("running") or f.cloud_init == "running":
                     raise VmError("guest work still running or unverified; run vm repair again when it ends")
+        if recovery:
+            _rollback(c, recovery)
         _clean_seed(c)
         p.unlink(missing_ok=True)
 
@@ -1438,7 +1444,7 @@ def _r_move_home(c: Context, why: str) -> str:
     s = c.spec
     attached = _attached(c)
     fresh = not attached and s.data_volume not in c.backend.volumes(s.pool)
-    blank = c.flags.pop("blank", None)
+    blank = None
     if fresh:
         c.backend.vol_create(s.pool, s.data_volume, s.data_gb)
         blank = _remember(c, s.data_volume, "data")
@@ -1760,6 +1766,46 @@ def _restore_pin(address: str, previous: str | None, generated: str) -> None:
         _write_atomic(p, "".join(line + "\n" for line in lines))
 
 
+def _rollback(c: Context, recovery: dict) -> None:
+    """Replayable until the previous definition, pin and power state are back. Keep the seed on any doubt."""
+    s, lv = c.spec, c.backend
+    old = recovery["xml"]
+    address = recovery["address"]
+    if recovery["scope"] != _scope(c) or address != c.host().address:
+        raise VmError("VM declaration changed during rebuild; restore the declaration before vm repair")
+    if known_key(address) not in (recovery["previous"], recovery["generated"]):
+        raise VmError("VM pin changed during rebuild; inspect known_hosts before vm repair")
+    data = recovery["data"]
+    if data and (data["volume"] != s.data_volume or _identity(c, s.data_volume) != data):
+        raise VmError("data volume changed during rebuild; preserve both copies and inspect vms.json")
+    state = lv.state(s.domain)
+    if state == "missing":
+        if old:
+            raise VmError("original domain disappeared during rebuild; inspect vms.json before recovery")
+    elif lv.info(s.domain).xml != old:
+        # libvirt normalizes XML on define. Identify our replacement by its staged disks instead.
+        for item in (recovery["os"], recovery["seed"]):
+            if _identity(c, item["volume"]) != item:
+                raise VmError("rebuild volume changed; preserve the disks and inspect vms.json")
+        for info in _definitions(lv, s.domain):
+            os_disk, seed = info.os_disk(), info.disk("sda")
+            if (not os_disk or os_disk.source != recovery["os"]["path"] or
+                    not seed or seed.device != "cdrom" or seed.source != recovery["seed"]["path"]):
+                raise VmError("unexpected domain during rebuild recovery; inspect vms.json before vm repair")
+        lv.shutdown(s.domain)
+        if lv.state(s.domain) != "shut off":
+            raise VmError("replacement did not stop; retry vm repair")
+        if old:
+            lv.define(old)
+        else:
+            lv.undefine(s.domain)
+    _restore_pin(address, recovery["previous"], recovery["generated"])
+    if recovery["state"] == "running":
+        lv.start(s.domain)
+    _update_state(lambda d: d["rebuilds"].pop(s.name))
+    c.reset()
+
+
 def rebuild(c: Context, why: str) -> str:
     """A fresh OS disk from the pinned image, the same data disk, cloud-init. Never for a VM a live task uses."""
     s, lv = c.spec, c.backend
@@ -1789,9 +1835,8 @@ def rebuild(c: Context, why: str) -> str:
     data_new = s.data_volume not in lv.volumes(s.pool)
     if data_new:
         lost = LOST_WITHOUT_DATA
-        lv.vol_create(s.pool, s.data_volume, s.data_gb)
-        c.flags["blank"] = _remember(c, s.data_volume, "data")
-    data_id = _identity(c, s.data_volume)
+    # Only move-home may create and format a new disk, in the same invocation after cloud-init.
+    data_id = None if data_new else _identity(c, s.data_volume)
     # the base image, pinned by sha256, cached as a volume of the pool
     cache = hashlib.sha256(json.dumps([_scope(c), s.image.sha256]).encode()).hexdigest()
     image = _read_state().get("images", {}).get(cache)
@@ -1822,24 +1867,29 @@ def rebuild(c: Context, why: str) -> str:
     seed_vol = f"{s.domain}-seed-{secrets.token_hex(16)}.iso"
     lv.virsh("vol-create-as", s.pool, seed_vol, "8M", "--format", "raw")
     seed_id = _remember(c, seed_vol, "seed")
-    switched = False
     try:
         lv.hv.run(["sh", "-c", SEED_SCRIPT, "scout-seed", lv.uri, s.pool, seed_vol, *tool], data=seed,
                   timeout=c.limit(300.0))
-        data_path = lv.vol_path(s.pool, s.data_volume)
-        if _identity(c, s.data_volume) != data_id or not data_path or (existing and _attached(c) != have):
+        current = _identity(c, s.data_volume) if s.data_volume in lv.volumes(s.pool) else None
+        if current != data_id or (existing and _attached(c) != have):
             raise VmError("data disk changed during staging; old VM retained")
-        paths = {os_vol: os_id["path"], s.data_volume: data_path, seed_vol: seed_id["path"]}
-        xml = domain_xml(DomainSpec(s.domain, s.memory_mb, s.vcpus, s.pool, os_vol, s.data_volume,
-                                    seed_vol, s.network, s.arch, paths))
+        paths = {os_vol: os_id["path"], seed_vol: seed_id["path"]}
+        if data_id:
+            paths[s.data_volume] = data_id["path"]
+        xml = domain_xml(DomainSpec(s.domain, s.memory_mb, s.vcpus, s.pool, os_vol,
+                                    None if data_new else s.data_volume, seed_vol, s.network, s.arch, paths))
         if old:
             # Redefine in place with the original UUID. Never undefine an adopted UEFI domain.
             import xml.etree.ElementTree as ET
             uuid = ET.fromstring(old.xml).findtext("uuid")
             if uuid:
                 xml = xml.replace("</name>", f"</name><uuid>{uuid}</uuid>", 1)
+        journal = dict(scope=_scope(c), xml=old.xml if old else None, state=original_state,
+                       address=host.address, previous=previous, generated=public, os=os_id, seed=seed_id,
+                       data=data_id)
+        _update_state(lambda d: d.setdefault("rebuilds", {}).update({s.name: journal}))
+        if old:
             lv.shutdown(s.domain)
-        switched = True
         lv.define(xml)
         record_host_key(host.address, public, s.name, "generated by Scout before first boot")
         lv.start(s.domain)
@@ -1856,23 +1906,20 @@ def rebuild(c: Context, why: str) -> str:
         if not _attached(c) or not f or not f.home_on_data:
             raise VmError("rebuilt VM failed data mount or ID mapping verification")
         lv.autostart(s.domain)
+
+        def note(d: dict) -> None:
+            d["rebuilds"].pop(s.name)
+            d.setdefault("vms", {})[s.name] = {"built": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "generation": gen,
+                                               "host_key": fingerprint(public), "domain": s.domain}
+        _update_state(note)
     except BaseException:
-        if switched:
-            lv.shutdown(s.domain)
-            if old:
-                lv.define(old.xml)
-            elif lv.state(s.domain) != "missing":
-                lv.undefine(s.domain)
-            _restore_pin(host.address, previous, public)
-            if old and original_state == "running":
-                lv.start(s.domain)
-        raise
-    finally:
+        # The inventory is authoritative even if interrupted immediately after either atomic rename.
+        recovery = _read_state().get("rebuilds", {}).get(s.name)
+        if recovery:
+            _rollback(c, recovery)
         _clean_seed(c)
-    def note(d: dict) -> None:
-        d.setdefault("vms", {})[s.name] = {"built": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "generation": gen,
-                                           "host_key": fingerprint(public), "domain": s.domain}
-    _update_state(note)
+        raise
+    _clean_seed(c)
     c.flags["rebuilt"] = True
     kept = [old.os_disk().source.rpartition("/")[2]] if old and old.os_disk() else []
     said = (f"rebuilt as generation {gen} from {s.image.name} ({s.image.sha256[:12]}), data disk {s.data_volume} "
@@ -2074,7 +2121,9 @@ def _run_repair(c: Context, r: Repair, why: str) -> Action:
             p = _pending(c)
             _write_atomic(p, r.name)
             act = _perform(c, r, why)
-            if not c.flags.get("guest_pending") and not _read_state().get("pending_seeds", {}).get(vm):
+            inventory = _read_state()
+            if not c.flags.get("guest_pending") and not any(
+                    vm in inventory.get(key, {}) for key in ("pending_seeds", "rebuilds")):
                 p.unlink()
             return act
     except VmError as e:
