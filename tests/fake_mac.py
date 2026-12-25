@@ -177,6 +177,13 @@ class FakeAX:
             el.attrs[name] = value
         return True
 
+    def pid(self, el: Node) -> int | None:
+        """The pid whose tree holds the element."""
+        for pid, top in self.apps.items():
+            if top is el or self._first(top, lambda x: x is el) is not None:
+                return pid
+        return None
+
     def values_read(self, nid: str) -> list[str]:
         return [a for i, a in self.log["read"] if i == nid and a in ("AXValue", "AXSelectedText")]
 
@@ -214,6 +221,16 @@ def textedit(file_open: bool = False, terminal: bool = False, focused: bool = Tr
         n("chatwin", "AXWindow", "Secret chat with Bob", CHAT_RECT, children=[
             n("send", "AXButton", "Send to Bob", (500, 60, 80, 20), actions=["AXPress"], AXEnabled=True)])])
     return {EDIT: edit, CHAT: chat}
+
+
+class FakeSecure:
+    """Secure Event Input: off unless a test turns it on (None: cannot be read)."""
+
+    def __init__(self, on: bool | None = False):
+        self.value = on
+
+    def on(self):
+        return self.value
 
 
 class FakeInput:
@@ -270,7 +287,7 @@ class FakeInput:
 
 def mac_backend(*, app: str | None = "TextEdit", drive: bool = False, windows=None, front=EDIT_WIN, apps=None,
                 probe: FakeProbe | None = None, ask=None, on_stop=None, own_pids=frozenset(), source_fail=None,
-                clock: Clock | None = None, grants: FakeGrants | None = None, environ=None, bundles=None, cls=None, run=None):
+                clock: Clock | None = None, grants: FakeGrants | None = None, environ=None, bundles=None, cls=None, run=None, secure=None):
     """A LocalMacBackend over the fakes (not yet connected). Returns (backend, screen, ax, source, probe, clock, input)."""
     cls = cls or lm.LocalMacBackend
     clock = clock or Clock()
@@ -281,5 +298,5 @@ def mac_backend(*, app: str | None = "TextEdit", drive: bool = False, windows=No
     inp = FakeInput(source, clock) if drive else None
     b = cls(app=app, ask=ask, on_stop=on_stop, drive=drive, screen=screen, ax=ax, input=inp, source=source,
             probe=probe, own_pids=own_pids, clock=clock, sleep=clock.advance, grants=grants or FakeGrants(),
-            environ=environ if environ is not None else {}, run=run)
+            environ=environ if environ is not None else {}, run=run, secure=secure or FakeSecure())
     return b, screen, ax, source, probe, clock, inp

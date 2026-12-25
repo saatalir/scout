@@ -554,6 +554,12 @@ def fake_quartz(log: list) -> types.ModuleType:
         return "tap"
     q.CGEventTapCreate = tap_create
     q.CGEventTapEnable = lambda tap, on: log.append(("enable", on))
+    q.tap_enabled = True
+    q.CGEventTapIsEnabled = lambda tap: q.tap_enabled
+    import os as _os
+    q.CGGetEventTapList = lambda n, a, b: (0, [_Struct(tappingProcess=_os.getpid(), options=q.kCGEventTapOptionListenOnly,
+                                                     eventsOfInterest=t["mask"], enabled=True) for t in q.taps],
+                                           len(q.taps))
     q.CFMachPortCreateRunLoopSource = lambda a, tap, b: "source"
     q.CFRunLoopGetCurrent = lambda: "loop"
     q.CFRunLoopAddSource = lambda loop, src, mode: None

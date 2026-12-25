@@ -460,3 +460,119 @@ def test_c11_6_an_unattended_resume_never_adopts_your_own_desktop(monkeypatch, c
     assert code == 0 and made == []
     assert "your own desktop" in capsys.readouterr().out
     assert TaskRecord.load(rec.id).desktop is None        # nothing fixed for a run that did not start
+
+
+# ===================================================================== C12 #4: the Apple menu and the menu bar's covers
+def test_c12_4_the_apple_menu_is_never_shown_whatever_the_order_of_the_menu_bar():
+    from test_v2_c11 import pixel
+    apps = fm.textedit()
+    bar = apps[fm.EDIT].attrs["AXMenuBar"]
+    bar.kids = [bar.kids[1], bar.kids[0], bar.kids[2]]        # the app's menu first, the Apple menu second
+    b, screen, ax, source, probe, clock, inp = mac(drive=True, apps=apps)
+    names = {e.name for e in table_of(b).values()}
+    assert "Apple" not in names and "File" in names
+    v = b.view()
+    assert not any(k[0] <= 15 < k[0] + k[2] and k[1] <= 11 < k[1] + k[3] for k in v.keep)
+    assert pixel(b.capture(5.0).value.png, 15 * fm.SCALE, 11 * fm.SCALE) == (0, 0, 0)
+    assert not b.post([ev.MouseMove(15, 11)]).ok
+
+
+def test_c12_4_a_window_stacked_above_the_menu_bar_at_its_level_covers_it():
+    from scout.computer import binding as bnd
+    windows = fm.default_windows() + [bnd.Window(77, fm.CHAT, (105, 0, 50, 22), True, "Chat", "popup")]
+    b, screen, ax, source, probe, clock, inp = mac(drive=True, windows=windows)
+    screen.levels[77] = 24                                  # the menu bar's own level, above it in the stack
+    v = b.view()
+    assert not v.allows(130, 11) and v.allows(70, 11)       # File is covered; the TextEdit menu is not
+    assert not b.post([ev.MouseMove(130, 11)]).ok
+    screen.menu_bar = None                                  # no menu bar window known: no menu at all
+    assert not b.view().allows(70, 11)
+
+
+# ===================================================================== C12 #6: a label that is a secure field
+def test_c12_6_a_label_reference_to_a_secure_field_is_never_read():
+    apps = fm.textedit()
+    win = apps[fm.EDIT].kids[0]
+    pw = next(k for k in win.kids if k.id == "pw")
+    fname = next(k for k in win.kids if k.id == "fname")
+    fname.attrs["AXTitleUIElement"] = pw
+    b, screen, ax, source, probe, clock, inp = mac(apps=apps)
+    names = {e.name for e in table_of(b).values()}
+    assert fm.SECRET not in names and ax.values_read("pw") == []
+    chat_label = apps[fm.CHAT].kids[0].kids[0]              # another app's element as the label: not read either
+    fname.attrs["AXTitleUIElement"] = chat_label
+    assert "Send to Bob" not in {e.name for e in table_of(b).values()}
+
+
+# ===================================================================== C12 #8: a tap that cannot hear the keyboard
+def test_c12_8_the_tap_must_hear_the_keyboard_and_a_lost_tap_is_a_stop(monkeypatch):
+    import sys
+    from test_v2_c12 import _Struct, fake_quartz
+    log: list = []
+    q = fake_quartz(log)
+    monkeypatch.setitem(sys.modules, "Quartz", q)
+    import os
+    q.CGGetEventTapList = lambda n, a, b: (0, [_Struct(tappingProcess=os.getpid(), options=q.kCGEventTapOptionListenOnly,
+                                                     eventsOfInterest=1 << lm.EV_MOVED, enabled=True)], 1)
+    with pytest.raises(lm.LocalError, match="does not hear the keyboard"):
+        lm.TapSource(grants=fm.FakeGrants()).start(lambda e: None, lambda why: None)
+    del q.CGGetEventTapList
+    with pytest.raises(lm.LocalError, match="cannot list its event taps"):
+        lm.TapSource(grants=fm.FakeGrants()).start(lambda e: None, lambda why: None)
+    q = fake_quartz(log)
+    monkeypatch.setitem(sys.modules, "Quartz", q)
+    died: list = []
+    src = lm.TapSource(grants=fm.FakeGrants())
+    src.start(lambda e: None, died.append)
+    q.tap_enabled = False                                   # macOS disabled it and it stays off
+    q.taps[-1]["callback"](None, lm.EV_TAP_DISABLED_USER, {}, None)
+    src._thread.join(2)
+    assert died and "could not be enabled again" in died[0]
+
+
+@pytest.mark.parametrize("on", [True, None])
+def test_c12_8_secure_event_input_on_or_unknown_stops_every_action(on):
+    b, screen, ax, source, probe, clock, inp = mac(drive=True)
+    ok = by_name(b, "OK")
+    b.secure.value = on
+    r = b.act(ok, "press")
+    assert not r.ok and "Secure Event Input" in r.error and ax.log["performed"] == []
+    assert not b.post([ev.Text("x")]).ok and inp.typed() == 0
+    b.secure.value = False
+    assert b.act(ok, "press").ok
+
+
+# ===================================================================== C12 #10: one transform for frame and table
+def test_c12_10_a_capture_at_another_scale_than_the_display_is_refused():
+    b, screen, ax, source, probe, clock, inp = mac()
+    real = screen.pixel_size
+    screen.pixel_size = lambda: (fm.W_PT, fm.H_PT)          # the grab comes back at nominal size …
+    grab = screen.grab
+    screen.pixel_size = real                                 # … while the display has 2 pixels a point
+
+    def nominal(ids, pid):
+        screen.pixel_size = lambda: (fm.W_PT, fm.H_PT)
+        try:
+            return grab(ids, pid)
+        finally:
+            screen.pixel_size = real
+    screen.grab = nominal
+    r = b.capture(5.0)
+    assert not r.ok and "the display is 1280x800" in r.error
+    screen.grab = grab
+    f = b.capture(5.0).value
+    ok = by_name(b, "OK")
+    assert (f.width, f.height) == (1280, 800) and b.scale == 2 and ok.rect[1] == 260 * fm.SCALE
+
+
+# ===================================================================== C12 #11: a permission check that is not there
+def test_c12_11_a_missing_permission_check_is_no_grant(monkeypatch):
+    import sys
+    import types
+    q = types.ModuleType("Quartz")
+    monkeypatch.setitem(sys.modules, "Quartz", q)
+    g = lm.Grants()
+    assert g.screen_recording() is False and g.input_monitoring() is False
+    assert {p.name for p in lm.missing_permissions(type("G", (), {
+        "accessibility": lambda self: True, "screen_recording": g.screen_recording,
+        "input_monitoring": g.input_monitoring})())} == {"screen-recording", "input-monitoring"}

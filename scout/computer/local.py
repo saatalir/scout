@@ -374,7 +374,7 @@ class LocalBackend(Backend):
     def _may_act(self) -> tuple[bnd.View | None, Result | None]:
         if self.binding is None or self.monitor is None:
             return None, Result.fail(f"{self.name}: not connected", "failed")
-        why = self.monitor.pause_reason()
+        why = self._interrupted()
         if why:
             return None, Result.fail(why, "refused")
         v = self.view()
