@@ -467,3 +467,49 @@ def test_tool_worker_queue_wait_belongs_only_to_its_part(tmp_path, monkeypatch):
         wait_for(lambda: engines.part_queued(part), 5 * SLOW, what="the tool worker to queue")
         assert not engines.part_queued(other)
     assert future.result(5 * SLOW) and not engines.part_queued(part)
+
+
+def test_release_returns_while_locked_and_another_process_can_reclaim_the_slot(tmp_path, monkeypatch):
+    monkeypatch.setenv("SCOUT_ENGINE_SLOTS", "1")
+    eng = engines.Engine(tmp_path)
+    entered, finish, returned, retire = (threading.Event() for _ in range(4))
+
+    def call():
+        with eng.slot("first"):
+            entered.set()
+            finish.wait(10 * SLOW)
+        returned.set()
+        retire.wait(20 * SLOW)  # its thread and process must both still be live when the next call asks
+
+    worker = threading.Thread(target=call)
+    worker.start()
+    try:
+        assert entered.wait(5 * SLOW)
+        with open(tmp_path / engines.LOCK, "a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            finish.set()
+            assert returned.wait(2 * SLOW)
+        subprocess.run([sys.executable, "-c", """
+from pathlib import Path
+import sys
+from scout.engine import Engine
+with Engine(Path(sys.argv[1])).slot("second", wait=1):
+    pass
+""", str(tmp_path)], check=True, timeout=10 * SLOW)
+        assert not list(tmp_path.glob(".engine-release-*"))
+    finally:
+        finish.set()
+        retire.set()
+        worker.join(5 * SLOW)
+
+
+def test_killed_retry_leaving_the_previous_outage_cleans_its_children(plan):
+    plan({"status": "waiting", "pause_reason": "model-timeout"},
+         {"kill_before_save": True, "children": ["child"]}, {"status": "done"})
+    job = final(start(["run", "x", "--no-tor"])["id"])
+    assert [a["ending"] for a in job["attempts"]] == ["outage", "outage", "done"]
+    assert job["attempts"][1]["exit"] < 0
+    child, = plan.pids()
+    wait_for(lambda: gone(child), 10 * SLOW, what="the killed retry's child to exit")
+    log = jobs.log_path(job["id"]).read_text()
+    assert log.index("attempt 2 outage; ended") < log.index("attempt 3:")

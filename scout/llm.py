@@ -23,7 +23,7 @@ import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Callable
 
 from openai import OpenAI
 
@@ -180,6 +180,30 @@ class LLM:
         finally:
             self._local.rebuild = before
 
+    def image_call(self, build: Callable[[], Any]) -> Any:
+        """Build a coordinate-dependent call again once if the model changed, including while queued for a slot.
+        Never hold the switch lock across the wrapper's slot acquisition. Pinned coordinate probes stay pinned."""
+        if self._pin() is not None or self.settings.router == "litellm":
+            return build()
+
+        def attempt(previous: models.ModelSwitched | None = None):
+            with self._switch:
+                if previous is not None and not self._reads_images():
+                    raise previous
+                expected = self.model_for("vision")
+            before = getattr(self._local, "expected", None)
+            self._local.expected = expected
+            try:
+                with self.rebuilt_on_switch():
+                    return build()
+            finally:
+                self._local.expected = before
+
+        try:
+            return attempt()
+        except models.ModelSwitched as changed:
+            return attempt(changed)
+
     # -- model resolution -------------------------------------------------
     def list_models(self) -> list[str]:
         return [m.id for m in self.client.models.list().data]
@@ -262,9 +286,14 @@ class LLM:
         if self._pin() is None:
             with self._switch:                          # a switch in progress: its model, once it passed its probe
                 model = self.model_for(role)
+                expected = getattr(self._local, "expected", None)
+                if expected is not None and expected != model:
+                    raise models.ModelSwitched(expected, model)
         else:
             model = self.model_for(role)
-        top = self.max_output(role)
+        # A concurrent switch may publish a different model while we look up limits.
+        with self.pinned(model):
+            top = self.max_output(role)
         kwargs: dict[str, Any] = dict(
             model=model,
             messages=messages,
@@ -279,7 +308,7 @@ class LLM:
         t0 = time.perf_counter()
         client = self.client if max_retries is None else self.client.with_options(max_retries=max_retries)
         try:
-            resp, kwargs, retry = self._create(client, kwargs, role)
+            resp, kwargs, retry = self._create(client, kwargs)
         except openai.APIStatusError as e:
             sent = kwargs["model"]
             now = self._model_gone(e, sent)
@@ -287,10 +316,11 @@ class LLM:
                 raise
             if getattr(self._local, "rebuild", False) or (_holds_image(messages) and not self._reads_images()):
                 raise models.ModelSwitched(sent, now) from e     # built for the old model: the caller builds again
-            top = self.max_output(role)                 # the new model's ceiling
+            with self.pinned(now):
+                top = self.max_output(role)
             kwargs = {**kwargs, "model": now,           # the same call, once, on the model picked now
                       "max_tokens": top if max_tokens is None else min(max_tokens, top)}
-            resp, kwargs, retry = self._create(client, kwargs, role)
+            resp, kwargs, retry = self._create(client, kwargs)
         if self._pin() is None and self.settings.router != "litellm":
             with self._count:
                 self.answered[kwargs["model"]] = self.answered.get(kwargs["model"], 0) + 1
@@ -370,7 +400,7 @@ class LLM:
             self.on_model_change(sent, chosen.model, note)
         return chosen.model
 
-    def _create(self, client: Any, kwargs: dict, role: str) -> tuple[Any, dict, tuple | None]:
+    def _create(self, client: Any, kwargs: dict) -> tuple[Any, dict, tuple | None]:
         """One request. A server that refuses the budget is asked once more with the budget
         `budgets.after_refusal` reads from the phrasing of its error; an output limit learnt so is the ceiling from
         then on. Any other error, a refusal with no budget worth trying, or a second refusal, is raised. The third
@@ -385,5 +415,5 @@ class LLM:
         kwargs = {**kwargs, "max_tokens": retry.tokens}
         resp = client.chat.completions.create(**kwargs)
         if retry.lasting:
-            budgets.learn(self._budget_key(role), retry.tokens)
+            budgets.learn((self.settings.base_url, kwargs["model"]), retry.tokens)
         return resp, kwargs, (refused, retry)

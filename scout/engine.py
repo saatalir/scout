@@ -28,6 +28,7 @@ import math
 import os
 import threading
 import time
+import uuid
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -37,6 +38,7 @@ from typing import Any, Callable, Iterator
 from . import liveness
 
 FILE, LOCK = "engine.json", "engine.lock"
+RELEASE_PREFIX = ".engine-release-"
 DEFAULT_SLOTS = 1              # no slot count known: one call at a time (the safe side; the engine queues the rest)
 REFERENCE_TURN_SECONDS = 45.0  # the planner turn the time budgets were set for (45 min, 40 steps); slower is lost time
 STRETCH_MAX = 2.0              # without --task-minutes, the budget stretches to at most this many times itself
@@ -261,6 +263,13 @@ class Engine:
                 if not isinstance(state.get("served"), dict):
                     state["served"] = {}
                 before = json.dumps(state, sort_keys=True)
+                # A completed call can report its release without waiting for this lock. Consume only
+                # markers seen before pruning, and remove them only after the state is committed.
+                releases = {p.name.removeprefix(RELEASE_PREFIX): p
+                            for p in folder.glob(RELEASE_PREFIX + "[0-9a-f]" * 32) if p.is_file()}
+                if releases:
+                    state["holders"] = [e for e in state["holders"]
+                                        if isinstance(e, dict) and str(e.get("id")) not in releases]
                 self._prune(state)
                 yield state
                 if json.dumps(state, sort_keys=True) != before:
@@ -269,6 +278,8 @@ class Engine:
                     with os.fdopen(fd, "w") as out:
                         json.dump(state, out)
                     os.replace(tmp, folder / FILE)
+                for marker in releases.values():
+                    marker.unlink(missing_ok=True)
             finally:
                 fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
@@ -382,7 +393,7 @@ class Engine:
             return
         limit = setting("SCOUT_ENGINE_WAIT") if wait is None else wait
         ticket = self._pin({**_own(), "thread": threading.get_ident(), "run": str(run or ""),
-                            "id": f"{os.getpid()}-{threading.get_ident()}-{_next()}", "asked": round(time.time(), 3)})
+                            "id": uuid.uuid4().hex, "asked": round(time.time(), 3)})
         t0 = time.monotonic()
         deadline = t0 + limit                   # one absolute deadline: the file's lock, every grant (finding N8-10)
         if limit > 0:
@@ -441,9 +452,13 @@ class Engine:
             yield Grant(0.0 if at_once else time.monotonic() - t0, slots)
         finally:
             self._local.depth = 0
-            self._drop(ticket["id"])
+            try:
+                self._drop(ticket["id"], time.monotonic() + CLEANUP_SECONDS)
+            except _LockBusy:
+                # A claimed slot has no expiry. Other processes must see its release while we are still alive.
+                (self.folder / f"{RELEASE_PREFIX}{ticket['id']}").touch(mode=0o600)
 
-    def _drop(self, ticket_id: str, deadline: float | None = None) -> None:
+    def _drop(self, ticket_id: str, deadline: float) -> None:
         with self._state(deadline) as st:
             st["waiting"] = [e for e in st["waiting"] if e.get("id") != ticket_id]
             st["holders"] = [e for e in st["holders"] if e.get("id") != ticket_id]
@@ -584,6 +599,11 @@ class EngineLLM:
             finally:
                 if not grant.nested:
                     self._engine.note_call(CallStats(grant.waited, time.monotonic() - t0))
+
+    def switch_from(self, sent: str, cause: BaseException | None = None) -> str:
+        # Preparation lost its candidate between calls. Take the slot before the switch lock, as chat does.
+        with self._engine.slot(self._run, wait=self._wait):
+            return self._inner.switch_from(sent, cause)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(object.__getattribute__(self, "_inner"), name)

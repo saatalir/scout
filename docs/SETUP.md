@@ -1359,7 +1359,9 @@ order. The pick is used for that run only (in Scout's own process; `.env` is nev
 Scout never asks a gateway for an unloaded model when a loaded one will do. When the model goes away during a run,
 Scout excludes the rejected model even if still listed and probes up to three candidates without switching
 inside a probe. Every role moves together after the checks pass. The planner rebuilds the request with the new
-image support, coordinates and output limit. When nothing is served, the task pauses (`model-timeout`) and `resume` continues it.
+image support, coordinates and output limit. If a model changes during a vision lookup and the replacement
+reads images, Scout rebuilds the question once and interprets the answer in the same convention it asked for.
+When nothing is served, the task pauses (`model-timeout`) and `resume` continues it.
 
 What each model can do is probed once and kept in `$SCOUT_HOME/models.json`: whether it calls tools (without them
 Scout cannot run), reads images (without them desktop frames are described in words), which vision position
@@ -1501,15 +1503,17 @@ ends with it. `python -m scout job list` shows every job (its state, attempts, t
 when its supervisor no longer runs). `python -m scout job stop <job> [--reason "…"] [--grace S]` is `scout stop`
 plus the tree: no attempt starts again, the run is stopped cleanly, then whatever is left of its tree is killed; it
 works when the supervisor itself is gone. Stop the job on the host that started it. The stop request names
-the exact run ID, so a later resume is unaffected. A crashed attempt’s surviving children are cleaned up before
-the next attempt or the end of the job. Scout never starts a job itself (rule 18): `job start` inside a job is
-refused.
+the exact run ID, so a later resume is unaffected. After a crash or outage, the supervisor ends any surviving children
+before the next attempt or the end of the job, even if a killed retry left the previous outage in the record.
+Scout never starts a job itself (rule 18): `job start` inside a job is refused.
 
 **The engine budget (V2 N8).** Every model call of every run and sub-agent on this machine takes one of the
 engine's slots first, through one locked file (`$SCOUT_HOME/engine.json`), so the engine never gets more requests
 at once than it can answer. How many: `SCOUT_ENGINE_SLOTS` (a number), else what Strata's fingerprint reports at the
 startup check (`/props`, `total_slots`), else 1. While the engine is in use, a conflicting override is refused.
 Resumes queue before startup probes. Cached abilities need no slot. The wait includes acquiring the file lock.
+If the lock is busy when a call completes, Scout returns the answer and leaves a release marker in
+`$SCOUT_HOME`. The next process to read the engine state consumes the marker and frees the slot.
 Two runs share the slots evenly (the run served least recently goes
 first, however many sub-agents it has). A call that waits longer than `SCOUT_ENGINE_WAIT` (900 s) pauses its task as
 for a model timeout (status `waiting`, pause reason `model-timeout`; `resume` continues). A `resume` while as many

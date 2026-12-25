@@ -39,7 +39,7 @@ import struct
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from . import budgets, vision_coords
+from . import budgets, models, vision_coords
 from .approvals import Action, FormFacts, needs_person, page_action, passive
 from .browser.agent_tools import SUBMIT_WORDS, is_field   # one rule for what counts as submitting
 from .config import vision_coords_setting
@@ -160,20 +160,30 @@ def coords_for(llm) -> str:
     return vision_coords.convention(name).name if isinstance(name, str) else vision_coords_setting()
 
 
+def _image_call(llm, build: Callable[[], Any]) -> Any:
+    inner = models.real_llm(llm)
+    return inner.image_call(build) if inner is not None else build()
+
+
 def locate(llm, png: bytes, target: str, coords: str | None = None, *, max_tokens: int | None = None) -> dict:
     """Where to click for `target`, asked in convention `coords` (default: `coords_for(llm)`). `max_tokens`: as
     for `look`, the eval suite's only.
 
     Returns {"x", "y"} in screenshot pixels with the "label" the model read, the convention and the model's own
     numbers ("answer"); or {"missing": reason}; or {"captcha": True}."""
-    conv = vision_coords.convention(coords or coords_for(llm))
     w, h = png_size(png)
-    prompt = (f"Find: {target}\n{conv.ask(w, h)}\n"
-              f'Reply with only a JSON object: {{"x": {conv.number}, "y": {conv.number}, "label": "<the visible text '
-              'of what you chose>"}; or {"missing": "<why>"} if it is not visible; or {"captcha": true} if a CAPTCHA '
-              'or bot check is showing.')
-    budget = max_tokens if max_tokens is not None else budgets.tokens("vision-locate", llm)
-    r = llm.chat("vision", _image_message(png, prompt), max_tokens=budget)
+
+    def request():
+        conv = vision_coords.convention(coords or coords_for(llm))
+        prompt = (f"Find: {target}\n{conv.ask(w, h)}\n"
+                  f'Reply with only a JSON object: {{"x": {conv.number}, "y": {conv.number}, "label": "<the visible text '
+                  'of what you chose>"}; or {"missing": "<why>"} if it is not visible; or {"captcha": true} if a CAPTCHA '
+                  'or bot check is showing.')
+        budget = max_tokens if max_tokens is not None else budgets.tokens("vision-locate", llm)
+        r = llm.chat("vision", _image_message(png, prompt), max_tokens=budget)
+        return conv, r
+
+    conv, r = _image_call(llm, request)
     got = parse_json(r.text)
     if not isinstance(got, dict):
         return {"missing": f"the vision model gave no usable position ({_strip(r.text)[:120]!r})"}
@@ -342,7 +352,7 @@ class VisionTools:
             return {"error": "Scout never solves CAPTCHAs or bot checks: use hand_to_human."}
         scr = self.screen()
         before = scr.shot()
-        where = locate(self.llm, before, target, self.coords)
+        where = locate(self.llm, before, target, self._coords)
         if where.get("captcha"):
             self._denied("captcha", f'click "{target}" (a CAPTCHA was on screen)', scr)
             return {"error": "a CAPTCHA or bot check is on screen: Scout never solves it. Use hand_to_human.",
@@ -472,11 +482,14 @@ class VisionTools:
     def _password_on_screen(self, png: bytes, x: int, y: int) -> bool:
         """A screen that cannot see inside the page (the desktop): ask the vision role about the field, naming the
         point in the convention the model answers in."""
-        conv = vision_coords.convention(self.coords)
-        w, h = png_size(png)
-        where = conv.phrase(*conv.from_pixels(x, y, w, h))
-        answer = look(self.llm, png, f"Is the input field {where} a password, PIN or secret-code field "
-                                     "(masked characters, or labelled password, PIN or passcode)? Reply yes or no.")
+        def request():
+            conv = vision_coords.convention(self.coords)
+            w, h = png_size(png)
+            where = conv.phrase(*conv.from_pixels(x, y, w, h))
+            return look(self.llm, png, f"Is the input field {where} a password, PIN or secret-code field "
+                                         "(masked characters, or labelled password, PIN or passcode)? Reply yes or no.")
+
+        answer = _image_call(self.llm, request)
         return answer.strip().lower().startswith("yes")
 
     def type(self, a: dict) -> dict:
@@ -490,7 +503,7 @@ class VisionTools:
         scr = self.screen()
         before = scr.shot()
         if target:
-            where = locate(self.llm, before, target, self.coords)
+            where = locate(self.llm, before, target, self._coords)
             if where.get("captcha"):
                 self._denied("captcha", f'type into "{target}" (a CAPTCHA was on screen)', scr)
                 return {"error": "a CAPTCHA or bot check is on screen: Scout never solves it. Use hand_to_human."}
