@@ -120,6 +120,21 @@ def _browser_goes_tor(routes: list[str]):
     return first if first else routing.DIRECT not in routes
 
 
+def _browser_way_of(rec: Any):
+    """For --slot on resume: the way the task's browser goes (V2 N2: for the vpn with its region once the record
+    has one, "vpn:<slug>"; a bare "vpn" before that); else its route, or the old Tor bool."""
+    from . import routes as routing
+    route = routing.browser_route(rec)
+    if route != routing.VPN:
+        return route or rec.tor
+    from . import vpn
+    try:
+        region = vpn.setting() or rec.vpn_region
+    except routing.RouteUnavailable:
+        region = rec.vpn_region
+    return f"vpn:{vpn.slug(region)}" if region else routing.VPN
+
+
 # What the startup check found beyond its problem (V2 N13): `unattended` is set by the run before it is called; a
 # `vm_pause` (the browser VM needs a rebuild, which a task's startup never does) pauses the task route-down.
 _startup: dict[str, Any] = {"unattended": False, "vm_pause": None}
@@ -1538,7 +1553,7 @@ def main(argv: list[str] | None = None) -> int:
                             setattr(fresh, name, value)
                     if fresh.routes is None and tor_asked is not None:
                         fresh.routes = tor_asked
-                    if _slot_refused(fresh.slot, _routes_mod().browser_route(fresh) or fresh.tor):   # S1: the slot
+                    if _slot_refused(fresh.slot, _browser_way_of(fresh)):   # S1: the slot (N2: with its region)
                         return 2                               # nothing written, no note says it was taken
                     for n in flags.take_notes:
                         print(n)

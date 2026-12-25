@@ -1324,10 +1324,10 @@ def _p_vpn(ctx: Context) -> Result:
         with _env(use):
             host = vpn.vpn_host(load_cfg_again(ctx, use))
             if ctx.vpn_region:
-                if not (vpn.known(ctx.vpn_region) or vpn.REGION_RE.fullmatch(ctx.vpn_region)):
-                    return Result(FAIL, f"--region {ctx.vpn_region[:40]!r} is not a region name",
-                                  f"one of: {', '.join(vpn.closest(ctx.vpn_region))}")
-                choice = vpn.Choice(ctx.vpn_region, "asked", "--region")
+                if not vpn.canonical(ctx.vpn_region):
+                    return Result(FAIL, f"--region {ctx.vpn_region[:40]!r} is not a region the pinned gluetun "
+                                  "image knows", f"one of: {', '.join(vpn.closest(ctx.vpn_region))}")
+                choice = vpn.Choice(vpn.canonical(ctx.vpn_region), "asked", "--region")
             else:
                 choice = vpn.choose(ctx.task, host, learn=False)      # never a request from the VM here
             region = choice.region
