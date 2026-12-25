@@ -344,3 +344,17 @@ def test_oversized_download_kept_until_manual_export_and_release(vm, monkeypatch
         assert not folder.exists() and (vm.state / "manual-export.pdf").stat().st_size == 100_000_001
     finally:
         desk.stop()
+
+
+def test_copy_failure_does_not_hide_oversized_download_instructions(monkeypatch):
+    from types import SimpleNamespace
+    from scout import handoffs
+
+    def fail(*args):
+        raise OSError("copy failed")
+
+    monkeypatch.setattr(dmod, "copy_download", fail)
+    desk = SimpleNamespace(container="desk", files=lambda: [
+        {"name": "other.pdf", "bytes": 10}, {"name": "large.pdf", "bytes": 100_000_001}])
+    with pytest.raises(handoffs.OversizedDownload, match="Export it too.*large.pdf.*podman cp"):
+        handoffs._preserve_downloads(TaskRecord.create("export", tor=False), desk)

@@ -2106,6 +2106,21 @@ def test_cleanup_warns_when_a_changed_control_covers_every_release_point():
     assert len(_pointer_at_each_up(f)) == 1
 
 
+def test_cleanup_warns_when_the_original_point_is_now_outside_the_window():
+    f = fake(NEXT)
+    t = c.parse(f"move {centre(NEXT)}\nhold mouse\nrelease mouse", coords="pixels", size=(W, H),
+                elements=table(NEXT))
+
+    def moved(cmd, situation):
+        if isinstance(cmd, c.ReleaseMouse):
+            f.drop(NEXT.id)
+            f.pointer_allowed = lambda x, y: False
+            return "window moved"
+
+    r = Driver(f, ApprovalPolicy("auto"), sleep=lambda s: None).run(t.runnable, f.frame.mapping, expect=moved)
+    assert not r.ok and "may have activated" in r.text()
+
+
 def test_an_unrefused_hold_still_lets_go_where_it_went_down():
     """R1: with nothing refused and the control unchanged, letting go at the end of the turn moves back to where the
     button went down, as before."""

@@ -2572,7 +2572,10 @@ class Scout:
         try:
             return watched(guarded)
         except DeadlineExceeded:
-            cancel.set()     # Executor checks this before each post, including after a slow risk question
+            # Serialize cancellation with publication of a replacement. Once this
+            # returns a late worker cannot publish a desktop to a subsequent hand-off.
+            with self._desktop_lock:
+                cancel.set()
             raise
 
     def _progress(self) -> None:

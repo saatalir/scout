@@ -164,7 +164,7 @@ class Driver:
             except Exception:  # noqa: BLE001 - letting go still happens, on the spot kept from the hold
                 uncertain_release = True
                 return state["spare"]
-            if down is not None:
+            if down is not None and (now.pointer_allowed is None or now.pointer_allowed(*down)):
                 site = now.at_screen(down)
                 if site == [] or (not state["refused_held"] and _same_site(state["down"], site)):
                     return down
@@ -279,7 +279,7 @@ class Driver:
             self.executor.release_spot = None
             if pin is not None:
                 pin(None)
-        if uncertain_release:
+        if uncertain_release or turn.back_error:
             turn.back_error = ((turn.back_error + ". ") if turn.back_error else "") + (
                 "no safe release point could be verified. The button may have activated a control. "
                 "Check the screen before retrying.")

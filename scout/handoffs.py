@@ -458,12 +458,19 @@ def _preserve_downloads(rec: Any, desktop: Any) -> None:
     """Save each successful copy before removal. A transport or disk error leaves the desktop for another check."""
     from .desktop import copy_download
     known = {d.sha256 for d in desktop_downloads(rec)}
-    oversized = []
-    for file in desktop.files():
+    files = list(desktop.files())
+    oversized = [f["name"] for f in files if f.get("bytes", 0) > MAX_DESKTOP_BYTES]
+    failed = False
+    for file in files:
         if file.get("bytes", 0) > MAX_DESKTOP_BYTES:
-            oversized.append(file["name"])
             continue
-        got = copy_download(desktop, file, rec.downloads)
+        try:
+            got = copy_download(desktop, file, rec.downloads)
+        except Exception:  # noqa: BLE001 - keep the desktop and give export instructions for both cases
+            if not oversized:
+                raise
+            failed = True
+            continue
         if not got.verified or got.sha256 in known or find_existing(sha256=got.sha256):
             if got.path:
                 Path(got.path).unlink(missing_ok=True)
@@ -472,7 +479,8 @@ def _preserve_downloads(rec: Any, desktop: Any) -> None:
         rec.save()
         known.add(got.sha256)
     if oversized:
-        raise OversizedDownload(f"{len(oversized)} download(s) exceed 100 MB, including {ascii(oversized[0])[:120]}. "
+        note = "Another download could not be copied. Export it too. " if failed else ""
+        raise OversizedDownload(f"{note}{len(oversized)} download(s) exceed 100 MB, including {ascii(oversized[0])[:120]}. "
                                 f"On the browser VM use podman cp from container {desktop.container} "
                                 "(/home/desk/Downloads or /tmp/desk/Downloads).")
 
