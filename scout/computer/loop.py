@@ -222,7 +222,10 @@ class ComputerSession:
 
     # -- facts for the gate
     def _facts(self) -> g.Facts:
-        return g.Facts(app=self._front(), captcha=self.captcha)
+        front = self.window()
+        title = (plain(front.get("title") or front.get("app") or "", 80) or None) if front else None
+        surface = (plain(front.get("app") or "", 80) or None) if front else None
+        return g.Facts(app=title, captcha=self.captcha, surface=surface)
 
     def window(self) -> dict | None:
         """The window in front, as the backend reports it ({"title", "app", …}), or None."""

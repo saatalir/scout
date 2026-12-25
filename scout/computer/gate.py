@@ -65,6 +65,7 @@ ALLOWED = "allowed"
 OUTCOMES = (DENIED, APPROVAL, ALLOWED)
 
 TYPED_LINE_CAP = 4000          # characters of a field's typed line kept and checked (Freefall's cap); more: unknown
+FREE_SPOT_GRID = 32            # spots per side looked at for a place to let go of a button (`Situation.free_spot`)
 
 
 # ============================================================================================ dangerous shell text
@@ -117,33 +118,232 @@ _INTERP_TARGET = (
 _OPEN = r"(?:\$\(|<\(|(?<![\w\]])=\(|`)"
 _STARTER = rf"(?:\b{_SHELL}|\beval\b|\bsource\b|(?:^|(?<=[\s;&|(]))\.(?=\s))"
 _INTERP_RUNS = (rf"(?<!-)\b(?:{_INTERP}|{_PS})(?:\s++-[\w-]++)*+(?:\s++-(?=\s))?(?:\s*+(?:<<<|<)\s*+|\s++)[\"']?"
-                rf"{_OPEN}[^)`]*?{_FETCH}")
+                rf"(?={_OPEN})")
 _BETWEEN = (
     rf"(?:(?!{_OPEN}|{_STARTER})[^;&|\r\n]"
     r"|(?:\$\(|<\(|(?<![\w\]])=\()[^)]*+\)|`[^`]*+`)*?"
 )
+# Freefall's pattern in full (kept for reference and for the equivalence test): its substitution alternatives
+# (a shell, eval or source, then a substitution that fetches; an interpreter reading one) scan each substitution's
+# body again from every place that could start one, so a line of many unclosed substitutions takes quadratic time.
+# Scout reads those two with `_fetched_in_substitution`, which finds each substitution's end once.
 _REMOTE_SCRIPT = (
     rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_TARGET}"
     rf"|{_STARTER}{_BETWEEN}{_OPEN}[^)`]*?{_FETCH}"
     rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
-    rf"|{_INTERP_RUNS}"
+    rf"|{_INTERP_RUNS}{_OPEN}[^)`]*?{_FETCH}"
 )
+_REMOTE_PIPED = re.compile(
+    rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_TARGET}"
+    rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}", re.I | re.M)
+_OPEN_RE = re.compile(_OPEN, re.I | re.M)
+_STARTER_RE = re.compile(_STARTER, re.I | re.M)
+_FETCH_RE = re.compile(_FETCH, re.I | re.M)
+_INTERP_RUNS_RE = re.compile(_INTERP_RUNS, re.I | re.M)
+_GROUP_OPEN = re.compile(r"\$\(|<\(|(?<![\w\]])=\(", re.I | re.M)
+
+
+def _fetched_in_substitution(text: str) -> bool:
+    """Freefall's substitution alternatives of the fetched-script pattern, read in one pass each (linear): a shell,
+    eval, source or `.` followed, within its command, by a substitution ($(, <(, =( or a backquote) whose body up to
+    its first ) or backquote fetches (curl, wget); between them only ordinary characters and whole substitutions
+    $(…), <(…), =(…), `…` (a ;, &, |, line break or another starter ends the search); or an interpreter whose code
+    or input is such a substitution (`python3 -c "$(curl x)"`).
+
+    Each substitution's end and the first fetch after each place are found once (from the right), and whether a
+    good substitution can be reached from a place is one table filled from the right."""
+    n = len(text)
+    if not n or not _FETCH_RE.search(text) or not _OPEN_RE.search(text):
+        return False                               # nothing fetches, or nothing is substituted
+    close = [n] * (n + 1)                          # the first ) or backquote at or after i
+    fetch = [n] * (n + 1)                          # the first fetch word starting at or after i
+    tick = [n] * (n + 1)                           # the first backquote at or after i
+    paren = [n] * (n + 1)                          # the first ) at or after i
+    for m in _FETCH_RE.finditer(text):
+        fetch[m.start()] = m.start()
+    for i in range(n - 1, -1, -1):
+        ch = text[i]
+        close[i] = i if ch in ")`" else close[i + 1]
+        tick[i] = i if ch == "`" else tick[i + 1]
+        paren[i] = i if ch == ")" else paren[i + 1]
+        fetch[i] = min(fetch[i], fetch[i + 1])
+    opens = {m.start(): m.end() for m in _OPEN_RE.finditer(text)}
+    groups = {m.start(): m.end() for m in _GROUP_OPEN.finditer(text)}
+    starters = {m.start(): m.end() for m in _STARTER_RE.finditer(text)}
+
+    def good(i: int) -> bool:                      # the substitution opening at i fetches before its first ) or `
+        b = opens[i]
+        return fetch[b] < close[b]
+
+    reach = [False] * (n + 1)                      # from i, a fetching substitution is reached
+    for i in range(n - 1, -1, -1):
+        if i in opens and good(i):
+            reach[i] = True
+        elif i in groups:
+            j = paren[groups[i]]
+            reach[i] = j < n and reach[j + 1]
+        elif text[i] == "`":
+            j = tick[i + 1]
+            reach[i] = j < n and reach[j + 1]
+        elif i in opens or i in starters or text[i] in ";&|\r\n":
+            reach[i] = False
+        else:
+            reach[i] = reach[i + 1]
+    if any(reach[end] for end in starters.values()):
+        return True
+    return any(m.end() in opens and good(m.end()) for m in _INTERP_RUNS_RE.finditer(text))
+
+
+def _fetched_script(text: str) -> bool:
+    return bool(_REMOTE_PIPED.search(text)) or _fetched_in_substitution(text)
 _ROOTISH = r"(?:/\*?|~/?|\$HOME/?|\$\{HOME\}/?)(?=\s|$|[;&|)])"
 # Where one command of a line ends: a line break, ;, &, |, the start of a substitution ($( or a backquote) and
-# brackets ( ) { }: `rm -- x $(rm -rf /)` is two commands, and each is read.
+# brackets ( ) and a group's braces { }: `rm -- x $(rm -rf /)` is two commands, and each is read. A brace inside a
+# word (find's `{}`, `xargs -I{}`, `a{b,c}`) is part of the word, and so are the braces of a parameter expansion
+# (`${HOME}`, `${x:-y}`), never a command's end; what is inside one is still read (a `$(…)` in
+# `${x:-$(rm -rf /)}` is a command). `${ ` and `${|` (bash 5.3's command substitutions) start a command.
 COMMAND_END = re.compile(r"\$\(|[\n;&|`(){}]")
 
 
+_WORD_EDGE = " \t\n;&|()"
+
+
+def _group_brace(text: str, i: int) -> bool:
+    """Whether the brace at text[i] opens or closes a group (`{ ls; }`): a word of its own, `{` followed by a
+    space, `}` after a space or a ;. Any other brace is part of a word."""
+    before = text[i - 1] if i else " "
+    after = text[i + 1] if i + 1 < len(text) else " "
+    if text[i] == "{":
+        return before in _WORD_EDGE and after in " \t\n"
+    return before in _WORD_EDGE and after in _WORD_EDGE
+
+
 def commands_in(text: str) -> list[str]:
-    """The commands of a text, split where one ends (COMMAND_END); one pass, linear."""
-    return COMMAND_END.split(text)
+    """The commands of a text, split where one ends (COMMAND_END), a parameter expansion's braces kept in its word;
+    one pass, linear."""
+    out: list[str] = []
+    start = i = 0
+    n = len(text)
+    braces = 0                                      # parameter expansions open at i
+    while i < n:
+        ch = text[i]
+        if ch == "$" and i + 1 < n and text[i + 1] in "({":
+            if text[i + 1] == "{" and (i + 2 >= n or text[i + 2] not in " \t\n|"):
+                braces += 1                         # ${name…}: one word
+                i += 2
+                continue
+            out.append(text[start:i])
+            i += 2
+            start = i
+            continue
+        if ch == "}" and braces:
+            braces -= 1
+            i += 1
+            continue
+        if ch in "{}" and not _group_brace(text, i):
+            i += 1                                  # a word's brace: find's {}, xargs -I{}, a{b,c}
+            continue
+        if ch in "\n;&|`(){}":
+            out.append(text[start:i])
+            start = i + 1
+        i += 1
+    out.append(text[start:])
+    return out
+
+
+# Commands that only show their arguments: a quoted argument of one of these whose output goes to the screen (no
+# pipe after it, no redirection, not inside a substitution) is data, never a command (`echo 'rm -rf ~'`). Anything
+# else keeps its quoted arguments: a shell's -c, eval, trap, alias, ssh, a pipe into sh, a redirection into a file
+# that may be run later. Another such command is one word.
+DATA_COMMANDS = frozenset({"echo", "printf", "grep", "egrep", "fgrep", "rg"})
+_DATA_WORD = "_"
+
+
+def literal_data_gone(text: str) -> str:
+    """The text with every quoted literal argument of a DATA_COMMANDS command that prints to the screen replaced by
+    a placeholder word ('…', or "…" holding no $, backquote or backslash); everything else as written. One pass,
+    linear. Only for the hard denials that look for a command word anywhere in a command (`_first_command`)."""
+    if "'" not in text and '"' not in text:
+        return text
+    out: list[str] = []
+    cmd: list[tuple[str, bool]] = []             # the current command's pieces, and whether each is literal data
+    state = {"words": 0, "name": "", "word": [], "redirect": False, "starts": ""}
+
+    def end_word() -> None:
+        if state["word"]:
+            if state["words"] == 0:
+                state["name"] = "".join(state["word"]).strip("'\"").rsplit("/", 1)[-1].lower()
+            state["words"] += 1
+            state["word"] = []
+
+    def flush(piped: bool) -> None:
+        end_word()
+        data = (state["name"] in DATA_COMMANDS and not state["redirect"] and not piped
+                and state["starts"] not in ("$(", "`", "<(", ">(", "=("))
+        out.extend(_DATA_WORD if (lit and data) else piece for piece, lit in cmd)
+        cmd.clear()
+        state.update(words=0, name="", word=[], redirect=False)
+
+    i, n = 0, len(text)
+    keep_quote = False
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            cmd.append((text[i:i + 2], False))
+            state["word"].append(text[i:i + 2])
+            i += 2
+            continue
+        if ch in "'\"":
+            j = i + 1
+            if ch == "'":
+                j = text.find("'", j)
+            else:
+                while j < n and text[j] != '"':
+                    j += 2 if text[j] == "\\" else 1
+            if j < 0 or j >= n:                  # never closed: kept as written
+                cmd.append((text[i:], False))
+                break
+            body = text[i + 1:j]
+            literal = (not keep_quote and state["words"] > 0
+                       and (ch == "'" or not any(x in body for x in "$`\\")))
+            cmd.append((text[i:j + 1], literal))
+            state["word"].append(text[i:j + 1])
+            keep_quote = False
+            i = j + 1
+            continue
+        keep_quote = False
+        sep = None
+        if text.startswith("$(", i) or text.startswith("<(", i) or text.startswith(">(", i) or (
+                text.startswith("=(", i) and not (i and (text[i - 1].isalnum() or text[i - 1] == "]"))):
+            sep = text[i:i + 2]
+        elif ch in "\n;&|`()" or (ch in "{}" and _group_brace(text, i)):
+            sep = ch
+        if sep is not None:
+            pipe = sep == "|" and text[i + 1:i + 2] != "|" and text[i - 1:i] != "|"
+            flush(pipe)
+            out.append(sep)
+            state["starts"] = sep
+            i += len(sep)
+            continue
+        if ch == "$" and text[i + 1:i + 2] in ("'", '"'):
+            keep_quote = True
+        if ch == ">":
+            state["redirect"] = True
+        if ch in " \t":
+            end_word()
+        else:
+            state["word"].append(ch)
+        cmd.append((ch, False))
+        i += 1
+    flush(False)
+    return "".join(out)
 
 
 def _first_command(text: str, word: re.Pattern):
     """For each command of the text (`commands_in`), the text after the first `word` in it. Only the first counts:
     whatever a later one sees is a part of what the first sees, so every command is read once (linear, whatever
-    repeats)."""
-    for seg in commands_in(text):
+    repeats). A quoted literal argument of a command that only prints it is data (`literal_data_gone`)."""
+    for seg in commands_in(literal_data_gone(text)):
         m = word.search(seg)
         if m:
             yield seg[m.end():]
@@ -236,6 +436,39 @@ def _rm_root(text: str) -> bool:
     return False
 
 
+def _home_child(word: str) -> bool:
+    """~/Documents, /Users/ada/proj, $HOME/x: one folder right inside a home."""
+    got = path_parts(word.strip("\"'"))
+    return got is not None and got[0] == "~" and len(got[1]) == 1
+
+
+def _rm_home_child(text: str) -> bool:
+    """rm -r whose only reason to be refused is an immediate child of a home folder (`rm -rf ~/proj`)."""
+    seen = False
+    for rest in _first_command(text, _RM):
+        letters, words = _flags(rest)
+        if "--no-preserve-root" in letters:
+            return False
+        if not {x.lower() for x in letters} & {"r", "--recursive"}:
+            continue
+        root = [w for w in words if _rootish(w)]
+        if any(not _home_child(w) for w in root):
+            return False
+        seen = seen or bool(root)
+    return seen
+
+
+HOME_CHILD_REASON = "deletes an immediate child of the home directory (rm -r ~/…)"
+
+
+def danger_reason(hit: "ShellPattern", text: str) -> str:
+    """Why `text` is refused by `hit`, in words: for rm-root on a folder right inside a home, that it is "an
+    immediate child of the home directory" (never ordinary work: a whole project, Documents, Downloads)."""
+    if hit.name == "rm-root" and all(_rm_home_child(r) for r in deny_readings(text) if _rm_root(r)):
+        return HOME_CHILD_REASON
+    return hit.reason
+
+
 def _dd_device(text: str) -> bool:
     return any(re.search(r"\bof=/dev/", rest, re.I) for rest in _first_command(text, _DD))
 
@@ -272,7 +505,7 @@ class ShellPattern:
 
 
 SHELL_DANGER: tuple[ShellPattern, ...] = (
-    ShellPattern("fetched-script", _REMOTE_SCRIPT, "runs a script fetched from the network"),
+    ShellPattern("fetched-script", "", "runs a script fetched from the network", check=_fetched_script),
     ShellPattern("sudo", r"\bsudo\b", "runs a command as root (sudo)"),
     ShellPattern("mkfs", r"\bmkfs\b", "formats a file system (mkfs)"),
     ShellPattern("dd-if", r"\bdd\s+if=", "copies raw disk data (dd)"),
@@ -563,21 +796,81 @@ REGENERATED_FOLDERS = frozenset({
     ".coverage", ".eggs", "_build", "site", ".cache", ".turbo", "DerivedData",
 })
 TEMP_FOLDERS = (("tmp",), ("private", "tmp"), ("var", "tmp"))       # rm -r below one of these stays ordinary
-_PREFIXES = frozenset({"env", "nohup", "time", "command", "exec", "nice", "builtin", "caffeinate", "stdbuf"})
 _ASSIGNMENT = re.compile(r"[A-Za-z_]\w*+=")
+# A word standing for operands the command gets from its input (xargs, find -exec's {}): never a folder a build
+# makes again, so `xargs rm -rf` asks.
+INPUT_OPERAND = "<operands from input>"
+_KEYWORDS = frozenset({"if", "then", "else", "elif", "do", "while", "until", "!"})
+
+
+@dataclass(frozen=True)
+class Wrapper:
+    """A command that runs the command after it (`nice -n 5 rm -r x`): its options, the ones of them whose value is
+    the next word, the operands it takes before the command (timeout's duration, flock's file), and whether the
+    command gets more operands from its input (xargs)."""
+    names: frozenset[str]
+    values: frozenset[str] = frozenset()
+    operands: int = 0
+    from_input: bool = False
+
+
+def _wrapper(*names: str, values: tuple[str, ...] = (), operands: int = 0, from_input: bool = False) -> Wrapper:
+    return Wrapper(frozenset(names), frozenset(values), operands, from_input)
+
+
+# Commands that run another command, read through by `command_words` (another one is one line).
+WRAPPERS: tuple[Wrapper, ...] = (
+    _wrapper("env", values=("-u", "--unset", "-C", "--chdir", "-S", "--split-string")),
+    _wrapper("nohup", "builtin", "setsid", "unbuffer", "busybox", "command", "arch"),
+    _wrapper("exec", values=("-a",)),
+    _wrapper("time", values=("-f", "--format", "-o", "--output")),
+    _wrapper("nice", values=("-n", "--adjustment")),
+    _wrapper("caffeinate", values=("-t", "-w")),
+    _wrapper("stdbuf", values=("-i", "-o", "-e", "--input", "--output", "--error")),
+    _wrapper("ionice", values=("-c", "-n", "-p", "-P", "-u", "--class", "--classdata")),
+    _wrapper("timeout", values=("-s", "--signal", "-k", "--kill-after"), operands=1),
+    _wrapper("chrt", "taskset", operands=1),
+    _wrapper("flock", values=("-w", "--timeout", "-E", "--conflict-exit-code"), operands=1),
+    _wrapper("watch", values=("-n", "--interval", "-d", "--differences", "-q", "--equexit")),
+    _wrapper("sudo", values=("-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--user", "--group",
+                             "--chdir", "--host", "--prompt", "--role", "--type", "--other-user",
+                             "--command-timeout", "--close-from")),
+    _wrapper("doas", values=("-u", "-C")),
+    _wrapper("xargs", values=("-n", "-I", "-L", "-P", "-d", "-E", "-s", "-a", "--max-args", "--replace",
+                              "--max-lines", "--max-procs", "--delimiter", "--eof", "--max-chars", "--arg-file",
+                              "--process-slot-var"), from_input=True),
+)
+_WRAPPER = {n: w for w in WRAPPERS for n in w.names}
 
 
 def command_words(segment: str) -> tuple[str, list[str]]:
-    """One command's name (its last path part, lower case) and its arguments; leading assignments (X=1), a few
-    wrappers (env, nohup, time …) and their options are skipped."""
+    """One command's name (its last path part, lower case) and its arguments. Leading assignments (X=1), keywords
+    (if, then, do, !) and the commands of WRAPPERS with their options, their options' values and their operands
+    are skipped: `xargs -n 1 rm -rf` is rm -rf, and its operands from the input are one more argument
+    (INPUT_OPERAND)."""
     words = segment.split()
-    i = 0
-    while i < len(words) and (_ASSIGNMENT.match(words[i]) or words[i] in _PREFIXES
-                              or (i and words[i - 1] in _PREFIXES and words[i].startswith("-"))):
+    i, n, from_input = 0, len(words), False
+    while i < n:
+        w = words[i]
+        if _ASSIGNMENT.match(w) or w in _KEYWORDS:
+            i += 1
+            continue
+        wrap = _WRAPPER.get(w.rsplit("/", 1)[-1].lower())
+        if wrap is None:
+            break
         i += 1
-    if i >= len(words):
+        while i < n and words[i].startswith("-") and words[i] != "-":
+            opt = words[i]
+            i += 1
+            if opt == "--":
+                break
+            if opt in wrap.values:
+                i += 1
+        i += wrap.operands
+        from_input = from_input or wrap.from_input
+    if i >= n:
         return "", []
-    return words[i].rsplit("/", 1)[-1].lower(), words[i + 1:]
+    return words[i].rsplit("/", 1)[-1].lower(), words[i + 1:] + ([INPUT_OPERAND] if from_input else [])
 
 
 def _throwaway(word: str) -> bool:
@@ -597,17 +890,36 @@ def _d_rm(args: list[str]) -> bool:
 
 
 _FIND_DELETES = re.compile(r"(?:^|\s)-(?:delete|(?:exec|execdir|ok|okdir)\s++(?:\S*/)?(?:rm|shred|unlink)\b)")
+_FIND_RUNS = frozenset({"-exec", "-execdir", "-ok", "-okdir"})
 
 
 def _d_find(args: list[str]) -> bool:
-    return bool(_FIND_DELETES.search(" ".join(args)))
+    """find -delete, or a command find runs (-exec …) that is destructive with what find found as its operands."""
+    if _FIND_DELETES.search(" ".join(args)):
+        return True
+    for k, a in enumerate(args):
+        if a in _FIND_RUNS:
+            run: list[str] = []
+            for w in args[k + 1:]:
+                if w in (";", "\\;", "+"):
+                    break
+                run.append(w)
+            if _destructive_words(*command_words(" ".join(run)), extra=[INPUT_OPERAND]):
+                return True
+    return False
+
+
+# git's own options whose value is the next word (`git --git-dir x reset --hard`); with `=` they are one word.
+GIT_VALUE_OPTIONS = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix",
+                               "--config-env", "--exec-path", "--attr-source", "--list-cmds"})
 
 
 def _git_sub(args: list[str]) -> tuple[str, list[str]]:
-    """git's subcommand and its arguments (git's own options, and -C or -c with their values, skipped)."""
+    """git's subcommand and its arguments (git's own options, and those of GIT_VALUE_OPTIONS with their values,
+    skipped)."""
     i = 0
     while i < len(args) and args[i].startswith("-"):
-        i += 2 if args[i] in ("-C", "-c") else 1
+        i += 2 if args[i] in GIT_VALUE_OPTIONS else 1
     return (args[i], args[i + 1:]) if i < len(args) else ("", [])
 
 
@@ -670,15 +982,40 @@ DESTRUCTIVE_COMMANDS: tuple[Destructive, ...] = (
 )
 
 
+_SHELL_NAME = re.compile(_SHELL, re.I)
+
+
+def _destructive_words(name: str, args: list[str], extra: list[str] = (), depth: int = 0) -> Destructive | None:
+    """The DESTRUCTIVE_COMMANDS entry one command is (its name and arguments, `extra` operands added), or the one a
+    command it hands a string to runs (`sh -c '…'`, `eval …`: read again, at most twice deep)."""
+    args = [*args, *extra]
+    for d in DESTRUCTIVE_COMMANDS:
+        if name in d.commands and d.check(args):
+            return d
+    inner = None
+    if name == "eval":
+        inner = " ".join(args)
+    elif _SHELL_NAME.fullmatch(name) and "-c" in args:
+        inner = " ".join(args[args.index("-c") + 1:])
+    if inner and depth < 2:
+        inner = inner.replace("'", " ").replace('"', " ")
+        for seg in commands_in(inner):
+            hit = _destructive_words(*command_words(seg), depth=depth + 1)
+            if hit:
+                return hit
+    return None
+
+
 def destructive(text: str) -> Destructive | None:
-    """The first DESTRUCTIVE_COMMANDS entry any command of any reading of `text` (`deny_readings`) is, or None."""
+    """The first DESTRUCTIVE_COMMANDS entry any command of any reading of `text` (`deny_readings`) is, or None;
+    a command run through a wrapper (`xargs`, `env`, `nice`, `sudo`, find's -exec: `command_words`) or handed to a
+    shell as a string is read too."""
     if not text:
         return None
     for seg in commands_in(normalize_for_deny(text)):
-        name, args = command_words(seg)
-        for d in DESTRUCTIVE_COMMANDS:
-            if name in d.commands and d.check(args):
-                return d
+        hit = _destructive_words(*command_words(seg))
+        if hit:
+            return hit
     return None
 
 
@@ -985,11 +1322,13 @@ def _area(el: Element) -> float:
 class Facts:
     """What the caller knows about the screen besides the element table (C6, C8 supply it, line by line): the
     page's address and S4 page facts when a browser shows one, a CAPTCHA the vision role reported, the app or
-    window in front."""
+    window in front (`app`: its title or app, shown to the person and read for a run dialog), and the app's own name
+    (`surface`: never a title, which changes as the app works; what keeps a terminal's typed line)."""
     url: str | None = None
     page: dict | None = None
     captcha: bool = False
     app: str | None = None
+    surface: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1011,6 +1350,7 @@ class Situation:
     partial: str | None = None              # why the table is incomplete (the backend's `partial`): then a focus
                                             # it does not show, or a point where it shows nothing, is unknown
     generation: Any = None                  # the backend's connection the table was read on (`generation`)
+    surface: str | None = None              # the app in front by its own name, never its title (`Facts.surface`)
 
     def __post_init__(self) -> None:
         if self.elements is not None:
@@ -1031,7 +1371,7 @@ class Situation:
         partial = getattr(backend, "partial", None) if r.ok else None
         return cls(table, mapping, source, getattr(backend, "platform", "linux"), f.app, f.url,
                    f.captcha or table_shows_captcha(table), f.page, bool(getattr(backend, "disposable", False)),
-                   str(partial) if partial else None, getattr(backend, "generation", None))
+                   str(partial) if partial else None, getattr(backend, "generation", None), f.surface)
 
     @property
     def readable(self) -> bool:
@@ -1089,10 +1429,34 @@ class Situation:
     def at_screen(self, pos: tuple[float, float] | None) -> list[Element] | Any:
         return self.hits(self.to_source(pos))
 
+    def free_spot(self, near: tuple[float, float] | None = None) -> tuple[float, float] | None:
+        """An event position where nothing but containers is (nothing a button can press, type into or tick), the
+        nearest to `near`: where a held button is let go when it must not go up on what it went down on (a refused
+        release). None without a table or a mapping, or when every spot holds something. A grid of at most
+        FREE_SPOT_GRID² spots of the table's pixels."""
+        m = self.source or self.mapping
+        if self.elements is None or m is None:
+            return None
+        origin = m.to_shot(*near) if near is not None else None
+        ox, oy = origin if origin is not None else (0, 0)
+        best, best_d = None, None
+        sx, sy = max(1, m.shot_w // FREE_SPOT_GRID), max(1, m.shot_h // FREE_SPOT_GRID)
+        for py in range(sy // 2, m.shot_h, sy):
+            for px in range(sx // 2, m.shot_w, sx):
+                d = (px - ox) ** 2 + (py - oy) ** 2
+                if (best_d is None or d < best_d) and self.hits((px, py)) == []:
+                    best, best_d = (px, py), d
+        if best is None:
+            return None
+        pos = m.to_screen(*best)
+        return pos if self.at_screen(pos) == [] else None
+
     def around(self, el: Element) -> list[str]:
         """The text around an element, for the cookie rule: the names of the smallest container that holds it and
-        is not the whole window (a dialog, a banner), and of everything inside that container; with no such
-        container, the names on the element's own row (a cookie bar's text beside its buttons)."""
+        is not the whole window, and of every dialog, alert or banner (DIALOG_ROLES) that holds it, whatever its
+        size, with the names of everything inside each (a cookie dialog's text stays the context of an OK in a
+        plain "Actions" panel inside it); with no such container, the names on the element's own row (a cookie
+        bar's text beside its buttons)."""
         if len(el.rect) != 4:
             return []
         cx, cy = el.rect[0] + el.rect[2] / 2, el.rect[1] + el.rect[3] / 2
@@ -1101,10 +1465,13 @@ class Situation:
                         and _contains(e.rect, cx, cy) and (_area(e) < 0.6 * whole or _role(e) in DIALOG_ROLES)),
                        key=_area)
         if boxes:
-            box = boxes[0].rect
-            inside = [e for e in self.elements or () if e is not el and len(e.rect) == 4
-                      and _contains(box, e.rect[0] + e.rect[2] / 2, e.rect[1] + e.rect[3] / 2)]
-            return [n for e in (boxes[0], *inside) for n in names_of(e)]
+            chosen = [boxes[0], *(b for b in boxes[1:] if _role(b) in DIALOG_ROLES)]
+            out: list[str] = []
+            for b in chosen:
+                inside = [e for e in self.elements or () if e is not el and len(e.rect) == 4
+                          and _contains(b.rect, e.rect[0] + e.rect[2] / 2, e.rect[1] + e.rect[3] / 2)]
+                out += [n for e in (b, *inside) for n in names_of(e)]
+            return list(dict.fromkeys(out))
         band = (el.rect[1] - el.rect[3], el.rect[1] + 2 * el.rect[3])
         return [n for e in self.elements or () if e is not el and len(e.rect) == 4 and _area(e) < 0.6 * whole
                 and band[0] <= e.rect[1] + e.rect[3] / 2 <= band[1] for n in names_of(e)]
@@ -1171,13 +1538,20 @@ def walk(typed: TypedLine, added: str) -> tuple[list[TypedLine], TypedLine]:
 
 def _focus_key(target: Any, situation: "Situation | None" = None) -> Any:
     """Which typed line a keyboard target types into: one per element (an empty search field must not clear a
-    terminal's line), one for an unknown focus, and one per terminal app (a terminal keeps its typed line, not the
-    element: a backend may give it another id on each read)."""
+    terminal's line), one for an unknown focus, and one per terminal app by the app's own name (`Situation.surface`,
+    never the window's title, which a terminal changes as it runs; empty when the backend does not say). A terminal's
+    element is its owner (`_owner`): a typed line read through another element, or with the app's name missing
+    where it was known (or known where it was missing), is unknown (`Gate.line`)."""
     if not isinstance(target, Element):
         return "unknown"
     if role_kind(target) == TERMINAL:
-        return ("terminal", str(situation.app or "") if situation is not None else "")
+        return ("terminal", str(situation.surface or "") if situation is not None else "")
     return (target.id, target.role)
+
+
+def _owner(target: Any) -> Any:
+    """The element a typed line was typed through: its id and role."""
+    return (target.id, target.role) if isinstance(target, Element) else None
 
 
 # =================================================================================================== one line
@@ -1361,8 +1735,21 @@ class Line:
             return walk(self.typed, add)[0]
         return walk(self.typed, "\n")[0] if self.enters_line() else []
 
+    def gets_next(self) -> bool:
+        """ctrl+o in a shell place (bash's operate-and-get-next): it runs the line and puts the next history entry
+        at the prompt, whose text Scout never sees."""
+        if not self.shell_place():
+            return False
+        if self.text is not None:
+            return "ctrl" in self.keys and any(self.keys | {typed_key(ch)} >= ch_ for ch in self.text
+                                               for ch_ in SHELL_RETURN_CHORDS)
+        down = self.pressed() | (self.keys & {"ctrl"}) if self.pressed() else frozenset()
+        return any(ch <= down for ch in SHELL_RETURN_CHORDS)
+
     def line_after(self) -> TypedLine:
-        """The typed line of this line's target once it ran."""
+        """The typed line of this line's target once it ran (unknown after ctrl+o: `gets_next`)."""
+        if self.gets_next():
+            return TypedLine("", False)
         add = self.added()
         if add is not None:
             return self.typed.after(add)
@@ -1436,15 +1823,15 @@ def _r_shell(line: Line) -> str | None:
     if line.text is not None:
         hit = shell_danger(line.text)
         if hit:
-            return f"dangerous shell text: {hit.reason}"
+            return f"dangerous shell text: {danger_reason(hit, line.text)}"
     lines = line.submitted()
     if add is not None:
         lines.append(line.typed.after(add))                    # the line as it grows
         if "\n" in add:
             lines.append(TypedLine(line.typed.text + add))     # and the whole text at once (a pipe at a line end)
-    hit = next((h for h in map(shell_danger, (t.text for t in lines)) if h), None)
+    hit = next(((h, t.text) for t in lines for h in [shell_danger(t.text)] if h), None)
     if hit:
-        return f"dangerous shell text: {hit.reason} (the whole typed line)"
+        return f"dangerous shell text: {danger_reason(*hit)} (the whole typed line)"
     return None
 
 
@@ -1736,12 +2123,36 @@ class Gate:
 
     def __init__(self) -> None:
         self.typed: dict[Any, TypedLine] = {}
+        self.owners: dict[Any, Any] = {}           # a terminal's typed line → the element it was typed through
+        self.last_terminal: Any = None             # the key of the terminal line written last
+
+    def typed_line(self, target: Any, situation: Situation) -> TypedLine:
+        """The typed line of a keyboard target. A terminal's is unknown (its text kept, for the deny check) when
+        its identity moved: another element than the one it was typed through, or the app's own name missing now
+        and known before, or the other way round (one read of the windows failed): never a fresh empty line that
+        would let the rest of a command through as known."""
+        key = _focus_key(target, situation)
+        got = self.typed.get(key)
+        if not (isinstance(key, tuple) and key[0] == "terminal"):
+            return got or TypedLine()
+        if got is not None:
+            return got if self.owners.get(key) == _owner(target) else TypedLine(got.text, False)
+        last = self.typed.get(self.last_terminal)
+        if last is not None and not (key[1] and self.last_terminal[1]):
+            return TypedLine(last.text, False)
+        return TypedLine()
+
+    def _store(self, key: Any, target: Any, typed: TypedLine) -> None:
+        self.typed[key] = typed
+        if isinstance(key, tuple) and key[0] == "terminal":
+            self.owners[key] = _owner(target)
+            self.last_terminal = key
 
     def line(self, cmd: c.Command, situation: Situation, held: ev.Held | None = None) -> Line:
         held = held or ev.Held()
         target = Line(cmd, situation).keyboard_target()
         return Line(cmd, situation, frozenset(held.keys), frozenset(held.buttons), held.pointer,
-                    self.typed.get(_focus_key(target, situation), TypedLine()))
+                    self.typed_line(target, situation))
 
     def judge(self, cmd: c.Command, situation: Situation, held: ev.Held | None = None) -> Verdict:
         return judge(self.line(cmd, situation, held))
@@ -1792,17 +2203,20 @@ class Gate:
 
     def ran(self, cmd: c.Command, situation: Situation, held: ev.Held | None = None, *, ok: bool = True) -> None:
         """A line ran (`ok`) or failed part way: the typed line of its target moves on, or becomes unknown. A middle
-        button that goes down or up on a field (a click, a hold, a release) pastes there."""
+        button that goes down or up on a field (a click, a hold, a release, `release all` while it is held: by the
+        held buttons before the line and where the pointer is) pastes there."""
         line = self.line(cmd, situation, held)
-        if getattr(cmd, "button", None) == "middle":
+        buttons = {getattr(cmd, "button", None)}
+        if isinstance(cmd, c.Release) and cmd.key == "all":
+            buttons = set(line.buttons)
+        if "middle" in buttons:
             for el in line.presses():
-                key = _focus_key(el, situation)
-                self.typed[key] = TypedLine(self.typed.get(key, TypedLine()).text, False)
+                self._store(_focus_key(el, situation), el, TypedLine(self.typed_line(el, situation).text, False))
         target = line.keyboard_target()
         if target is None:
             return
-        key = _focus_key(target, situation)
-        self.typed[key] = line.line_after() if ok else TypedLine(line.typed.text, False)
+        self._store(_focus_key(target, situation), target,
+                    line.line_after() if ok else TypedLine(line.typed.text, False))
 
 
 # What a review (C7's risk question) may add to a verdict: each answer and how the line's action is marked for S4.

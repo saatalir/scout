@@ -14,11 +14,13 @@ score reduced to a tile diff: the largest change of one cell's mean in one colou
 threshold, is a change (`tile_change`; Freefall's whole-frame mean is reported as `score`). Scout departs from
 Freefall here on purpose: Freefall's mean misses a small change and relies on a 2 s heartbeat that a turn-based loop
 does not have; and cells bounded in pixels keep a small dot visible on a 4K screen. A change that is only a thin
-upright bar (`caret_only`: a blinking text caret) is no change.
+upright bar (`caret_only`: a blinking text caret) is no change while the screen settles (against the frame sent
+to the model every change counts: a typed "I" is one).
 
 **Settled.** After an action the screen is captured every `poll_ms` until it stays quiet for `quiet_ms` (no change
 by the test above from the frame that began the quiet period: a slow fade, each step below the threshold, does not
-settle half way), or `settle_ms` has passed (then the newest frame is used and marked unsettled: an animation that
+settle half way; a small area going back to the very pixels it had before, on the same capture mapping, is a
+blinking cursor and does not begin it again), or `settle_ms` has passed (then the newest frame is used and marked unsettled: an animation that
 never stops does not stall the task).
 
 **Frames only when changed.** `Capturer.frame()` compares the settled frame with the last one sent to the model: when
@@ -529,6 +531,21 @@ def caret_only(box: tuple[int, int, int, int] | None) -> bool:
 
 
 # ======================================================================================================== frames
+def _comparable(a: "Grab", b: "Grab") -> bool:
+    """Two grabs whose pixels can be compared: both decoded, the same size, channels and capture mapping."""
+    return (a.decoded is not None and b.decoded is not None and a.size == b.size
+            and a.decoded.image.channels == b.decoded.image.channels
+            and (a.frame.region, a.frame.scale) == (b.frame.region, b.frame.scale))
+
+
+def _small_change(a: "Grab", b: "Grab") -> bool:
+    """`a` and `b` differ, within one area at most BLINK_MAX, on the same capture mapping."""
+    if not _comparable(a, b):
+        return False
+    box = diff_box(a.decoded.image, b.decoded.image)
+    return box is not None and box[2] <= BLINK_MAX[0] and box[3] <= BLINK_MAX[1]
+
+
 @dataclass(frozen=True)
 class Grab:
     """One capture: the backend's frame, decoded, its thumbnail and when it was taken (the clock's time). A light
@@ -723,7 +740,7 @@ class Capturer:
         s = self.settings
         start = self.clock()
         g = anchor = self.grab()                     # the frame that began the quiet period
-        before_anchor: bytes | None = None           # the digest of the anchor before it
+        before_anchor: Grab | None = None            # the anchor before it, when the two differ in a small area
         polls = 0
         most = s.settle_ms // s.poll_ms + 1          # however the clock behaves, the wait ends
         while True:
@@ -735,17 +752,19 @@ class Capturer:
             self.sleep(s.poll_ms / 1000)
             g = self.grab()
             if self.changed(anchor, g, settling=True)[0] and not self._blinks(anchor, g, before_anchor):
-                before_anchor, anchor = anchor.digest, g
+                before_anchor = anchor if _small_change(anchor, g) else None
+                anchor = g
 
     @staticmethod
-    def _blinks(anchor: Grab, g: Grab, before_anchor: bytes | None) -> bool:
-        """`g` is the picture before `anchor` again, and the two differ in a small area only: a blinking cursor."""
-        if before_anchor is None or g.digest != before_anchor or anchor.decoded is None or g.decoded is None:
+    def _blinks(anchor: Grab, g: Grab, before_anchor: Grab | None) -> bool:
+        """`g` shows the same pixels as the picture before `anchor` (decoded: never the PNG's bytes, which a
+        backend may write differently each time), with the same capture mapping, and `g` and `anchor` differ in a
+        small area only: a blinking cursor."""
+        if before_anchor is None or before_anchor.decoded is None or not _small_change(anchor, g):
             return False
-        if anchor.size != g.size or anchor.decoded.image.channels != g.decoded.image.channels:
+        if not _comparable(before_anchor, g):
             return False
-        box = diff_box(anchor.decoded.image, g.decoded.image)
-        return box is not None and box[2] <= BLINK_MAX[0] and box[3] <= BLINK_MAX[1]
+        return diff_box(before_anchor.decoded.image, g.decoded.image) is None
 
     # -- a frame for the model
     def frame(self, *, force: bool = False) -> Shot:

@@ -367,6 +367,9 @@ class Executor:
         self._sleep = sleep
         self.held = ev.Held()
         self._release_pending = False           # a let-go failed or was cut short: let go before anything runs
+        # Where a held button goes up when letting go (the driver's: off a target whose release was refused, C3);
+        # None, or an answer of None: back where it went down.
+        self.release_spot: Callable[[], tuple[float, float] | None] | None = None
 
     # -- time
     def credit(self, seconds: float) -> None:
@@ -500,8 +503,8 @@ class Executor:
         return done
 
     def _let_go_once(self, *, back: bool = True) -> "LetGo":
-        """Let go of everything: a held button first back where it went down (`back`), then the backend's release
-        all; if that fails, the release events of whatever the executor holds and the backend says it holds.
+        """Let go of everything: a held button first back where it went down (`back`; or where `release_spot` says),
+        then the backend's release all; if that fails, the release events of whatever the executor holds and the backend says it holds.
 
         `held` is cleared only once letting go went through (release all, or the release events posted), or once
         the backend says nothing is held and the executor knows of nothing: when letting go fails, what may be
@@ -511,13 +514,15 @@ class Executor:
         the executor never knew of may still be down); `released` names only what was really let go."""
         names = self.held.names()
         back_error = None
-        if back and self.held.buttons and self.held.pressed_at and self._backend_holds_a_button():
-            r = self.backend.post([ev.MouseMove(*self.held.pressed_at)], RELEASE_TIMEOUT)
-            if not r.ok:
-                back_error = r.error or "failed"
-                self.held.pointer = None                # where it went is not known
-            else:
-                self.held.pointer = self.held.pressed_at    # the move back is where the pointer is now
+        if back and self.held.buttons and self._backend_holds_a_button():
+            spot = self._spot()
+            if spot is not None:
+                r = self.backend.post([ev.MouseMove(*spot)], RELEASE_TIMEOUT)
+                if not r.ok:
+                    back_error = r.error or "failed"
+                    self.held.pointer = None            # where it went is not known
+                else:
+                    self.held.pointer = spot            # the move back is where the pointer is now
         r = self.backend.release_all(RELEASE_TIMEOUT)
         if r.ok:
             self.held.clear()
@@ -542,6 +547,17 @@ class Executor:
             self.held.clear()                           # the backend says nothing is down, and nothing is known
             return LetGo([], None, back_error)
         return LetGo([], "; ".join(errors), back_error)
+
+    def _spot(self) -> tuple[float, float] | None:
+        """Where a held button goes up: `release_spot`'s answer, else where it went down."""
+        if self.release_spot is not None:
+            try:
+                spot = self.release_spot()
+            except Exception:  # noqa: BLE001 - letting go must still happen; the driver's answer is a refinement
+                spot = None
+            if spot is not None and len(spot) == 2 and all(ev.finite(v) for v in spot):
+                return (float(spot[0]), float(spot[1]))
+        return self.held.pressed_at
 
     def _backend_holds_a_button(self) -> bool:
         """True unless the backend says no button is down (a backend cut short may have let go already)."""

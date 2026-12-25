@@ -27,7 +27,7 @@ from ..approvals import ApprovalPolicy
 from . import commands as c
 from . import events as ev
 from .backend import OP_TIMEOUT, Backend, Executor, LineResult, TurnResult
-from .gate import Facts, Gate, Ruling, Situation
+from .gate import UNKNOWN, Facts, Gate, Ruling, Situation, _same_site
 
 # Lines that post no input: after one of these the last element table is used again. A pointer move is not one: a
 # hover opens menus and tooltips, so the press after it is judged on the screen the move left. A new command that
@@ -39,6 +39,8 @@ REUSES_TABLE: tuple[type[c.Command], ...] = (c.Inspect, c.PointAt, c.Copy, c.Not
 CHANGED_WHILE_WAITING = "the screen changed while waiting for the approval; look again"
 RECONNECTED = ("the connection to the desktop was renewed during the turn: everything held was let go, so the rest "
                "of the turn would not do what it says; look again")
+NOWHERE_TO_LET_GO = ("there is no spot on the screen where the button could be let go without pressing something, "
+                     "so a hold could not be cancelled: use click or drag")
 
 
 @dataclass
@@ -129,7 +131,8 @@ class Driver:
         line; a reason refuses the line (the gate still judges every line that passes)."""
         mapping, source = mappings(frame)
         rulings: list[Ruling] = []
-        state: dict[str, Any] = {"situation": None, "previous": None, "held": None, "generation": None}
+        state: dict[str, Any] = {"situation": None, "previous": None, "held": None, "generation": None,
+                                 "down": UNKNOWN, "spare": None, "refused_held": False}
         clock = self.executor.clock
         pin = getattr(self.backend, "pin_generation", None)
 
@@ -142,6 +145,22 @@ class Driver:
             if state["generation"] is None:
                 state["generation"] = gen
             return gen != state["generation"]
+
+        def release_spot() -> tuple[float, float] | None:
+            """Where a held button goes up when the executor lets go (R1): back where it went down while that spot
+            is unchanged and nothing was refused meanwhile, or when nothing can be pressed there now; otherwise off
+            it, on a spot where nothing can be pressed (a release the person refused is never delivered on top of
+            its target); failing that, the spot found when the hold began."""
+            down = self.executor.held.pressed_at
+            try:
+                now = self.read(mapping, source)
+            except Exception:  # noqa: BLE001 - letting go still happens, on the spot kept from the hold
+                return state["spare"]
+            if down is not None:
+                site = now.at_screen(down)
+                if site == [] or (not state["refused_held"] and _same_site(state["down"], site)):
+                    return down
+            return now.free_spot(down) or state["spare"]
 
         def before(cmd: c.Command) -> "LineResult | c.Command | None":
             if pin is not None:
@@ -196,8 +215,16 @@ class Driver:
                 state["situation"] = now
                 if ruling.runs and renewed():
                     ruling = Ruling(ruling.verdict, False, f"refused: {RECONNECTED}")
+            if ruling.runs and isinstance(cmd, c.HoldMouse):
+                spot = state["situation"].free_spot(held.pointer)
+                if spot is None:
+                    ruling = Ruling(ruling.verdict, False, f"refused: {NOWHERE_TO_LET_GO}")
+                elif not held.buttons:
+                    state["spare"], state["down"] = spot, state["situation"].at_screen(held.pointer)
             rulings.append(ruling)
             if not ruling.runs:
+                if held.buttons:
+                    state["refused_held"] = True
                 return LineResult(cmd.line, cmd.shown(), "refused", ruling.how)
             if pin is not None:
                 pin(state["situation"].generation)     # its input goes only on the connection it was judged on
@@ -208,9 +235,11 @@ class Driver:
                 pin(None)
             self.gate.ran(cmd, state["situation"], state["held"], ok=result.status in ("done", "no-input"))
 
+        self.executor.release_spot = release_spot
         try:
             turn = self.executor.run(commands, mapping, before=before, after=after)
         finally:
+            self.executor.release_spot = None
             if pin is not None:
                 pin(None)
         return DriveResult(turn, rulings)
