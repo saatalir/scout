@@ -155,8 +155,14 @@ def test_the_pick_rule_table_is_well_formed_and_in_the_brief_s_order():
 
 
 @pytest.mark.parametrize("configured, entries, measured, model, rule", [
-    # STRATA_MODEL served: it, whatever else is listed or active
-    ("b", [{"id": "a", "active": True}, {"id": "b", "active": False}], (), "b", "configured"),
+    # STRATA_MODEL served: it, whatever else is listed
+    ("b", [{"id": "a"}, {"id": "b"}], (), "b", "configured"),
+    ("b", [{"id": "a", "active": False}, {"id": "b", "active": True}], (), "b", "configured"),
+    # served but not loaded, nothing else loaded either: it (whatever is asked for is loaded then)
+    ("b", [{"id": "a", "active": False}, {"id": "b", "active": False}], (), "b", "configured"),
+    # served but not loaded while the gateway has another loaded: the loaded one (review N10 #4: asking for the
+    # configured one would make the gateway evict the loaded model)
+    ("b", [{"id": "a", "active": True}, {"id": "b", "active": False}], (), "a", "active"),
     # not served, behind a gateway that marks one active: that one (never an unloaded one)
     ("gone", [{"id": "a", "active": False}, {"id": "b", "active": True}, {"id": "c", "active": False}], (), "b",
      "active"),
@@ -185,7 +191,9 @@ def test_each_pick_rule(configured, entries, measured, model, rule):
     if p.switched:
         note = p.note("http://gw/v1")
         assert f"this run uses {model}" in note and f"STRATA_MODEL={model} in .env" in note
-        assert ("not served at http://gw/v1" in note) == (configured not in ("", "auto"))
+        cold = any(e.get("id") == configured and e.get("active") is False for e in entries if isinstance(e, dict))
+        assert ("not served at http://gw/v1" in note) == (configured not in ("", "auto") and not cold)
+        assert (f"STRATA_MODEL={configured} is listed at http://gw/v1 but not loaded" in note) == cold
 
 
 def test_nothing_listed_is_no_pick_and_a_stop():
@@ -376,8 +384,10 @@ def test_the_abilities_are_probed_once_and_cached_and_again_after_a_fingerprint_
     assert again.sources["tools"] == "cached"
     models.probe(llm, "wanted", fingerprint={"model": "wanted", "slots": 2, "template_sha256": "new"})
     assert len(gw.sent) == 2 * calls                                             # another engine: probed again
-    models.probe(llm, "another", fingerprint=None)
-    assert gw.sent[-1] == "wanted"            # the key names the entry; the calls go to what the client sends
+    with pytest.raises(models.CandidateGone):     # review N10 #2: a probe is pinned to the model it is for, and a
+        models.probe(llm, "another", fingerprint=None)    # model that is not served is not kept under another name
+    assert gw.sent[-1] == "another" and models.cached("another") is None
+    assert llm.model_for("planner") == "wanted"              # the pin was this probe's only
 
 
 def test_each_fallback(probing):

@@ -199,7 +199,7 @@ class ComputerSession:
                  sleep: Callable[[float], Any] | None = None, clock: Callable[[], float] | None = None,
                  recorder: Recorder | None = None):
         self.backend, self.llm, self.policy, self.goal = backend, llm, policy, goal
-        self.coords = vision_coords.convention(coords or vision.coords_for(llm)).name
+        self._coords = vision_coords.convention(coords).name if coords else None
         kw = {k: v for k, v in (("sleep", sleep), ("clock", clock)) if v is not None}
         self.capturer = Capturer(backend, settings, **kw)
         self.gate = _TracingGate()
@@ -329,6 +329,12 @@ class ComputerSession:
             return f"(the screen could not be described: {type(e).__name__}; the element table is all there is)"
         return f"{SCREEN_BEGIN}\n" + "\n".join(plain(x, 300) for x in text.splitlines() if x.strip()) + \
             f"\n{SCREEN_END}"
+
+    @property
+    def coords(self) -> str:
+        """The convention the model is shown and answers in: the one given, else the client's now (after a model
+        switch the new model's, V2 N10)."""
+        return self._coords or vision_coords.convention(vision.coords_for(self.llm)).name
 
     def open(self) -> TurnOutput:
         """The first frame and table (no separate look is needed)."""
