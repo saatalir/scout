@@ -57,8 +57,8 @@ from . import events as ev
 from . import keys as keytable
 from . import person
 from .backend import CHANGED, Element, Frame, Result
-from .local import (UNKNOWN_FOCUS, Check, Cut, LocalBackend, LocalError, Refused, ancestors, drive_enabled,  # noqa: F401
-                    host_pids)
+from .local import (UNKNOWN_FOCUS, Check, Cut, LocalBackend, LocalError, Refused, Unsure, ancestors,  # noqa: F401
+                    drive_enabled, host_pids)
 
 SCOUT_TAG = 0x5C0D7A6C          # in kCGEventSourceUserData of every event Scout posts: the tap knows them as its own
 EXTRA = "mac"
@@ -74,6 +74,7 @@ MAX_NAME = 200
 MAX_ELEMENTS = 150
 WALK_SECONDS = 4.0
 AX_CALL_SECONDS = 1.5           # one accessibility call (AXUIElementSetMessagingTimeout)
+AX_CANNOT_COMPLETE = -25204     # kAXErrorCannotComplete: no answer in time (the action may still have run)
 CAPTURE_SECONDS = 5.0
 MENU_BAR_LEVEL = 24             # kCGMainMenuWindowLevel: a window of another app above it covers the menu bar
 
@@ -821,10 +822,15 @@ class MacAX:
         return [str(n) for n in names or ()] if err == 0 else []
 
     def perform(self, el: Any, action: str) -> bool:
+        """True: done; False: refused before it ran (an error code that says so). A lost answer (the messaging
+        timeout's kAXErrorCannotComplete, or the call itself failing) raises Unsure: it may have happened."""
         try:
-            return self.a.AXUIElementPerformAction(el, action) == 0
-        except Exception:  # noqa: BLE001
-            return False
+            err = self.a.AXUIElementPerformAction(el, action)
+        except Exception as e:  # noqa: BLE001
+            raise Unsure(f"{action}: {type(e).__name__}") from None
+        if err == AX_CANNOT_COMPLETE:
+            raise Unsure(f"{action}: no answer within {AX_CALL_SECONDS:g} s")
+        return err == 0
 
     def settable(self, el: Any, name: str) -> bool:
         try:
@@ -834,10 +840,14 @@ class MacAX:
         return err == 0 and bool(ok)
 
     def set(self, el: Any, name: str, value: Any) -> bool:
+        """As `perform`: a lost answer raises Unsure."""
         try:
-            return self.a.AXUIElementSetAttributeValue(el, name, value) == 0
-        except Exception:  # noqa: BLE001
-            return False
+            err = self.a.AXUIElementSetAttributeValue(el, name, value)
+        except Exception as e:  # noqa: BLE001
+            raise Unsure(f"setting {name}: {type(e).__name__}") from None
+        if err == AX_CANNOT_COMPLETE:
+            raise Unsure(f"setting {name}: no answer within {AX_CALL_SECONDS:g} s")
+        return err == 0
 
     def pid(self, el: Any) -> int | None:
         """The process an element belongs to (AXUIElementGetPid), or None."""

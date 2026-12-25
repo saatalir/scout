@@ -182,6 +182,15 @@ class Cut(Exception):
     """A post or an action cut short: the reason (the person, the binding, an aim outside the app)."""
 
 
+class Unsure(Exception):
+    """An accessibility call that may or may not have taken effect (its reply was lost: a timeout, an error after it
+    was sent). Never retried, by that way or another: the model reads the screen again."""
+
+
+MAYBE = ("{what} gave no clear answer ({why}): it may or may not have happened. Nothing else was tried (a click or "
+         "keys could do it twice); read the screen again before going on")
+
+
 class Refused(Exception):
     """An OS layer's refusal of one event or action, with a seam code."""
 
@@ -596,6 +605,13 @@ class LocalBackend(Backend):
         if action != "focus" and not entry.get("enabled"):
             return Result.fail(f"element #{element.id} is disabled", "refused")
         self._check_now()
+        try:
+            return self._act_by(element, action, text, timeout, view, cx, cy, handle, entry)
+        except Unsure as u:                          # a reply lost: never done again by another way
+            return Result.fail(MAYBE.format(what=f"{action} #{element.id} through accessibility", why=u), "failed")
+
+    def _act_by(self, element: Element, action: str, text: str | None, timeout: float, view: bnd.View,
+                cx: float, cy: float, handle: Any, entry: dict) -> Result:
         if action == "press":
             if self._safely(self._press, handle):
                 return Result("ax-press")
@@ -613,6 +629,14 @@ class LocalBackend(Backend):
                 return Result.fail(f"element #{element.id} cannot take the focus through accessibility, and "
                                    f"{DRIVE_OFF}", "unsupported")
             return self._click(cx, cy, view, timeout) or Result("pointer-focus")
+        # The focus moved: the element is read again before any text goes in (still the one judged, not a password
+        # field now: a field may turn secure, or the app may swap it, once focused).
+        again = self._lookup(element)
+        if isinstance(again, Result):
+            return again
+        handle, entry = again
+        if entry.get("password"):
+            return Result.fail("typing into a password field is refused", "refused")
         how = self._safely(self._insert, handle, text or "", entry)
         if how:
             return Result(how if isinstance(how, str) else "ax-insert")
@@ -624,18 +648,25 @@ class LocalBackend(Backend):
             r = self._click(cx, cy, view, timeout)
             if r is not None:
                 return r
+        field = self._focused_field()               # keys go to the focus: it must be this element, read now
+        x, y, w, h = self._to_points(entry.get("rect") or element.rect)
+        if not isinstance(field, dict) or field.get("password") or \
+                not _same_place(self._to_points(field.get("rect") or (0, 0, 0, 0)), (x, y, w, h)):
+            return Result.fail(f"the field with the focus is not element #{element.id} as judged (or it cannot be "
+                               "read, or it is a password field): nothing was typed; look again", "changed")
         return self._post_checked([ev.Text(text or "")], view, timeout) or Result("keys-type")
 
     @staticmethod
     def _safely(fn: Callable[..., Any], *args: Any) -> Any:
-        """A platform hook; an OS error means "no accessible way" (the pointer or keys, only when driving), but a
-        Cut (the person, the binding) or a Refused (a password field) stops the action."""
+        """A platform hook. False or None from it means "no accessible way" (then the pointer or keys, only when
+        driving). A Cut (the person, the binding) or a Refused (a password field) stops the action; any other error
+        is Unsure: the call may have taken effect with its answer lost, so nothing else is tried."""
         try:
             return fn(*args)
-        except (Cut, Refused):
+        except (Cut, Refused, Unsure):
             raise
-        except Exception:  # noqa: BLE001
-            return None
+        except Exception as e:  # noqa: BLE001
+            raise Unsure(f"{type(e).__name__}: {str(e)[:120]}") from None
 
     def _click(self, x: float, y: float, view: bnd.View, timeout: float) -> Result | None:
         return self._post_checked([ev.MouseMove(x, y), ev.MouseDown("left"), ev.MouseUp("left")], view, timeout)
@@ -719,6 +750,10 @@ class LocalBackend(Backend):
         """Text into the element through accessibility: how, or None (no accessible way). A password field raises
         Refused: it is never typed into, by any way."""
         return None
+
+
+def _same_place(a: tuple, b: tuple, slack: float = 1.0) -> bool:
+    return all(abs(float(p) - float(q)) <= slack for p, q in zip(a, b))
 
 
 def _plain(piece: Any) -> bool:

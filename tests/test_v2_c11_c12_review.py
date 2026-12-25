@@ -298,7 +298,12 @@ def test_c12_7_a_field_that_turns_secure_when_focused_is_never_typed_into():
         return ok
     ax.set = set_
     r = b.act(el, "type", "hunter2")
-    assert not r.ok and "password field" in r.error and inp.typed() == 0
+    assert not r.ok and ("password field" in r.error or r.code == "changed") and inp.typed() == 0
+    assert not [x for x in ax.log["set"] if x[1] in ("AXValue", "AXSelectedText")]
+    field.attrs.pop("AXSubrole")                   # the insert itself also refuses a field secure at that moment
+    with pytest.raises(lm.Refused, match="password field"):
+        field.attrs["AXSubrole"] = "AXSecureTextField"
+        b._insert(field, "x", {"password": False})
 
 
 # ===================================================================== C12 #13: one move of the person's pauses
@@ -576,3 +581,62 @@ def test_c12_11_a_missing_permission_check_is_no_grant(monkeypatch):
     assert {p.name for p in lm.missing_permissions(type("G", (), {
         "accessibility": lambda self: True, "screen_recording": g.screen_recording,
         "input_monitoring": g.input_monitoring})())} == {"screen-recording", "input-monitoring"}
+
+
+# ===================================================================== the C4 builder's two patterns in local.py
+def test_after_the_focus_moves_the_element_is_read_again_before_text_goes_in():
+    b, screen, bus, source, *_ = x11(drive=True)
+    name = by_name(b, "File name")
+    real = bus.grab_focus
+
+    def grab_focus(obj):                           # focusing it swaps the entry for another (a search box)
+        ok = real(obj)
+        bus.tree["nodes"]["name"]["name"] = "Search the web"
+        return ok
+    bus.grab_focus = grab_focus
+    r = b.act(name, "type", "notes")
+    assert not r.ok and r.code == "changed" and bus.log["insert"] == [] and screen.s["typed"] == ""
+
+
+def test_keys_go_in_only_when_the_focused_field_is_the_element_judged():
+    tree = fl.two_apps()
+    tree["nodes"]["name"]["interfaces"] = ["Component", "Text"]        # no EditableText: keys are the only way
+    b, screen, bus, *_ = x11(drive=True, tree=tree)                    # the terminal keeps the focus
+    r = b.act(by_name(b, "File name"), "type", "notes")
+    assert not r.ok and "not element" in r.error and screen.s["typed"] == ""
+
+
+@pytest.mark.parametrize("platform", ["x11", "mac"])
+def test_a_lost_answer_from_an_accessibility_action_is_never_done_again_another_way(platform):
+    if platform == "x11":
+        b, screen, bus, *_ = x11(drive=True)
+        el = by_name(b, "New")
+
+        def lost(obj, index):
+            bus.log["acted"].append([obj, "click"])          # it ran, and then its answer was lost
+            raise TimeoutError("the app did not answer")
+        bus.do_action = lost
+        r = b.act(el, "press")
+        events = [e for e in screen.s["events"] if e[0] == "button"]
+    else:
+        b, screen, ax, source, probe, clock, inp = mac(drive=True)
+        el = by_name(b, "OK")
+        ax.perform = lambda e, action: (_ for _ in ()).throw(lm.Unsure("no answer within 1.5 s"))
+        r = b.act(el, "press")
+        events = [e for e in inp.events if e[0] == "button"]
+    assert not r.ok and "may or may not have happened" in r.error and "read the screen again" in r.error
+    assert events == []                                       # never a click after it
+
+
+def test_the_mac_ax_layer_reads_a_timeout_as_unsure():
+    class A:
+        def AXUIElementPerformAction(self, el, action):
+            return lm.AX_CANNOT_COMPLETE
+
+        def AXUIElementSetAttributeValue(self, el, name, value):
+            return -25205                                     # refused outright: just False
+
+    ax = lm.MacAX(A())
+    with pytest.raises(lm.Unsure):
+        ax.perform("el", "AXPress")
+    assert ax.set("el", "AXFocused", True) is False
