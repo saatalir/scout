@@ -8,7 +8,11 @@
   lets go of what Scout holds, Escape twice stops the run), elements only unless `SCOUT_COMPUTER_DRIVE=yes`, every
   pointer event inside the app's windows, `open` refused, Scout letting go only of what it pressed itself. A
   platform implements the OS hooks (`_snapshot`, `_screen_rect`, `_pieces`, `_send`, `_flush`, `_lookup`, `_press`,
-  `_focus`, `_insert`, `_pointer`, `_to_points`).
+  `_focus`, `_insert`, `_pointer`, `_to_points`, and where keys go: `_system_shortcut`, `_keyboard_problem`,
+  `_focused_field`). Fail closed throughout (the review of 2026-12-25): the binding read again before every event,
+  the live pointer before a click or scroll, the focused field before keys, a whole chord before its first key, the
+  person after every blocking call (a release left pending while the lock is busy), a lost accessibility answer
+  never done again another way.
 - **`LocalDesktop`**, the person's own desktop as the agent opens it (nothing is started or removed), with the
   backend of this platform.
 

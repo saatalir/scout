@@ -530,7 +530,17 @@ its pid and its start time, so a later process that reuses the pid is never take
 - by default acts **through accessibility only** (pressing a button's action, focusing a field, inserting text
   into it): no real mouse or keyboard events. `SCOUT_COMPUTER_DRIVE=yes` in `.env` lets it post real pointer and
   keyboard events too (XTest), only at points inside the app's visible windows; a line that needs them without the
-  setting is refused with that fix.
+  setting is refused with that fix;
+- with real events, checks before every one that the app is still bound and in front, clicks or scrolls only where
+  the pointer really is (if it moved since Scout put it there, the line is refused), and types only while the X
+  input focus is the app's own and the field with the focus is one you can see and not a password field. The window
+  manager's and the X server's own shortcuts (Super, alone or in any chord; alt+tab; ctrl+alt+…; alt+F1–F12;
+  alt+space) are refused before any key goes down;
+- tells which app owns a window by the X server's own account (the X-Resource extension, built into Xorg), never by
+  what an app claims about itself; a screenshot taken while a window appeared or vanished is all black.
+
+If you run Scout inside **tmux**, the tmux session must be attached: Scout asks tmux which terminals show it and
+never binds to them (detached, or inside GNU screen, which cannot say, Scout does not use your desktop).
 
 **What it never does there.** Open anything (`open` is refused: it would start another app), act in another app,
 use the vision tools, type a password, solve a CAPTCHA. With the task's Tor choice on it is not opened at all (as on
@@ -540,12 +550,13 @@ or on a fully known line that destroys work or stops the machine (`rm -rf src`, 
 asks you in every mode (deny mode: refused).
 
 **You come first.** Scout listens (only listens) to your keyboard and mouse through XInput2. Any key, click or
-scroll of yours, or a few pointer moves in a row, pauses it at once: what it holds is let go, the line it was on is
+scroll of yours, or a single pointer move, pauses it at once: what it holds is let go, the line it was on is
 refused, and it goes on once you have been idle for 5 seconds (`person.IDLE_SECONDS`); a turn that came while you
 worked runs none of its lines (they were written for the screen before you touched it) and the model gets the
 screen as it is. **Press Escape twice within a second to stop the run** (the same clean stop as `scout stop`:
 status `stopped`, "stopped by the person at the keyboard"; `resume` continues it). Scout's own events come from the
-X server's XTest device, so they never count as yours. Without the input monitor Scout does not use your desktop at
+X server's XTest device and count as Scout's only when Scout has just posted them: input from a remote-control tool
+that also uses XTest (a VNC server, for one) counts as yours. Without the input monitor Scout does not use your desktop at
 all, and if the monitor dies mid-run the run stops.
 
 **Packages** (Debian/Ubuntu): `sudo apt install python3-xlib python3-gi gir1.2-atspi-2.0 at-spi2-core`. Scout's
@@ -592,14 +603,19 @@ everything else black; while the app is in front its own menus in the menu bar a
 menu's title, then the item), never the Apple menu (Shut Down, Log Out, System Settings are not the app's). It acts
 through accessibility only by default (`AXPress`, focus, inserting text); `SCOUT_COMPUTER_DRIVE=yes` lets it post
 real Quartz events too, only inside the app's windows, each tagged as Scout's so the input monitor never takes them
-for yours. macOS's own shortcuts (Spotlight, cmd+tab, Force Quit, lock, log out, Mission Control,
-screenshots) are refused: a key goes wherever macOS sends it, so they would reach outside the app. Positions are in points and frames in your display's pixels (2 per point on a Retina display); only the
-main display is used. The app you run Scout in is never bound (Terminal, iTerm, your IDE), and a password field
-(`AXSecureTextField`) is flagged and never read.
+for yours. Keys go to the app's own process only, and only while it is in front with its focused window on the
+main display; macOS's own shortcuts (Spotlight, cmd+tab, Force Quit, lock, log out, Mission Control,
+screenshots, input sources, ctrl+F1–F12, F11) are refused before any key goes down. Positions are in points and frames in your display's pixels (2 per point on a Retina display); only the
+main display is used. The app you run Scout in is never bound (Terminal, iTerm, your IDE: found by its bundle and
+by `TERM_PROGRAM`; when a terminal names itself but its app cannot be found, as from a detached server, Scout does not
+use your Mac), and a password field (`AXSecureTextField`) is flagged and never read.
 
 **You come first.** A listen-only event tap (it never blocks or changes an event) sees your keyboard and mouse: your
 input pauses Scout at once until you have been idle for 5 seconds; **Escape twice within a second stops the run**.
-Without the tap (no Input Monitoring) Scout does not use your Mac, and if the tap dies mid-run the run stops.
+Without the tap (no Input Monitoring) Scout does not use your Mac, and if the tap dies mid-run, or macOS disables it
+for good, the run stops. Scout checks that the tap really hears the keyboard. While **Secure Event Input** is on (a
+password field has the focus somewhere, or an app keeps it on, such as Terminal's "Secure Keyboard Entry"), macOS
+hides the keyboard from every tap, so Escape could go unheard: Scout does not act until it is off.
 
 **Checks.** `python -m scout doctor --desktop local` checks macOS, the extra, each permission (every missing one
 named, with its pane), the tap and `SCOUT_COMPUTER_DRIVE`, without binding, capturing or posting anything. **The
