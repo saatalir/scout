@@ -184,11 +184,97 @@ def commands_in(text: str) -> list[str]:
     return out
 
 
+# Commands that only show their arguments: a quoted argument of one of these whose output goes to the screen (no
+# pipe after it, no redirection, not inside a substitution) is data, never a command (`echo 'rm -rf ~'`). Anything
+# else keeps its quoted arguments: a shell's -c, eval, trap, alias, ssh, a pipe into sh, a redirection into a file
+# that may be run later. Another such command is one word.
+DATA_COMMANDS = frozenset({"echo", "printf", "grep", "egrep", "fgrep", "rg"})
+_DATA_WORD = "_"
+
+
+def literal_data_gone(text: str) -> str:
+    """The text with every quoted literal argument of a DATA_COMMANDS command that prints to the screen replaced by
+    a placeholder word ('…', or "…" holding no $, backquote or backslash); everything else as written. One pass,
+    linear. Only for the hard denials that look for a command word anywhere in a command (`_first_command`)."""
+    out: list[str] = []
+    cmd: list[tuple[str, bool]] = []             # the current command's pieces, and whether each is literal data
+    state = {"words": 0, "name": "", "word": [], "redirect": False, "starts": ""}
+
+    def end_word() -> None:
+        if state["word"]:
+            if state["words"] == 0:
+                state["name"] = "".join(state["word"]).strip("'\"").rsplit("/", 1)[-1].lower()
+            state["words"] += 1
+            state["word"] = []
+
+    def flush(piped: bool) -> None:
+        end_word()
+        data = (state["name"] in DATA_COMMANDS and not state["redirect"] and not piped
+                and state["starts"] not in ("$(", "`", "<(", ">(", "=("))
+        out.extend(_DATA_WORD if (lit and data) else piece for piece, lit in cmd)
+        cmd.clear()
+        state.update(words=0, name="", word=[], redirect=False)
+
+    i, n = 0, len(text)
+    keep_quote = False
+    while i < n:
+        ch = text[i]
+        if ch == "\\":
+            cmd.append((text[i:i + 2], False))
+            state["word"].append(text[i:i + 2])
+            i += 2
+            continue
+        if ch in "'\"":
+            j = i + 1
+            if ch == "'":
+                j = text.find("'", j)
+            else:
+                while j < n and text[j] != '"':
+                    j += 2 if text[j] == "\\" else 1
+            if j < 0 or j >= n:                  # never closed: kept as written
+                cmd.append((text[i:], False))
+                break
+            body = text[i + 1:j]
+            literal = (not keep_quote and state["words"] > 0
+                       and (ch == "'" or not any(x in body for x in "$`\\")))
+            cmd.append((text[i:j + 1], literal))
+            state["word"].append(text[i:j + 1])
+            keep_quote = False
+            i = j + 1
+            continue
+        keep_quote = False
+        sep = None
+        if text.startswith("$(", i) or text.startswith("<(", i) or text.startswith(">(", i) or (
+                text.startswith("=(", i) and not (i and (text[i - 1].isalnum() or text[i - 1] == "]"))):
+            sep = text[i:i + 2]
+        elif ch in "\n;&|`()" or (ch in "{}" and _group_brace(text, i)):
+            sep = ch
+        if sep is not None:
+            pipe = sep == "|" and text[i + 1:i + 2] != "|" and text[i - 1:i] != "|"
+            flush(pipe)
+            out.append(sep)
+            state["starts"] = sep
+            i += len(sep)
+            continue
+        if ch == "$" and text[i + 1:i + 2] in ("'", '"'):
+            keep_quote = True
+        if ch == ">":
+            state["redirect"] = True
+        if ch in " \t":
+            end_word()
+        else:
+            state["word"].append(ch)
+        cmd.append((ch, False))
+        i += 1
+    flush(False)
+    return "".join(out)
+
+
 def _first_command(text: str, word: re.Pattern):
     """For each command of the text (`commands_in`), the text after the first `word` in it. Only the first counts:
     whatever a later one sees is a part of what the first sees, so every command is read once (linear, whatever
-    repeats)."""
-    for seg in commands_in(text):
+    repeats). A quoted literal argument of a command that only prints it is data (`literal_data_gone`)."""
+    for seg in commands_in(literal_data_gone(text)):
         m = word.search(seg)
         if m:
             yield seg[m.end():]

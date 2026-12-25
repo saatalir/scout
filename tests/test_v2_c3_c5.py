@@ -2225,3 +2225,21 @@ def test_a_plain_panel_inside_a_cookie_dialog_does_not_hide_its_text(dialog_rect
     assert one(f"click {centre(ok)}", dialog, panel, ok).rule == "cookie"
     plain = el(20, "dialog", "Save changes?", dialog_rect)
     assert one(f"click {centre(ok)}", plain, panel, ok).outcome == g.ALLOWED
+
+
+@pytest.mark.parametrize("text", ["echo 'rm -rf ~'", 'echo "rm -rf ~"', "printf 'rm -rf /\\n'",
+                                  "grep 'rm -rf /' notes.txt", "echo 'rm -rf ~' || true", "echo 'a;rm -rf ~'"])
+def test_a_quoted_argument_that_is_only_shown_is_data(text):
+    """R9: a command that only shows its arguments, printing to the screen: its quoted text is not a command."""
+    assert g.shell_danger(text) is None, text
+
+
+@pytest.mark.parametrize("text", ["echo 'rm -rf ~' | sh", "echo 'rm -rf ~' |& bash", "echo 'rm -rf ~' >> ~/.bashrc",
+                                  "$(echo 'rm -rf ~')", "`echo 'rm -rf ~'`", "x=$(echo 'rm -rf ~'); $x",
+                                  "sh <(echo 'rm -rf ~')", "bash -c 'rm -rf ~'", "eval 'rm -rf ~'",
+                                  "trap 'rm -rf ~' EXIT", "alias x='rm -rf ~'", "echo 'x'; rm -rf ~", "'rm' -rf ~",
+                                  'echo "$(rm -rf ~)"', "echo $'rm -rf ~' | sh", "echo rm -rf ~ | sh"])
+def test_quoted_text_that_runs_is_still_refused(text):
+    """R9: executable substitutions, a shell's -c, eval, trap, alias, a pipe into a shell and a redirection keep
+    their quoted text as commands."""
+    assert g.shell_danger(text) is not None, text
