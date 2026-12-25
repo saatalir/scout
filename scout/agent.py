@@ -389,8 +389,28 @@ def _partial_progress(result: Any) -> bool:
     return isinstance(result, dict) and bool(result.get("partial")) and (result.get("this_call_bytes") or 0) > 0
 
 
+def _http_error_facts(e: BaseException) -> dict:
+    """An HTTP error's status, the URL that answered it (after redirects) and its Retry-After, as fields of the
+    tool's answer (V2 N12 reads a 404 or a 429 for the host that gave it, never the host first asked)."""
+    if not isinstance(e, httpx.HTTPStatusError):
+        return {}
+    try:
+        out: dict = {"http_status": int(e.response.status_code), "final_url": str(e.response.url)}
+        retry = e.response.headers.get("retry-after")
+        if retry and retry.strip().replace(".", "", 1).isdigit():
+            out["retry_after"] = float(retry.strip())
+        return out
+    except Exception:  # noqa: BLE001 - a response without a request or URL: nothing more to say
+        return {}
+
+
 def _signature(name: str, args: dict) -> str:
-    return name + json.dumps(args, sort_keys=True, ensure_ascii=False)
+    """R4's key of a call in `state["calls"]`: the tool and a hash of its arguments. Never the arguments themselves:
+    the record's keys are not scrubbed (scout/redact.py), and an argument can hold a secret (review of N12, 2026-12-25).
+    An older record's keys (the arguments as JSON) match nothing: its counts start again."""
+    import hashlib
+    blob = json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
+    return f"{name}:{hashlib.sha256(blob.encode('utf-8', 'replace')).hexdigest()[:24]}"
 
 
 def _finish_reason(r: Any) -> str | None:
@@ -2733,6 +2753,7 @@ class Scout:
                             "arrived:" + not_arrived + " Do not assume the person has it. Continue with what can be "
                             "done without it, or finish and say the file is still awaited; the hand-off stays open "
                             "and `python -m scout handoffs` checks the drop folder.")
+            self._noprog.resume_after_person("a person finished a hand-off")   # V2 N12: research goes on
             self.notify("resumed after the hand-off to a person")
         idle = 0
         try:
@@ -2743,6 +2764,7 @@ class Scout:
                 self._nudge(news)
             self._show_hints()                                       # Q8: what the gates refused, once per run
             self._show_targets()                                     # N6: the target list, once per task
+            self._noprog.know(self._guard_known())                   # N12: targets set after the start are links too
             rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
             rec.save()
             self._check_routes()                       # N1: one cheap check per listed route
@@ -3039,6 +3061,7 @@ class Scout:
                     if misses:
                         st["sufficiency_refusals"] = st.get("sufficiency_refusals", 0) + 1
                         st.setdefault("sufficiency_log", []).append({"step": len(rec.steps), "misses": misses})
+                        self._guard_sent_back()          # V2 N12: RG3 is never cut short by the finish
                         rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": (
                             "Not finished yet — rigor thorough. These rules are not met:\n- " + "\n- ".join(misses)
                             + "\nWork on them, then call finish again with the full report.")})
@@ -3121,8 +3144,9 @@ class Scout:
                 sig = None
             else:
                 sig = _signature(name, args)
-                st["calls"][sig] = st["calls"].get(sig, 0) + 1
             pre = self._guard_before(name, args)          # V2 N12: refused, or stale before it runs
+            if sig is not None and pre.refusal is None:   # R4 counts only a call N12 let through (a call refused
+                st["calls"][sig] = st["calls"].get(sig, 0) + 1   # while a host waits is no repeat of it)
             if pre.refusal is not None:
                 result, ok = pre.refusal, False
                 self._guard_judge(name, args, result, ok, pre, refused=True)
@@ -3145,6 +3169,7 @@ class Scout:
                     result, ok = {"error": f"{e}; try a lighter step or another source"}, False
                 except Exception as e:  # noqa: BLE001 - a failing tool is reported to the model
                     result, ok = {"error": f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"}, False
+                    result.update(_http_error_facts(e))     # N12: the status and the URL that answered, structured
                 finally:
                     self._tool_now = None       # a timed-out tool still running must not name the next one
                 self._saw_hosts(name, args, result)       # N3: the hosts this call brought up
@@ -3176,9 +3201,17 @@ class Scout:
     # -- V2 N12: the no-progress guard (scout/progress.py) -------------------------------------------------------
     def _guard_init(self) -> None:
         """The guard over the record's state; a campaign session starts its counts afresh (the seen sets stay)."""
-        self._noprog = noprogress.Guard(self.rec.state, self.rec.route_verdicts, objective=self.rec.objective)
+        self._noprog = noprogress.Guard(self.rec.state, self.rec.route_verdicts, objective=self.rec.objective,
+                                        known=self._guard_known())
         if self.session_minutes:
             self._noprog.new_session()
+
+    def _guard_known(self) -> list[str]:
+        """URLs the task was given outside the objective: its targets (N6) and its leads (N4). Never guesses."""
+        try:
+            return noprogress.urls_in([getattr(self.rec, "targets", None) or [], getattr(self.rec, "leads", None) or []])
+        except Exception:  # noqa: BLE001 - the guard never fails a run
+            return []
 
     def _guard_before(self, name: str, args: dict) -> "noprogress.Before":
         """Before a call: refused (Scout waits for the finish, a host that answered 429, a guessed URL) or stale
@@ -3205,8 +3238,8 @@ class Scout:
         if j.verdict == noprogress.STALE:
             trace.event(self.rec.dir, "progress", n=len(self.rec.steps) + 1, name=name, verdict=j.verdict,
                         why=j.why, streak=self._noprog.st.get("streak"))
-        if pre.note and isinstance(result, dict) and not refused:
-            result = {**result, "note": pre.note}
+        if j.note and isinstance(result, dict) and not refused:
+            result = {**result, "note": j.note}
         return result
 
     def _guard_after_turn(self) -> bool:
@@ -3248,6 +3281,14 @@ class Scout:
                 return tools
         return [t for t in tools if (t.get("function") or {}).get("name") in noprogress.FINISH_TOOLS]
 
+    def _guard_sent_back(self) -> None:
+        """RG3 refused the report: the finish Scout asked for is lifted at once, before this turn's close rule could
+        end the task on the turn the report was sent back."""
+        if self._noprog.finishing:
+            self._noprog.lift("a thoroughness rule sent the finish back")
+            self._guard_tell("guard", rule="lifted", effect="lifted", text="no-progress guard: finish lifted "
+                             "(rigor thorough)")
+
     def _guard_idle(self) -> bool:
         """A turn with no tool call while Scout waits for the finish: counted; after FINISH_TURNS, closed."""
         if not self._noprog.finishing:
@@ -3257,7 +3298,10 @@ class Scout:
     def _guard_close(self, why: str) -> None:
         """No finish came after "finish now": the closing report, as at the step cap (partial with what was found)."""
         self._final_report(why, "no-progress")
-        self.rec.save()
+        rec = self.rec
+        if rec.status == "failed" and self._noprog.progressed() and rec.report and not rec.report.startswith(why):
+            rec.status = "partial"          # the task found something (a page read, results) and reported on it
+        rec.save()
 
     def _guard_finished(self) -> None:
         """A finish that came after "finish now" and says a part is short ends partial (pause reason no-progress),
