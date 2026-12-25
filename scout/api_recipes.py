@@ -74,7 +74,7 @@ from .computer.prompt import plain
 
 # -- limits -------------------------------------------------------------------------------------------------------------
 
-MAX_CALLS_PER_PAGE = 24          # JSON calls kept for one page (the first ones)
+MAX_CALLS_PER_PAGE = 24          # JSON calls kept for one page (most recent requests)
 MAX_PAGES = 6                    # pages whose captures are kept (the most recent)
 MAX_RESPONSE_BYTES = 16_000_000  # a larger answer is not kept (only a bounded sample of one is: SAMPLE_*); live, 2026-12-24:
                                  # Zenodo's 10 search results with full metadata are 3.6 MB
@@ -294,6 +294,7 @@ class Captured:
     dropped: tuple[str, ...]        # the names of the fields removed (never their values)
     page_url: str
     at: float = field(default_factory=time.time)
+    request_order: tuple[float, int] = (0, 0)
 
     @property
     def origin(self) -> str:
@@ -462,16 +463,20 @@ class Capture:
                 self._pages.pop(next(iter(self._pages)))
 
     def add(self, key: Any, *, page_url: str, method: str, url: str, headers: dict | None, post: Any, status: int,
-            content_type: str, payload: bytes | str, secrets: Any = None) -> Captured | None:
+            content_type: str, payload: bytes | str, secrets: Any = None,
+            request_order: tuple[float, int] = (0, 0)) -> Captured | None:
         call, why = clean_call(method, url, headers, post, status, content_type, payload, page_url, secrets)
         with self._lock:
             page = self._pages.setdefault(key, {"url": page_url, "calls": [], "skipped": {}})
             if call is None:
                 page["skipped"][why] = page["skipped"].get(why, 0) + 1
                 return None
-            if len(page["calls"]) >= MAX_CALLS_PER_PAGE:
-                return None
-            page["calls"].append(call)
+            # Both learning and reuse take the last matching request, even if an older body finished later.
+            call.request_order = request_order
+            calls = page["calls"]
+            calls.append(call)
+            calls.sort(key=lambda c: c.request_order)
+            del calls[:-MAX_CALLS_PER_PAGE]
             return call
 
     def calls(self, key: Any) -> list[Captured]:
@@ -496,6 +501,8 @@ class Capture:
 
 def hint(calls: list[Captured]) -> str | None:
     """What a browser tool's result says when its page loaded data from a JSON API."""
+    calls = [c for c in calls if c.method == "GET" and not c.body_kind and 200 <= c.status < 300
+             and _item_lists(c.sample)]
     if not calls:
         return None
     shown = ", ".join(dict.fromkeys(f"{c.method} {c.host}{c.path}" for c in calls))[:300]
@@ -1841,6 +1848,13 @@ class Session:
                 pass
         return None, False
 
+    def eligible_calls(self, calls: list[Captured]) -> list[Captured]:
+        """Apply the same task-specific exclusions before hinting and before learning."""
+        from .redact import of_record
+        secrets = of_record(self.rec)
+        return [c for c in calls if c.method == "GET" and not self._blocked(c.host)
+                and not contains_secret(vars(c), secrets)]
+
     def _learn(self, client: Any, a: dict) -> tuple[Recipe, Answer]:
         """Propose, check and verify a recipe from the browser's page (Refused otherwise; a Refused about a recipe
         carries it as `recipe`, so a refusal that blocks its host is recorded)."""
@@ -1858,9 +1872,8 @@ class Session:
         from .redact import of_record
         requested = site_key(str(a.get("site") or ""))
         secrets = of_record(self.rec)
-        usable = [c for c in calls if c.method == "GET" and not self._blocked(c.host)
-                  and (not requested or requested in (site_key(view.url), site_key(c.host)))
-                  and not contains_secret(vars(c), secrets)]
+        usable = [c for c in self.eligible_calls(calls)
+                  if not requested or requested in (site_key(view.url), site_key(c.host))]
         if not usable:
             raise Refused("no-recipe", "no eligible GET call for the requested site on the current page")
         goal = str(a.get("goal") or self.rec.objective)

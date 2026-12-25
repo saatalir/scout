@@ -1248,7 +1248,7 @@ class Scout:
             url = b.current_url() or ""
         except Exception:  # noqa: BLE001 - a hint never breaks a tool
             return out
-        text = api_recipes.hint(calls)
+        text = api_recipes.hint(self.api.eligible_calls(calls)) if calls else None
         if text and self.__dict__.get("_api_hinted") != url:
             self.__dict__["_api_hinted"] = url
             out = {"api": text, **out}  # before long listings are clipped by _short

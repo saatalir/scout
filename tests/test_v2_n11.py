@@ -798,6 +798,167 @@ def test_the_eval_task_and_its_check():
 
 # -- with the local browser: the whole path ---------------------------------------------------------------------------
 
+def test_popup_observers_bound_sessions_and_ignore_late_reads_and_attachment():
+    import asyncio
+    from scout.browser import api_capture
+    from scout.browser.agent_tools import BrowserRunner
+
+    runner = BrowserRunner("n11-test")
+
+    async def exercise():
+        pool = runner._api_observers
+        reading, release = asyncio.Event(), asyncio.Event()
+        attaching, resume = asyncio.Event(), asyncio.Event()
+        live, peaks = set(), []
+        body = json.dumps(answer())
+
+        class Page:
+            url = "https://example.org/list"
+            closed = False
+            pause = False
+
+            def __init__(self):
+                self.context = self
+                self.events = {}
+                self.network = {}
+
+            def is_closed(self):
+                return self.closed
+
+            def on(self, name, fn):
+                self.events[name] = fn
+
+            async def new_cdp_session(self, page):
+                if self.pause:
+                    attaching.set()
+                    await resume.wait()
+                live.add(self)
+                peaks.append(len(live))
+                return SimpleNamespace(on=self.network.__setitem__, send=self.send, detach=self.detach)
+
+            async def detach(self):
+                await asyncio.sleep(0)
+                live.remove(self)
+
+            async def send(self, name, params):
+                if name == "Network.getResponseBody":
+                    reading.set()
+                    await release.wait()
+                    return {"body": body, "base64Encoded": False}
+
+            def emit(self, name, **event):
+                self.network["Network." + name]({"requestId": "1", **event})
+
+        first = Page()
+        runner._own.add(id(first))
+        runner._watch(first)
+        await pool.observe(runner, first)
+        target = "https://example.org/search"
+        first.emit("requestWillBeSent", type="Fetch", wallTime=1, timestamp=1, request={"url": target, "method": "GET"})
+        first.emit("requestWillBeSentExtraInfo", headers={})
+        first.emit("responseReceived", hasExtraInfo=True, response={
+            "status": 200, "url": target, "headers": {"content-type": "application/json"}})
+        first.emit("dataReceived", dataLength=len(body))
+        first.emit("loadingFinished")
+        await reading.wait()
+
+        popups = [Page() for _ in range(api_capture.MAX_OBSERVERS + 3)]
+        for page in popups:
+            first.events["popup"](page)
+        await asyncio.gather(*pool.tasks)
+        assert max(peaks) == api_capture.MAX_OBSERVERS
+        assert live == set(popups[-api_capture.MAX_OBSERVERS:])
+        release.set()
+        await asyncio.gather(*runner._api_pending)
+        assert not runner.api_capture.calls(id(first))
+
+        last = popups[-1]
+        last.closed = True
+        last.events["close"]()
+        await asyncio.gather(*pool.tasks)
+        assert last not in live
+        delayed = Page()
+        delayed.pause = True
+        first.events["popup"](delayed)
+        await attaching.wait()
+        stop = asyncio.create_task(runner._stop_capture())
+        await asyncio.sleep(0)
+        resume.set()
+        await stop
+        first.events["popup"](Page())
+        first.emit("requestWillBeSent", type="Fetch", wallTime=1, timestamp=1, request={"url": target, "method": "GET"})
+        assert not live and not pool.tasks and not delayed.network and not runner._api_documents
+
+    try:
+        runner.run(exercise(), timeout=5)
+    finally:
+        runner.close()
+
+
+def test_hint_waits_for_a_successful_get_listing():
+    calls = [captured(method="POST"), captured(data={"status": "ok"}), replace(captured(), status=503)]
+    browser = Runner(calls, "", calls[0].page_url)
+    agent = SimpleNamespace(_browser=browser, api=session(browser, None), _tool_names=lambda: {"browser_open"})
+    agent.api.blocked["blocked.localhost"] = {"reason": "forbidden"}
+    calls.append(captured(host="blocked.localhost"))
+    assert scout.agent.Scout._api_hint(agent, {}) == {}
+    calls.append(captured())
+    hint = scout.agent.Scout._api_hint(agent, {})["api"]
+    assert "api_query" in hint and "1 JSON API" in hint and "POST" not in hint
+    assert scout.agent.Scout._api_hint(agent, {}) == {}
+
+
+@pytest.mark.parametrize("compressed", [(), ("relevance",), ("cited",), ("relevance", "cited")])
+def test_latest_request_wins_when_previous_sort_finishes_last(site, monkeypatch, compressed):
+    from scout.browser.agent_tools import BrowserRunner
+
+    release = threading.Event()
+    original = Site.do_GET
+
+    def serve(self):
+        if self.path == "/sort":
+            return self._send(200, b"""<main></main><script>
+                const read = sort => fetch('/api/search?q=hydrogen&page=1&size=5&sort=' + sort).then(r => r.json());
+                read('relevance');
+                read('cited').then(data => {
+                    document.querySelector('main').textContent = data.results.map(i => i.title).join(' ');
+                    fetch('/release');
+                });
+                </script>""", "text/html")
+        if self.path == "/release":
+            release.set()
+            return self._send(200, b"ok", "text/plain")
+        if self.path.startswith("/api/search?"):
+            sort = parse_qs(urlsplit(self.path).query)["sort"][0]
+            data = answer()
+            if sort == "relevance":
+                assert release.wait(5)
+            else:
+                data["results"].reverse()
+            body = json.dumps(data).encode()
+            if sort in compressed:
+                return self._send(200, gzip.compress(body), "application/json", {"Content-Encoding": "gzip"})
+            return self._send(200, body, "application/json")
+        return original(self)
+
+    monkeypatch.setattr(Site, "do_GET", serve)
+    runner = BrowserRunner("n11-test")
+    try:
+        runner.call("browser_open", {"url": url(site, "/sort")}, approve=lambda a: False)
+        calls, view = runner.api_snapshot()
+        old, new = calls
+        assert old.sample["results"] == new.sample["results"][::-1]
+        assert view.text.startswith(new.sample["results"][0]["title"])
+        p = ar.read_proposal(proposal(site))
+        assert ar.check(p, calls).param("sort").value == "cited"
+        previous = ar.check(p, [old])
+        assert previous.param("sort").value == "relevance"
+        assert session(runner, None)._page_values(previous).param("sort").value == "cited"
+    finally:
+        release.set()
+        runner.close()
+
+
 def test_sorted_gzip_listing_hints_reach_planner_before_clipping(site):
     from test_phase1 import call
     seen = []

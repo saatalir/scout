@@ -1130,8 +1130,10 @@ Capture and replay accept up to 16,000,000 decoded bytes per answer. Scout reads
 bounded Content-Length through Playwright. For compressed, chunked or unknown-length fetch and XHR GETs,
 Scout counts Chromium's decoded bytes and reads the completed answer from the bounded inspector buffer only
 when it fits. Missing headers, failed loads, evicted bodies and size mismatches are skipped. Passive capture
-makes no extra request. The API hint precedes long page listings so it survives clipping. For ranked results,
-calling `api_query` without parameters keeps the captured filters and sort.
+makes no extra request. Each runner keeps at most two listing observers, detaching the oldest as popups open.
+Scout hints at `api_query` only for eligible GETs returning lists of objects. The hint precedes long page listings
+so it survives clipping. For ranked results, calling `api_query` without parameters keeps the filters and sort
+of the latest matching request, even when an earlier request finishes later.
 Replay reads a bounded stream and keeps rate-limit headers even for oversized answers.
 Scout keeps captures with their original
 document and reuses the values from one matching listing request before applying explicit parameter changes.
