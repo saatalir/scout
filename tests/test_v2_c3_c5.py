@@ -221,7 +221,9 @@ def test_every_shell_pattern_is_named_and_reasoned():
 
 
 ADVERSARIAL_UNITS = ["$'a' ", "$'a' dd ", "$'a' a(){", "$'a' rm -r ", "dd ", "a(){", "rm -r ", "chmod -R ", "sh ",
-                     "curl ", "| ", "$( ", "`", "\\\n", "'", '"', "$'", "x(){ x|", "$'\\x41' dd ", "echo \"$'\" "]
+                     "curl ", "| ", "$( ", "`", "\\\n", "'", '"', "$'", "x(){ x|", "$'\\x41' dd ", "echo \"$'\" ",
+                     # R10: repeated substitutions that never close, after a shell, eval, source or an interpreter
+                     "sh $(", "eval $(", ". $(", "sh <(", "sh `", "$(sh ", "sh $(a) $(", "python3 -c \"$("]
 
 
 def _slowest(n: int, cases) -> float:
@@ -2243,3 +2245,16 @@ def test_quoted_text_that_runs_is_still_refused(text):
     """R9: executable substitutions, a shell's -c, eval, trap, alias, a pipe into a shell and a redirection keep
     their quoted text as commands."""
     assert g.shell_danger(text) is not None, text
+
+
+def test_the_linear_substitution_check_reads_as_freefalls_pattern():
+    """R10: the fetched-script check finds each substitution's end once, and answers as the full pattern does."""
+    import random
+    full = re.compile(g._REMOTE_SCRIPT, re.I | re.M)
+    toks = ["sh", " ", "bash", "eval", "source", ".", "$(", "<(", "=(", "x=(", "`", ")", "curl", "wget", "x", ";", "|",
+            "&", "\n", "'", '"', "python3", " -c ", "<<<", "-", "echo", "(", "]", "node", " -e ", "$", "sh -c "]
+    rnd = random.Random(7)
+    texts = [t[0] for t in TEXT_CASES] + ["".join(rnd.choice(toks) for _ in range(rnd.randint(1, 12)))
+                                          for _ in range(20000)]
+    wrong = [t for t in texts if bool(full.search(t)) != g._fetched_script(t)]
+    assert not wrong, wrong[:10]

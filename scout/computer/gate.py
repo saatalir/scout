@@ -118,17 +118,84 @@ _INTERP_TARGET = (
 _OPEN = r"(?:\$\(|<\(|(?<![\w\]])=\(|`)"
 _STARTER = rf"(?:\b{_SHELL}|\beval\b|\bsource\b|(?:^|(?<=[\s;&|(]))\.(?=\s))"
 _INTERP_RUNS = (rf"(?<!-)\b(?:{_INTERP}|{_PS})(?:\s++-[\w-]++)*+(?:\s++-(?=\s))?(?:\s*+(?:<<<|<)\s*+|\s++)[\"']?"
-                rf"{_OPEN}[^)`]*?{_FETCH}")
+                rf"(?={_OPEN})")
 _BETWEEN = (
     rf"(?:(?!{_OPEN}|{_STARTER})[^;&|\r\n]"
     r"|(?:\$\(|<\(|(?<![\w\]])=\()[^)]*+\)|`[^`]*+`)*?"
 )
+# Freefall's pattern in full (kept for reference and for the equivalence test): its substitution alternatives
+# (a shell, eval or source, then a substitution that fetches; an interpreter reading one) scan each substitution's
+# body again from every place that could start one, so a line of many unclosed substitutions takes quadratic time.
+# Scout reads those two with `_fetched_in_substitution`, which finds each substitution's end once.
 _REMOTE_SCRIPT = (
     rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_TARGET}"
     rf"|{_STARTER}{_BETWEEN}{_OPEN}[^)`]*?{_FETCH}"
     rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}"
-    rf"|{_INTERP_RUNS}"
+    rf"|{_INTERP_RUNS}{_OPEN}[^)`]*?{_FETCH}"
 )
+_REMOTE_PIPED = re.compile(
+    rf"{_FETCH}(?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_TARGET}"
+    rf"|{_FETCH}\s++[^|\s](?:(?!{_FETCH})[^\r\n])*?(?:{_PIPE}|>\()\s*+{_INTERP_TARGET}", re.I | re.M)
+_OPEN_RE = re.compile(_OPEN, re.I | re.M)
+_STARTER_RE = re.compile(_STARTER, re.I | re.M)
+_FETCH_RE = re.compile(_FETCH, re.I | re.M)
+_INTERP_RUNS_RE = re.compile(_INTERP_RUNS, re.I | re.M)
+_GROUP_OPEN = re.compile(r"\$\(|<\(|(?<![\w\]])=\(", re.I | re.M)
+
+
+def _fetched_in_substitution(text: str) -> bool:
+    """Freefall's substitution alternatives of the fetched-script pattern, read in one pass each (linear): a shell,
+    eval, source or `.` followed, within its command, by a substitution ($(, <(, =( or a backquote) whose body up to
+    its first ) or backquote fetches (curl, wget); between them only ordinary characters and whole substitutions
+    $(…), <(…), =(…), `…` (a ;, &, |, line break or another starter ends the search); or an interpreter whose code
+    or input is such a substitution (`python3 -c "$(curl x)"`).
+
+    Each substitution's end and the first fetch after each place are found once (from the right), and whether a
+    good substitution can be reached from a place is one table filled from the right."""
+    n = len(text)
+    if not n:
+        return False
+    close = [n] * (n + 1)                          # the first ) or backquote at or after i
+    fetch = [n] * (n + 1)                          # the first fetch word starting at or after i
+    tick = [n] * (n + 1)                           # the first backquote at or after i
+    paren = [n] * (n + 1)                          # the first ) at or after i
+    for m in _FETCH_RE.finditer(text):
+        fetch[m.start()] = m.start()
+    for i in range(n - 1, -1, -1):
+        ch = text[i]
+        close[i] = i if ch in ")`" else close[i + 1]
+        tick[i] = i if ch == "`" else tick[i + 1]
+        paren[i] = i if ch == ")" else paren[i + 1]
+        fetch[i] = min(fetch[i], fetch[i + 1])
+    opens = {m.start(): m.end() for m in _OPEN_RE.finditer(text)}
+    groups = {m.start(): m.end() for m in _GROUP_OPEN.finditer(text)}
+    starters = {m.start(): m.end() for m in _STARTER_RE.finditer(text)}
+
+    def good(i: int) -> bool:                      # the substitution opening at i fetches before its first ) or `
+        b = opens[i]
+        return fetch[b] < close[b]
+
+    reach = [False] * (n + 1)                      # from i, a fetching substitution is reached
+    for i in range(n - 1, -1, -1):
+        if i in opens and good(i):
+            reach[i] = True
+        elif i in groups:
+            j = paren[groups[i]]
+            reach[i] = j < n and reach[j + 1]
+        elif text[i] == "`":
+            j = tick[i + 1]
+            reach[i] = j < n and reach[j + 1]
+        elif i in opens or i in starters or text[i] in ";&|\r\n":
+            reach[i] = False
+        else:
+            reach[i] = reach[i + 1]
+    if any(reach[end] for end in starters.values()):
+        return True
+    return any(m.end() in opens and good(m.end()) for m in _INTERP_RUNS_RE.finditer(text))
+
+
+def _fetched_script(text: str) -> bool:
+    return bool(_REMOTE_PIPED.search(text)) or _fetched_in_substitution(text)
 _ROOTISH = r"(?:/\*?|~/?|\$HOME/?|\$\{HOME\}/?)(?=\s|$|[;&|)])"
 # Where one command of a line ends: a line break, ;, &, |, the start of a substitution ($( or a backquote) and
 # brackets ( ) and a group's braces { }: `rm -- x $(rm -rf /)` is two commands, and each is read. A brace inside a
@@ -403,7 +470,7 @@ class ShellPattern:
 
 
 SHELL_DANGER: tuple[ShellPattern, ...] = (
-    ShellPattern("fetched-script", _REMOTE_SCRIPT, "runs a script fetched from the network"),
+    ShellPattern("fetched-script", "", "runs a script fetched from the network", check=_fetched_script),
     ShellPattern("sudo", r"\bsudo\b", "runs a command as root (sudo)"),
     ShellPattern("mkfs", r"\bmkfs\b", "formats a file system (mkfs)"),
     ShellPattern("dd-if", r"\bdd\s+if=", "copies raw disk data (dd)"),
