@@ -446,8 +446,22 @@ def fingerprint(pub: str) -> str:
 
 def known_hosts_opts(address: str | None) -> list[str]:
     """Only Scout's pin may grant access. Keep revocations from the default OpenSSH files."""
-    if not address or known_key(address) is None:
+    from .config import HomeError
+    if not address:
         return []
+    try:
+        if known_key(address) is None:
+            return []
+        trusted, revoked = _pin_files()
+    except (OSError, UnicodeError, HomeError):
+        # Doctor diagnoses SCOUT_HOME separately. An unreadable pin must never enable another trust source.
+        trusted = revoked = "none"
+    return ["-o", "HostKeyAlias=" + address, "-o", "UserKnownHostsFile=" + trusted,
+            "-o", "GlobalKnownHostsFile=" + revoked, "-o", "KnownHostsCommand=none",
+            "-o", "VerifyHostKeyDNS=no", "-o", "UpdateHostKeys=no", "-o", "ControlPath=none"]
+
+
+def _pin_files() -> tuple[str, str]:
     revoked = []
     for base in (Path.home() / ".ssh/known_hosts", Path("/etc/ssh/ssh_known_hosts")):
         for path in (base, Path(str(base) + "2")):
@@ -463,9 +477,7 @@ def known_hosts_opts(address: str | None) -> list[str]:
     def quoted(path: Path) -> str:
         return f'"{path}"' if " " in str(path) else str(path)
 
-    return ["-o", "HostKeyAlias=" + address, "-o", "UserKnownHostsFile=" + quoted(known_hosts_path()),
-            "-o", "GlobalKnownHostsFile=" + quoted(deny), "-o", "KnownHostsCommand=none",
-            "-o", "VerifyHostKeyDNS=no", "-o", "UpdateHostKeys=no", "-o", "ControlPath=none"]
+    return quoted(known_hosts_path()), quoted(deny)
 
 
 def generate_host_key(vm: str) -> tuple[str, str]:

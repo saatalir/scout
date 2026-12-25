@@ -1244,3 +1244,11 @@ def test_seed_reconciliation_keeps_referenced_or_replaced_volume(lab):
     with pytest.raises(vms.VmError, match="identity changed"):
         vms._clean_seed(ctx)
     assert seed.read_text() == "operator" and "vol-delete" not in lab.virsh_verbs()
+
+
+def test_unreadable_pin_never_falls_back_to_other_keys(tmp_path, monkeypatch):
+    file = tmp_path / "not-a-directory"
+    file.write_text("invalid home")
+    monkeypatch.setenv("SCOUT_HOME", str(file))
+    opts = vms.known_hosts_opts("vm-a")
+    assert {"UserKnownHostsFile=none", "GlobalKnownHostsFile=none", "KnownHostsCommand=none"} <= set(opts)
