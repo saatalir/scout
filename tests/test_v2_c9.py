@@ -366,8 +366,9 @@ def test_a_typed_value_echoed_into_a_label_never_becomes_a_selector_or_reaches_a
     first, second = echoing_run(), echoing_run()
     for rec in (first, second):
         assert TYPED not in (rec.dir / rt.TRACE_FILE).read_text()
-        # the turn records keep no name holding it (the model still sees the screen as it is, as screen text)
+        # the turn records keep no name holding it (including the screen listing sent to the model)
         assert TYPED not in json.dumps(rec.state["desktop_turns"])
+        assert TYPED not in json.dumps(rec.messages)
         assert any(a.get("typed_label") for t in rec.state["desktop_turns"] for a in t.get("acted") or [])
     [path] = _proposals(tmp_path)
     text = path.read_text()

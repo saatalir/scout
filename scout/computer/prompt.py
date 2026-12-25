@@ -32,6 +32,11 @@ MARKERS = re.compile(
     r"end\s+of\s+screen(?:\s+text)?|screen\s+text", re.I)
 
 
+def screen(text: object, limit: int | None = None) -> str:
+    """One screen-derived fact, including any feedback that quotes an element."""
+    return f"{SCREEN_BEGIN} {plain(text, limit)} {SCREEN_END}"
+
+
 def plain(text: object, limit: int | None = None) -> str:
     """Untrusted text (an element's name, a window title, a description) as one plain line: format characters
     dropped, other control characters as spaces, whitespace collapsed, marker sequences removed until none is
@@ -105,8 +110,8 @@ def section(platform: str = "linux", coords: str = vision_coords.DEFAULT, *, wid
         "runs.",
         "Commands:",
         *(f"  {s}" for s in grammar()),
-        f"Positions (X Y) are {where}. Where a position goes you may write a short description in quotes instead: "
-        'click "the blue Save button". point "…" only says where a target is.',
+        f"Positions (X Y) are {where}. For move, click, double and scroll, X Y may be a quoted description. "
+        'Drag needs four numbers. For example, click "the blue Save button". point "…" only says where a target is.',
         "Each result lists the screen's elements as #N with their centre @X,Y in the same coordinates. Prefer press "
         "#N, type #N \"text\" and focus #N whenever the element is listed: they do not miss. Use coordinates only "
         "for what the list does not have.",

@@ -12,6 +12,7 @@ model behind it is a configuration choice.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 import re
@@ -518,6 +519,7 @@ class Scout:
         self._pending_frames: list[dict] = []           # frame messages to add after this turn's tool results
         self._desktop_losses = 0
         self._desktop_kept = False                      # left running for a person (a hand-off)
+        self._desktop_worker = threading.Lock()
         self._desktop_lock = threading.Lock()           # C10 review: a desktop started in a tool thread after the
         self._run_ended = False                         # run's end (a stop) is removed, never kept by the task
         self.approvals = approvals or _policy_for(record)              # auto (default) | ask | deny
@@ -1724,7 +1726,7 @@ class Scout:
         about = getattr(backend, "describe", None)
         return {**first.result, "note": "Act on this desktop with computer_act (command lines). This is its first "
                                         "screen; the desktop section of the prompt lists the commands."
-                + (f" {about()}" if callable(about) else "")
+                + (f" {computer_prompt.screen(about())}" if callable(about) else "")
                 + (" Recording is on (SCOUT_DESKTOP_RECORD): a video of the desktop is kept in the task folder, "
                    "never sent to you." if session.recorder is not None else "")}
 
@@ -2422,7 +2424,6 @@ class Scout:
                             data = Path(path).read_bytes()
                         except OSError:
                             continue
-                        import base64
                         parts.append({"type": "image_url",
                                       "image_url": {"url": "data:image/png;base64," + base64.b64encode(data).decode()}})
                 if parts:
@@ -2510,8 +2511,36 @@ class Scout:
         research_subtasks runs here, in this thread: it has its own budgets and checks (stop.CHECKS "sub-agents")."""
         if name == "research_subtasks":
             return self.call(client, name, args)
-        return run_watched(self.call, (client, name, args), limit, poll=stopping.POLL_SECONDS, filing=name == "save_to_library",
-                           stopped=lambda: self._stop_requested("tool"), linger=stopping.STOP_WAIT_SECONDS)
+
+        def watched(fn):
+            return run_watched(fn, (client, name, args), limit, poll=stopping.POLL_SECONDS,
+                               filing=name == "save_to_library",
+                               stopped=lambda: self._stop_requested("tool"), linger=stopping.STOP_WAIT_SECONDS)
+
+        if name not in ("computer_act", "run_playbook", "desktop_open", "desktop_close"):
+            return watched(self.call)
+        cancel = threading.Event()
+
+        def guarded(*args):
+            if not self._desktop_worker.acquire(blocking=False):
+                return {"error": "The previous desktop turn is still stopping. Wait before sending another turn."}
+            try:
+                if cancel.is_set():
+                    raise DeadlineExceeded("desktop turn cancelled")
+                session = self._computer
+                if session is not None and name in ("computer_act", "run_playbook"):
+                    session.driver.executor.stop = cancel
+                    if self._stop_requested("tool"):
+                        cancel.set()
+                return self.call(*args)
+            finally:
+                self._desktop_worker.release()
+
+        try:
+            return watched(guarded)
+        except DeadlineExceeded:
+            cancel.set()     # Executor checks this before each post, including after a slow risk question
+            raise
 
     def _progress(self) -> None:
         if self.on_progress is not None:
@@ -3535,7 +3564,8 @@ class Scout:
         self._close_session("needs_human")
         rec.report = reason + (f"\n\nTake over in the live view: {live}" + (
             f" (the task's desktop, {desk.name}; it stays open until you resume the task, which closes it when the "
-            f"task ends; to remove it without resuming, run `scout-browser desktop-stop {desk.name}` on the VM)"
+            f"task ends, or when a dropped file closes this hand-off. To remove it without resuming, run "
+            f"`python -m scout handoffs --release-desktop {h['id']}`)"
             if self._desktop_kept else "") if live else
                                "\n\nTake over in the browser window on this machine." if self._browser is not None
                                else "") + (

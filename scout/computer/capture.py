@@ -767,14 +767,16 @@ class Capturer:
         return diff_box(before_anchor.decoded.image, g.decoded.image) is None
 
     # -- a frame for the model
-    def frame(self, *, force: bool = False) -> Shot:
+    def frame(self, *, force: bool = False, fresh: bool = False) -> Shot:
         """The settled screen as a frame for the model; `changed` False (and the frame sent before) when it is as
-        it was then. `force` sends it even so (the first frame of a turn the model asked to see again)."""
+        it was then. `force` sends it even so. `fresh` uses current pixels for masking even on a quiet frame."""
         g, settled = self.settle()
         before = self.sent
         changed, score = self.changed(before.source if before else None, g)
         if before is not None and not changed and not force:
-            return self.ring.push(replace(before, changed=False, settled=settled, score=score))
+            # Masking needs the pixels that belong to the current table even below the change threshold.
+            current = self._shot(g, settled, score) if fresh and g.digest != before.source.digest else before
+            return self.ring.push(replace(current, changed=False, settled=settled, score=score))
         self.sent = self.ring.push(self._shot(g, settled, score))
         return self.sent
 

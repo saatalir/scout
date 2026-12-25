@@ -50,7 +50,7 @@ You are the builder for packages C6, C7 and C8 of Version 2, Stage 3, in Online 
 
 ## C8: `point "…"`
 
-- `click "the blue Save button"` and `point "…"`: a described target, where C1's grammar has a position. Raw coordinates and `#N` stay allowed.
+- `click "the blue Save button"` and `point "…"`: a described target, for move, click, double and scroll (drag needs four coordinates). Raw coordinates and `#N` stay allowed.
 - **Elements first.** When exactly one element's name and role match the description, it is used and no model is asked.
 - **Else the vision role locates it twice**: on the whole frame, then on a full-resolution crop around the first answer (C5's crops; the mapping comes from the capture). The second answer decides. When the two disagree by more than the crop allows, or the element there does not agree with the description (`labels_agree`), it is a miss with what was found instead.
 - The point found goes back through the driver as a normal line: judged there, on a fresh table, before it runs. A CAPTCHA answer is refused.
