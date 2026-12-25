@@ -434,6 +434,39 @@ def _rm_root(text: str) -> bool:
     return False
 
 
+def _home_child(word: str) -> bool:
+    """~/Documents, /Users/ada/proj, $HOME/x: one folder right inside a home."""
+    got = path_parts(word.strip("\"'"))
+    return got is not None and got[0] == "~" and len(got[1]) == 1
+
+
+def _rm_home_child(text: str) -> bool:
+    """rm -r whose only reason to be refused is an immediate child of a home folder (`rm -rf ~/proj`)."""
+    seen = False
+    for rest in _first_command(text, _RM):
+        letters, words = _flags(rest)
+        if "--no-preserve-root" in letters:
+            return False
+        if not {x.lower() for x in letters} & {"r", "--recursive"}:
+            continue
+        root = [w for w in words if _rootish(w)]
+        if any(not _home_child(w) for w in root):
+            return False
+        seen = seen or bool(root)
+    return seen
+
+
+HOME_CHILD_REASON = "deletes an immediate child of the home directory (rm -r ~/…)"
+
+
+def danger_reason(hit: "ShellPattern", text: str) -> str:
+    """Why `text` is refused by `hit`, in words: for rm-root on a folder right inside a home, that it is "an
+    immediate child of the home directory" (never ordinary work: a whole project, Documents, Downloads)."""
+    if hit.name == "rm-root" and all(_rm_home_child(r) for r in deny_readings(text) if _rm_root(r)):
+        return HOME_CHILD_REASON
+    return hit.reason
+
+
 def _dd_device(text: str) -> bool:
     return any(re.search(r"\bof=/dev/", rest, re.I) for rest in _first_command(text, _DD))
 
@@ -1776,15 +1809,15 @@ def _r_shell(line: Line) -> str | None:
     if line.text is not None:
         hit = shell_danger(line.text)
         if hit:
-            return f"dangerous shell text: {hit.reason}"
+            return f"dangerous shell text: {danger_reason(hit, line.text)}"
     lines = line.submitted()
     if add is not None:
         lines.append(line.typed.after(add))                    # the line as it grows
         if "\n" in add:
             lines.append(TypedLine(line.typed.text + add))     # and the whole text at once (a pipe at a line end)
-    hit = next((h for h in map(shell_danger, (t.text for t in lines)) if h), None)
+    hit = next(((h, t.text) for t in lines for h in [shell_danger(t.text)] if h), None)
     if hit:
-        return f"dangerous shell text: {hit.reason} (the whole typed line)"
+        return f"dangerous shell text: {danger_reason(*hit)} (the whole typed line)"
     return None
 
 

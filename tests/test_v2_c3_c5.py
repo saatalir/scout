@@ -2292,3 +2292,13 @@ def test_a_capture_region_that_moves_is_never_taken_for_a_blink():
     c5.frame()
     fake.show(*([frame_of(on_img, region=r1), frame_of(off_img, region=r2)] * 20))
     assert not c5.frame().settled
+
+
+def test_a_refusal_for_a_home_folders_child_says_so():
+    """Improvement: `rm -rf ~/proj` stays refused in every mode, and the reason names an immediate child of the
+    home directory; the whole home or the system keeps its own reason."""
+    v = one('type "rm -rf ~/proj"', TERM)
+    assert v.rule == "shell-danger" and "an immediate child of the home directory" in v.reason
+    for text in ("rm -rf ~", "rm -rf /", "rm -rf ~/proj /etc"):
+        v = one(f'type "{text}"', TERM)
+        assert v.rule == "shell-danger" and "immediate child" not in v.reason, text
