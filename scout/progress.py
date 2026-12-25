@@ -16,8 +16,10 @@ objective are "seen" for the guessed-URL rule.
 
 The guard (`GUARD_RULES`, one ordered table, the first match decides in each phase): before a call, a call while
 Scout waits for the finish is refused, a host that answered 429 is not called before its Retry-After, a guessed URL
-on a host where `GUESS_LIMIT` guessed URLs answered 404 or 410 is refused ("use the site's links or its search"),
-and a near-copy of an earlier search that found nothing new counts as stale before it runs (its answer says so);
+on a host where `GUESS_LIMIT` distinct guessed URLs answered 404 or 410 is refused ("use the site's links or its
+search"; a 404 and a 429 are the host's that answered, after redirects), and a near copy of an earlier search that
+found nothing new is marked before it runs: when it brings nothing new either, its answer says it was a near copy
+(what it brings decides, never the words);
 after a turn, the counts decide: `NUDGE_STREAK` stale steps in a row (or `NUDGE_SHARE` of the last `NUDGE_WINDOW`)
 nudge the model once, `FINISH_STREAK` in a row (or `FINISH_SHARE` of the last `FINISH_WINDOW`) tell it to finish now
 with what it has, and the next turns offer only finish, save_to_library (to file what was found) and
@@ -44,7 +46,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 NUDGE_STREAK = 4            # stale steps in a row before the nudge (said once)
 NUDGE_WINDOW = 10           # ... or this share of the last NUDGE_WINDOW counted steps stale
-NUDGE_SHARE = 0.8 
+NUDGE_SHARE = 0.8
 FINISH_STREAK = 8           # stale steps in a row before "finish now"
 FINISH_WINDOW = 12          # ... or this share of the last FINISH_WINDOW counted steps stale
 FINISH_SHARE = 0.75
@@ -65,7 +67,8 @@ URL_TOOLS = ("fetch_page", "browser_open", "download_file", "save_to_library")  
 SEARCH_TOOLS = ("web_search", "search_papers", "search_datasets")
 FINISH_TOOLS = ("finish", "hand_to_human", "save_to_library")   # what the turns after "finish now" offer: filing what
                                                                  # was found stays possible
-SEEN_KINDS = ("page", "content", "result", "paper", "file", "answer", "link")
+SEEN_KINDS = ("page", "content", "result", "paper", "file", "answer", "link", "render")
+READERS = {"fetch_page": "fetch", "browser_open": "browser", "browser_read": "browser"}   # how a page was rendered
 STOP_WORDS = frozenset("""a an and are as at be by for from has have in into is it its of on or the this that to was
 were what which who with without how why when where not no eu de la le les des du et en der die das und von zu el los
 las y""".split())
@@ -119,7 +122,7 @@ def near_copy(a: frozenset[str], b: frozenset[str]) -> bool:
     return a <= b or len(a & b) / len(a | b) >= NEAR_COPY
 
 
-URL_RE = re.compile(r"https?://[^\s\"'<>()\[\]{}\\|^`]+", re.I)
+URL_RE = re.compile(r"https?://[^\s\"'<>\[\]{}\\|^`]+", re.I)
 STATUS_RE = re.compile(r"(?:HTTP(?:StatusError)?\D{0,40}?|error '|status[\s=:]*)\b([1-5]\d\d)(?![\d.])")
 RETRY_RE = re.compile(r"(?:Retry-After[\s:]*|retryAfter\W{0,3}|retry in\s*)(\d+(?:\.\d+)?)\s*s?", re.I)
 
@@ -136,10 +139,23 @@ def status_of(result: Any) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _trim_url(url: str) -> str:
+    """A URL found in prose: trailing punctuation off, and a closing parenthesis only when it has no opening one in
+    the URL (`…/Foo_(bar)` stays whole; `(see https://x.org/a)` and a Markdown link lose theirs)."""
+    while url:
+        stripped = url.rstrip(".,;:!?")
+        if stripped.endswith(")") and stripped.count("(") < stripped.count(")"):
+            stripped = stripped[:-1]
+        if stripped == url:
+            return url
+        url = stripped
+    return url
+
+
 def urls_in(obj: Any) -> list[str]:
-    """Every http(s) URL in a tool's answer (links on a page, search results, final URLs)."""
+    """Every http(s) URL in a tool's answer (links on a page, search results, final URLs), or in the person's text."""
     text = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False, default=str)
-    return [m.group(0).rstrip(".,;:") for m in URL_RE.finditer(text.replace("\\/", "/"))]
+    return [u for u in (_trim_url(m.group(0)) for m in URL_RE.finditer(text.replace("\\/", "/"))) if u]
 
 
 def _failed(result: Any) -> bool:
@@ -152,6 +168,39 @@ def _failed(result: Any) -> bool:
 def _partial(result: Any) -> bool:
     """F1: a download that got more bytes in this call (as agent._partial_progress)."""
     return isinstance(result, dict) and bool(result.get("partial")) and (result.get("this_call_bytes") or 0) > 0
+
+
+def _response_url(call: Any) -> str:
+    """The URL that answered a call, after redirects, from the structured answer: `final_url` (an HTTP error, as the
+    agent records it), or the page's own `url` (fetch_page, browser_open). "" when the answer does not say."""
+    r = call.result if isinstance(call.result, dict) else {}
+    u = r.get("final_url") or (r.get("url") if call.tool in ("fetch_page", "browser_open") else None)
+    return norm_url(u)
+
+
+def _host_key(host: str) -> str:
+    """The key of a host in the guard's maps: a hash, never the host itself (keys are not scrubbed)."""
+    return "h:" + _h(str(host or "").lower())
+
+
+def _rekey_hosts(st: dict) -> None:
+    """Older records kept `guessed` as {host: count} and `paused` as {host: {...}}: keyed by the hash now, the host
+    a value. An older count of guesses is not kept (which URLs they were is unknown; fewer refusals is the safe
+    side)."""
+    for name in ("guessed", "paused"):
+        rows = st.get(name)
+        if not isinstance(rows, dict):
+            st[name] = {}
+            continue
+        for k in list(rows):
+            v = rows[k]
+            if isinstance(v, dict) and "host" in v and k.startswith("h:"):
+                continue
+            rows.pop(k)
+            if name == "guessed":
+                rows[_host_key(k)] = {"host": k, "urls": list(v.get("urls") or []) if isinstance(v, dict) else []}
+            elif isinstance(v, dict):
+                rows[_host_key(k)] = {**v, "host": k}
 
 
 # -- what the task has seen -------------------------------------------------------------------------------------------
@@ -217,12 +266,19 @@ def _pages(seen: Seen, c: Call) -> tuple[str, str]:
     if not text.strip() or (r.get("chars") == 0 and not r.get("elements")):
         return STALE, "the page had no text to read (empty, or a file: use download_file)"
     fresh = seen.add("content", _fold(text))
-    if c.tool != "browser_read" and url and seen.has("page", url):
-        return STALE, "a page already read (the same URL)"     # by another tool too: fetch_page, then browser_open
-    if fresh:
-        seen.add("page", url)
-        return NEW, f"a page read: {url or 'the current page'}"
-    return STALE, "a page already read (the same text)"
+    reader = READERS.get(c.tool, c.tool)
+    if not fresh:
+        return STALE, "a page already read (the same text)"
+    if url and seen.has("page", url) and not seen.has("render", f"{reader}|{url}") and \
+            any(seen.has("render", f"{other}|{url}") for other in set(READERS.values()) - {reader}):
+        # the same URL, read before by the other kind of reader (fetch_page, then browser_open): its text is only
+        # another rendering of what was read. Read again by the same kind of reader with new text: it changed.
+        seen.add("render", f"{reader}|{url}")
+        return STALE, "a page already read (the same URL, read by another tool)"
+    changed = bool(url) and seen.has("page", url)
+    seen.add("page", url)
+    seen.add("render", f"{reader}|{url}")
+    return NEW, (f"new text at a page read before: {url}" if changed else f"a page read: {url or 'the current page'}")
 
 
 def _web(seen: Seen, c: Call) -> tuple[str, str]:
@@ -238,6 +294,7 @@ def _web(seen: Seen, c: Call) -> tuple[str, str]:
 
 
 def paper_keys(p: dict) -> list[str]:
+    """A record's keys, the strong identifiers (DOI, arXiv id) first, then its normalised title."""
     keys = []
     doi = str(p.get("doi") or "").lower().strip().removeprefix("https://doi.org/")
     if doi:
@@ -259,7 +316,10 @@ def _papers(seen: Seen, c: Call) -> tuple[str, str]:
     new = 0
     for p in found:
         keys = paper_keys(p) or [norm_url(p.get("url"))]
-        fresh = not any(seen.has("paper", k) for k in keys if k)
+        strong = [k for k in keys if k.startswith(("doi:", "arxiv:"))]
+        # a DOI or arXiv id decides when the record has one: two records titled "Editorial" with different DOIs are
+        # two works. The title (or the URL) decides only for a record without either.
+        fresh = not any(seen.has("paper", k) for k in (strong or keys) if k)
         for k in keys:
             seen.add("paper", k)
         new += fresh
@@ -364,8 +424,8 @@ class Before:
     """What the guard said before a call ran."""
     refusal: dict | None = None    # the call is refused: this is its answer
     rule: str | None = None
-    stale: str | None = None       # it counts as stale whatever it brings (near-duplicate search): why
-    note: str | None = None        # added to its answer
+    stale: str | None = None       # why it is stale if it brings nothing new (a near-duplicate search)
+    note: str | None = None        # added to its answer when it brought nothing new
     unseen_url: str | None = None  # the call's URL, when the task never saw it (a guess)
 
 
@@ -374,6 +434,7 @@ class Judged:
     verdict: str
     why: str
     novelty: str | None = None
+    note: str | None = None        # added to the call's answer (a near-duplicate search that found nothing new)
 
 
 @dataclass
@@ -405,7 +466,7 @@ class Guard:
     """The no-progress guard over one task's `state["progress"]`."""
 
     def __init__(self, state: dict, verdict_rows: list | None = None, *, objective: str = "",
-                 clock: Callable[[], float] = time.time):
+                 known: Any = (), clock: Callable[[], float] = time.time):
         self.st: dict = state.setdefault("progress", {})
         for k, v in (("streak", 0), ("recent", []), ("stale_steps", 0), ("counted", 0), ("guessed", {}),
                      ("paused", {}), ("actions", []), ("said", []), ("queries", []), ("pages", []),
@@ -415,8 +476,16 @@ class Guard:
         self.verdict_rows = verdict_rows if verdict_rows is not None else []
         self.clock = clock
         self.seen = Seen(self.st)
-        for u in urls_in(objective or ""):                # what the person gave is never a guess
-            self.seen.add("link", norm_url(u))
+        _rekey_hosts(self.st)
+        self.know(urls_in(objective or ""))               # what the person gave is never a guess
+        self.know(known)
+
+    def know(self, urls: Any) -> None:
+        """URLs the task was given or shown outside a tool's answer (the objective, N6's targets, N4's leads): links,
+        never guesses."""
+        for u in urls or ():
+            if u:
+                self.seen.add("link", norm_url(str(u)))
 
     # -- state ---------------------------------------------------------------------------------------------------
     @property
@@ -425,13 +494,25 @@ class Guard:
 
     def new_session(self) -> None:
         """A campaign session starts its counts afresh and keeps the seen sets."""
-        self.st.update(streak=0, recent=[], said=[], finishing=False, finish_turns=0)
+        self.st.update(streak=0, peak=0, recent=[], said=[], finishing=False, finish_turns=0)
 
     def lift(self, why: str) -> None:
         """The finish is lifted (rigor thorough: a thoroughness rule sent the finish back)."""
         if self.finishing:
-            self.st.update(finishing=False, finish_turns=0, streak=0, recent=[])
+            self.st.update(finishing=False, finish_turns=0, streak=0, peak=0, recent=[])
             self._act("lifted", why)
+
+    def resume_after_person(self, why: str) -> None:
+        """A person finished a hand-off and the task resumes: the research goes on from what the person did, so the
+        finish is lifted and the counts start afresh (a nudge or a finish can come again); the seen sets stay."""
+        was = self.finishing
+        self.new_session()
+        if was:
+            self._act("lifted", why)
+
+    def progressed(self) -> int:
+        """How many counted steps of the task added something new."""
+        return max(0, int(self.st.get("counted", 0)) - int(self.st.get("stale_steps", 0)))
 
     def _act(self, rule: str, effect: str) -> dict:
         row = {"rule": rule, "effect": effect, "step": self.st.get("last", {}).get("n"), "at": round(self.clock(), 3)}
@@ -483,9 +564,10 @@ class Guard:
             elif verdict != NEUTRAL:
                 self.seen.add("answer", _fold(json.dumps(call.result, sort_keys=True, ensure_ascii=False,
                                                          default=str)))
-            if before.stale and verdict != NEUTRAL:
-                verdict, why = STALE, before.stale
-            j = Judged(verdict, why, nov.name)
+            note = None
+            if before.stale and verdict == STALE:      # a near copy that found nothing new: why, said in its answer
+                why, note = before.stale, before.note
+            j = Judged(verdict, why, nov.name, note)
         if call.tool in SEARCH_TOOLS and self.st["queries"]:
             self.st["queries"][-1]["stale"] = j.verdict == STALE
         if not call.refused and not _failed(call.result):
@@ -514,23 +596,40 @@ class Guard:
         del qs[:-MAX_QUERIES]
 
     def _statuses(self, call: Call, before: Before) -> None:
-        """A 404 or 410 on a guessed URL counts for its host (and is a dead path for N3); a 429 pauses the host."""
-        url = norm_url(call.args.get("url")) if call.tool in URL_TOOLS else ""
-        if not url or call.refused:
+        """A 404 or 410 is a dead path for N3 at the URL that answered it (after redirects), and a guessed URL that
+        got one counts for its host (each guessed URL once); a 429 pauses the host that answered it.
+
+        Hosts are kept as values, the map keyed by a hash (`_host_key`): the scrubber scrubs every value of the
+        record and never a key, and a host name can hold a secret."""
+        asked = norm_url(call.args.get("url")) if call.tool in URL_TOOLS else ""
+        if not asked or call.refused:
             return
         s = status_of(call.result)
-        host = host_of(url)
+        answered = _response_url(call) or asked
         if s in DEAD_STATUS:
             from .routes import Verdicts
             Verdicts(self.verdict_rows, paths=self.state.setdefault("route_dead_paths", [])).dead_path(
-                host, urlsplit(url).path, s)
+                host_of(answered), urlsplit(answered).path, s)
             if before.unseen_url:
-                self.st["guessed"][host] = int(self.st["guessed"].get(host, 0)) + 1
+                host = host_of(before.unseen_url)
+                row = self.st["guessed"].setdefault(_host_key(host), {"host": host, "urls": []})
+                k = _h(before.unseen_url)
+                if k not in row["urls"]:
+                    row["urls"] = (row["urls"] + [k])[-50:]
         elif s == 429:
+            host = host_of(answered)
             seconds = self._retry_after(host, call.result)
             now = self.clock()
-            self.st["paused"][host] = {"until": round(now + seconds, 3), "seconds": round(seconds, 1),
-                                       "at": round(now, 3)}
+            self.st["paused"][_host_key(host)] = {"host": host, "until": round(now + seconds, 3),
+                                                  "seconds": round(seconds, 1), "at": round(now, 3)}
+
+    def guesses(self, host: str) -> int:
+        """The distinct guessed URLs on a host that answered 404 or 410."""
+        row = self.st["guessed"].get(_host_key(host)) or {}
+        return len(row.get("urls") or [])
+
+    def paused(self, host: str) -> dict | None:
+        return self.st["paused"].get(_host_key(host)) if host else None
 
     def _retry_after(self, host: str, result: Any) -> float:
         """The host's Retry-After: N1's verdict for it (scout/net.py writes it), else the answer's own words, else
@@ -543,6 +642,12 @@ class Guard:
             m = RETRY_AFTER.search(str(v.get("evidence") or ""))
             if m:
                 return min(max(float(m.group(1)), 1.0), PAUSE_MAX_SECONDS)
+        given = result.get("retry_after") if isinstance(result, dict) else None   # the answer's own header
+        try:
+            if given is not None and not isinstance(given, bool):
+                return min(max(float(given), 1.0), PAUSE_MAX_SECONDS)
+        except (TypeError, ValueError):
+            pass
         m = RETRY_RE.search(json.dumps(result, ensure_ascii=False, default=str) if not isinstance(result, str)
                             else result)
         if m:
@@ -609,12 +714,12 @@ def _host_waits(g: Guard, tool: str, args: dict, out: Before) -> Before | None:
     if tool not in URL_TOOLS:
         return None
     host = host_of(args.get("url"))
-    p = g.st["paused"].get(host) if host else None
+    p = g.paused(host)
     if not p:
         return None
     left = float(p.get("until") or 0) - g.clock()
     if left <= 0:
-        g.st["paused"].pop(host, None)
+        g.st["paused"].pop(_host_key(host), None)
         return None
     out.refusal = {"error": f"{host} answered 429 (too many requests) and asked Scout to wait {p.get('seconds')} s: "
                             f"no call goes there for another {left:.0f} s. Use another source meanwhile, or come back "
@@ -626,7 +731,7 @@ def _guessed(g: Guard, tool: str, args: dict, out: Before) -> Before | None:
     if not out.unseen_url:
         return None
     host = host_of(out.unseen_url)
-    n = int(g.st["guessed"].get(host, 0))
+    n = g.guesses(host)
     if n < GUESS_LIMIT:
         return None
     out.refusal = {"error": f"{n} URLs on {host} that no page, search result or redirect of this task showed answered "
@@ -646,7 +751,8 @@ def _near_duplicate(g: Guard, tool: str, args: dict, out: Before) -> Before | No
         if ("web" if q.get("tool") == "web_search" else "papers") != family or not q.get("stale"):
             continue
         if near_copy(words, frozenset(q.get("words") or ())):
-            out.stale = f"nearly the same search as an earlier one that found nothing new (\"{q.get('q', '')[:80]}\")"
+            out.stale = (f"nearly the same search as an earlier one that found nothing new (\"{q.get('q', '')[:80]}\"), "
+                         "and nothing new again")
             out.note = (f"[Scout] This search is nearly the same as an earlier one (\"{q.get('q', '')[:80]}\") that "
                         "found nothing new: it counts as no progress. Report what your sources say, or try a clearly "
                         "different source.")
@@ -719,8 +825,9 @@ GUARD_RULES: tuple[GuardRule, ...] = (
               "else the answer's words, else the default)", _host_waits, "PAUSE_DEFAULT_SECONDS, PAUSE_MAX_SECONDS"),
     GuardRule("guessed-url", "before", "after GUESS_LIMIT guessed URLs on a host answered 404 or 410, further URLs "
               "there that the task never saw are refused", _guessed, "GUESS_LIMIT"),
-    GuardRule("near-duplicate", "before", "a search that is a near copy of an earlier one that found nothing new is "
-              "stale before it runs; its answer says so", _near_duplicate, "NEAR_COPY"),
+    GuardRule("near-duplicate", "before", "a search that is a near copy of an earlier one that found nothing new: "
+              "what it brings decides; when it brings nothing new either, its answer says it was a near copy",
+              _near_duplicate, "NEAR_COPY"),
     GuardRule("close", "after", "no finish came FINISH_TURNS turns after 'finish now': Scout closes the task",
               _close, "FINISH_TURNS"),
     GuardRule("thorough-short", "after", "rigor thorough: where the finish would come, the thoroughness rules not "
@@ -758,9 +865,13 @@ def for_show(state: dict) -> list[str]:
              "nothing new"]
     for a in p.get("actions") or []:
         lines.append(f"  - {a.get('rule')}: {a.get('effect')}" + (f" after step {a['step']}" if a.get("step") else ""))
-    guessed = {h: n for h, n in (p.get("guessed") or {}).items() if n}
+    rows = dict(p.get("guessed") or {})
+    _rekey_hosts({"guessed": rows, "paused": {}})
+    guessed = [(r.get("host"), len(r.get("urls") or [])) for r in rows.values() if isinstance(r, dict)]
+    guessed = [(h, n) for h, n in guessed if n]
     if guessed:
-        lines.append("  - guessed URLs that answered 404/410: " + ", ".join(f"{h} {n}" for h, n in guessed.items()))
-    for h, w in (p.get("paused") or {}).items():
-        lines.append(f"  - {h} answered 429: left alone {w.get('seconds')} s")
+        lines.append("  - guessed URLs that answered 404/410: " + ", ".join(f"{h} {n}" for h, n in guessed))
+    for k, w in (p.get("paused") or {}).items():
+        if isinstance(w, dict):
+            lines.append(f"  - {w.get('host') or k} answered 429: left alone {w.get('seconds')} s")
     return lines

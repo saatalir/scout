@@ -1159,7 +1159,8 @@ def _p_desktop(ctx: Context) -> Result:
         return Result(WARN, f"the {info.get('image', 'scout-desktop')} image is missing on the VM: it will be built "
                             "on first use", first_use)
     try:                                       # V2 C4: is it the image of this repository's deploy/desktop/?
-        state, detail = desktop.image_state(t.host, timeout=SSH_SECONDS)
+        state, detail = desktop.image_state(t.host, timeout=SSH_SECONDS,   # the tag desktop-start runs
+                                            image=info.get("image") or desktop.IMAGE)
     except desktop.DesktopImageError as e:
         return Result(WARN, f"podman and the {info.get('image', 'scout-desktop')} image are there, but its label "
                             f"could not be read: {e}", fix)

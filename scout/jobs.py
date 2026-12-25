@@ -704,10 +704,10 @@ class Supervisor:
                 grace=job["limits"]["grace"], tree=self.tree, proc=self.proc, say=self.say)
 
 
-# What names a run in run.json, for a stop request bound to it (finding N7-5): the pid and the process start time
-# (Q3). C10's own run id joins this tuple when it lands: `run_identity` copies every key named here, and
-# `stop.request_stop(expect=)` compares every key it is given.
-RUN_IDENTITY = ("pid", "started")
+# What names a run in run.json, for a stop request bound to it (finding N7-5): C10's own `run_id` (a fresh id per
+# run), the pid and the process start time (Q3). `run_identity` copies every key named here that run.json has, and
+# `stop.request_stop(expect=)` compares every key it is given; the request it writes names that run_id.
+RUN_IDENTITY = ("run_id", "pid", "started")
 
 
 def run_identity(info: dict | None) -> dict | None:

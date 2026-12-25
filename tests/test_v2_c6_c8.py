@@ -908,7 +908,7 @@ def test_computer_act_through_the_real_desktop_its_backend_and_the_desk_helper(v
     rec = s.run()
     opened, acted = tool_results(rec)[:2]
     assert "computer_act" in opened["note"] and '"User name"' in opened["elements"]
-    assert '"Password" (password)' in opened["elements"] and "hunter2" not in json.dumps(opened)
+    assert '"password field" (password)' in opened["elements"] and "hunter2" not in json.dumps(opened)
     assert all(" done:" in line for line in acted["lines"]), acted
     bus = json.loads((desk / "bus.json").read_text())
     assert ["user", 8] in bus["insert"] and ["login", "click"] in bus["acted"]

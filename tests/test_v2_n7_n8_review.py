@@ -141,9 +141,9 @@ def test_a_job_s_stop_never_reaches_a_run_started_since(monkeypatch):
         started = liveness.process_start(sleeper.pid)
         attempt = {"pid": sleeper.pid, "started": started, "tree": [[sleeper.pid, started]], "ended_at": None}
         job = a_job(task=rec.id, attempts=[attempt])
-        theirs = {"pid": sleeper.pid, "started": started, "host": liveness.host()}
+        theirs = {"pid": sleeper.pid, "started": started, "host": liveness.host(), "run_id": "the-attempt-s-run"}
         replacement = {"pid": os.getpid(), "started": liveness.own_start(), "host": liveness.host(),
-                       "written": time.time()}
+                       "written": time.time(), "run_id": "a-person-s-resume"}
         reads = []
 
         def read(folder):                 # the attempt's run.json once, then a person's resume has replaced it
@@ -152,7 +152,7 @@ def test_a_job_s_stop_never_reaches_a_run_started_since(monkeypatch):
         monkeypatch.setattr(liveness, "read", read)
         jobs.end_run(job, attempt, reason="the deadline", who="the job", grace=0)
         req, _ = stop.read(rec.dir)
-        assert req is None or req.run_pid == sleeper.pid      # never one naming the replacement
+        assert req is None or req.run_id == "the-attempt-s-run"   # never one naming the replacement
         assert len(reads) >= 2
     finally:
         sleeper.kill()
@@ -165,8 +165,14 @@ def test_request_stop_with_an_expected_run_refuses_another(monkeypatch):
         with pytest.raises(stop.StopError, match="no longer the task's run"):
             stop.request_stop(rec, wait=False, expect={"pid": os.getpid(), "started": "Mon Jan  1 00:00:00 2001"})
         assert stop.read(rec.dir) == (None, None)
-        stop.request_stop(rec, wait=False, expect=jobs.run_identity(liveness.read(rec.dir)))
-        assert stop.read(rec.dir)[0].run_pid == os.getpid()
+        info = liveness.read(rec.dir)
+        with pytest.raises(stop.StopError, match="no longer the task's run"):   # same process, another run
+            stop.request_stop(rec, wait=False, expect={**jobs.run_identity(info), "run_id": "an-earlier-run"})
+        assert stop.read(rec.dir) == (None, None)
+        expect = jobs.run_identity(info)
+        assert expect["run_id"] == info["run_id"] and expect["pid"] == os.getpid()
+        stop.request_stop(rec, wait=False, expect=expect)
+        assert stop.read(rec.dir)[0].run_id == info["run_id"]
 
 
 # -- 6: an unattended resume never answers a pending approval --------------------------------------------------------

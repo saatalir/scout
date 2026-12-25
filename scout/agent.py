@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 import time
 from dataclasses import replace
@@ -24,7 +25,7 @@ import httpx
 
 from . import playbooks
 from .approvals import Action, ApprovalPolicy
-from .library import Item, find_existing, read_front_matter, save_item
+from .library import Item, find_existing, library_dir, norm_arxiv, norm_doi, read_front_matter, save_item
 from .llm import LLM
 from .net import http_client
 from . import resilience
@@ -162,7 +163,7 @@ TOOLS = [
 from .browser.agent_tools import BROWSER_TOOL_NAMES, BROWSER_TOOLS, BrowserRunner  # noqa: E402
 # Phase 3: vision on the current screen (the browser page, or the desktop). Its gates are in scout/vision.py.
 from .vision import VISION_TOOL_NAMES, VISION_TOOLS, VisionTools  # noqa: E402
-from .desktop import DESKTOP_TOOL_NAMES, DESKTOP_TOOLS, Desktop, desktop_name  # noqa: E402
+from .desktop import DESKTOP_TOOL_NAMES, DESKTOP_TOOLS, OPEN_SECONDS, Desktop, desktop_name  # noqa: E402
 # V2 C6: computer use on the open desktop (scout/computer/loop.py); offered only while a desktop is open.
 from .computer import loop as computer_loop  # noqa: E402
 from .computer import person as computer_person  # noqa: E402
@@ -265,6 +266,38 @@ def _assistant_dict(msg) -> dict[str, Any]:
     return d
 
 
+def _recorded_args(name: str, raw: str) -> str | None:
+    """C6/C9: a call's arguments as the transcript may keep them, or None when they are kept as sent: computer_act's
+    lines as shown() and a desktop playbook's params by their length (typed text). Arguments that do not parse are
+    kept by their length only. The arguments that run stay in memory (the model's own call objects)."""
+    if name not in ("computer_act", "run_playbook"):
+        return None
+    try:
+        args = json.loads(raw or "{}")
+        if not isinstance(args, dict):
+            raise ValueError
+    except (ValueError, TypeError):
+        return json.dumps({"unreadable": f"({len(raw or '')} chars)"})
+    if name == "computer_act":
+        return json.dumps({"commands": computer_loop.shown_commands(str(args.get("commands") or ""))},
+                          ensure_ascii=False)
+    if _is_desktop_playbook(args):
+        return json.dumps({**args, "params": _shown_params(args.get("params"))}, ensure_ascii=False)
+    return None
+
+
+def _recorded_turn(msg) -> dict[str, Any]:
+    """The model's turn as the record keeps it (V2 C10 review): every call's typed values hidden before any of the
+    turn's calls runs, so a stop between two calls never leaves a later call's raw arguments in task.json."""
+    d = _assistant_dict(msg)
+    for tc in d.get("tool_calls") or []:
+        fn = tc["function"]
+        shown = _recorded_args(fn["name"], fn["arguments"])
+        if shown is not None:
+            fn["arguments"] = shown
+    return d
+
+
 def _short(obj: Any, limit: int = TOOL_RESULT_CHARS) -> str:
     text = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
     return text if len(text) <= limit else text[:limit] + f"… [cut: {len(text) - limit} more characters]"
@@ -357,8 +390,28 @@ def _partial_progress(result: Any) -> bool:
     return isinstance(result, dict) and bool(result.get("partial")) and (result.get("this_call_bytes") or 0) > 0
 
 
+def _http_error_facts(e: BaseException) -> dict:
+    """An HTTP error's status, the URL that answered it (after redirects) and its Retry-After, as fields of the
+    tool's answer (V2 N12 reads a 404 or a 429 for the host that gave it, never the host first asked)."""
+    if not isinstance(e, httpx.HTTPStatusError):
+        return {}
+    try:
+        out: dict = {"http_status": int(e.response.status_code), "final_url": str(e.response.url)}
+        retry = e.response.headers.get("retry-after")
+        if retry and retry.strip().replace(".", "", 1).isdigit():
+            out["retry_after"] = float(retry.strip())
+        return out
+    except Exception:  # noqa: BLE001 - a response without a request or URL: nothing more to say
+        return {}
+
+
 def _signature(name: str, args: dict) -> str:
-    return name + json.dumps(args, sort_keys=True, ensure_ascii=False)
+    """R4's key of a call in `state["calls"]`: the tool and a hash of its arguments. Never the arguments themselves:
+    the record's keys are not scrubbed (scout/redact.py), and an argument can hold a secret (review of N12, 2026-12-25).
+    An older record's keys (the arguments as JSON) match nothing: its counts start again."""
+    import hashlib
+    blob = json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
+    return f"{name}:{hashlib.sha256(blob.encode('utf-8', 'replace')).hexdigest()[:24]}"
 
 
 def _finish_reason(r: Any) -> str | None:
@@ -366,6 +419,16 @@ def _finish_reason(r: Any) -> str | None:
         return r.raw.choices[0].finish_reason
     except Exception:  # noqa: BLE001
         return None
+
+
+def _filecheck():
+    from . import filecheck
+    return filecheck
+
+
+def _proof_module():
+    from . import proof
+    return proof
 
 
 class Scout:
@@ -439,6 +502,10 @@ class Scout:
         self._vision: VisionTools | None = None
         self._api: api_recipes.Session | None = None   # V2 N11: api_query (made when first needed)
         self._desktop: Desktop | None = None
+        # V2 C4 review: the desktop_open call in flight (its token); None once the caller moved on (its time ran
+        # out), so a start that finishes later removes its container instead of attaching it.
+        self._desktop_opening: object | None = None
+        self._desktop_opening_lock = threading.Lock()
         # V2 C6: computer use on the open desktop. The factories are for tests (a fake desktop and backend); the
         # options are passed on to the session (capture settings, sleep, clock).
         self.desktop_factory = desktop_factory
@@ -449,6 +516,8 @@ class Scout:
         self._pending_frames: list[dict] = []           # frame messages to add after this turn's tool results
         self._desktop_losses = 0
         self._desktop_kept = False                      # left running for a person (a hand-off)
+        self._desktop_lock = threading.Lock()           # C10 review: a desktop started in a tool thread after the
+        self._run_ended = False                         # run's end (a stop) is removed, never kept by the task
         self.approvals = approvals or _policy_for(record)              # auto (default) | ask | deny
         self.rigor = evidence.normalize_rigor(self.rec.state.get("rigor"))   # quick (default) | standard | thorough
         if self.rigor == "quick":             # G4: quick keeps the exact tool schemas the gates G1-G3 measured
@@ -729,8 +798,9 @@ class Scout:
         if existing is None:
             existing = find_existing(url=a["url"])
         if existing and existing.get("file"):
+            healed = self._missing_proof(library_dir() / existing["path"], a)
             return {"saved": False, "already_in_library": True, "item": Path(existing["path"]).name, "has_file": True,
-                    "note": DONE_NOTE}
+                    "note": DONE_NOTE, **healed}
         title = a.get("title", "").strip()
         fa = {**a, "expected_title": a.get("expected_title") or (title if a.get("kind") == "paper" else None)}
         out = self._fetch_from_locations(client, fa, self.rec.scratch / "filing")
@@ -799,26 +869,75 @@ class Scout:
             return {"saved": True, "file_attached": True, "item": md.name,
                     "note": "This item was already saved without a file; the verified file is now attached to it.",
                     **self._proof(md, a, file, self.downloads[dp])}
+        healed = self._missing_proof(md, a, self.downloads[dp]) if file is not None else {}
         return {"saved": False, "already_in_library": True, "item": md.name, "has_file": bool(meta.get("file")),
-                "note": DONE_NOTE}
+                "note": DONE_NOTE, **healed}
 
-    def _proof(self, md: Path, a: dict, file: Path | None, d: web.Download | None) -> dict:
+    def _proof(self, md: Path, a: dict, file: Path | None, d: web.Download | None, *,
+               missing_only: bool = False) -> dict:
         """F3: what the file just filed says about itself, against the citation asked for (scout/proof.py),
         written into the item's front matter; the model is told the confidence and any flag. Never blocks a save:
-        a proof that cannot be made is left out and said so."""
-        if file is None or d is None:
+        a proof that cannot be made is left out and said so. The file's text is scrubbed of the task's secrets
+        before any note quotes it (S3). A proof finished after the tool's time ran out is still written (the item is
+        filed; `record_proof` writes it atomically, only while the item holds that file). `missing_only`: the item
+        was filed before without a proof (`_missing_proof`): written only if it still has none."""
+        if file is None or (d is None and not missing_only):
             return {}
         from . import proof
         from .library import record_proof
+        from .redact import lookup
+        from .task import tasks_dir
+        secrets = lookup(tasks_dir() / self.save_task_id) if self.save_task_id else None
+        meta = read_front_matter(md) if d is None else {}
         try:
             p = proof.build(file, proof.Citation(**{k: str(a.get(k) or "").strip()
                                                     for k in ("title", "edition", "isbn", "doi", "arxiv")}),
-                            sha256=d.sha256, url=d.url, declared_class=str(a.get("source_class") or ""),
-                            label=str(a.get("source_label") or ""), published_hash=proof.published_match(d))
-            record_proof(md, p, task_id=self.save_task_id)
+                            sha256=None if missing_only else d.sha256,
+                            url=d.url if d is not None else meta.get("source_url"),
+                            declared_class=str(a.get("source_class") or ""),
+                            label=str(a.get("source_label") or ""),
+                            published_hash=proof.published_match(d) if d is not None
+                            else bool(meta.get("hash_published_by")),
+                            scrub=secrets.scrub if secrets is not None else None)
+            written = record_proof(md, p, task_id=self.save_task_id, only_if_missing=missing_only)
         except Exception as e:  # noqa: BLE001 - the item is filed; its proof is missing, not wrong
             return {"proof": {"error": f"the file's own pages could not be read for proof: {type(e).__name__}"}}
+        if missing_only and not written:
+            return {}
         return {"proof": proof.for_model(p)}
+
+    # The citation fields a proof is made against, and how each is compared (`_same_citation`).
+    CITATION_SAME = {
+        "title": lambda v: re.sub(r"\W+", " ", v.casefold()).strip(),
+        "doi": norm_doi,
+        "arxiv": norm_arxiv,
+        "edition": lambda v: _filecheck().edition_number(v) or re.sub(r"\W+", " ", v.casefold()).strip(),
+        "isbn": lambda v: _proof_module().isbn13(v) or re.sub(r"\W+", "", v),
+    }
+
+    def _same_citation(self, meta: dict, a: dict) -> bool:
+        """Whether a save asks for the citation an item records: every field either of them has, equal in both."""
+        for k, same in self.CITATION_SAME.items():
+            have, want = str(meta.get(k) or "").strip(), str(a.get(k) or "").strip()
+            if (have or want) and (not have or not want or same(have) != same(want)):
+                return False
+        return True
+
+    def _missing_proof(self, md: Path, a: dict, d: web.Download | None = None) -> dict:
+        """F3 review: a save that finds its item already filed, with the same verified file (by sha256) and the same
+        citation but no proof (the first proof failed), writes the proof now, from the file the library holds."""
+        try:
+            meta = read_front_matter(md)
+        except (OSError, ValueError):
+            return {}
+        if meta.get("proof") or not meta.get("file") or not meta.get("sha256"):
+            return {}
+        if d is not None and d.sha256 != meta["sha256"]:
+            return {}
+        stored = md.parent / str(meta["file"])
+        if not stored.is_file() or not self._same_citation(meta, a):
+            return {}
+        return self._proof(md, a, stored, d, missing_only=True)
 
     @property
     def browser(self) -> BrowserRunner:
@@ -1424,16 +1543,36 @@ class Scout:
             return {"error": "desktop_open needs an http(s) URL"}
         if self._desktop is not None:
             self._close_desktop()
+        token = object()
+        with self._desktop_opening_lock:
+            self._desktop_opening = token
+        abandoned = lambda: self._desktop_opening is not token  # noqa: E731
         try:
             d = self._new_desktop()
+            d.cancelled = lambda: abandoned() or self._run_over()   # Desktop.start asks before each step that
+                                                    # makes something: the call gave up (C4) or the run stopped (C10)
             out = d.start(url)
         except Exception as e:  # noqa: BLE001 - the VM may lack the desktop: say so, keep the task going
             return {"error": f"could not open the desktop: {e}"[:400],
                     "next": "Continue in the browser (vision tools work there), or hand_to_human."}
-        self._desktop = d
+        with self._desktop_opening_lock:
+            late = abandoned()                      # C4: the call's time ran out while it started: nobody waits
+            if not late:
+                self._desktop_opening = None
+        if late:
+            try:
+                d.stop()
+            except Exception:  # noqa: BLE001
+                pass
+            return {"error": "the desktop opened after desktop_open had given up; it was removed"}
+        if not self._adopt_desktop(d):              # C10: the run was stopped meanwhile: removed, never left open
+            return {"error": "the task was stopped while the desktop started: the desktop was removed"}
         self._desktop_losses = 0
         self.rec.state["desktop"] = {"name": d.name, "url": url}
         started = self._start_computer(d)
+        if self._run_over():                          # the run ended while computer use started: nothing stays
+            self._dispose_late(d)
+            return {"error": "the task was stopped while the desktop started: the desktop was removed"}
         if getattr(d, "local", False) and self._computer is None:
             # V2 C11: the person's own desktop is used only through computer_act, bound to one app: when that cannot
             # start, nothing acts there (never the vision tools)
@@ -1441,6 +1580,42 @@ class Scout:
             return {"error": f"could not use your own desktop: {started.get('cause') or started.get('note')}"[:600],
                     "next": "Continue in the browser, or hand_to_human."}
         return {**out, **started}
+
+    def _run_over(self) -> bool:
+        """C10 review: the run has ended, or was asked to stop (its stop file, SIGTERM, a parent giving it up)."""
+        return self._run_ended or (self._stop_watch is not None and self._stop_watch.request is not None) \
+            or (self.stop is not None and self.stop.is_set())
+
+    def _adopt_desktop(self, d: Any) -> bool:
+        """A desktop just started becomes the task's, unless the run ended or was asked to stop meanwhile (a tool
+        thread the run stopped waiting for): then it is removed at once, never left open."""
+        with self._desktop_lock:
+            if not self._run_over():
+                self._desktop = d
+                return True
+        self._dispose_late(d)
+        return False
+
+    def _dispose_late(self, d: Any) -> None:
+        """A desktop (and its computer-use session) that came up after the run's end: removed, whatever cleaned up."""
+        with self._desktop_lock:
+            session = self._computer if self._desktop in (d, None) else None
+            if session is not None:
+                self._computer = None
+            if self._desktop is d:
+                self._desktop = None
+                self.rec.state.pop("desktop", None)
+        if session is not None:
+            try:
+                session.close()
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            d.stop()
+        except Exception as e:  # noqa: BLE001
+            self.notify(f"could not remove the desktop {getattr(d, 'name', '?')}: {e}")
+        trace.event(self.rec.dir, "note", text=f"the desktop {getattr(d, 'name', '?')} came up after the run "
+                                               "ended: removed")
 
     def _local_desktop(self) -> bool:
         """V2 C11: this task's desktop is the person's own (run --desktop local), not the VM's disposable one."""
@@ -1934,21 +2109,31 @@ class Scout:
                     p.done = True
                 changed.set()
 
+        try:
+            self._fan_out_loop(queue, active, results, parallel, poll, changed, work)
+        except stopping.Stopped as e:                 # C10: the stop file or SIGTERM: one unwind for both
+            if self._stop_watch is not None and self._stop_watch.request is None:
+                self._stop_watch.trigger(e.request, e.where)   # SIGTERM: the waits and a desktop turn end too
+            for p in list(active):                    # every part stops through its stop flag
+                self._stop_part(p, e.request)
+            for p in queue:
+                self.notify(f"  [sub {p.n}] not started: the task was stopped")
+            raise
+        return [results[p.n] for p in parts]
+
+    def _fan_out_loop(self, queue: list, active: list, results: dict, parallel: int, poll: float,
+                      changed: threading.Event, work: Callable[[Part], None]) -> None:
         while queue or active:
             while queue and len(active) < parallel:
                 p = queue.pop(0)
                 p.touch()
                 p.thread = threading.Thread(target=work, args=(p,), name=f"scout-sub-{p.n}", daemon=True)
+                active.append(p)                  # before it starts: a stop arriving now still reaches it
                 p.thread.start()
-                active.append(p)
             changed.wait(min(poll, stopping.POLL_SECONDS) if self._stop_watch is not None else poll)
             changed.clear()
             req = self._stop_watch.check("sub-agents") if self._stop_watch is not None else None
-            if req is not None:                       # C10: every part stops through its stop flag
-                for p in active:
-                    self._stop_part(p, req)
-                for p in queue:
-                    self.notify(f"  [sub {p.n}] not started: the task was stopped")
+            if req is not None:
                 raise stopping.Stopped(req, self._stop_watch.where or "sub-agents")
             for p in list(active):
                 if p.done:
@@ -1960,7 +2145,6 @@ class Scout:
                     given = self._give_up(p)
                     results[p.n] = given if given is not None else self._merge_part(p)
                     active.remove(p)
-        return [results[p.n] for p in parts]
 
     def _set_cap(self, cap_minutes: float | None, hard_minutes: float | None = None) -> None:
         """V2 N8: how far the time budget may stretch with the engine (`_engine_lost`). The person's cap
@@ -2205,8 +2389,10 @@ class Scout:
     def _where(self) -> "notes.Where":
         """V2 C9: what the run is on now, for the notes: the desktop's window in front and the browser's page."""
         window = self._computer.window() if self._computer is not None else None
-        try:
-            url = self._browser_page_url()
+        try:                                           # a site note only for a page open now (C10 review)
+            b = self._browser
+            opened = getattr(b, "open_url", None) if b is not None else None
+            url = opened() if callable(opened) else self._browser_page_url()
         except Exception:  # noqa: BLE001 - no page known
             url = None
         return notes.Where(app=str(window.get("app") or "") or None if window else None,
@@ -2605,6 +2791,7 @@ class Scout:
 
     def run(self) -> TaskRecord:
         rec = self.rec
+        self._run_ended = False
         if self.stop is None:                         # C10: a top-level run (a part has its parent's stop flag)
             self._stop_watch = stopping.Watcher.for_run(rec.dir)
             self._stop_watch.clear_stale()            # an earlier run's stop file never stops this one
@@ -2647,17 +2834,20 @@ class Scout:
                             "arrived:" + not_arrived + " Do not assume the person has it. Continue with what can be "
                             "done without it, or finish and say the file is still awaited; the hand-off stays open "
                             "and `python -m scout handoffs` checks the drop folder.")
+            self._noprog.resume_after_person("a person finished a hand-off")   # V2 N12: research goes on
             self.notify("resumed after the hand-off to a person")
-        self._reattach_desktop()                     # V2 C6: a desktop kept for a hand-off
-        news = handoffs.news_for_model(rec)          # S6: files a person dropped, told once
-        if news:
-            self._nudge(news)
-        self._show_hints()                                       # Q8: what the gates refused, once per run
-        self._show_targets()                                     # N6: the target list, once per task
-        rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
-        rec.save()
         idle = 0
         try:
+            self._reattach_desktop()                 # V2 C6: a desktop kept for a hand-off (a stop
+                                                     # meanwhile is handled below, as in the loop)
+            news = handoffs.news_for_model(rec)          # S6: files a person dropped, told once
+            if news:
+                self._nudge(news)
+            self._show_hints()                                       # Q8: what the gates refused, once per run
+            self._show_targets()                                     # N6: the target list, once per task
+            self._noprog.know(self._guard_known())                   # N12: targets set after the start are links too
+            rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
+            rec.save()
             self._check_routes()                       # N1: one cheap check per listed route
             self._prepare_model()                      # N10: the model's abilities, before its first turn
             with self.client_factory(self._task_routes()) as client:
@@ -2680,7 +2870,7 @@ class Scout:
                         r = self._model_turn(tools=[t for t in self.tools if t["function"]["name"] == "finish"])
                     else:
                         r = self._model_turn()
-                    rec.messages.append(_assistant_dict(r.message))
+                    rec.messages.append(_recorded_turn(r.message))   # typed values hidden for the whole turn
                     if not r.tool_calls and self.deadline.expired:
                         continue                  # cut off past the time box: the loop's top closes the task
                     if not r.tool_calls and self._guard_idle():
@@ -2741,6 +2931,8 @@ class Scout:
                 except Exception:  # noqa: BLE001
                     pass
             stop_asked = self._stop_watch is not None and self._stop_watch.request is not None
+            with self._desktop_lock:                   # a desktop_open still in a tool thread removes its own now
+                self._run_ended = True
             if self._desktop is not None and (stop_asked or not (self._desktop_kept and rec.status == "needs_human")):
                 self._close_desktop()                  # D1: disposable, whatever happened (C6: but a hand-off;
                                                        # C10: a stop closes a desktop kept for one too)
@@ -2950,6 +3142,7 @@ class Scout:
                     if misses:
                         st["sufficiency_refusals"] = st.get("sufficiency_refusals", 0) + 1
                         st.setdefault("sufficiency_log", []).append({"step": len(rec.steps), "misses": misses})
+                        self._guard_sent_back()          # V2 N12: RG3 is never cut short by the finish
                         rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": (
                             "Not finished yet — rigor thorough. These rules are not met:\n- " + "\n- ".join(misses)
                             + "\nWork on them, then call finish again with the full report.")})
@@ -3032,8 +3225,9 @@ class Scout:
                 sig = None
             else:
                 sig = _signature(name, args)
-                st["calls"][sig] = st["calls"].get(sig, 0) + 1
             pre = self._guard_before(name, args)          # V2 N12: refused, or stale before it runs
+            if sig is not None and pre.refusal is None:   # R4 counts only a call N12 let through (a call refused
+                st["calls"][sig] = st["calls"].get(sig, 0) + 1   # while a host waits is no repeat of it)
             if pre.refusal is not None:
                 result, ok = pre.refusal, False
                 self._guard_judge(name, args, result, ok, pre, refused=True)
@@ -3050,14 +3244,20 @@ class Scout:
                     limit = None if name == "research_subtasks" else self.tool_seconds   # it has its own budgets
                     if name == "sign_up" and limit is not None:     # S5: it waits for the confirmation mail
                         limit = max(limit, signup.TOOL_SECONDS)
+                    if name == "desktop_open" and limit is not None:    # C4: a first use builds the image
+                        limit = max(limit, OPEN_SECONDS)
                     result = self._run_tool(limit, client, name, args)
                     ok = not (isinstance(result, dict) and (result.get("error") or result.get("verified") is False))
                 except DeadlineExceeded as e:
                     result, ok = {"error": f"{e}; try a lighter step or another source"}, False
                 except Exception as e:  # noqa: BLE001 - a failing tool is reported to the model
                     result, ok = {"error": f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"}, False
+                    result.update(_http_error_facts(e))     # N12: the status and the URL that answered, structured
                 finally:
                     self._tool_now = None       # a timed-out tool still running must not name the next one
+                    if name == "desktop_open":  # a start still running after this is abandoned (C4)
+                        with self._desktop_opening_lock:
+                            self._desktop_opening = None
                 self._saw_hosts(name, args, result)       # N3: the hosts this call brought up
                 if sig is not None and _partial_progress(result):
                     st["calls"][sig] = 1        # F1: a download that moved on is called again, as it asks
@@ -3087,9 +3287,17 @@ class Scout:
     # -- V2 N12: the no-progress guard (scout/progress.py) -------------------------------------------------------
     def _guard_init(self) -> None:
         """The guard over the record's state; a campaign session starts its counts afresh (the seen sets stay)."""
-        self._noprog = noprogress.Guard(self.rec.state, self.rec.route_verdicts, objective=self.rec.objective)
+        self._noprog = noprogress.Guard(self.rec.state, self.rec.route_verdicts, objective=self.rec.objective,
+                                        known=self._guard_known())
         if self.session_minutes:
             self._noprog.new_session()
+
+    def _guard_known(self) -> list[str]:
+        """URLs the task was given outside the objective: its targets (N6) and its leads (N4). Never guesses."""
+        try:
+            return noprogress.urls_in([getattr(self.rec, "targets", None) or [], getattr(self.rec, "leads", None) or []])
+        except Exception:  # noqa: BLE001 - the guard never fails a run
+            return []
 
     def _guard_before(self, name: str, args: dict) -> "noprogress.Before":
         """Before a call: refused (Scout waits for the finish, a host that answered 429, a guessed URL) or stale
@@ -3116,8 +3324,8 @@ class Scout:
         if j.verdict == noprogress.STALE:
             trace.event(self.rec.dir, "progress", n=len(self.rec.steps) + 1, name=name, verdict=j.verdict,
                         why=j.why, streak=self._noprog.st.get("streak"))
-        if pre.note and isinstance(result, dict) and not refused:
-            result = {**result, "note": pre.note}
+        if j.note and isinstance(result, dict) and not refused:
+            result = {**result, "note": j.note}
         return result
 
     def _guard_after_turn(self) -> bool:
@@ -3159,6 +3367,14 @@ class Scout:
                 return tools
         return [t for t in tools if (t.get("function") or {}).get("name") in noprogress.FINISH_TOOLS]
 
+    def _guard_sent_back(self) -> None:
+        """RG3 refused the report: the finish Scout asked for is lifted at once, before this turn's close rule could
+        end the task on the turn the report was sent back."""
+        if self._noprog.finishing:
+            self._noprog.lift("a thoroughness rule sent the finish back")
+            self._guard_tell("guard", rule="lifted", effect="lifted", text="no-progress guard: finish lifted "
+                             "(rigor thorough)")
+
     def _guard_idle(self) -> bool:
         """A turn with no tool call while Scout waits for the finish: counted; after FINISH_TURNS, closed."""
         if not self._noprog.finishing:
@@ -3168,7 +3384,10 @@ class Scout:
     def _guard_close(self, why: str) -> None:
         """No finish came after "finish now": the closing report, as at the step cap (partial with what was found)."""
         self._final_report(why, "no-progress")
-        self.rec.save()
+        rec = self.rec
+        if rec.status == "failed" and self._noprog.progressed() and rec.report and not rec.report.startswith(why):
+            rec.status = "partial"          # the task found something (a page read, results) and reported on it
+        rec.save()
 
     def _guard_finished(self) -> None:
         """A finish that came after "finish now" and says a part is short ends partial (pause reason no-progress),
@@ -3209,6 +3428,7 @@ class Scout:
         if not kept.get("kept_for") or self._desktop is not None:
             return
         name = kept.get("name") or desktop_name(self.rec.id)
+        d = None
         try:
             if self.desktop_factory is not None:
                 d = self.desktop_factory(name)
@@ -3217,6 +3437,10 @@ class Scout:
                     adopt(kept)
             else:
                 d = Desktop.adopt(self._desktop_profile(), name, kept)
+        except stopping.Stopped:                      # C10 review: stopped while finding it: the run's end closes
+            if d is not None:                         # it (a stop closes a desktop kept for a hand-off too)
+                self._desktop = d
+            raise
         except Exception as e:  # noqa: BLE001
             self.rec.state.pop("desktop", None)
             self._nudge(f"[Scout] The desktop kept for the hand-off is gone ({str(e)[:200]}). Open one again with "

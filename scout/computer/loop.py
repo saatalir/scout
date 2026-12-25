@@ -133,13 +133,33 @@ def listing(shot: Shot, table: list[Element] | None, coords: str, partial: str |
     return f"{head}\n{SCREEN_BEGIN}\n{body}\n{SCREEN_END}", listed, cut
 
 
+TYPED_LABEL = "(a name holding typed text)"
+TYPED_MATCH_MIN = 3        # a typed value this long or longer counts inside a name; a shorter one only as the name
+
+
 class _TracingGate(g.Gate):
     """The gate, remembering the role, name and verb of every element a line that ran acted on (C9 builds playbooks
-    from these)."""
+    from these). The session's typed values are kept here, in memory only, from before they are typed: an element
+    whose name holds one (an app that echoes what was typed into a label) is recorded without its name and marked
+    `typed_label`, so no typed value reaches the record and no routine selects an element by it."""
 
     def __init__(self) -> None:
         super().__init__()
         self.acted: list[dict] = []
+        self._typed: list[str] = []
+
+    def remember_typed(self, values: Any) -> None:
+        for v in values:
+            v = str(v or "").casefold().strip()
+            if v and v not in self._typed:
+                self._typed.append(v)
+
+    def holds_typed(self, name: Any) -> bool:
+        text = str(name or "").casefold()
+        plain_text = plain(text, 10_000).casefold()
+        return any((v in text or v in plain_text) if len(v) >= TYPED_MATCH_MIN else v in (text.strip(),
+                                                                                          plain_text.strip())
+                   for v in self._typed)
 
     def ran(self, cmd: c.Command, situation: g.Situation, held: Any = None, *, ok: bool = True) -> None:
         super().ran(cmd, situation, held, ok=ok)
@@ -151,6 +171,10 @@ class _TracingGate(g.Gate):
         if not targets and isinstance(kt, Element) and (line.text is not None or line.pressed()):
             targets = [kt]
         for el in targets:
+            if self.holds_typed(el.name):
+                self.acted.append({"line": cmd.line, "verb": cmd.verb, "role": plain(el.role, 40),
+                                   "name": TYPED_LABEL, "typed_label": True})
+                continue
             self.acted.append({"line": cmd.line, "verb": cmd.verb, "role": plain(el.role, 40),
                                "name": plain(el.name, NAME_CHARS)})
 
@@ -395,7 +419,9 @@ class ComputerSession:
         return TurnOutput(out, images, {"turn": self.turns, "lines": [], "ran": False, "person": True,
                                         "screen": out.get("screen"), "app": self._front_app()}, False)
 
-    def act(self, text: str) -> TurnOutput:
+    def act(self, text: str, *, expect: Callable[[c.Command, g.Situation], "str | None"] | None = None) -> TurnOutput:
+        """One computer_act turn. `expect(cmd, situation)` (a routine's replay): asked on the screen read just
+        before each line runs; a reason refuses that line there."""
         waited = self._person_first()
         if waited is not None:
             return waited
@@ -420,7 +446,8 @@ class ComputerSession:
                       "refused": turn.reasons(), "ran": False}
             self._maybe_replan(out)
             return TurnOutput(out, images, record, False)
-        drive = self.driver.run(turn.runnable, obs.shot)
+        self.gate.remember_typed(getattr(cmd, "typed", None) for cmd in turn.runnable)   # before any input
+        drive = self.driver.run(turn.runnable, obs.shot, expect=expect)
         for r in drive.turn.lines:              # a found target's line as the model wrote it, and where it was
             if r.line in self.originals:
                 r.raw = self.originals[r.line]

@@ -16,6 +16,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
@@ -91,7 +92,8 @@ def own_start() -> str | None:
 def write(folder: Path, *, steps: int = 0, argv: list[str] | None = None) -> dict:
     pid = os.getpid()
     info = {"pid": pid, "started": own_start(), "host": host(), "command": list(argv or sys.argv),
-            "steps_at_start": steps, "written": round(time.time(), 3)}
+            "steps_at_start": steps, "written": round(time.time(), 3),
+            "run_id": uuid.uuid4().hex}           # C10: this run's own id; a stop request names it
     folder.mkdir(parents=True, exist_ok=True)
     tmp = folder / (FILE + ".tmp")
     tmp.write_text(json.dumps(info, ensure_ascii=False, indent=1))

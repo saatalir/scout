@@ -1008,6 +1008,9 @@ class Situation:
     captcha: bool = False                   # the vision role (or the backend) reported a CAPTCHA on screen
     page: dict | None = None                # page facts when known (S4 `page_kinds`: controls, frames)
     disposable: bool = False                # the desktop is Scout's own and thrown away (the VM container)
+    partial: str | None = None              # why the table is incomplete (the backend's `partial`): then a focus
+                                            # it does not show, or a point where it shows nothing, is unknown
+    generation: Any = None                  # the backend's connection the table was read on (`generation`)
 
     def __post_init__(self) -> None:
         if self.elements is not None:
@@ -1025,12 +1028,19 @@ class Situation:
             r = backend.elements(timeout)
         f = facts or Facts()
         table = tuple(r.value) if r.ok else None
+        partial = getattr(backend, "partial", None) if r.ok else None
         return cls(table, mapping, source, getattr(backend, "platform", "linux"), f.app, f.url,
-                   f.captcha or table_shows_captcha(table), f.page, bool(getattr(backend, "disposable", False)))
+                   f.captcha or table_shows_captcha(table), f.page, bool(getattr(backend, "disposable", False)),
+                   str(partial) if partial else None, getattr(backend, "generation", None))
 
     @property
     def readable(self) -> bool:
         return self.elements is not None
+
+    @property
+    def complete(self) -> bool:
+        """The table was read and nothing was left out of it (a read that failed, a limit reached)."""
+        return self.elements is not None and not self.partial
 
     def by_id(self, element_id: int) -> Element | None:
         return next((e for e in self.elements or () if e.id == element_id), None)
@@ -1057,7 +1067,10 @@ class Situation:
         UNKNOWN without a table or a position."""
         if self.elements is None or src is None:
             return UNKNOWN
-        return sorted((e for e in self.elements if _contains(e.rect, *src) and role_kind(e) != CONTAINER), key=_area)
+        found = sorted((e for e in self.elements if _contains(e.rect, *src) and role_kind(e) != CONTAINER), key=_area)
+        if not found and self.partial:
+            return UNKNOWN                  # an incomplete table: what is there may be what was left out
+        return found
 
     def screen(self, point: c.Point) -> tuple[float, float] | None:
         """A command's point (in the model's frame) → the event position; None when it is off the frame."""
@@ -1445,9 +1458,12 @@ def _r_password(line: Line) -> str | None:
         focus = line.keyboard_target()
         if isinstance(focus, Element) and says_password(focus):
             return f"the focused {describe(focus)} is a password field: only sign_in fills one, from the vault"
-    if line.enters_text() and not isinstance(cmd, c.ElementType) and line.keyboard_target() is UNKNOWN \
-            and line.situation.passwords():
-        return "the focus is unknown and a password field is on the screen: only sign_in fills one"
+    if line.enters_text() and not isinstance(cmd, c.ElementType) and line.keyboard_target() is UNKNOWN:
+        if line.situation.passwords():
+            return "the focus is unknown and a password field is on the screen: only sign_in fills one"
+        if line.situation.readable and not line.situation.complete:
+            return ("the focus is unknown and the element table is incomplete (a password field may have the "
+                    "focus): look again, or type into a field by its #N")
     for el in line.pressed_targets():
         if password_field(el):
             return f"{describe(el)} is a password field: only sign_in fills one, from the vault"
@@ -1627,7 +1643,7 @@ GATE_RULES: tuple[GateRule, ...] = (
                  "whole typed line of the field each time it grows"),
     GateRule("password", DENIED, _r_password, "password",
              doc="typing into, pressing or focusing a password field, through any command, or text into an unknown "
-                 "focus with a password field on screen"),
+                 "focus with a password field on screen or an incomplete element table"),
     GateRule("unreadable", DENIED, _r_unreadable,
              doc="any line that presses, types or puts a key down when the element table cannot be read (read "
                  "twice), in every mode: look again"),

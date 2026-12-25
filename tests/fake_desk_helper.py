@@ -5,7 +5,9 @@
 $FAKE_DESK_DIR holds the shared state (screen.json, tree.json, bus.json); `noaccess` there: no accessibility bus
 (the helper's own refusal, with its cause and fix); `version` there: the protocol version to claim; `die` there: the
 next request whose op is named in it kills this helper before it answers (the file is removed first, so the next
-helper lives); `spawned.jsonl`: what `open` started. The session bus address is removed, so a real bus is never reached.
+helper lives); `die_after` there: the same, but the request is carried out first (an action applied, then no
+answer: a lost reply); `exit_after` there, "OP N": the Nth request of OP in this helper is answered, then the helper
+exits; `spawned.jsonl`: what `open` started. The session bus address is removed, so a real bus is never reached.
 """
 import json
 import os
@@ -34,12 +36,31 @@ helper = dh.Helper(fake_desk.FakeScreen(folder=folder), bus, spawn=spawn,
 handle = helper.handle
 
 
+seen: dict[str, int] = {}
+
+
 def handle_or_die(line):
+    op = json.loads(line).get("op")
     die = folder / "die"
-    if die.exists() and json.loads(line).get("op") in die.read_text().split():
+    if die.exists() and op in die.read_text().split():
         die.unlink()
         os._exit(3)                         # dies as a killed process would: no answer, nothing let go
-    return handle(line)
+    after = folder / "die_after"
+    if after.exists() and op in after.read_text().split():
+        after.unlink()
+        handle(line)                        # carried out, recorded in screen.json / bus.json ...
+        os._exit(3)                         # ... and no answer
+    answer = handle(line)
+    seen[op] = seen.get(op, 0) + 1
+    exit_after = folder / "exit_after"
+    if exit_after.exists():
+        name, _, count = exit_after.read_text().partition(" ")
+        if name == op and seen[op] == int(count or 1):
+            exit_after.unlink()
+            sys.stdout.buffer.write((json.dumps(answer, separators=(",", ":")) + "\n").encode())
+            sys.stdout.buffer.flush()
+            os._exit(3)                     # answered, then gone (before the next request)
+    return answer
 
 
 helper.handle = handle_or_die

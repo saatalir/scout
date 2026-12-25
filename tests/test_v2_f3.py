@@ -243,7 +243,7 @@ def test_another_title_disagrees(tmp_path):
     p = proof.build(write(tmp_path, "b.pdf", book_pdf(["Principles of Chemistry", "Ninth Edition"])), ASK_9,
                     url="https://www.pearson.com/b.pdf")
     assert p["checks"]["title"] == "disagrees" and p["confidence"] == "low"
-    assert any("do not name the title asked ('Campbell Biology')" in x and "Principles of Chemistry" in x
+    assert any('do not name the title asked ("Campbell Biology")' in x and '"Principles of Chemistry' in x
                for x in p["flags"])
 
 
@@ -298,7 +298,8 @@ def test_an_epub_with_another_isbn_is_flagged(tmp_path):
     ("https://arxiv.org/pdf/1706.03762", "", "", "preprint"),
     ("https://www.biorxiv.org/content/x.full.pdf", "shadow-library", "", "preprint"),  # a known host wins
     ("https://europepmc.org/articles/PMC1?pdf=render", "", "", "repository"),
-    ("https://eprints.uni.example.ac.uk/1/x.pdf", "", "", "repository"),
+    ("https://eprints.uni.example.ac.uk/1/x.pdf", "", "", "web"),         # a host name is a hint, never trusted
+    ("https://eprints.uni.example.ac.uk/1/x.pdf", "shadow-library", "", "shadow-library"),
     ("https://link.springer.com/content/pdf/x.pdf", "", "", "publisher"),
     ("https://books.example.net/x.pdf", "", "", "web"),
     ("https://books.example.net/x.pdf", "shadow-library", "", "shadow-library"),

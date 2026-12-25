@@ -172,6 +172,38 @@ Then Stage 3 group 3 (C4, the desktop helper on the VM) and on in the order of t
 
 Reviewed later by Gemini Neon, oldest first; each review is a fresh `delegate_task` with the range and the package's brief. **The user, 2026-12-25: the backlog reviews run on GPT Sol (`gpt-6.2-sol`, reasoning effort high).** Started 2026-12-25 about 00:05: 16 reviewers at once, read-only, each package grouped with the orchestrator's later fixes to it. A finding is fixed on a new branch from `v2` and merged as usual.
 
+**The review wave of 2026-12-25 (GPT Sol).** Every report is reproduced offline by its reviewer. They are kept outside the repository: the orchestrator's scratchpad `reviews/*.md` holds the reviewers' own paths. The fix briefs for C9/C10, C3/C5, C4 and F3 are in `docs/V2-review-*.md`.
+
+| Package | Findings (high) | Fix |
+| --- | --- | --- |
+| C3/C5 | 11 (3) | builder running |
+| C4 | 14 (3) | builder running |
+| C6–C8 | 11 (4) | waits for C3/C5, C4, C9/C10: the same loop and driver files |
+| C9, C10 | 11 (4) | builder running |
+| C11, C12 | 10 (7), 13 (8) | one builder running (shared `local.py`) |
+| F3 | 11 (3) | builder running |
+| F1, F2, F4 | 11 (5) | waits for F3: the same library code |
+| N4–N6 | 15 (3) | builder running |
+| N1/N3, N11 | 10 (3), 12 (4) | one builder, waits for N2 and N4–N6: the same net, route and lead code |
+| N7, N8 | 13 (3) | builder running |
+| N10 | 10 (1) | builder running |
+| N12 | 12 (2) | builder running |
+| N2 | 10 (2) | builder running |
+| N13 | 15 (8) | builder running (the first review was stopped by OpenAI's safety filter; the reworded retry went through) |
+| G5 | 11 (2) | builder running |
+
+Merges go into `v2` one at a time, each after the full suite passes on the merge.
+
+**The Claude 5-hour limit stopped most fix builders at about 00:20 on 2026-12-25.** Twelve Opus builders in parallel used it up in about 20 minutes. Their WIP commits are kept on their branches (`t3/fix-*`, `t3/f3-*`); G5's and N13's had none yet.
+
+Since the reset at 03:20, builders are resumed in batches of about four, each in its own thread and worktree (a `t3_thread_send` to the builder's child thread: "continue where you left off"):
+- **First batch:** C9/C10, C3/C5, C4, F3.
+- **Then:** N12 (nearly done; it needs only its report), N2, N4–N6, G5, N13.
+- C11+C12, N7/N8 and N10 did not report failing.
+- **After those:** the queued C6–C8, F1/F2/F4 and N1/N3+N11.
+
+There are about 110 worktrees under `~/.t3/worktrees/online-scout/`: prune the merged ones after this wave.
+
 | Package | Range to review | Brief | Merged | Reviewed |
 | --- | --- | --- | --- | --- |
 | C3/C5 second fix round | `5dafafb..b2e0bfe` | [V2-brief-c3-c5-fixes2.md](V2-brief-c3-c5-fixes2.md) | `841c44b` | no. Also look at: `xargs rm -rf` is not a destructive command; `echo 'rm -rf ~'` is denied (harmless false positive); `rm -rf ~/proj` is denied in every mode (a top home folder) |

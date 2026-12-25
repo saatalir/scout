@@ -260,20 +260,47 @@ def _words(s: str) -> list[str]:
     return re.findall(r"[a-z0-9]+", s.lower())
 
 
-def pdf_text(path: Path, pages: int = 2, *, keep_lines: bool = False) -> str:
-    """Title metadata plus the text of the first pages of a PDF file ("" if unreadable). keep_lines keeps the line
-    breaks (spaces within a line are collapsed): what is on one line matters to the edition check (Q6)."""
+PDF_TEXT_CHARS = 40000        # at most this much text is kept from a PDF's pages (its first pages are enough)
+PDF_META_CHARS = 500          # of one document-information value
+
+
+def _lines(text: str, keep_lines: bool) -> str:
+    if keep_lines:
+        return "\n".join(l for l in (re.sub(r"\s+", " ", line).strip() for line in text.splitlines()) if l)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def pdf_parts(path: Path, pages: int = 2, *, keep_lines: bool = False,
+              max_chars: int = PDF_TEXT_CHARS) -> tuple[dict[str, str], list[str]]:
+    """A PDF's document information (its text values by name without the slash: Title, Subject, Keywords...) and
+    the text of its first pages, each page apart, at most `max_chars` in all ({}, [] if unreadable). The metadata is
+    whatever whoever made the file typed: never the pages' text (F3, Q6)."""
+    meta: dict[str, str] = {}
+    out: list[str] = []
     try:
         from pypdf import PdfReader
         reader = PdfReader(str(path))
-        title = reader.metadata.title if reader.metadata and reader.metadata.title else ""
-        body = "\n".join((reader.pages[i].extract_text() or "") for i in range(min(pages, len(reader.pages))))
-        text = f"{title}\n{body}"
-        if keep_lines:
-            return "\n".join(l for l in (re.sub(r"\s+", " ", line).strip() for line in text.splitlines()) if l)
-        return re.sub(r"\s+", " ", text).strip()
-    except Exception:  # noqa: BLE001
-        return ""
+        for k, v in (reader.metadata or {}).items():
+            if isinstance(v, str) and v.strip():
+                meta[str(k).lstrip("/")] = re.sub(r"\s+", " ", v).strip()[:PDF_META_CHARS]
+        left = max_chars
+        for i in range(min(pages, len(reader.pages))):
+            if left <= 0:
+                break
+            text = _lines(reader.pages[i].extract_text() or "", keep_lines)[:left]
+            out.append(text)
+            left -= len(text) + 1
+    except Exception:  # noqa: BLE001 - an unreadable PDF has no text
+        pass
+    return meta, out
+
+
+def pdf_text(path: Path, pages: int = 2, *, keep_lines: bool = False) -> str:
+    """Title metadata plus the text of the first pages of a PDF file ("" if unreadable), at most PDF_TEXT_CHARS of
+    pages. keep_lines keeps the line breaks (spaces within a line are collapsed): what is on one line matters to the
+    edition check (Q6). For the pages alone: `pdf_parts`."""
+    meta, body = pdf_parts(path, pages, keep_lines=keep_lines)
+    return _lines(meta.get("Title", "") + "\n" + "\n".join(body), keep_lines)
 
 
 def title_in_text(title: str, text: str, threshold: float = 0.8) -> bool:

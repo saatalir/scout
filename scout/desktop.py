@@ -57,7 +57,9 @@ DESKTOP_TOOL_NAMES = {t["function"]["name"] for t in DESKTOP_TOOLS}
 
 
 # -- the image (V2 C4) ---------------------------------------------------------------------------------------------
-IMAGE = "scout-desktop"                       # the name scout-browser's desktop-start runs (SCOUT_DESKTOP_IMAGE there)
+IMAGE = "scout-desktop"                       # the default tag; the VM's scout-browser may run another
+                                              # (SCOUT_DESKTOP_IMAGE there): `image_tag` asks it which, once per start
+IMAGE_TAG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/:@-]{0,199}")     # a tag Scout puts on a podman command line
 IMAGE_LABEL = "scout.desktop.hash"
 DESKTOP_DIR = Path(__file__).resolve().parent.parent / "deploy" / "desktop"
 # What the image is built from, and what its label's hash covers: the Containerfile and every file it copies
@@ -68,11 +70,22 @@ NOT_IN_IMAGE = ("fixture_app.py",)            # the live check's GTK app (script
 EXECUTABLE = ("desktop-entry", "desk-helper")
 STATE_SECONDS = 30.0                          # asking podman about the image
 BUILD_SECONDS = 1800.0                        # a whole build on the 2-core VM, downloads included
+TAG_SECONDS = 30.0                            # asking scout-browser which tag it runs
+STOP_SECONDS = 60.0                           # desktop-stop
+START_SECONDS = 150.0                         # desktop-start (the container and its browser's first window)
+TUNNEL_SECONDS = 10.0                         # the live view's tunnel
+# The whole of `Desktop.start`, a first build included: the sum of its steps' own limits (each step stops at its
+# own). desktop_open's tool limit is at least this (scout/agent.py), so a first build never outlives the call.
+OPEN_SECONDS = TAG_SECONDS + 2 * STATE_SECONDS + BUILD_SECONDS + STOP_SECONDS + START_SECONDS + TUNNEL_SECONDS
 BUILD_ESTIMATE = "5 to 15 minutes"            # what the person is told a first build takes (Debian packages ~1 GB)
 
 
 class DesktopImageError(hosts.BrowserHostError):
     """The image cannot be checked or built; the message names the cause and the fix."""
+
+
+class DesktopCancelled(hosts.BrowserHostError):
+    """The caller gave up on a start (its time ran out): nothing more is made, and what was made is removed."""
 
 
 @dataclass(frozen=True)
@@ -108,20 +121,29 @@ BUILD_FAILURES: tuple[BuildFailure, ...] = (
 )
 
 
-def image_hash(folder: Path = DESKTOP_DIR) -> str:
+def image_files(folder: Path | None = None) -> dict[str, bytes]:
+    """One snapshot of the image's files (each read once): the label and the archive are both made from it, so a
+    file changed meanwhile can never be packaged under the old label."""
+    folder = folder or DESKTOP_DIR
+    return {name: (folder / name).read_bytes() for name in IMAGE_FILES}
+
+
+def image_hash(folder: Path | None = None, files: dict[str, bytes] | None = None) -> str:
     """The sha256 of the image's files (names and bytes, in IMAGE_FILES order): the image's label."""
+    files = files if files is not None else image_files(folder)
     h = hashlib.sha256()
     for name in IMAGE_FILES:
-        h.update(name.encode() + b"\0" + (folder / name).read_bytes() + b"\0")
+        h.update(name.encode() + b"\0" + files[name] + b"\0")
     return h.hexdigest()
 
 
-def image_tar(folder: Path = DESKTOP_DIR) -> bytes:
+def image_tar(folder: Path | None = None, files: dict[str, bytes] | None = None) -> bytes:
     """The image's files as a tar stream (fixed times and owners; the scripts executable)."""
+    files = files if files is not None else image_files(folder)
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w") as tar:
         for name in IMAGE_FILES:
-            data = (folder / name).read_bytes()
+            data = files[name]
             info = tarfile.TarInfo(name)
             info.size, info.mtime, info.mode = len(data), 0, 0o755 if name in EXECUTABLE else 0o644
             tar.addfile(info, io.BytesIO(data))
@@ -139,10 +161,31 @@ def _ssh(host: Any, remote: list[str], *, timeout: float, data: bytes | None = N
                                 "`python -m scout doctor`") from None
 
 
-def image_state(host: Any, timeout: float = STATE_SECONDS) -> tuple[str, str]:
-    """("current" | "old" | "missing", detail): the image on the VM against the repository's deploy/desktop/."""
+def check_tag(tag: Any) -> str:
+    """A tag as the VM named it, checked before it goes on a command line (never an option, never a space)."""
+    if not isinstance(tag, str) or not IMAGE_TAG.fullmatch(tag):
+        raise DesktopImageError(f"the VM names the desktop image {str(tag)[:60]!r}, which is not an image tag; fix: "
+                                "set SCOUT_DESKTOP_IMAGE on the VM to a plain tag (or unset it: scout-desktop)")
+    return tag
+
+
+def image_tag(profile: Profile, timeout: float = TAG_SECONDS) -> str:
+    """The tag the VM's desktop-start runs (scout-browser's SCOUT_DESKTOP_IMAGE, else scout-desktop), from its own
+    `version` answer: inspection, the build and the start then use the same one. A helper too old to say: the
+    default, which is what it runs."""
+    try:
+        info = _run(hosts.run_helper(profile, "version", timeout=timeout))
+    except hosts.BrowserHostError:
+        return IMAGE
+    return check_tag(info.get("image") or IMAGE)
+
+
+def image_state(host: Any, timeout: float = STATE_SECONDS, image: str = IMAGE) -> tuple[str, str]:
+    """("current" | "old" | "missing", detail): the image `image` on the VM against the repository's
+    deploy/desktop/."""
+    tag = check_tag(image)
     r = _ssh(host, ["podman", "image", "inspect", "--format", f'{{{{ index .Config.Labels "{IMAGE_LABEL}" }}}}',
-                    IMAGE], timeout=timeout)
+                    tag], timeout=timeout)
     err = r.stderr.decode(errors="replace")
     if r.returncode != 0:
         if r.returncode == 255:
@@ -151,23 +194,26 @@ def image_state(host: Any, timeout: float = STATE_SECONDS) -> tuple[str, str]:
         if r.returncode == 127 or re.search(r"podman: (command )?not found", err, re.I):
             raise DesktopImageError("podman is not installed on the VM; fix: rerun deploy/browser-vm/setup.sh there")
         if re.search(r"image not known|no such image|failed to find image", err, re.I):
-            return "missing", f"there is no {IMAGE} image on the VM"
+            return "missing", f"there is no {tag} image on the VM"
         raise DesktopImageError(f"podman image inspect failed on the VM: {err.strip()[-300:]}")
     label = r.stdout.decode(errors="replace").strip()
     want = image_hash()
     if label == want:
-        return "current", f"the {IMAGE} image matches deploy/desktop/ ({want[:12]})"
+        return "current", f"the {tag} image matches deploy/desktop/ ({want[:12]})"
     shown = label[:12] if re.fullmatch(r"[0-9a-f]{64}", label) else "none"
-    return "old", f"the {IMAGE} image was built from another deploy/desktop/ (label {shown}, here {want[:12]})"
+    return "old", f"the {tag} image was built from another deploy/desktop/ (label {shown}, here {want[:12]})"
 
 
-def build_image(host: Any, timeout: float = BUILD_SECONDS) -> float:
-    """Copy the image's files to the VM and build it there as the Scout user; the seconds it took."""
+def build_image(host: Any, timeout: float = BUILD_SECONDS, image: str = IMAGE,
+                folder: Path | None = None) -> float:
+    """Copy the image's files to the VM and build it there as the Scout user, tagged `image`; the seconds it took.
+    The label and the archive come from one snapshot of the files."""
     script = ('set -e; d=$(mktemp -d "${TMPDIR:-/tmp}/scout-desktop-build.XXXXXX"); trap \'rm -rf "$d"\' EXIT; '
               'tar -x -C "$d"; podman build --label "$1" -t "$2" "$d"')
+    files = image_files(folder)
     began = time.monotonic()
-    r = _ssh(host, ["sh", "-c", script, "scout-desktop-build", f"{IMAGE_LABEL}={image_hash()}", IMAGE],
-             timeout=timeout, data=image_tar())
+    r = _ssh(host, ["sh", "-c", script, "scout-desktop-build", f"{IMAGE_LABEL}={image_hash(files=files)}",
+                    check_tag(image)], timeout=timeout, data=image_tar(files=files))
     if r.returncode != 0:
         text = (r.stderr + b"\n" + r.stdout).decode(errors="replace")
         f = next((f for f in BUILD_FAILURES if f.pattern.search(text)), None)
@@ -185,19 +231,19 @@ def _say(text: str) -> None:
     print(f"scout: {text}", file=sys.stderr, flush=True)
 
 
-def ensure_image(host: Any, notify: Callable[[str], Any] = _say) -> str:
-    """Build the image when it is missing or older than deploy/desktop/; what was there ("current", "old",
-    "missing")."""
-    state, detail = image_state(host)
+def ensure_image(host: Any, notify: Callable[[str], Any] = _say, image: str = IMAGE) -> str:
+    """Build the image `image` (the tag the VM's desktop-start runs: `image_tag`) when it is missing or older than
+    deploy/desktop/; what was there ("current", "old", "missing")."""
+    state, detail = image_state(host, image=image)
     if state == "current":
         return state
     notify(f"{detail}: building it on the VM now, as the Scout user with rootless podman (no sudo); a first build "
            f"takes about {BUILD_ESTIMATE}, a change to deploy/desktop/ less")
-    seconds = build_image(host)
-    after, detail = image_state(host)
+    seconds = build_image(host, image=image)
+    after, detail = image_state(host, image=image)
     if after != "current":
         raise DesktopImageError(f"the desktop image was built but does not carry deploy/desktop/'s hash ({detail}); "
-                                "fix: check SCOUT_DESKTOP_IMAGE on the VM is unset or scout-desktop")
+                                "fix: run `python -m scout doctor` (another tag or a failing build on the VM)")
     notify(f"the desktop image was built in {seconds:.0f} s")
     return state
 
@@ -237,15 +283,35 @@ class Desktop:
         return VMDesktopBackend.for_desktop(self, **kw)
 
     def start(self, url: str, geometry: str = "1280x800") -> dict:
-        ensure_image(self.profile.host, self.notify)
+        """The image (built first when it is missing or old), then the container and its live view's tunnel.
+        `cancelled` (set by the caller, a callable) is asked before every step that makes something: once the
+        caller gave up (desktop_open's time ran out), no container is made, and one made meanwhile is removed."""
+        image = image_tag(self.profile)
+        self._go_on()
+        ensure_image(self.profile.host, self.notify, image=image)
+        self._go_on()
         try:                                       # a desktop left over from a crashed run of this task
-            self.helper("desktop-stop", self.name, timeout=60)
+            self.helper("desktop-stop", self.name, timeout=STOP_SECONDS)
         except hosts.BrowserHostError:
             pass
-        self.info = self.helper("desktop-start", self.name, "--url", url, "--geometry", geometry, timeout=150)
-        self._open_tunnel()
+        self._go_on()
+        self.info = self.helper("desktop-start", self.name, "--url", url, "--geometry", geometry,
+                                timeout=START_SECONDS)
+        try:
+            self._go_on()
+            self._open_tunnel()
+            self._go_on()
+        except DesktopCancelled:
+            self.stop()                            # made after the caller left: nobody would ever close it
+            raise
         return {"desktop": self.name, "size": f"{self.info['width']}x{self.info['height']}",
                 "live_view": self.live_view}
+
+    cancelled: Callable[[], bool] | None = None
+
+    def _go_on(self) -> None:
+        if self.cancelled is not None and self.cancelled():
+            raise DesktopCancelled(f"the desktop {self.name} was not opened: desktop_open gave up waiting for it")
 
     def _open_tunnel(self, local: int | None = None) -> None:
         """The live view's tunnel: the VM's 127.0.0.1 view port to a free local port (rule 6: never 0.0.0.0)."""

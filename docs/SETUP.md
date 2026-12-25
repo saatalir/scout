@@ -1488,20 +1488,21 @@ while parts work their tools (from the measured turn latency and tool time; 2 be
 **The no-progress guard (V2 N12).** A model that trusts its memory over its sources can keep searching for an
 answer the sources do not give (narrower and narrower phrases, guessed URLs, the same page again). After each step
 Scout records in code what it added that the task had not seen (`scout/progress.py`, `NOVELTY`): a page read (by
-final URL and text), search results (by URL), papers (DOI, arXiv id, else title), a verified file, a library item, a
-changed desktop screen; a download that resumes counts. A page read again, a search with no results or only seen
+final URL and text; new text at a page read before counts), search results (by URL), papers (DOI or arXiv id; the
+title only for a record with neither), a verified file, a library item, a changed desktop screen; a download that
+resumes counts. A page read again, a search with no results or only seen
 results, a 404, a refused call or the same answer again add nothing: a *stale step*. Typing, a step that waits for a
 person and a sign-in are not counted. Then (`GUARD_RULES`, thresholds as named constants there):
 
 | When | What Scout does |
 | --- | --- |
 | 4 stale steps in a row, or 8 of the last 10 | Once: tells the model what it has found, that the last steps found nothing new, and to report what the sources say (and where it differs from what it expected) or try a clearly different source |
-| After that nudge and 3 more steps: 8 stale in a row (fewer if every step since the nudge was stale), or 9 of the last 12 | "Finish now": the next turns offer only `finish`, `save_to_library` (to file what was found) and `hand_to_human`; a finish whose report marks a part `[partial]` or `[not done]` ends `partial` (pause reason `no-progress`), the targets without an outcome become leads; no finish within 3 turns: Scout writes the closing report as at the step cap |
-| Rigor `thorough` | Where the finish would come, the thoroughness rules not met are named instead (RG3 first); a finish they send back lifts "finish now" |
+| After that nudge and 3 more steps: 8 stale in a row (fewer if every step since the nudge was stale), or 9 of the last 12 | "Finish now": the next turns offer only `finish`, `save_to_library` (to file what was found) and `hand_to_human`; a finish whose report marks a part `[partial]` or `[not done]` ends `partial` (pause reason `no-progress`), the targets without an outcome become leads; no finish within 3 turns: Scout writes the closing report as at the step cap (partial when the task found something, else failed). A hand-off a person finished lifts "finish now" when the task resumes |
+| Rigor `thorough` | Where the finish would come, the thoroughness rules not met are named instead (RG3 first); a finish they send back lifts "finish now" at once |
 | A campaign session | "Finish now" ends the session (notes, then paused); each session starts its counts afresh and keeps what was seen |
-| Two URLs on a host that no page, search result or redirect of the task showed answered 404 or 410 | Further unseen URLs on that host are refused for the task ("use the site's links or its search"); the dead paths go into the route notes (N3) |
-| A host answered 429 | No call goes there for its Retry-After (N1's verdict, else the answer's own words, else 60 s; at most an hour); the task goes on with other sources, nothing waits in a tool; the spacing goes into the route notes |
-| A search that is a near copy of an earlier one that found nothing new | It counts as stale before it runs, and its answer says so |
+| Two different URLs on a host that no page, search result, redirect, target or the objective showed answered 404 or 410 | Further unseen URLs on that host are refused for the task ("use the site's links or its search"); the dead paths (of the URL that answered, after redirects) go into the route notes (N3) |
+| A host answered 429 (the host that answered, after redirects) | No call goes there for its Retry-After (N1's verdict, else the answer's Retry-After header or words, else 60 s; at most an hour); the task goes on with other sources, nothing waits in a tool; the spacing goes into the route notes; calls refused meanwhile do not count as repeats (R4) |
+| A search that is a near copy of an earlier one that found nothing new | What it brings decides: new results are progress; when it brings nothing new, its answer says it was a near copy |
 
 Each stale step is marked in the step log (`[no progress: why]`) and the trace (`progress` events), each guard
 action too (`[guard]` lines, `guard` events); `scout show` counts them. A sub-agent counts its own steps. No safety
@@ -1565,19 +1566,26 @@ languages, accents ignored); the record line at the end of every report shows th
 
 **Proof from the file (V2 F3).** When a verified file is filed (`save_to_library` with a download, or a file a
 person dropped for a hand-off), Scout reads what the file says about itself, never what the page or the link said:
-a PDF's first pages (the eight Q6 reads) and its metadata title, an EPUB's metadata (title, ISBN, publisher, date)
+a PDF's first pages (the eight Q6 reads; its metadata title is kept apart, a label, never page text), an EPUB's metadata (title, ISBN, publisher, date)
 and its first documents in reading order (the title and copyright pages), a text file's start. From that text it
-takes the title, the editions (Q6's one reading), the ISBNs (checksums checked; an ISBN-10 is compared as its
-ISBN-13), the imprint (the publisher and the latest year on the copyright line), and any DOI or arXiv id. These are
+takes the title (an EPUB's package title counts unless its title page names another), the editions (Q6's one
+reading, line by line: an advertisement for other books names none of the file's own, "this ninth edition" decides,
+else the undated lines, else the latest of an edition history), the ISBNs (each number read whole, checksums
+checked; an ISBN-10 is compared as its ISBN-13; one on an advertisement's line or beside another edition is not the
+file's own), the imprint (the publisher and the latest year on the copyright line), and the DOI or arXiv id the file
+states as its own (its metadata, arXiv's stamp, a title-block line holding only the identifier; never one it cites).
+Every text is scrubbed of the task's secrets before any note quotes it. These are
 compared with the citation asked for (the title, and the `edition`, `isbn`, `doi` and `arxiv` the model passes,
 which the objective names): each is `confirmed`, `disagrees` (another edition, another ISBN, not the title),
-`unstated` or `unreadable`; a DOI or arXiv id is only ever confirmed, since a paper's first pages cite others. The
+`unresolved` (the file names the one asked and another as its own, and does not say which: flagged), `unstated` or
+`unreadable`; a DOI or arXiv id is only ever confirmed, since a paper's first pages cite others. The
 link's text (`source_label`) is a hint only: it never confirms anything, and a label that names another edition or
 ISBN than the file is flagged as a mislabel. The source class says where the copy came from: `person` (a hand-off
-drop), `preprint`, `repository`, `publisher` (built-in host lists of public, legitimate sites, plus your own lists
+drop), `preprint`, `repository`, `publisher` (built-in lists of named domains of public, legitimate sites, plus your own lists
 in `SCOUT_PREPRINT_HOSTS`, `SCOUT_REPOSITORY_HOSTS`, `SCOUT_PUBLISHER_HOSTS`, which come first), `shadow-library`
 (never listed in the repository: your own `SCOUT_SHADOW_LIBRARY_HOSTS`, or the model's declaration) and `web` (any
-other site). The model may only declare `shadow-library` or `web`, so a declaration lowers trust, never raises it.
+other site). The model may only declare `shadow-library` or `web`, so a declaration lowers trust, never raises it; a host whose
+name only looks like a repository's (`eprints.…`, `repository.…`) is `web`, a hint that never raises trust.
 The confidence is computed in code, by the first rule that applies: **low** when the file disagrees with the
 citation, or when no text could be read from it (a scan without a text layer; it says so); **medium** for an
 unreadable file that matches a hash its source published (F1: the file is what the source published, but its
@@ -1589,7 +1597,9 @@ confirms only part; **low** when it confirms nothing. All of it goes into the it
 `sha256`), and `edition` and `isbn` as the model passed them; the model is told the confidence and any flag at
 once, and every item of the task with a flag or a low confidence is listed in the report under "Proof from the
 files", computed in code. A flagged file is still filed (it passed verification): the flag says it is not the copy
-asked for. A proof that cannot be made never blocks the filing; the item then has no `proof` field.
+asked for. A proof that cannot be made never blocks the filing; the item then has no `proof` field until the same file is
+saved again with the same citation, which writes it. A proof finished after its tool ran out of time is still
+written (the item is filed).
 
 **Denial hints.** Every refusal by a safety gate is kept in the record (`denial_hints`): an approval denied (by
 the person, by the task's `deny` mode, a payment or identity action no person approved, by

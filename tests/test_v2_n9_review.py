@@ -247,7 +247,7 @@ def test_every_ssh_call_is_strict_about_host_keys(env, monkeypatch):
             pass
     d = desktop.Desktop(research, "t1")
     monkeypatch.setattr(d, "helper", lambda *a, **kw: {"view_port": 1, "width": 1, "height": 1})
-    monkeypatch.setattr(desktop, "ensure_image", lambda host, notify: "current")   # its ssh: test_v2_c4
+    monkeypatch.setattr(desktop, "ensure_image", lambda host, notify, **kw: "current")   # its ssh: test_v2_c4
     monkeypatch.setattr(desktop.subprocess, "Popen", record)
     with pytest.raises(RuntimeError, match="recorded"):
         d.start("https://example.invalid/")                          # the desktop's view tunnel
