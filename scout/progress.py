@@ -166,8 +166,9 @@ def _failed(result: Any) -> bool:
 
 
 def _partial(result: Any) -> bool:
-    """F1: a download that got more bytes in this call (as agent._partial_progress)."""
-    return isinstance(result, dict) and bool(result.get("partial")) and (result.get("this_call_bytes") or 0) > 0
+    """A download that gained bytes or advanced to another location."""
+    return isinstance(result, dict) and bool(result.get("partial")) and (
+        (result.get("this_call_bytes") or 0) > 0 or (result.get("locations_tried") or 0) > 0)
 
 
 def _response_url(call: Any) -> str:
@@ -329,7 +330,7 @@ def _papers(seen: Seen, c: Call) -> tuple[str, str]:
 def _download(seen: Seen, c: Call) -> tuple[str, str]:
     r = c.result if isinstance(c.result, dict) else {}
     if _partial(r):
-        return NEW, "more bytes of a download (it resumes)"
+        return NEW, "download advanced to another location" if r.get("locations_tried") else "more bytes of a download (it resumes)"
     if _failed(r) or not r.get("verified"):
         return STALE, "no verified file"
     key = str(r.get("sha256") or r.get("path") or "")
@@ -339,7 +340,7 @@ def _download(seen: Seen, c: Call) -> tuple[str, str]:
 def _save(seen: Seen, c: Call) -> tuple[str, str]:
     r = c.result if isinstance(c.result, dict) else {}
     if _partial(r):
-        return NEW, "more bytes of a download (it resumes)"
+        return NEW, "download advanced to another location" if r.get("locations_tried") else "more bytes of a download (it resumes)"
     if r.get("saved"):
         return NEW, "a library item"
     return STALE, "already in the library" if r.get("already_in_library") else "nothing saved"

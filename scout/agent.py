@@ -386,8 +386,9 @@ def _outage(e: BaseException) -> bool:
 
 
 def _partial_progress(result: Any) -> bool:
-    """F1: a download that ran out of its step's time after it got more bytes (fetch.Unfinished)."""
-    return isinstance(result, dict) and bool(result.get("partial")) and (result.get("this_call_bytes") or 0) > 0
+    """A download with more bytes or a saved position past a failed location."""
+    return isinstance(result, dict) and bool(result.get("partial")) and (
+        (result.get("this_call_bytes") or 0) > 0 or (result.get("locations_tried") or 0) > 0)
 
 
 def _http_error_facts(e: BaseException) -> dict:
@@ -651,7 +652,7 @@ class Scout:
                 raise web.CutOff(d)
             return d
         try:
-            return RetryPolicy(attempts=2, base=2, max_elapsed=60).call(attempt)
+            return RetryPolicy(attempts=2, base=2, max_elapsed=min(60, deadline.remaining())).call(attempt)
         except web.CutOff as e:
             return e.download
 
@@ -668,13 +669,23 @@ class Scout:
         ids = locations.Ids(url=url, doi=a.get("doi"), arxiv=a.get("arxiv"), title=a.get("expected_title"))
         progress = self.rec.state.setdefault("downloads_in_progress", {})
         refusals = locations.Refusals(self.rec.state)
-        budget = None if self.tool_seconds is None else self.tool_seconds * FETCH_SHARE
+        left = resilience.tool_remaining()
+        if self.tool_seconds is not None:
+            left = min(self.tool_seconds, left)
+        budget = None if left == float("inf") else left * FETCH_SHARE
         deadline = Deadline(budget)
+        client = fetching.Requests(client, deadline, refusals.skip)
+        key = _signature("fetch", a)
+        cursor = progress.pop(key, None) or progress.pop(fetching.key_for(url), {})
+        done = list(cursor.get("done", []))
         tried: list[dict] = []
         skipped: list[dict] = []
         seen: list[leads.Seen] = []                          # N4: each failure as it was, for the lead
         out: dict = {"tried": tried, "skipped": skipped, "seen": seen, "answers": ids.memo.setdefault("answers", {})}
-        for loc in locations.plan(client, ids, alternatives=bool(pdfish), first=progress.get(url)):
+        for loc in locations.plan(client, ids, alternatives=bool(pdfish), first=cursor.get("next")):
+            location_key = fetching.key_for(loc.url)
+            if location_key in done:
+                continue
             if len(tried) >= locations.MAX_LOCATIONS:
                 break
             why = refusals.skip(loc.url)
@@ -683,22 +694,29 @@ class Scout:
                 seen.append(leads.Seen(None, loc.url, loc.source, skipped=why))
                 continue
             if deadline.expired:
+                progress[key] = {"next": loc.url, "done": done}
                 out["out_of_time"] = True
                 break
             try:
                 d = self._fetch_one(client, loc.url, a, dest, deadline)
+            except fetching.Skipped as e:
+                skipped.append({"url": e.url, "why": str(e)})
+                seen.append(leads.Seen(None, e.url, loc.source, skipped=str(e)))
+                done.append(location_key)
+                continue
             except Exception as e:  # noqa: BLE001
                 final = str(e.response.url) if isinstance(e, httpx.HTTPStatusError) else loc.url
                 tried.append({"url": loc.url, "source": loc.source,
                               "problem": f"{type(e).__name__}: {str(e)[:120]}"})
                 seen.append(leads.Seen(e, final, loc.source))
+                done.append(location_key)
                 refusals.note(final, e)
                 continue
             if isinstance(d, fetching.Unfinished):
-                progress[url] = loc.url                         # the next call starts where this one is
+                progress[key] = {"next": loc.url, "done": done}
                 out["unfinished"] = d
                 return out
-            progress.pop(url, None)
+            done.append(location_key)
             if d.verified:
                 out["download"], out["source"] = d, loc.source
                 return out
@@ -716,6 +734,7 @@ class Scout:
         if out["skipped"]:
             res["skipped"] = out["skipped"]
         if out.get("out_of_time"):
+            res.update(partial=True, locations_tried=len(out["tried"]))
             res["error"] = "the step's time was up before every location was tried"
             res["next"] = "Call the same tool again with the same arguments to try the locations left."
         elif out["tried"] and all(t.get("truncated") for t in out["tried"]):
@@ -855,20 +874,21 @@ class Scout:
                     source=a.get("source") or "web", licence=a.get("licence"), extra=extra)
         dup_file = file is not None and find_existing(sha256=self.downloads[dp].sha256) is not None
         md, created = save_item(item, task_id=self.save_task_id, body=a.get("notes") or "", file=file)
-        if created:
-            self.rec.files.append(str(md))
-            self._leads_filed(a, md, self.downloads.get(dp) if dp else None)
-            self.rec.save()          # at once: a part given up (Q7) right after this still has the item in its record
-            return {"saved": True, "item": md.name, **self._proof(md, a, file, self.downloads.get(dp))}
-        meta = read_front_matter(md)
-        if file is not None and not dup_file and meta.get("sha256") == self.downloads[dp].sha256:
+        meta = {} if created else read_front_matter(md)
+        if created or (file is not None and not dup_file and meta.get("sha256") == self.downloads[dp].sha256):
             if str(md) not in self.rec.files:
                 self.rec.files.append(str(md))
-            self._leads_filed(a, md, self.downloads[dp])
-            self.rec.save()
-            return {"saved": True, "file_attached": True, "item": md.name,
-                    "note": "This item was already saved without a file; the verified file is now attached to it.",
-                    **self._proof(md, a, file, self.downloads[dp])}
+            download = self.downloads.get(dp) if dp else None
+            self._leads_filed(a, md, download)
+            self.rec.save()          # Q7: a part given up right after this still has the item in its record
+            result = {"saved": True, "item": md.name}
+            if not created:
+                result.update(file_attached=True,
+                              note="This item was already saved without a file; the verified file is now attached to it.")
+            if download:
+                resilience.committed({**result, "verified": True, "bytes": download.bytes,
+                                      "sha256": download.sha256, "used_url": download.url})
+            return {**result, **self._proof(md, a, file, download)}
         healed = self._missing_proof(md, a, self.downloads[dp]) if file is not None else {}
         return {"saved": False, "already_in_library": True, "item": md.name, "has_file": bool(meta.get("file")),
                 "note": DONE_NOTE, **healed}
@@ -2463,7 +2483,7 @@ class Scout:
         research_subtasks runs here, in this thread: it has its own budgets and checks (stop.CHECKS "sub-agents")."""
         if name == "research_subtasks":
             return self.call(client, name, args)
-        return run_watched(self.call, (client, name, args), limit, poll=stopping.POLL_SECONDS,
+        return run_watched(self.call, (client, name, args), limit, poll=stopping.POLL_SECONDS, filing=name == "save_to_library",
                            stopped=lambda: self._stop_requested("tool"), linger=stopping.STOP_WAIT_SECONDS)
 
     def _progress(self) -> None:

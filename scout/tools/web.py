@@ -325,15 +325,17 @@ def _content_length(resp: httpx.Response) -> int | None:
 
 def download_file(client: httpx.Client, url: str, dest_dir: Path, *, filename: str | None = None,
                   expected_title: str | None = None, expected_kind: str | None = None,
-                  max_bytes: int = MAX_BYTES, deadline: Any = None) -> Download:
+                  max_bytes: int = MAX_BYTES, deadline: Any = None, response_headers: dict | None = None) -> Download:
     """One whole-file GET, then verify_bytes. Q5: the HTTP answer is checked too: a 206 (a part) to a request for
     the whole file is refused, and the bytes received on the wire must equal the Content-Length when the server
     sends one. A body cut off short comes back as a refusal with cut_off=True; nothing is written for it.
     F1: `deadline` (a resilience.Deadline) ends a body still arriving when its time is up, as a refusal that says so
     (a host that allows no ranges cannot be resumed)."""
     dest_dir.mkdir(parents=True, exist_ok=True)
-    with client.stream("GET", url) as r:
+    with client.stream("GET", url, headers={"Accept-Encoding": "identity"}) as r:
         r.raise_for_status()
+        if response_headers is not None:
+            response_headers.update(r.headers)
         ctype = r.headers.get("content-type", "").split(";")[0].strip().lower()
         final_url = str(r.url)
 

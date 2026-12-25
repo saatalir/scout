@@ -127,9 +127,17 @@ def test_a_failed_attach_puts_the_item_back_as_it_was(tmp_path, monkeypatch):
     f = tmp_path / "p.pdf"
     f.write_bytes(PDF)
     with monkeypatch.context() as m:
-        m.setattr(library.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("no")))
+        replace = library.os.replace
+
+        def fail_index(src, dst):
+            if dst == library_dir() / library.INDEX:
+                assert (md.parent / f.name).read_bytes() == PDF
+                raise OSError("no")
+            replace(src, dst)
+        m.setattr(library.os, "replace", fail_index)
         with pytest.raises(OSError):
             save_item(Item(title=TITLE, doi="10.1/a"), task_id="t", file=f)
+    assert not (library_dir() / (library.INDEX + ".tmp")).exists()
     assert md.read_text() == text and [p.name for p in md.parent.iterdir()] == [md.name]
 
 
@@ -238,7 +246,7 @@ def test_a_refusing_host_is_skipped_the_third_time_and_the_tool_says_so():
     # the task remembers it after a resume (the record is saved with each step logged)
     s.rec.save()
     rec = TaskRecord.load(s.rec.id)
-    assert rec.state["refusing_hosts"]["pub.example"]["count"] == 2
+    assert rec.state["refusing_hosts"][locations.host_key("pub.example")]["count"] == 2
 
 
 def test_an_html_page_instead_of_the_file_counts_as_a_refusal_but_a_404_does_not():
@@ -253,13 +261,12 @@ def test_an_html_page_instead_of_the_file_counts_as_a_refusal_but_a_404_does_not
         for n in (1, 2):
             s.call(c, "download_file", {"url": f"https://wall.example/{n}.zip", "expected_kind": "zip"})
         out = s.call(c, "download_file", {"url": "https://wall.example/3.zip", "expected_kind": "zip"})
-    assert "gone.example" not in s.rec.state["refusing_hosts"]
+    assert locations.host_key("gone.example") not in s.rec.state["refusing_hosts"]
     assert "an HTML page instead of the file" in out["skipped"][0]["why"]
 
 
-def test_r02_publishers_refusing_does_not_stop_the_task():
-    """The regression of 2026-12-22 (r02): publishers refuse; the free copies are used and refusing hosts are not
-    asked again. Two papers from the same refusing publisher, each with a free copy elsewhere."""
+def test_r02_the_free_copies_are_tried_before_the_publisher():
+    """The free copies are used before any publisher request. Two papers from the same refusing publisher, each with a free copy elsewhere."""
     asked: list[str] = []
 
     def h(request):

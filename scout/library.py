@@ -20,6 +20,8 @@ arXiv id, normalised URL and file hash; Scout checks it before downloading.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -37,6 +39,7 @@ import yaml
 from dotenv import load_dotenv
 
 from .config import ROOT
+from .resilience import begin_commit
 
 INDEX = ".scout-index.jsonl"
 _SAVE_LOCK = threading.Lock()         # sub-agents save in parallel: dedup check + write must be one step
@@ -123,8 +126,12 @@ def _read_index(lib: Path) -> list[dict]:
 def find_existing(*, doi: str | None = None, arxiv: str | None = None, url: str | None = None,
                   sha256: str | None = None) -> dict | None:
     """The index entry of an item already in the library, matched by any identifier."""
+    return _match(index_entries(), doi=doi, arxiv=arxiv, url=url, sha256=sha256)
+
+
+def _match(entries: list[dict], *, doi=None, arxiv=None, url=None, sha256=None) -> dict | None:
     keys = {"doi": norm_doi(doi), "arxiv": norm_arxiv(arxiv), "url": norm_url(url), "sha256": sha256}
-    for entry in _read_index(library_dir()):
+    for entry in entries:
         for k, v in keys.items():
             if v and entry.get(k) == v:
                 return entry
@@ -145,12 +152,8 @@ def save_item(item: Item, *, task_id: str, body: str = "", file: Path | None = N
     if secrets is not None:
         item = secrets.scrubbed(item, skip=ID_FIELDS)          # the extras at any depth, whatever their keys
         body = secrets.scrub(body)
-    with _SAVE_LOCK:
-        try:
-            return _save_item(item, task_id=task_id, body=body, file=file)
-        except BaseException:
-            _discard_staging(library_dir())    # F2: a filing that failed leaves nothing half done in the library
-            raise
+    with _locked(library_dir()):
+        return _save_item(item, task_id=task_id, body=body, file=file)
 
 
 # -- F2: filing is atomic ----------------------------------------------------------------------------------------
@@ -159,20 +162,38 @@ def save_item(item: Item, *, task_id: str, body: str = "", file: Path | None = N
 # earlier is copied under a temporary name, then renamed. Readers of the inbox never see an item half written.
 
 STAGING = ".scout-staging"
+PENDING = ".scout-pending.json"
 
 
-def _stage(lib: Path) -> Path:
-    """A fresh staging folder for one item (under the save lock: only this save uses it)."""
+@contextlib.contextmanager
+def _locked(lib: Path):
+    """Serialise readers and writers across processes, including recovery before deduplication."""
+    with _SAVE_LOCK, open(lib / ".scout-lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        pending = lib / PENDING
+        if pending.exists():
+            transaction = json.loads(pending.read_text())
+            entry = transaction["entry"]
+            if (lib / entry["path"]).is_file():
+                # The rename committed. Replay even a torn append from its original offset.
+                index = lib / INDEX
+                if index.exists():
+                    os.truncate(index, transaction["offset"])
+                _append_index(lib, entry)
+            pending.unlink()
+        yield
+
+
+@contextlib.contextmanager
+def _stage(lib: Path):
     root = lib / STAGING
     root.mkdir(exist_ok=True)
-    stage = root / f"{os.getpid()}-{threading.get_ident()}-{time.time_ns()}"
-    stage.mkdir()
-    return stage
-
-
-def _discard_staging(lib: Path) -> None:
-    """Remove every staging folder: called under the save lock, so none belongs to a save still running here."""
-    shutil.rmtree(lib / STAGING, ignore_errors=True)
+    try:
+        with tempfile.TemporaryDirectory(dir=root) as stage:
+            yield Path(stage)
+    finally:
+        with contextlib.suppress(OSError):     # another transaction's abandoned stage may remain
+            root.rmdir()
 
 
 def _append_index(lib: Path, entry: dict) -> None:
@@ -192,13 +213,20 @@ def _append_index(lib: Path, entry: dict) -> None:
 
 def _commit(lib: Path, stage: Path, folder: Path, entry: dict) -> None:
     """The staged item becomes the item folder in one rename, then it is indexed; a failed index removes it."""
-    os.rename(stage, folder)
+    index = lib / INDEX
+    pending = lib / PENDING
+    offset = index.stat().st_size if index.exists() else 0
+    _write_md(pending, json.dumps({"entry": entry, "offset": offset}))
     try:
-        _append_index(lib, entry)
-    except BaseException:
-        shutil.rmtree(folder, ignore_errors=True)
-        raise
-    _discard_staging(lib)                       # under the save lock: no other save is staging
+        begin_commit()
+        os.rename(stage, folder)
+        try:
+            _append_index(lib, entry)
+        except BaseException:
+            shutil.rmtree(folder)
+            raise
+    finally:
+        pending.unlink(missing_ok=True)
 
 
 def _write_md(md: Path, text: str) -> None:
@@ -227,6 +255,7 @@ def _place_file(file: Path, stored: Path) -> None:
     tmp = stored.with_name(f".{stored.name}.scout-tmp")
     try:
         shutil.copy2(file, tmp)
+        begin_commit()
         os.replace(tmp, stored)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -235,7 +264,7 @@ def _place_file(file: Path, stored: Path) -> None:
 
 # Extra fields of the save that attaches a file and describe that file: they replace the item's own. Every other
 # extra field (the citation asked for: edition, ISBN) is carried to the item where it has none.
-FILE_EXTRA = frozenset({"hash_published_by"})
+FILE_EXTRA = frozenset({"hash_published_by", "integrity", "handoff", "handoff_url"})
 
 
 def _attach_file(lib: Path, entry: dict, file: Path, digest: str, extra: dict | None = None) -> Path:
@@ -259,10 +288,13 @@ def _attach_file(lib: Path, entry: dict, file: Path, digest: str, extra: dict | 
             if e.get("path") == entry["path"]:
                 e.update({"sha256": digest, "file": stored.name})
         tmp = lib / (INDEX + ".tmp")
-        tmp.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
-        os.replace(tmp, lib / INDEX)
+        try:
+            tmp.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
+            os.replace(tmp, lib / INDEX)
+        finally:
+            tmp.unlink(missing_ok=True)
     except BaseException:                       # the item as it was: its .md back, the attached file gone
-        md.write_text(old_md)
+        _write_md(md, old_md)
         stored.unlink(missing_ok=True)
         raise
     return md
@@ -278,9 +310,10 @@ def _save_item(item: Item, *, task_id: str, body: str = "", file: Path | None = 
     """
     lib = library_dir()
     digest = sha256_file(file) if file else None
-    if digest and (same := find_existing(sha256=digest)):
+    entries = _read_index(lib)
+    if digest and (same := _match(entries, sha256=digest)):
         return lib / same["path"], False
-    existing = find_existing(doi=item.doi, arxiv=item.arxiv, url=item.source_url)
+    existing = _match(entries, doi=item.doi, arxiv=item.arxiv, url=item.source_url)
     if existing:
         if file and digest and not existing.get("file"):
             return _attach_file(lib, existing, file, digest, item.extra), False
@@ -292,8 +325,12 @@ def _save_item(item: Item, *, task_id: str, body: str = "", file: Path | None = 
     while folder.exists():
         folder = lib / f"{item_id}-{n}"
         n += 1
-    stage = _stage(lib)                         # F2: written here first, renamed into place when complete
+    with _stage(lib) as stage:
+        return _publish(lib, stage, folder, item, task_id, body, file, digest)
 
+
+def _publish(lib: Path, stage: Path, folder: Path, item: Item, task_id: str, body: str,
+             file: Path | None, digest: str | None) -> tuple[Path, bool]:
     md = folder / f"{folder.name}.md"
     stored = None
     if file:
@@ -330,11 +367,13 @@ def _save_item(item: Item, *, task_id: str, body: str = "", file: Path | None = 
 
 def index_entries() -> list[dict]:
     """Every entry of the library's index (Q6: a report may truthfully say an item was already there)."""
-    return _read_index(library_dir())
+    lib = library_dir()
+    with _locked(lib):
+        return _read_index(lib)
 
 
 def items_for_task(task_id: str) -> list[dict]:
-    return [e for e in _read_index(library_dir()) if e.get("task_id") == task_id]
+    return [e for e in index_entries() if e.get("task_id") == task_id]
 
 
 def read_front_matter(md: Path) -> dict:
@@ -359,7 +398,7 @@ def record_proof(md: Path, proof: dict, *, task_id: str = "", only_if_missing: b
     if secrets is not None:
         proof = secrets.scrubbed(proof, skip=frozenset({"sha256", "confidence", "confidence_rule", "checks",
                                                         "editions", "year", "read_from", "source_class"}))
-    with _SAVE_LOCK:
+    with _locked(md.parent.parent):
         meta = read_front_matter(md)
         if not meta.get("sha256") or meta.get("sha256") != proof.get("sha256"):
             return False

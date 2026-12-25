@@ -252,7 +252,7 @@ def learn(rec: Any) -> list[Note]:
     for host, h in dict(state.get("refusing_hosts") or {}).items():
         if isinstance(h, dict) and h.get("count"):
             why = ", ".join(str(w) for w in (h.get("why") or [])[:3])
-            add(host, "refused", "", f"it refused files {h['count']} time(s) ({why[:80]})", getattr(rec, "updated", None))
+            add(h.get("host") or host, "refused", "", f"it refused files {h['count']} time(s) ({why[:80]})", getattr(rec, "updated", None))
     return out
 
 

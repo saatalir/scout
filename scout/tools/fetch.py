@@ -3,7 +3,7 @@
 A file is fetched in sequential ranged parts of at most CHUNK_BYTES, each answer checked exactly by
 `web.fetch_range` (Q5: the status, the Content-Range, the length). What is known of a download in progress is kept
 in a folder of the caller's (the task's `scratch/downloads/`, or `.scout-fetch/` beside `scout fetch`'s output): the
-bytes so far (`<key>.part`) and a small record (`<key>.json`: the URL, its validator (ETag or Last-Modified), the
+bytes so far (`<key>.part`) and a small record (`<key>.json`: hashes of URLs and validators (ETag or Last-Modified), the
 length, the bytes so far, the speed last measured). So a download cut by the per-tool time limit ends its call
 cleanly before the limit (`Unfinished`: how far it got; call again) and the next call, in the next step or after the
 task was resumed, continues from there. When a call resumes kept bytes it asks for OVERLAP_BYTES before them again,
@@ -34,13 +34,14 @@ import json
 import os
 import re
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import unquote, urlparse, urlunparse
 
 import httpx
 
+from .. import redact
 from ..resilience import Deadline, RetryPolicy
 from . import web
 
@@ -68,7 +69,8 @@ class Partial:
     last_modified: str | None = None
     content_type: str = ""
     name: str | None = None             # the Content-Disposition filename
-    final_url: str | None = None
+    final_url: str | None = None       # memory only
+    final_key: str | None = None
     ranges: str = "unknown"             # unknown | yes | no (the host ignores them) | refused (it served a wrong one)
     why: str | None = None              # why ranges are no longer asked
     digests: list[dict] = field(default_factory=list)   # hashes the host's headers published (HASH_SOURCES)
@@ -122,11 +124,17 @@ class Store:
         part, meta, _ = self.paths(url)
         try:
             raw = json.loads(meta.read_text())
+            if raw.pop("url_key", None) != key_for(url):
+                return None                     # legacy plaintext metadata cannot prove continuity
+            raw["url"] = url
             p = Partial(**{k: v for k, v in raw.items() if k in Partial.__dataclass_fields__})
         except (OSError, ValueError, TypeError):
             return None
-        if p.url != url:
-            return None
+        if p.have and p.have == p.total:
+            # Interrupted before final verification. A redirected sidecar needs the real final URL.
+            if p.final_key != key_for(url):
+                return Partial.fresh(url, p)
+            p.final_url = url
         size = part.stat().st_size if part.exists() else 0
         if size < p.have:                  # the bytes on disk are fewer than the record says: start again
             return Partial.fresh(url, p)
@@ -136,7 +144,15 @@ class Store:
         _, meta, _ = self.paths(p.url)
         p.updated = time.time()
         tmp = meta.with_name(meta.name + f".{os.getpid()}.tmp")
-        tmp.write_text(json.dumps(asdict(p)))
+        raw = asdict(p)
+        raw["url_key"] = key_for(raw.pop("url"))
+        raw.pop("final_url")
+        secrets = redact.lookup(self.folder)
+        if secrets:
+            for k in ("content_type", "name", "why"):
+                if raw[k]:
+                    raw[k] = secrets.scrub(raw[k])
+        tmp.write_text(json.dumps(raw))
         os.replace(tmp, meta)
 
     def write(self, p: Partial, data: bytes) -> None:
@@ -266,12 +282,21 @@ def _sidecar(ctx: HashContext) -> list[dict]:
         return []
     side = urlunparse((p.scheme, p.netloc, p.path + ".sha256", "", "", ""))
     try:
-        r = ctx.client.get(side)
+        with ctx.client.stream("GET", side) as r:
+            if r.status_code != 200:
+                return []
+            body = bytearray()
+            for chunk in r.iter_bytes():
+                if isinstance(ctx.client, Requests):
+                    ctx.client.deadline.check("sidecar")
+                if len(body) + len(chunk) > SIDECAR_MAX:
+                    return []
+                body.extend(chunk)
     except Exception:  # noqa: BLE001 - a hash file is a best effort; its absence proves nothing
         return []
-    if r.status_code != 200 or len(r.content) > SIDECAR_MAX or b"<" in r.content[:200]:
+    if b"<" in body[:200]:
         return []
-    value = _parse_sidecar(r.content.decode("utf-8", errors="ignore"), ctx.name)
+    value = _parse_sidecar(body.decode("utf-8", errors="ignore"), ctx.name)
     return [{"algorithm": "sha256", "value": value, "source": f"{side}"}] if value else []
 
 
@@ -326,6 +351,46 @@ def normalise_sha256(value: str | None) -> str | None:
 
 # -- one call --------------------------------------------------------------------------------------------------
 
+class Skipped(Exception):
+    def __init__(self, url: str, reason: str):
+        super().__init__(reason)
+        self.url = url
+
+
+class Requests:
+    """Use the caller's client and HTTPX's redirect requests, checking each hop before sending it."""
+
+    def __init__(self, client: httpx.Client, deadline: Deadline, skip: Callable[[str], str | None] | None = None):
+        self.client, self.deadline, self.skip = client, deadline, skip
+
+    @contextlib.contextmanager
+    def stream(self, method, url, **kwargs):
+        request = self.client.build_request(method, url, **kwargs)
+        for _ in range(self.client.max_redirects + 1):
+            self.deadline.check("download")
+            if self.skip and (reason := self.skip(str(request.url))):
+                raise Skipped(str(request.url), reason)
+            left = self.deadline.remaining()
+            if left != float("inf"):
+                request.extensions["scout_deadline"] = self.deadline
+                request.extensions["timeout"] = {k: min(v if v is not None else left, left)
+                                                  for k, v in request.extensions["timeout"].items()}
+            response = self.client.send(request, follow_redirects=False, stream=True)
+            try:
+                if not self.client.follow_redirects or response.next_request is None:
+                    yield response
+                    return
+                request = response.next_request
+            finally:
+                response.close()
+        raise httpx.TooManyRedirects("too many download redirects", request=request)
+
+    def get(self, url, **kwargs):
+        with self.stream("GET", url, **kwargs) as response:
+            response.read()
+            return response
+
+
 class _PartCut(ConnectionError):
     """A part cut short: transient (resilience.is_transient), so PART_RETRY tries it once more."""
 
@@ -341,19 +406,27 @@ def _ask_part(client: httpx.Client, url: str, start: int, end: int) -> web.Range
             raise _PartCut(part)
         return part
     try:
-        return PART_RETRY.call(attempt)
+        return replace(PART_RETRY, max_elapsed=min(PART_RETRY.max_elapsed, client.deadline.remaining())).call(attempt)
     except _PartCut as e:
         return e.part
 
 
-def _changed(p: Partial, headers: dict, total: int | None) -> str | None:
-    etag, modified = headers.get("etag"), headers.get("last-modified")
-    if p.etag and etag and etag != p.etag:
-        return f"its ETag changed ({p.etag} -> {etag})"
-    if not p.etag and p.last_modified and modified and modified != p.last_modified:
-        return f"its Last-Modified changed ({p.last_modified} -> {modified})"
-    if p.total is not None and total is not None and total != p.total:
-        return f"its length changed ({p.total} -> {total} bytes)"
+def _validators(headers: dict) -> tuple[str | None, str | None]:
+    etag = headers.get("etag", "")
+    modified = headers.get("last-modified")
+    return (key_for(etag) if etag and not etag.startswith("W/") else None,
+            key_for(modified) if modified else None)
+
+
+def _changed(p: Partial, part: web.RangePart, *, trailer: bool = False) -> str | None:
+    if not p.have:
+        return None
+    if key_for(part.final_url or p.url) != p.final_key:
+        return "the final URL changed"
+    if _validators(part.headers) != (p.etag, p.last_modified):
+        return "its validators changed"
+    if not trailer and part.total != p.total:
+        return f"its length changed ({p.total} -> {part.total} bytes)"
     return None
 
 
@@ -387,11 +460,14 @@ def fetch(client: httpx.Client, url: str, dest_dir: Path, *, state_dir: Path, se
     `seconds` ran out first (the bytes so far kept in `state_dir`). seconds None: no limit (`scout fetch`)."""
     given = normalise_sha256(sha256)
     store = Store(state_dir)
-    with store.lock(url) as got:
+    deadline = Deadline(seconds)
+    if not isinstance(client, Requests):
+        client = Requests(client, deadline)
+    with store.lock(url, min(LOCK_SECONDS, deadline.remaining())) as got:
         if not got:
             return _refused(url, "an earlier call is still writing this download; call again in a moment",
                             kept_partial=True)
-        return _Call(client, url, dest_dir, store, Deadline(seconds), filename=filename,
+        return _Call(client, url, dest_dir, store, deadline, filename=filename,
                      expected_title=expected_title, expected_kind=expected_kind, given=given,
                      max_bytes=max_bytes).run()
 
@@ -464,18 +540,19 @@ class _Call:
             t0 = time.monotonic()
             try:
                 part = _ask_part(self.client, self.url, ask_from, end)
+            except Skipped:
+                raise
             except Exception as e:  # noqa: BLE001 - after the central retries: keep what is there
                 return self.stopped(f"the host stopped answering at byte {start} ({type(e).__name__}: "
                                     f"{str(e)[:120]})")
             first, resuming = False, False
-            self.p.final_url = part.final_url or self.p.final_url
+            self.p.final_url = part.final_url or self.url
             if part.outcome == "whole":
                 if self.p.have:
                     self.notes.append(f"the host stopped allowing ranges at byte {self.p.have}; fetched whole")
                 self.store.drop(self.url)
                 self.p = Partial.fresh(self.url, self.p)
                 self.p.ranges, self.p.why = "no", part.problem
-                self.p.digests = header_digests(part.headers, whole=True)
                 return self.whole()
             if part.outcome == "refused":
                 status = part.status or 0
@@ -490,7 +567,13 @@ class _Call:
                 self.p.ranges, self.p.why = "refused", part.problem
                 return self.whole()
             data = part.data
-            why = _changed(self.p, part.headers, part.total)
+            why = _changed(self.p, part)
+            if self.p.have and not self.identifiable(part):
+                # An overlap alone cannot establish that the earlier bytes still belong to this version.
+                self.store.drop(self.url)
+                self.p = Partial.fresh(self.url, self.p)
+                self.p.ranges = "refused"
+                return self.whole()
             if why is None and ask_from < start:
                 if data[:start - ask_from] != self.store.tail(self.p, start - ask_from):
                     why = "the bytes before the kept part differ"
@@ -510,11 +593,16 @@ class _Call:
                 continue
             self.take(part, data, time.monotonic() - t0)
 
+    def identifiable(self, part: web.RangePart) -> bool:
+        return bool(self.p.etag or self.p.last_modified or self.given or self.p.digests
+                    or header_digests(part.headers, whole=False))
+
     def take(self, part: web.RangePart, data: bytes, seconds: float) -> None:
         p = self.p
         if p.have == 0:
             h = part.headers
-            p.etag, p.last_modified = h.get("etag"), h.get("last-modified")
+            p.etag, p.last_modified = _validators(h)
+            p.final_key = key_for(part.final_url or p.url)
             p.content_type = (h.get("content-type") or "").split(";")[0].strip().lower()
             p.name = _content_disposition(h)
             p.ranges = "yes"
@@ -557,7 +645,8 @@ class _Call:
             told = f"HTTP {part.status}" if part.status else part.outcome
             self.notes.append(f"{problem}; asked for the bytes after {start}: {told} (it has no more)")
             return None
-        if self.p.etag and part.headers.get("etag") and part.headers["etag"] != self.p.etag:
+        if (not self.identifiable(part) or _changed(self.p, part, trailer=True)
+                or self.part_digest_problem(part)):
             self.notes.append(f"{problem}; the bytes after {start} come from a changed file")
             return None
         self.notes.append(f"{problem}; resumed: the host had {part.total - start} bytes more")
@@ -565,16 +654,18 @@ class _Call:
         self.take(part, part.data, 0.0)
         return None
 
-    def finish(self, *, truncated: bool) -> web.Download:
+    def finish(self, *, truncated: bool) -> web.Download | Unfinished:
         data = self.store.read(self.p)
         name_on_host = self.p.name or unquote(Path(urlparse(self.p.final_url or self.url).path).name)
         problem, matched = check_hashes(data, published_hashes(HashContext(
-            self.client, self.url, name_on_host, self.given, self.p.digests)))
+            self.client, self.p.final_url or self.url, name_on_host, self.given, self.p.digests)))
         if problem:
             return self.given_up(problem, got=len(data))
+        if self.deadline.expired and not matched:
+            return self.unfinished("the step ended before the sidecar check finished")
         kind = web.sniff_kind(data[:4096], self.p.content_type)
         name = web.safe_name(self.filename or self.p.name or name_on_host, kind)
-        d = web.verify_bytes(data, self.url, self.p.content_type, name, self.dest_dir, kind=kind,
+        d = web.verify_bytes(data, self.p.final_url or self.url, self.p.content_type, name, self.dest_dir, kind=kind,
                              expected_title=self.expected_title, expected_kind=self.expected_kind,
                              names=[n for n in (self.p.name, self.filename) if n])
         self.store.drop(self.url)
@@ -585,9 +676,10 @@ class _Call:
     def whole(self) -> web.Download:
         """One whole-file GET, for a host that allows no ranges, within the call's time. Nothing to resume after it."""
         self.store.save(self.p)
+        headers = {}
         d = web.download_file(self.client, self.url, self.dest_dir, filename=self.filename,
                               expected_title=self.expected_title, expected_kind=self.expected_kind,
-                              max_bytes=self.max_bytes, deadline=self.deadline)
+                              max_bytes=self.max_bytes, deadline=self.deadline, response_headers=headers)
         if d.path is None:
             return d
         self.store.drop(self.url)                # a body arrived: nothing of this download is kept
@@ -595,7 +687,10 @@ class _Call:
         d.truncated = bool(sig and sig.trailer and any(p.startswith("cut off or not a") for p in d.problems))
         data = Path(d.path).read_bytes()
         problem, matched = check_hashes(data, published_hashes(HashContext(
-            self.client, d.url, Path(d.path).name, self.given, self.p.digests)))
+            self.client, d.url, _content_disposition(headers) or unquote(Path(urlparse(d.url).path).name),
+            self.given, header_digests(headers, whole=True))))
+        if self.deadline.expired and not problem and not matched:
+            problem = "the step ended before the sidecar check finished"
         if problem:
             Path(d.path).unlink(missing_ok=True)
             d.path, d.verified = None, False
