@@ -116,11 +116,6 @@ def _slug(text: str, limit: int = 48) -> str:
     return s[:limit].strip("-") or "item"
 
 
-def index_entries() -> list[dict]:
-    """Every entry of the library's index (N6 reads it once per pass over a task's targets)."""
-    return _read_index(library_dir())
-
-
 def _read_index(lib: Path) -> list[dict]:
     p = lib / INDEX
     if not p.exists():
@@ -179,7 +174,9 @@ def _locked(lib: Path):
         if pending.exists():
             transaction = json.loads(pending.read_text())
             entry = transaction["entry"]
-            if (lib / entry["path"]).is_file():
+            if transaction.get("attachment"):
+                _recover_attachment(lib, entry)
+            elif (lib / entry["path"]).is_file():
                 # The rename committed. Replay even a torn append from its original offset.
                 index = lib / INDEX
                 if index.exists():
@@ -272,14 +269,45 @@ def _place_file(file: Path, stored: Path) -> None:
 FILE_EXTRA = frozenset({"hash_published_by", "integrity", "handoff", "handoff_url"})
 
 
+def _index_attachment(lib: Path, entry: dict) -> None:
+    entries = _read_index(lib)
+    for i, current in enumerate(entries):
+        if current["path"] == entry["path"]:
+            entries[i] = entry
+            break
+    else:
+        raise ValueError("Missing library item during attachment; check the library index")
+    _write_md(lib / INDEX, "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
+
+
+def _recover_attachment(lib: Path, entry: dict) -> None:
+    """The atomic Markdown replacement decides whether to finish indexing or discard an unpublished copy."""
+    md = lib / entry["path"]
+    stored = md.parent / entry["file"]
+    meta = read_front_matter(md)
+    if meta.get("file") == stored.name and meta.get("sha256") == entry["sha256"]:
+        if not stored.is_file() or sha256_file(stored) != entry["sha256"]:
+            raise OSError("Interrupted attachment is missing or changed; restore the verified file before indexing")
+        _index_attachment(lib, entry)
+    else:
+        stored.unlink(missing_ok=True)
+        stored.with_name(f".{stored.name}.scout-tmp").unlink(missing_ok=True)
+
+
 def _attach_file(lib: Path, entry: dict, file: Path, digest: str, extra: dict | None = None) -> Path:
     """Give a metadata-only item its verified file (the paper was saved first, its PDF found later). The save's
     citation fields (`extra`: edition, ISBN) reach the item's front matter too."""
     md = lib / entry["path"]
     stored = md.parent / _file_name(file.name, md.name)
     old_md = md.read_text()
-    _place_file(file, stored)                   # F2: the file whole, or not at all
+    if stored.exists():
+        raise FileExistsError(f"{stored.name} already exists beside the item; choose another filename")
+    updated = {**entry, "file": stored.name, "sha256": digest}
+    pending = lib / PENDING
+    _write_md(pending, json.dumps({"attachment": True, "entry": updated}))
+    replaced = False
     try:
+        _place_file(file, stored)
         meta = read_front_matter(md)
         body = old_md.split("\n---\n", 1)[-1]
         for k, v in (extra or {}).items():
@@ -288,20 +316,15 @@ def _attach_file(lib: Path, entry: dict, file: Path, digest: str, extra: dict | 
         meta.update({"file": stored.name, "sha256": digest,
                      "route": meta.get("route") or route_for(meta.get("source_url"), stored.name)})
         _write_md(md, "---\n" + yaml.safe_dump(meta, allow_unicode=True, sort_keys=False) + "---\n" + body)
-        entries = _read_index(lib)
-        for e in entries:
-            if e.get("path") == entry["path"]:
-                e.update({"sha256": digest, "file": stored.name})
-        tmp = lib / (INDEX + ".tmp")
-        try:
-            tmp.write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in entries))
-            os.replace(tmp, lib / INDEX)
-        finally:
-            tmp.unlink(missing_ok=True)
+        replaced = True
+        _index_attachment(lib, updated)
     except BaseException:                       # the item as it was: its .md back, the attached file gone
-        _write_md(md, old_md)
+        if replaced:
+            _write_md(md, old_md)
         stored.unlink(missing_ok=True)
+        pending.unlink(missing_ok=True)
         raise
+    pending.unlink(missing_ok=True)
     return md
 
 

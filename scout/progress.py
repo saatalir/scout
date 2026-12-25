@@ -341,6 +341,8 @@ def _save(seen: Seen, c: Call) -> tuple[str, str]:
     r = c.result if isinstance(c.result, dict) else {}
     if _partial(r):
         return NEW, "download advanced to another location" if r.get("locations_tried") else "more bytes of a download (it resumes)"
+    if r.get("publication") == "unknown":
+        return NEUTRAL, "library publication still unconfirmed"
     if r.get("saved"):
         return NEW, "a library item"
     return STALE, "already in the library" if r.get("already_in_library") else "nothing saved"

@@ -1560,7 +1560,8 @@ is known of them (hashes of the requested and final URLs and validators, length 
 with `partial` and how far it got; the model calls the same tool again (the repeat rule lets it), and the next step,
 or a resumed task, continues from there. A resumed part asks for the 4 KB before it again, which must be the same.
 A change of final URL, validator, length or overlapping bytes starts the download again from zero. Combining parts
-requires a stable strong `ETag` or `Last-Modified`, or a whole-file digest that matches the result. Without one Scout
+requires a stable strong `ETag` or a whole-file digest that matches the result. Two versions may share a
+`Last-Modified` timestamp, so Scout uses it only to detect changes. Without a strong tag or digest Scout
 requests the whole file. Old plaintext partial records restart on first use. A host that ignores ranges,
 or serves a wrong one, gets one whole-file request instead, which must fit in the step (it cannot be resumed). When
 the source publishes a hash (the `sha256` the model passes from the page the link came from, a `Digest` or
@@ -1580,7 +1581,11 @@ step. The file waits only in `scratch/filing/` while it is filed, and goes into 
 atomic: an item is written into `<library>/.scout-staging/` first and renamed into place when complete, then indexed.
 Scout processes share the library lock. If a process exits between the rename and the end of the index write,
 the next lookup or save uses `.scout-pending.json` to finish indexing that folder before checking for duplicates.
-A timed-out step cannot start publishing later. Once publication starts the caller waits for the result. The proof may finish later.
+For an attachment, the same record lets Scout finish indexing the file and hash if the Markdown was replaced,
+or discard the unpublished copy if it was not. A timed-out step cannot start publishing later. If publication
+has already started when the deadline or stop grace expires, Scout returns the confirmed result when available.
+Otherwise it reports `publication: unknown`. The write may still finish. Check the library before retrying.
+The proof may finish later.
 For a paper with a DOI or arXiv id, free copies are tried before the publisher: arXiv, Europe PMC's
 rendered PDF (`?pdf=render`), the open-access locations OpenAlex lists, then the URL asked (first when it is a free
 archive's), OpenAlex's other locations and the PDF links of the landing page. A host that refuses twice in a task
