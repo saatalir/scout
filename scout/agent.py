@@ -897,6 +897,8 @@ class Scout:
             if download:
                 resilience.committed({**result, "verified": True, "bytes": download.bytes,
                                       "sha256": download.sha256, "used_url": download.url})
+            else:
+                resilience.committed(result)
             return {**result, **self._proof(md, a, file, download)}
         healed = self._missing_proof(md, a, self.downloads[dp]) if file is not None else {}
         return {"saved": False, "already_in_library": True, "item": md.name, "has_file": bool(meta.get("file")),
@@ -3332,6 +3334,8 @@ class Scout:
                         limit = max(limit, OPEN_SECONDS)
                     result = self._run_tool(limit, client, name, args)
                     ok = not (isinstance(result, dict) and (result.get("error") or result.get("verified") is False))
+                except resilience.PublicationPending as e:
+                    result, ok = {"publication": "unknown", "note": str(e)}, True
                 except DeadlineExceeded as e:
                     result, ok = {"error": f"{e}; try a lighter step or another source"}, False
                 except Exception as e:  # noqa: BLE001 - a failing tool is reported to the model
@@ -3358,7 +3362,10 @@ class Scout:
                     self._stretch.tool(step.seconds)          # V2 N8: for the fan-out
             self._progress()
             trace.event(rec.dir, "tool", n=step.n, name=name, ok=ok, seconds=step.seconds, summary=step.summary[:300])
-            self.notify(f"[{step.n}] {name} {'ok' if ok else 'FAILED'} ({step.seconds:.1f}s)")
+            status = "ok" if ok else "FAILED"
+            if name == "save_to_library" and isinstance(result, dict) and result.get("publication") == "unknown":
+                status = "publication unknown"
+            self.notify(f"[{step.n}] {name} {status} ({step.seconds:.1f}s)")
             rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": _short(result)})
             if handoff is not None:                 # S3/S5: sign_in or sign_up met what a person must do
                 self._hand_over(handoff)

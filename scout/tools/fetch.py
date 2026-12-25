@@ -594,7 +594,8 @@ class _Call:
             self.take(part, data, time.monotonic() - t0)
 
     def identifiable(self, part: web.RangePart) -> bool:
-        return bool(self.p.etag or self.p.last_modified or self.given or self.p.digests
+        # A timestamp can disprove identity, but two versions may share the same second.
+        return bool(self.p.etag or self.given or self.p.digests
                     or header_digests(part.headers, whole=False))
 
     def take(self, part: web.RangePart, data: bytes, seconds: float) -> None:

@@ -16,6 +16,7 @@ import pytest
 from scout import agent, handoffs, library, redact, resilience, route_notes
 from scout.task import TaskRecord
 from scout.tools import fetch, locations
+from test_phase1 import call
 from test_v2_f2 import PDF, scout
 from test_v2_stage2b import HANDOFF, TITLE, handed_over, make_pdf
 
@@ -50,7 +51,7 @@ def test_the_markdown_name_is_reserved_for_both_saves(tmp_path, attach):
     assert library.find_existing(url=URL)["sha256"] == library.sha256_file(f)
 
 
-@pytest.mark.parametrize("change", ["no-validator", "lost-validator", "redirect"])
+@pytest.mark.parametrize("change", ["no-validator", "same-timestamp", "lost-validator", "redirect"])
 def test_equal_overlap_cannot_join_different_versions(tmp_path, monkeypatch, change):
     size = 10000
     monkeypatch.setattr(fetch, "CHUNK_BYTES", size)
@@ -69,7 +70,10 @@ def test_equal_overlap_cannot_join_different_versions(tmp_path, monkeypatch, cha
         body = CSV if first else new
         tag = change == "redirect" or (change == "lost-validator" and first)
         first = False
-        return part(body[start:end + 1], start, len(body), **({"ETag": '"same"'} if tag else {}))
+        headers = {"ETag": '"same"'} if tag else {}
+        if change == "same-timestamp":
+            headers["Last-Modified"] = "Fri, 25 Dec 2026 10:00:00 GMT"
+        return part(body[start:end + 1], start, len(body), **headers)
 
     with monkeypatch.context() as m:
         m.setattr(fetch, "_part_size", lambda p, *a: None if p.have else size)
@@ -78,7 +82,7 @@ def test_equal_overlap_cannot_join_different_versions(tmp_path, monkeypatch, cha
     assert result.verified and Path(result.path).read_bytes() == new
 
 
-@pytest.mark.parametrize("change", ["last-modified", "content-digest", "no-validator"])
+@pytest.mark.parametrize("change", ["last-modified", "same-timestamp", "content-digest", "no-validator"])
 def test_a_trailer_must_belong_to_the_same_file(tmp_path, change):
     cut = len(PDF) - 320
 
@@ -89,8 +93,10 @@ def test_a_trailer_must_belong_to_the_same_file(tmp_path, change):
         headers = {"Content-Type": "application/pdf"}
         if change != "no-validator":
             headers["Last-Modified"] = "new" if start and change == "last-modified" else "old"
-        if change == "content-digest" and start:
-            headers["Content-Digest"] = BAD
+        if change == "content-digest":
+            headers["ETag"] = '"same"'
+            if start:
+                headers["Content-Digest"] = BAD
         return part(PDF[cut:] if start else PDF[:cut], start, len(PDF) if start else cut, **headers)
 
     result = get(serve, tmp_path)
@@ -289,3 +295,69 @@ def test_a_committed_save_returns_while_proof_is_still_running(monkeypatch):
         finally:
             release.set()
         assert done.wait(10)
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_interrupted_attachment_recovers_at_the_markdown_replace(tmp_path, published):
+    item = library.Item("Sample", source_url=URL)
+    md, _ = library.save_item(item, task_id="")
+    library.save_item(library.Item("Other"), task_id="")
+    f = tmp_path / "sample.csv"
+    f.write_bytes(CSV)
+    code = """
+import os, sys
+from pathlib import Path
+from scout import library
+replace = os.replace
+def interrupt(src, dst):
+    if dst == Path(sys.argv[1]):
+        os._exit(17)
+    replace(src, dst)
+os.replace = interrupt
+library.save_item(library.Item("Sample", source_url=%r), task_id="", file=Path(sys.argv[2]))
+""" % URL
+    target = library.library_dir() / library.INDEX if published else md
+    assert subprocess.run([sys.executable, "-c", code, target, f]).returncode == 17
+    digest = library.sha256_file(f)
+    found = library.find_existing(sha256=digest)
+    if published:
+        assert found == library.find_existing(url=URL) and found["file"] == f.name
+        assert (md.parent / f.name).read_bytes() == CSV
+        assert library.save_item(library.Item("Copy"), task_id="", file=f) == (md, False)
+    else:
+        assert found is None and not (md.parent / f.name).exists()
+        assert not library.read_front_matter(md).get("file")
+    assert len(library.index_entries()) == 2 and not (library.library_dir() / library.PENDING).exists()
+
+
+@pytest.mark.parametrize("stop", [False, True])
+def test_stalled_publication_reports_uncertainty_and_can_finish_later(monkeypatch, stop):
+    blocked, release, done = threading.Event(), threading.Event(), threading.Event()
+    s = scout(tool_seconds=10 if stop else 0.5)
+    append, original = library._append_index, s.call
+
+    def stall(*args):
+        blocked.set()
+        assert release.wait(5)
+        append(*args)
+
+    def watched(*args):
+        try:
+            return original(*args)
+        finally:
+            done.set()
+
+    monkeypatch.setattr(library, "_append_index", stall)
+    monkeypatch.setattr(s, "call", watched)
+    monkeypatch.setattr(agent.stopping, "STOP_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(s, "_stop_requested", lambda where: stop and blocked.is_set())
+    try:
+        s._handle_calls(None, [call("save_to_library", title="Sample", source_url=URL)])
+        assert blocked.is_set() and not done.is_set()
+        message = s.rec.messages[-1]["content"]
+        assert '"publication": "unknown"' in message and '"saved"' not in message
+        assert ("Stop requested" if stop else "deadline reached") in message
+    finally:
+        release.set()
+        assert done.wait(10)
+    assert library.find_existing(url=URL)["title"] == "Sample"

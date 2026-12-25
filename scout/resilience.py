@@ -22,7 +22,7 @@ import os
 import random
 import threading
 import time
-from concurrent.futures import FIRST_COMPLETED, Future, wait
+from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field
 from typing import Any, Callable, TypeVar
@@ -367,8 +367,12 @@ class StopWaiting(DeadlineExceeded):
     """C10: the run was asked to stop and stopped waiting for a step still running (its result is discarded)."""
 
 
+class PublicationPending(DeadlineExceeded):
+    """The caller stopped waiting while the library was publishing. The outcome is still unknown."""
+
+
 # A watched save and its caller race for this one decision. Cancellation wins until the
-# library is ready to publish. After that the caller must take the actual result.
+# library is ready to publish. After that cancellation cannot undo a write.
 _commit: contextvars.ContextVar[Future | None] = contextvars.ContextVar("commit", default=None)
 _tool_end: contextvars.ContextVar[float | None] = contextvars.ContextVar("tool_end", default=None)
 
@@ -422,8 +426,13 @@ def run_watched(fn: Callable[..., T], args: tuple, seconds: float | None, *, pol
         left = min(limits) - _time.monotonic() if limits else None
         if left is not None and left <= 0:
             if gate is not None and not gate.cancel():
-                done, _ = wait((future, gate), return_when=FIRST_COMPLETED)
-                return future.result() if future in done else gate.result()
+                if gate.done():
+                    return gate.result()
+                if future.done():
+                    return future.result()
+                reason = "Stop requested" if asked_at is not None else "Step deadline reached"
+                raise PublicationPending(f"{reason} during publication. The save may still complete. "
+                                         "Check the library before retrying or reporting the outcome.")
             future.cancel()
             if asked_at is not None:
                 raise StopWaiting(f"the run was asked to stop; stopped waiting for this step after {linger:g}s")
