@@ -895,8 +895,34 @@ def test_popup_observers_bound_sessions_and_ignore_late_reads_and_attachment():
         runner.close()
 
 
+def test_popup_pool_keeps_current_tab_and_retries_failed_detach_on_shutdown():
+    import asyncio
+    from unittest.mock import AsyncMock, Mock
+    from scout.browser.api_capture import Observers
+
+    async def exercise():
+        pool = Observers()
+        current, background, popup = Mock(), Mock(), Mock()
+        for page in (current, background, popup):
+            page.is_closed.return_value = False
+        runner = SimpleNamespace(page=current, _is_own=lambda p: True)
+        main, other = AsyncMock(), AsyncMock()
+        pool.sessions.update({current: main, background: other})
+        other.detach.side_effect = [RuntimeError("busy"), None]
+        await pool.observe(runner, popup)
+        main.detach.assert_not_awaited()
+        other.detach.assert_awaited_once()
+        assert pool.sessions == {current: main, background: other}
+        await pool.close()
+        assert other.detach.await_count == 2 and not pool.sessions
+
+    asyncio.run(exercise())
+
+
 def test_hint_waits_for_a_successful_get_listing():
-    calls = [captured(method="POST"), captured(data={"status": "ok"}), replace(captured(), status=503)]
+    calls = [captured(method="POST"), captured(data={"status": "ok"}), replace(captured(), status=503),
+             captured(query="", data={"checks": [{"up": True}]}),
+             captured(data={"checks": [{"up": True}]})]
     browser = Runner(calls, "", calls[0].page_url)
     agent = SimpleNamespace(_browser=browser, api=session(browser, None), _tool_names=lambda: {"browser_open"})
     agent.api.blocked["blocked.localhost"] = {"reason": "forbidden"}

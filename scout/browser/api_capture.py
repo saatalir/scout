@@ -51,7 +51,7 @@ class Observers:
             self._schedule(self.observe(runner, page))
 
     async def _detach(self, page):
-        session = self.sessions.pop(page, None)
+        session = self.sessions.get(page)
         if session is not None:
             try:
                 await session.detach()
@@ -59,6 +59,8 @@ class Observers:
                 # A live target may still own the buffer. Do not spend its slot again.
                 if not page.is_closed():
                     self.detach_failed = True
+                    return  # retain the handle for the page close or pool shutdown
+            self.sessions.pop(page, None)
 
     def removed(self, page):
         if not self.closed and page in self.sessions:
@@ -75,7 +77,9 @@ class Observers:
             if self.detach_failed:
                 return
             if len(self.sessions) >= MAX_OBSERVERS:
-                await self._detach(next(iter(self.sessions)))
+                # A background popup must not displace the page the planner still uses.
+                victim = next(p for p in self.sessions if p is not runner.page)
+                await self._detach(victim)
             if self.closed or self.detach_failed or page.is_closed():
                 return
             try:

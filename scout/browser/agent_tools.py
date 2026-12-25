@@ -648,7 +648,7 @@ class BrowserRunner:
             self.page = await self.session.new_page()
             self._own.add(id(self.page))
             self._watch(self.page)
-            await self._api_observers.observe(self, self.page)
+        await self._api_observers.observe(self, self.page)
         if self.guards or self.refused_navigation:
             if not await self._guard_page(self.page) and self.refused_navigation:
                 raise ValueError("the VPN browser could not guard navigation redirects")

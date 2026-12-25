@@ -499,10 +499,19 @@ class Capture:
             self._pages.clear()
 
 
+def _has_item_text(value: Any) -> bool:
+    """A boolean status flag cannot supply a title or a verifiable identifier."""
+    if isinstance(value, dict):
+        return any(_has_item_text(v) for v in value.values())
+    if isinstance(value, list):
+        return any(_has_item_text(v) for v in value)
+    return type(value) in (str, int) and len(_norm_text(str(value))) >= 3
+
+
 def hint(calls: list[Captured]) -> str | None:
     """What a browser tool's result says when its page loaded data from a JSON API."""
     calls = [c for c in calls if c.method == "GET" and not c.body_kind and 200 <= c.status < 300
-             and _item_lists(c.sample)]
+             and any(_has_item_text(items) for items in _item_lists(c.sample))]
     if not calls:
         return None
     shown = ", ".join(dict.fromkeys(f"{c.method} {c.host}{c.path}" for c in calls))[:300]
