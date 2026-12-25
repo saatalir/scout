@@ -70,10 +70,14 @@ class FakeLocalScreen(FakeScreen):
         self.source: FakeSource | None = None
         self.snapshots = 0
         self.focus_pid: int | None | str = "front"     # X11's input focus, by the X server: "front" = the front's
+        self.changes = 0                               # structure events on the root (a window mapped, moved…)
 
     def snapshot(self):
         self.snapshots += 1
         return list(self.wins), self.front_id
+
+    def structure_serial(self):
+        return self.changes
 
     def input_focus_pid(self):
         if self.focus_pid == "front":
@@ -93,7 +97,11 @@ class FakeLocalScreen(FakeScreen):
 
     def button(self, n, press):
         super().button(n, press)
-        self._own("button_down" if press else "button_up")
+        if n in (4, 5, 6, 7):                       # a wheel click: one raw scroll (its release: none)
+            if press:
+                self._own("scroll")
+        else:
+            self._own("button_down" if press else "button_up")
 
     def key(self, sym, press):
         super().key(sym, press)

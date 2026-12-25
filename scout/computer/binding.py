@@ -233,10 +233,8 @@ def _by_app(r: Request) -> Binding | str:
     want = app_key(r.app or "")
     candidates = [w for w in r.windows if w.viewable and w.pid is not None
                   and any(app_key(n) == want for n in (w.app, *w.aliases) if n)]
-    if not candidates:
-        return (f"no window of {r.app!r} is on the screen (apps there: "
-                f"{', '.join(sorted({w.app for w in r.windows if w.app and w.viewable})[:8]) or 'none'}); start it, "
-                "then desktop_open again")
+    if not candidates:                     # never the other apps' names: only the one asked for (C11 #10)
+        return f"no window of {r.app!r} is on the screen; start it, then desktop_open again"
     front = next((w for w in candidates if w.id == r.front), None)
     pids = sorted({w.pid for w in candidates})
     if front is None and len(pids) > 1:

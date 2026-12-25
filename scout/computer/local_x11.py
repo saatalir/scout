@@ -55,6 +55,10 @@ from .local import (DRIVE_OFF, LOCAL_DESKTOP_OPEN, OPEN_REFUSED, SETTING, UNKNOW
 ROOT = Path(__file__).resolve().parents[2]
 HELPER_PATH = ROOT / "deploy" / "desktop" / "desk-helper"
 WINDOW_DEPTH = 3                # how deep under a top-level window its client (WM_STATE, _NET_WM_PID) is looked for
+# X events that change which window is where (SubstructureNotify on the root): one during a capture means a window
+# (a pop-up) may have been mapped over the app and gone again between the two snapshots: the frame is black.
+STRUCTURE_EVENTS = ("MapNotify", "UnmapNotify", "ConfigureNotify", "CreateNotify", "DestroyNotify", "ReparentNotify",
+                    "CirculateNotify", "GravityNotify")
 
 
 # ------------------------------------------------------------------------------------------------ libraries
@@ -155,6 +159,8 @@ class X11Local:
     def __init__(self, screen: Any):
         self.x = screen
         self._res: bool | None = None          # the X-Resource extension (a window's owner), once known
+        self._changes = 0                      # structure events seen on the root (`structure_serial`)
+        self._watching = False
 
     @classmethod
     def open(cls, display: str | None = None) -> "X11Local":
@@ -164,10 +170,62 @@ class X11Local:
             raise LocalError(f"python3-xlib is missing ({e})", missing_fix(LIBRARIES[0])) from None
         mod = helper()
         try:
-            return cls(mod.X11Screen(display))
+            local = cls(mod.X11Screen(display))
         except mod.Refusal as e:
             raise LocalError(f"cannot use the X display {display or os.environ.get('DISPLAY')}: {e}",
                              "run Scout inside your X11 session; the X server needs the XTest extension") from None
+        if not local.has_res():
+            raise LocalError("the X server has no X-Resource extension, so which app owns a window cannot be told "
+                             "from what the app itself claims (_NET_WM_PID)",
+                             "Xorg has X-Resource built in: update the X server (a remote X display cannot be used)")
+        local.watch()
+        return local
+
+    def has_res(self) -> bool:
+        try:
+            from Xlib.ext import res
+            self._res = bool(self.x.d.has_extension(res.extname))
+        except Exception:  # noqa: BLE001
+            self._res = False
+        return self._res
+
+    # -- structure changes (C11 #4)
+    def watch(self) -> None:
+        """Listen for SubstructureNotify on the root (on the screen's own connection: only counted, never acted on)."""
+        try:
+            self.x.root.change_attributes(event_mask=self.x.X.SubstructureNotifyMask)
+            self.x.d.sync()
+            self._watching = True
+        except Exception:  # noqa: BLE001 - not watching: `structure_serial` says None (frames black)
+            self._watching = False
+
+    def structure_serial(self) -> int | None:
+        """How many structure events the root has seen so far (every one the server sent before this call: a
+        round trip first), or None when that cannot be known."""
+        if not self._watching:
+            return None
+        X = self.x.X
+        kinds = {getattr(X, n) for n in STRUCTURE_EVENTS if hasattr(X, n)}
+        d = self.x.d
+        try:
+            d.sync()
+            while d.pending_events():
+                if d.next_event().type in kinds:
+                    self._changes += 1
+        except Exception:  # noqa: BLE001
+            return None
+        return self._changes
+
+    def input_focus_pid(self) -> int | None:
+        """The process of the client that holds the X input focus (where keys really go), by X-Resource; None when
+        nothing or the root has it, or the server cannot say."""
+        try:
+            focus = self.x.d.get_input_focus().focus
+        except Exception:  # noqa: BLE001
+            return None
+        if focus is None or isinstance(focus, int) or int(getattr(focus, "id", 0)) == int(self.x.root.id):
+            return None
+        return self._res_pid(focus)
 
     def __getattr__(self, name: str) -> Any:                # size, grab, motion, button, key, keysym, sync …
         return getattr(self.x, name)
@@ -235,11 +293,14 @@ class X11Local:
             client = self._client(top) if viewable else None
             pid = None
             title, app, aliases = "", "", ()
-            if client is not None:
-                raw = self._prop(client, "_NET_WM_PID")
-                pid = int(raw[0]) if raw is not None and len(raw) and int(raw[0]) > 0 else None
-            if viewable and pid is None:                  # a pop-up or a client without _NET_WM_PID: its maker
+            if viewable:
+                # The owner by the X server's own account (X-Resource: the client that made the window), never the
+                # client's word: a _NET_WM_PID that disagrees makes the owner unknown (blacked out, never bound).
                 pid = self._res_pid(client if client is not None else top)
+                raw = self._prop(client, "_NET_WM_PID") if client is not None else None
+                claimed = int(raw[0]) if raw is not None and len(raw) and int(raw[0]) > 0 else None
+                if pid is not None and claimed is not None and claimed != pid:
+                    pid = None
             if client is not None:
                 try:
                     name = self._prop(client, "_NET_WM_NAME") or client.get_wm_name() or ""
@@ -438,6 +499,24 @@ class XInputSource:
             pass
 
 
+def expected_events(piece: dict) -> list[str]:
+    """The raw events the X server reports for one piece Scout posts through XTest (a key may bring Shift with it,
+    a scroll is wheel clicks), by the monitor's kinds: what `PersonMonitor.expect` lets count as Scout's own."""
+    t = piece.get("t")
+    if t == "move":
+        return ["move"] * 2
+    if t in ("down", "up"):
+        return ["button_down" if t == "down" else "button_up"]
+    if t in ("key_down", "key_up"):
+        return [t] * 2
+    if t == "text":
+        return ["key_down", "key_down", "key_up", "key_up"] * max(1, len(str(piece.get("s") or "")))
+    if t == "scroll":
+        clicks = helper().scroll_clicks(int(piece.get("dx", 0)), int(piece.get("dy", 0)))
+        return ["scroll"] * sum(n for _, n in clicks)
+    return []
+
+
 # ------------------------------------------------------------------------------------------------ desktop shortcuts
 @dataclass(frozen=True)
 class SystemShortcut:
@@ -502,6 +581,9 @@ class LocalX11Backend(LocalBackend):
         windows, front = self.screen.snapshot()
         chosen = self._bind(windows, front)
         self._start_monitor(lambda: XInputSource(clock=self.clock))
+        # An XTest device's events are Scout's only when Scout posted them (C11 #8): a person's remote-control client
+        # posts through XTest too. Each piece Scout sends is announced to the monitor first (`_send`).
+        self.monitor.match_own = True
         self.helper = helper().Helper(screen=self.screen, bus=BoundBus(self.bus, chosen.process.pid),
                                       clock=self.clock, sleep=self.sleep)
 
@@ -525,6 +607,8 @@ class LocalX11Backend(LocalBackend):
         return [w]
 
     def _send(self, piece: dict) -> None:
+        if self.monitor is not None:
+            self.monitor.expect(expected_events(piece))
         self.helper._post_one(piece)
 
     def _flush(self) -> None:
@@ -598,11 +682,18 @@ class LocalX11Backend(LocalBackend):
     # -- the seam
     def _capture(self, timeout: float) -> Frame:
         mod = helper()
+        reader = getattr(self.screen, "structure_serial", None)
         with self._guard():
+            first = reader() if callable(reader) else None
             before = self.view()
             data, w, h, fmt = self.screen.grab()
             after = self.view()
-        keep = after.keep if before.same(after) else ()      # the windows moved during the grab: nothing shown
+            last = reader() if callable(reader) else None
+        # The root window's pixels are the app's only where no other window was over it during the grab: the windows
+        # the same before and after, and no window mapped, moved or gone in between (a pop-up that came and went).
+        # Unknown: nothing shown (C11 #4).
+        steady = first is not None and first == last
+        keep = after.keep if before.same(after) and steady else ()
         rgb = bnd.mask_rgb(mod.to_rgb(data, w, h, fmt), w, h, keep)
         return Frame(mod.png(rgb, w, h), w, h)
 

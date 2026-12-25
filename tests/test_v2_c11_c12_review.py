@@ -308,3 +308,82 @@ def test_c12_13_the_first_pointer_move_of_the_person_pauses_scout():
     assert m.feed(person.InputEvent("move", clock(), own=True)) == person.IGNORE
     assert m.feed(person.InputEvent("move", clock())) == person.PAUSE and m.paused
     assert person.MOVES_TO_TAKE_OVER == 1
+
+
+# ===================================================================== C11 #5: the X server's word, never the client's
+def _xlib_res(monkeypatch):
+    import sys
+    import types
+    res = types.ModuleType("Xlib.ext.res")
+    res.extname, res.LocalClientPIDMask = "X-Resource", 2
+    monkeypatch.setitem(sys.modules, "Xlib", types.ModuleType("Xlib"))
+    monkeypatch.setitem(sys.modules, "Xlib.ext", types.ModuleType("Xlib.ext"))
+    monkeypatch.setitem(sys.modules, "Xlib.ext.res", res)
+    sys.modules["Xlib.ext"].res = res
+
+
+def test_c11_5_a_window_whose_claimed_pid_disagrees_with_x_resource_is_nobodys(monkeypatch):
+    from test_v2_c11 import _XDisplay, _XWin, _x11
+    from scout.computer import binding as bnd
+    _xlib_res(monkeypatch)
+    editor = _XWin(501, (0, 0, 800, 600), props={"_NET_WM_PID": [fl.EDITOR], "WM_STATE": [1]}, cls=("gedit", "Gedit"))
+    liar = _XWin(601, (600, 0, 680, 400), props={"_NET_WM_PID": [fl.EDITOR], "WM_STATE": [1]}, cls=("chat", "Chat"))
+    root = _XWin(1, (0, 0, 1280, 800), props={"_NET_ACTIVE_WINDOW": [501]}, children=[editor, liar])
+    display = _XDisplay(res_pids={501: fl.EDITOR, 601: fl.CHAT}, focus=liar)
+    x = _x11(root, display)
+    windows, front = x.snapshot()
+    assert [w.pid for w in windows] == [fl.EDITOR, None]                  # the chat says it is Gedit: unknown
+    v = bnd.view(bnd.Binding("Gedit", bnd.ProcessId(fl.EDITOR, "5000"), "app"), windows, front, fl.FakeProbe(),
+                 (0, 0, 1280, 800))
+    assert v.allows(100, 100) and not v.allows(700, 100)                  # its pixels are blacked out
+    assert x.input_focus_pid() == fl.CHAT                                 # and the keys go to the chat: refused
+    display.res_pids = None
+    assert x.input_focus_pid() is None and [w.pid for w in x.snapshot()[0]] == [None, None]
+
+
+def test_c11_5_without_x_resource_the_x11_desktop_is_not_used(monkeypatch):
+    from test_v2_c11 import _XDisplay, _XWin, _x11
+    _xlib_res(monkeypatch)
+    x = _x11(_XWin(1, (0, 0, 10, 10)), _XDisplay(res_pids=None))
+    assert x.has_res() is False
+    assert x.structure_serial() is None                    # not watching: frames are black, never guessed
+
+
+# ===================================================================== C11 #4: a pop-up that came and went
+def test_c11_4_a_window_mapped_and_gone_during_the_grab_blacks_out_the_frame():
+    from test_v2_c11 import pixel
+    b, screen, *_ = x11(drive=False)
+    assert pixel(b.capture(5.0).value.png, 100, 100) != (0, 0, 0)        # the app is shown
+    real = screen.grab
+
+    def grab():                                           # a chat pop-up maps over Gedit and unmaps: same snapshots
+        screen.changes += 2
+        return real()
+    screen.grab = grab
+    assert pixel(b.capture(5.0).value.png, 100, 100) == (0, 0, 0)
+    screen.grab = real
+    screen.structure_serial = None                        # a screen that cannot say: black too (fail closed)
+    assert pixel(b.capture(5.0).value.png, 100, 100) == (0, 0, 0)
+
+
+# ===================================================================== C11 #8: the person's XTest input
+def test_c11_8_xtest_events_scout_did_not_post_are_the_persons():
+    stops = []
+    b, screen, bus, source, probe, clock = x11(drive=True, on_stop=stops.append)
+    assert b.post([ev.MouseMove(50, 40), ev.Text("ab"), ev.Scroll(0, -2), ev.KeyDown("ctrl"), ev.KeyUp("ctrl")]).ok
+    assert not b.monitor.paused and b.monitor.own > 0                    # Scout's own posts: never a pause
+    clock.advance(1.0)
+    assert source.own("key_down") == person.PAUSE                        # a remote-control client's key: the person
+    clock.advance(0.2)
+    source.push_fn(person.InputEvent("key_down", clock(), escape=True, own=True))
+    clock.advance(0.2)
+    assert source.push_fn(person.InputEvent("key_down", clock(), escape=True, own=True)) == person.STOP
+    assert stops and "Escape pressed twice" in stops[0]
+
+
+# ===================================================================== C11 #10: no inventory of the person's apps
+def test_c11_10_a_failed_bind_names_only_the_app_asked_for():
+    b, *_ = fl.local_backend(app="missing")
+    r = b.connect()
+    assert not r.ok and "'missing'" in r.error
+    assert "Chat" not in r.error and "Gedit" not in r.error and "apps there" not in r.error

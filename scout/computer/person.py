@@ -35,6 +35,7 @@ ESC_SECONDS = 1.0              # Escape twice within this: the run stops (Freefa
 MOVES_TO_TAKE_OVER = 1         # pointer moves within MOVE_SECONDS that count as the person taking over: the first one
 MOVE_SECONDS = 0.25            # (Freefall's arbiter waits for three; on a person's own desktop their intent wins)
 WAIT_SECONDS = 60.0            # a computer_act turn waits at most this long for the person to be idle
+EXPECT_SECONDS = 0.5           # an event Scout announced (`expect`) counts as its own this long
 WAIT_POLL = 0.1
 
 KINDS = ("key_down", "key_up", "button_down", "button_up", "scroll", "move")
@@ -47,7 +48,7 @@ class InputEvent:
     kind: str                    # one of KINDS
     at: float                    # the monitor's clock (time.monotonic) when it was seen
     escape: bool = False         # a key_down of the Escape key
-    own: bool = False            # Scout's own event (an XTest device, Scout's tag): never the person's
+    own: bool = False            # by its source: Scout's (Scout's tag), or maybe Scout's (an XTest device: `expect`)
 
 
 class PersonMonitor:
@@ -69,13 +70,42 @@ class PersonMonitor:
         self._moves: list[float] = []
         self._lock = threading.Lock()
         self._closing = False
+        # X11 (C11 #8): an XTest device's events are Scout's only when Scout announced them (`expect`); a person's
+        # remote-control client posts through XTest too, and its events are the person's.
+        self.match_own = False
+        self._expected: list[tuple[str, float]] = []
         self.changed = threading.Event()           # set on every pause or stop (a waiting turn wakes)
+
+    # -- what the backend announces
+    def expect(self, kinds: list[str], seconds: float = EXPECT_SECONDS) -> None:
+        """Scout is about to post events of these kinds: as many events of each kind from the source's own device
+        count as Scout's for `seconds` (more, or later, are the person's)."""
+        until = self.clock() + seconds
+        with self._lock:
+            now = self.clock()
+            self._expected = [x for x in self._expected if x[1] >= now] + [(k, until) for k in kinds]
+
+    def _claimed(self, kind: str) -> bool:
+        now = self.clock()
+        self._expected = [x for x in self._expected if x[1] >= now]
+        for i, (k, _) in enumerate(self._expected):
+            if k == kind:
+                del self._expected[i]
+                return True
+        return False
 
     # -- what the source pushes
     def feed(self, e: InputEvent) -> str:
         if e.own:
-            self.own += 1
-            return IGNORE
+            if not self.match_own:
+                self.own += 1
+                return IGNORE
+            with self._lock:
+                claimed = self._claimed(e.kind) or e.kind in ("key_up", "button_up")
+            if claimed:
+                self.own += 1
+                return IGNORE
+            e = InputEvent(e.kind, e.at, escape=e.escape)      # an XTest event Scout did not post: the person's
         if e.kind not in KINDS:
             return IGNORE
         with self._lock:
