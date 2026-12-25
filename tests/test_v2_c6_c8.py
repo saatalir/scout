@@ -937,7 +937,7 @@ def test_the_desktop_eval_task_is_its_own_phase_and_its_check_reads_the_file_the
 
 
 def test_a_kept_desktop_is_found_again_with_its_own_tunnel_and_removed_at_the_end(vm):
-    """Desktop.keep / Desktop.adopt on the fake VM: the container by desktop-list, the live view's tunnel the same
+    """Desktop.keep / Desktop.adopt on the fake VM: the container by its full ID, the live view's tunnel the same
     process (pid and start time) while it runs; stop removes both."""
     from scout import desktop as dmod
     from test_desktop import profile
@@ -1089,13 +1089,13 @@ def test_release_kept_stops_only_its_container_and_verified_tunnel(monkeypatch):
     monkeypatch.setattr(desktop.Desktop, "helper", lambda self, *args, **kw: calls.append(args))
     monkeypatch.setattr(liveness, "process_start", lambda pid: "original")
     monkeypatch.setattr(os, "kill", lambda pid, sig: calls.append((pid, sig)))
-    kept = {"name": "task", "profile": "fake", "tunnel_pid": 222, "tunnel_started": "original"}
+    kept = {"name": "task", "profile": "fake", "info": {"container_id": "a" * 64}, "tunnel_pid": 222, "tunnel_started": "original"}
     desktop.Desktop.release_kept("task", kept)
-    assert calls == [("desktop-stop", "task"), (222, signal.SIGTERM)]
+    assert calls == [("desktop-stop", "task", "--container-id", "a" * 64), (222, signal.SIGTERM)]
     calls.clear()
     monkeypatch.setattr(liveness, "process_start", lambda pid: "different")
     desktop.Desktop.release_kept("task", kept)
-    assert calls == [("desktop-stop", "task")]
+    assert calls == [("desktop-stop", "task", "--container-id", "a" * 64)]
     with pytest.raises(ValueError):
         desktop.Desktop.release_kept("other", kept)
     assert len(calls) == 1
@@ -1114,3 +1114,63 @@ def test_gate_feedback_and_question_titles_stay_inside_screen_markers():
         assert "<|system|>" not in text
     s.act('done "checked"')
     assert pr.screen(desk.front) in _text_of(llm.asked[-1][1])
+
+
+@pytest.mark.parametrize("block", ["final capture", "replacement start", "first screen"])
+@pytest.mark.parametrize("cleanup", [False, True])
+def test_timed_out_capture_cannot_reopen_after_timeout_or_cleanup(monkeypatch, block, cleanup):
+    import threading
+    from scout.resilience import DeadlineExceeded
+    from timing import SLOW, wait_for
+
+    agent, _, _ = scout([], [Desk(NEW), Desk(NEW)])
+    agent._desktop_call("desktop_open", {"url": "https://example.org/"})
+    entered, release = threading.Event(), threading.Event()
+
+    def stall():
+        entered.set()
+        assert release.wait(10 * SLOW)
+
+    def lost(*args, **kwargs):
+        if block == "final capture":
+            stall()
+        raise lp.DesktopLost("capture failed")
+
+    def start(self, url):
+        stall()
+        return {}
+
+    monkeypatch.setattr(agent._computer, "observe", lost)
+    if block == "first screen":
+        prepare = agent._start_computer
+
+        def stall_first(d):
+            ready = prepare(d)
+            stall()
+            return ready
+
+        monkeypatch.setattr(agent, "_start_computer", stall_first)
+    else:
+        monkeypatch.setattr(FakeDesktop, "start", start)
+    try:
+        with pytest.raises(DeadlineExceeded):
+            agent._run_tool(0.5 * SLOW, None, "computer_act", {"commands": "press #1"})
+        assert entered.is_set()
+        if block == "first screen":
+            assert agent._desktop is agent._computer is None
+            agent._hand_over({"reason": "need help"})
+            saved = TaskRecord.load(agent.rec.id)
+            assert "desktop" not in saved.state and not saved.state["handed_over"]["live_view"]
+            assert FakeDesktop.made[-1].live_view not in saved.report
+        if cleanup:
+            agent._run_ended = True
+            agent._close_desktop()
+    finally:
+        release.set()
+    wait_for(lambda: not agent._desktop_worker.locked())
+    assert len(FakeDesktop.made) == (1 if block == "final capture" else 2)
+    if not cleanup and block == "final capture":
+        assert agent._desktop is FakeDesktop.made[0]  # the timed-out worker left it to the run
+        agent._close_desktop()
+    assert all(d.stopped for d in FakeDesktop.made)
+    assert agent._desktop is agent._computer is None and "desktop" not in agent.rec.state

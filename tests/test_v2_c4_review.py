@@ -570,14 +570,14 @@ def test_inspection_build_and_start_use_the_tag_the_vm_runs(vm, monkeypatch):
             return {"ok": True, "image": "custom-desktop"}                     # SCOUT_DESKTOP_IMAGE there
         if args[0] == "desktop-start":
             assert (vm.state / "image.custom-desktop").exists(), "started before its image was built"
-            return {"ok": True, "view_port": 6100, "width": 1280, "height": 800}
+            return {"ok": True, "container_id": "a" * 64, "view_port": 6100, "width": 1280, "height": 800}
         return {"ok": True}
     monkeypatch.setattr(hosts, "run_helper", run_helper)
     monkeypatch.setattr(desktop.Desktop, "_open_tunnel", lambda self, local=None: None)
     d = desktop.Desktop(_profile(vm), "t1", notify=lambda s: None)
     d.start("https://example.org/")
     assert desktop.image_state(vm.host, image="custom-desktop")[0] == "current"
-    assert [a[0] for a in asked] == ["version", "desktop-stop", "desktop-start"]
+    assert [a[0] for a in asked] == ["version", "desktop-start"]
     assert json.loads(desktop_builds(vm)[-1])[desktop_builds_tag(vm)] == "custom-desktop"
 
 
@@ -667,7 +667,7 @@ def test_the_start_makes_nothing_once_cancelled(vm, monkeypatch):
         calls.append(args[0])
         if args[0] == "desktop-start":
             gave_up.set()                                                      # the caller's time ran out now
-            return {"ok": True, "view_port": 6100, "width": 1280, "height": 800}
+            return {"ok": True, "container_id": "a" * 64, "view_port": 6100, "width": 1280, "height": 800}
         return {"ok": True, "image": "scout-desktop"}
     monkeypatch.setattr(hosts, "run_helper", run_helper)
     monkeypatch.setattr(desktop, "ensure_image", lambda *a, **kw: "current")
@@ -676,7 +676,7 @@ def test_the_start_makes_nothing_once_cancelled(vm, monkeypatch):
     d.cancelled = gave_up.is_set
     with pytest.raises(desktop.DesktopCancelled):
         d.start("https://example.org/")
-    assert calls == ["version", "desktop-stop", "desktop-start", "desktop-stop"]   # made, then removed
+    assert calls == ["version", "desktop-start", "desktop-stop"]   # made, then removed
     calls.clear()
     with pytest.raises(desktop.DesktopCancelled):
         d.start("https://example.org/")

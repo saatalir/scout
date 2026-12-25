@@ -37,6 +37,7 @@ import io
 import json
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import sys
@@ -317,6 +318,8 @@ def _write_atomic(p: Path, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
         os.replace(tmp, p)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
@@ -326,9 +329,13 @@ def _write_atomic(p: Path, text: str) -> None:
 def _read_state() -> dict:
     try:
         raw = json.loads(home_path(STATE_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return {}
-    return raw if isinstance(raw, dict) else {}
+    except (OSError, ValueError) as e:
+        raise VmError("cannot read vms.json; preserve and inspect the VM inventory before repair") from e
+    if not isinstance(raw, dict):
+        raise VmError("invalid vms.json; preserve and inspect the VM inventory before repair")
+    return raw
 
 
 def _update_state(change: Callable[[dict], None]) -> None:
@@ -396,7 +403,7 @@ def known_hosts_path() -> Path:
 def _known_lines() -> list[str]:
     try:
         return known_hosts_path().read_text(encoding="utf-8").splitlines()
-    except OSError:
+    except FileNotFoundError:
         return []
 
 
@@ -440,17 +447,39 @@ def fingerprint(pub: str) -> str:
 
 
 def known_hosts_opts(address: str | None) -> list[str]:
-    """`-o UserKnownHostsFile=<the user's files> <Scout's>` when Scout recorded a key for this address; else none (the
-    user's ssh_config decides, as before). Never raises."""
+    """Only Scout's pin may grant access. Keep revocations from the default OpenSSH files."""
+    from .config import HomeError
     if not address:
         return []
     try:
         if known_key(address) is None:
             return []
-        files = ["~/.ssh/known_hosts", "~/.ssh/known_hosts2", str(known_hosts_path())]
-    except Exception:  # noqa: BLE001 - no SCOUT_HOME, an unreadable file: the user's files as before
-        return []
-    return ["-o", "UserKnownHostsFile=" + " ".join(f'"{f}"' if " " in f else f for f in files)]
+        trusted, revoked = _pin_files()
+    except (OSError, UnicodeError, HomeError):
+        # Doctor diagnoses SCOUT_HOME separately. An unreadable pin must never enable another trust source.
+        trusted = revoked = "none"
+    return ["-o", "HostKeyAlias=" + address, "-o", "UserKnownHostsFile=" + trusted,
+            "-o", "GlobalKnownHostsFile=" + revoked, "-o", "KnownHostsCommand=none",
+            "-o", "VerifyHostKeyDNS=no", "-o", "UpdateHostKeys=no", "-o", "ControlPath=none"]
+
+
+def _pin_files() -> tuple[str, str]:
+    revoked = []
+    for base in (Path.home() / ".ssh/known_hosts", Path("/etc/ssh/ssh_known_hosts")):
+        for path in (base, Path(str(base) + "2")):
+            try:
+                lines = path.read_bytes().splitlines()
+            except FileNotFoundError:
+                continue
+            revoked.extend(line.decode() for line in lines if line.split()[:1] == [b"@revoked"])
+    deny = home_path("known_hosts.revoked")
+    with _locked(deny):
+        _write_atomic(deny, "".join(line + "\n" for line in revoked))
+
+    def quoted(path: Path) -> str:
+        return f'"{path}"' if " " in str(path) else str(path)
+
+    return quoted(known_hosts_path()), quoted(deny)
 
 
 def generate_host_key(vm: str) -> tuple[str, str]:
@@ -463,8 +492,9 @@ def generate_host_key(vm: str) -> tuple[str, str]:
     os.chmod(folder.parent, 0o700)
     os.chmod(folder, 0o700)
     key = folder / "ssh_host_ed25519_key"
-    for f in (key, key.with_suffix(".pub")):
-        f.unlink(missing_ok=True)
+    if key.exists() or key.with_suffix(".pub").exists():
+        # Keep recovery keys together with the retained OS disks.
+        key = Path(tempfile.mkdtemp(dir=folder, prefix="generation-")) / key.name
     r = subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"scout-vm-{vm}", "-f", str(key)],
                        stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     if r.returncode != 0:
@@ -475,6 +505,49 @@ def generate_host_key(vm: str) -> tuple[str, str]:
 
 
 # -- live tasks --------------------------------------------------------------------------------------------------
+
+@contextmanager
+def use_lease(*, maintenance: bool = False) -> Iterator[None]:
+    """Every live task can use the browser VM. Share its lease until run.json is removed."""
+    from .config import scout_home
+    home = scout_home()
+    fd = os.open(home / "browser-vm.use.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, (fcntl.LOCK_EX if maintenance else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise VmError("VM maintenance or a task holds the browser VM lease; retry after it ends") from None
+        if not maintenance and any(home.glob("vm-*.pending")):
+            raise VmError("VM maintenance has not finished; run python -m scout vm repair")
+        yield
+    finally:
+        os.close(fd)
+
+
+def _pending(c: Context) -> Path:
+    return home_path(f"vm-{c.spec.name}.pending")
+
+
+def _reconcile(c: Context) -> None:
+    """A client's timeout does not stop guest-exec or a detached systemd unit."""
+    p = _pending(c)
+    inventory = _read_state()
+    recovery = inventory.get("rebuilds", {}).get(c.spec.name)
+    if not p.exists() and not recovery and not inventory.get("pending_seeds", {}).get(c.spec.name):
+        return
+    with use_lease(maintenance=True):
+        if live_tasks():
+            raise VmError("live tasks use the VM; waiting to reconcile maintenance")
+        if not recovery and p.exists() and p.read_text() in ("move-home", "run-setup", "rebuild", "bootstrap-agent"):
+            if c.state() == "running":
+                f = c.facts()
+                if not f or f.moving or f.setup.startswith("running") or f.cloud_init == "running":
+                    raise VmError("guest work still running or unverified; run vm repair again when it ends")
+        if recovery:
+            _rollback(c, recovery)
+        _clean_seed(c)
+        p.unlink(missing_ok=True)
+
 
 def live_tasks() -> list[str]:
     """The tasks whose run is live (run.json alive, liveness), or may be (a run.json written on another host): a VM
@@ -551,27 +624,83 @@ def helper_sha() -> str:
 
 # Every script's first line names it: `# scout-guest: <name>` (the test fake reads that line). Each is idempotent.
 DATA_MOUNT = r"""#!/bin/sh
-# scout-data-disk: mount Scout's data disk (label scout-data) and what lives on it: /home/<user> (profiles, sign-ins,
-# podman storage with its secrets) and /var/lib/tailscale (the tailnet identity). Every boot; idempotent.
+# scout-data-disk: run at boot and during the final switch. Never accept a label alone.
+set -eu
 m=/var/lib/scout-data
-dev=$(blkid -L scout-data 2>/dev/null) || exit 0
+dev=$(readlink -e /dev/disk/by-id/virtio-scout-data)
+[ -b "$dev" ]
 mkdir -p "$m"
-mountpoint -q "$m" || mount "$dev" "$m" || exit 0
-grep -q '^LABEL=scout-data ' /etc/fstab || echo "LABEL=scout-data $m ext4 defaults,nofail 0 2" >> /etc/fstab
-if [ -f "$m/user" ]; then
-  read -r u uid gid < "$m/user"
-  getent group "$u" >/dev/null 2>&1 || groupadd --gid "$gid" "$u"
-  id "$u" >/dev/null 2>&1 || useradd --uid "$uid" --gid "$gid" --no-create-home --home-dir "/home/$u" --shell /bin/bash "$u"
-  grep -q " /home/$u none bind" /etc/fstab || echo "$m/home /home/$u none bind,nofail,x-systemd.requires-mounts-for=$m 0 0" >> /etc/fstab
-  mkdir -p "/home/$u"
-  mountpoint -q "/home/$u" || mount "/home/$u"
-fi
-if [ -d "$m/tailscale" ]; then
-  grep -q ' /var/lib/tailscale none bind' /etc/fstab || echo "$m/tailscale /var/lib/tailscale none bind,nofail,x-systemd.requires-mounts-for=$m 0 0" >> /etc/fstab
-  mkdir -p /var/lib/tailscale
-  mountpoint -q /var/lib/tailscale || mount /var/lib/tailscale
-fi
-exit 0
+mountpoint -q "$m" || mount "$dev" "$m"
+[ "$(findmnt -rn -o SOURCE -M "$m")" = "$dev" ]
+[ -f "$m/complete" ] || [ "${1:-}" = switching ]
+read -r u uid gid < "$m/user"
+getent group "$u" >/dev/null || groupadd --gid "$gid" "$u"
+id "$u" >/dev/null 2>&1 || useradd --uid "$uid" --gid "$gid" --no-create-home --home-dir "/home/$u" --shell /bin/bash "$u"
+[ "$(id -u "$u")" = "$uid" ] && [ "$(id -g "$u")" = "$gid" ] || exit 4
+# Restore only this user's ranges. A conflict with another account needs manual resolution.
+python3 - "$m" "$u" <<'PYMAP'
+import os, sys, tempfile
+from pathlib import Path
+m, user = sys.argv[1:]
+for name in ("subuid", "subgid"):
+    path = Path("/etc") / name
+    saved = (Path(m) / name).read_text().splitlines()
+    current = path.read_text().splitlines() if path.exists() else []
+    others = [line for line in current if not line.startswith(user + ":")]
+    def span(line):
+        owner, start, count = line.split(":")
+        return int(start), int(start) + int(count)
+    for line in saved:
+        a, b = span(line)
+        if not line.startswith(user + ":") or a < 1 or b <= a:
+            sys.exit(4)
+        for other in others:
+            if other and not other.startswith("#"):
+                c, d = span(other)
+                if a < d and c < b:
+                    sys.exit(4)
+    if saved != [line for line in current if line.startswith(user + ":")]:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+            f.writelines(line + "\n" for line in others + saved)
+            os.fchmod(f.fileno(), 0o644)
+        os.replace(f.name, path)
+PYMAP
+grep -q " $m " /etc/fstab || echo "/dev/disk/by-id/virtio-scout-data $m ext4 defaults 0 2" >> /etc/fstab
+bind() {
+  [ -d "$m/$1" ]
+  mkdir -p "$2"
+  grep -q " $2 none bind" /etc/fstab || echo "$m/$1 $2 none bind,x-systemd.requires-mounts-for=$m 0 0" >> /etc/fstab
+  mountpoint -q "$2" || mount --bind "$m/$1" "$2"
+  [ "$(findmnt -rn -o SOURCE -M "$2")" = "$dev[/$1]" ]
+}
+bind home "/home/$u"
+bind tailscale /var/lib/tailscale
+cat > /usr/local/sbin/scout-check-mounts <<'CHECK'
+#!/bin/sh
+set -eu
+m=/var/lib/scout-data
+dev=$(readlink -e /dev/disk/by-id/virtio-scout-data)
+[ "$(findmnt -rn -o SOURCE -M "$m")" = "$dev" ]
+[ -f "$m/complete" ]
+read -r u uid gid < "$m/user"
+[ "$(findmnt -rn -o SOURCE -M "/home/$u")" = "$dev[/home]" ]
+[ "$(findmnt -rn -o SOURCE -M /var/lib/tailscale)" = "$dev[/tailscale]" ]
+[ "$(id -u "$u")" = "$uid" ]
+[ "$(id -g "$u")" = "$gid" ]
+for name in subuid subgid; do
+  [ -f "$m/$name" ]
+  [ "$(grep "^$u:" "/etc/$name")" = "$(cat "$m/$name")" ]
+done
+CHECK
+chmod 0755 /usr/local/sbin/scout-check-mounts
+for service in tailscaled scout-xvfb scout-wm scout-vnc scout-novnc "user@$uid"; do
+  dir="/etc/systemd/system/$service.service.d"
+  mkdir -p "$dir"
+  printf '[Unit]\nRequiresMountsFor=%s /home/%s /var/lib/tailscale\n' "$m" "$u" > "$dir/scout-data.conf"
+  printf '[Service]\nExecStartPre=+/usr/local/sbin/scout-check-mounts\n' >> "$dir/scout-data.conf"
+done
+systemctl daemon-reload
+touch /run/scout-mounted
 """
 
 GUEST_SCRIPTS: dict[str, str] = {
@@ -588,7 +717,17 @@ done
 for s in $svcs; do echo "service=$s=$(systemctl is-active "$s" 2>/dev/null)"; done
 echo "home_source=$(findmnt -n -o SOURCE --target "$h" 2>/dev/null)"
 echo "data_label=$(blkid -L scout-data 2>/dev/null)"
-echo "data_disk=$(readlink -f /dev/disk/by-id/virtio-scout-data 2>/dev/null)"
+dev=$(readlink -e /dev/disk/by-id/virtio-scout-data 2>/dev/null)
+echo "data_disk=$dev"
+m=/var/lib/scout-data
+if [ -n "$dev" ] && [ "$(findmnt -rn -o SOURCE -M "$m")" = "$dev" ] &&
+   [ "$(findmnt -rn -o SOURCE -M "$h")" = "$dev[/home]" ] &&
+   [ "$(findmnt -rn -o SOURCE -M /var/lib/tailscale)" = "$dev[/tailscale]" ] &&
+   [ -f "$m/complete" ] && [ "$(cat "$m/user")" = "$u $(id -u "$u") $(id -g "$u")" ] &&
+   [ -f "$m/subuid" ] && [ -f "$m/subgid" ] &&
+   [ "$(grep "^$u:" /etc/subuid)" = "$(cat "$m/subuid")" ] &&
+   [ "$(grep "^$u:" /etc/subgid)" = "$(cat "$m/subgid")" ]; then echo verified=yes; fi
+[ ! -e /run/scout-move.lock ] || flock -n /run/scout-move.lock true || echo moving=yes
 if [ -f /etc/ssh/ssh_host_ed25519_key.pub ]; then echo "hostkey=$(cut -d' ' -f1,2 /etc/ssh/ssh_host_ed25519_key.pub)"; else echo hostkey=; fi
 s=$(cat /var/lib/scout-setup/state 2>/dev/null || echo none)
 case "$s" in running*) systemctl is-active --quiet scout-setup || s="interrupted ${s#running }";; esac
@@ -627,8 +766,8 @@ base=/var/lib/scout-setup
 case "$(cat "$base/state" 2>/dev/null || true)" in running*) if systemctl is-active --quiet scout-setup; then echo already; exit 0; fi;; esac
 got=$(sha256sum "$base/incoming.tar" | cut -d' ' -f1)
 [ "$got" = "$hash" ] || { echo "the setup files' sha256 differs ($got)" >&2; exit 3; }
-d="$base/$hash"
-rm -rf "$d"; mkdir -p "$d"; chmod 0700 "$base" "$d"
+d=$(mktemp -d "$base/$hash.XXXXXX")
+chmod 0700 "$base" "$d"
 tar -x -C "$d" -f "$base/incoming.tar"
 cat > "$d/run.sh" <<'EOF'
 #!/bin/sh
@@ -646,44 +785,101 @@ echo started
 s=$(cat /var/lib/scout-setup/state 2>/dev/null || echo none)
 case "$s" in running*) systemctl is-active --quiet scout-setup || s="interrupted ${s#running }";; esac
 echo "setup=$s"
-tail -n 15 /var/lib/scout-setup/setup.log 2>/dev/null | sed 's/^/log:/'
 exit 0
 """,
     "move-home": r"""# scout-guest: move-home
 set -eu
-u=$1
+exec 9>/run/scout-move.lock
+flock -n 9
+u=$1; fresh=$2
 m=/var/lib/scout-data
-dev=$(readlink -f /dev/disk/by-id/virtio-scout-data 2>/dev/null || true)
-[ -b "$dev" ] || { echo "no data disk (virtio serial scout-data) in the VM" >&2; exit 3; }
-h=$(getent passwd "$u" | cut -d: -f6); [ -n "$h" ] || { echo "no user $u" >&2; exit 3; }
-if findmnt -n -o SOURCE --target "$h" | grep -q "^$dev"; then echo already; exit 0; fi
+dev=$(readlink -e /dev/disk/by-id/virtio-scout-data)
+[ -b "$dev" ]
+h=$(getent passwd "$u" | cut -d: -f6)
+[ "$h" = "/home/$u" ]
+[ ! -e "$h.before-data-disk" ] || { echo "legacy backup present; inspect both copies" >&2; exit 4; }
 cat > /usr/local/sbin/scout-data-disk; chmod 0755 /usr/local/sbin/scout-data-disk
-blkid "$dev" >/dev/null 2>&1 || mkfs.ext4 -q -L scout-data "$dev"
-mkdir -p "$m"; mountpoint -q "$m" || mount "$dev" "$m"
-listing() { (cd "$1" && find . \( -type d -printf '%p %m %U %G d\n' \) -o -printf '%p %s %m %U %G %y\n' | LC_ALL=C sort | sha256sum | cut -d' ' -f1); }
-# nothing of the user may write while its files move: its services and every process of it stop
-systemctl stop scout-novnc scout-vnc scout-wm scout-xvfb >/dev/null 2>&1 || true
-loginctl terminate-user "$u" >/dev/null 2>&1 || true
-pkill -KILL -u "$u" >/dev/null 2>&1 || true
-sleep 1
-ts=no; if systemctl is-active --quiet tailscaled; then ts=yes; systemctl stop tailscaled; fi
-rm -rf "$m/home" "$m/tailscale"; mkdir -p "$m/home" "$m/tailscale"; chmod 0700 "$m/tailscale"
-cp -a "$h/." "$m/home/"
-[ -d /var/lib/tailscale ] && cp -a /var/lib/tailscale/. "$m/tailscale/"
-a=$(listing "$h"); b=$(listing "$m/home")
-if [ "$a" != "$b" ]; then echo "the copy of $h differs from it: nothing was switched" >&2; [ $ts = yes ] && systemctl start tailscaled; exit 4; fi
-echo "$u $(id -u "$u") $(id -g "$u")" > "$m/user"
-mv "$h" "$h.before-data-disk"
-mkdir -p /var/lib/tailscale.before-data-disk; [ -d /var/lib/tailscale ] && cp -a /var/lib/tailscale/. /var/lib/tailscale.before-data-disk/
-/usr/local/sbin/scout-data-disk
-c=$(listing "$h")
-if [ "$c" != "$a" ]; then
-  umount "$h" 2>/dev/null || true; rmdir "$h" 2>/dev/null || true; mv "$h.before-data-disk" "$h"
-  sed -i "\| $h none bind|d" /etc/fstab; rm -f "$m/user"
-  echo "the mounted copy of $h differs: the old one is back" >&2; [ $ts = yes ] && systemctl start tailscaled; exit 5
+if [ "$fresh" = resume ]; then
+  # The same file can acquire data without changing identity. Require every logical byte to be zero.
+  if [ "$(blkid -s LABEL -o value "$dev" || true)" = scout-data ]; then
+    fresh=no
+  else
+    size=$(blockdev --getsize64 "$dev")
+    [ "$size" -gt 0 ] && cmp -s -n "$size" "$dev" /dev/zero || exit 4
+    fresh=yes
+  fi
 fi
-rm -rf "$h.before-data-disk" /var/lib/tailscale.before-data-disk
-[ $ts = yes ] && systemctl start tailscaled
+if [ "$fresh" = yes ]; then
+  [ -z "$(wipefs -n -o TYPE --noheadings "$dev" || echo unknown)" ]
+  mkfs.ext4 -q -L scout-data "$dev"
+fi
+[ "$(blkid -s LABEL -o value "$dev")" = scout-data ]
+mkdir -p "$m"; mountpoint -q "$m" || mount "$dev" "$m"
+[ "$(findmnt -rn -o SOURCE -M "$m")" = "$dev" ]
+ts=/var/lib/tailscale
+# Compare metadata inside the guest, including symlinks and special files. No secret contents leave the copy.
+compare() {
+  python3 - "$1" "$2" <<'PYCOMPARE'
+import os, stat, sys
+def tree(root):
+    def visit(path):
+        st = os.lstat(path)
+        yield (os.path.relpath(path, root), st.st_mode, st.st_uid, st.st_gid,
+               st.st_size if stat.S_ISREG(st.st_mode) else None,
+               os.readlink(path) if stat.S_ISLNK(st.st_mode) else None)
+        if stat.S_ISDIR(st.st_mode):
+            for name in sorted(os.listdir(path)):
+                yield from visit(os.path.join(path, name))
+    return visit(root)
+from itertools import zip_longest
+if any(a != b for a, b in zip_longest(tree(sys.argv[1]), tree(sys.argv[2]))):
+    sys.exit(4)
+PYCOMPARE
+}
+both_mounted() {
+  [ "$(findmnt -rn -o SOURCE -M "$h")" = "$dev[/home]" ] &&
+  [ "$(findmnt -rn -o SOURCE -M "$ts")" = "$dev[/tailscale]" ]
+}
+if [ -f "$m/complete" ]; then
+  /usr/local/sbin/scout-data-disk
+  both_mounted
+  exit 0
+fi
+# Existing pre-marker installations may only be adopted with both binds already proven.
+if both_mounted; then
+  [ "$(cat "$m/user")" = "$u $(id -u "$u") $(id -g "$u")" ]
+elif [ ! -f "$m/staged" ]; then
+  [ "$fresh" = yes ] || { echo "unverified disk; preserve both copies" >&2; exit 4; }
+  [ -d "$h" ] && [ ! -e "$m/home" ] && [ ! -e "$m/tailscale" ] || exit 4
+  systemctl stop scout-novnc scout-vnc scout-wm scout-xvfb >/dev/null 2>&1 || true
+  loginctl terminate-user "$u" >/dev/null 2>&1 || true
+  pkill -KILL -u "$u" >/dev/null 2>&1 || true
+  if systemctl is-active --quiet tailscaled; then systemctl stop tailscaled; touch "$m/restart-ts"; fi
+  if [ ! -d "$ts" ]; then mkdir -m 0700 "$ts"; fi
+  cp -a "$h" "$m/home"
+  cp -a "$ts" "$m/tailscale"
+  compare "$h" "$m/home" >/dev/null
+  compare "$ts" "$m/tailscale" >/dev/null
+  echo "$u $(id -u "$u") $(id -g "$u")" > "$m/user"
+  sync
+  touch "$m/staged"
+fi
+# A retry never overwrites a staged tree or hides new writes on the OS disk.
+verify() {
+  if ! mountpoint -q "$1"; then compare "$1" "$m/$2" >/dev/null; fi
+}
+verify "$h" home
+verify "$ts" tailscale
+for name in subuid subgid; do
+  awk -F: -v u="$u" '$1 == u' "/etc/$name" > "$m/$name.new"
+  if [ -f "$m/$name" ]; then cmp "$m/$name.new" "$m/$name"; else mv "$m/$name.new" "$m/$name"; fi
+done
+/usr/local/sbin/scout-data-disk switching
+both_mounted
+sync
+touch "$m/complete"
+sync
+[ ! -f "$m/restart-ts" ] || systemctl start tailscaled
 loginctl enable-linger "$u" >/dev/null 2>&1 || true
 systemctl start scout-xvfb scout-wm scout-vnc scout-novnc >/dev/null 2>&1 || true
 echo moved
@@ -707,6 +903,8 @@ class Facts:
     helpers: dict[str, str] = field(default_factory=dict)
     packages: dict[str, bool] = field(default_factory=dict)
     services: dict[str, str] = field(default_factory=dict)
+    verified: bool = False
+    moving: bool = False
     home_source: str = ""
     data_label: str = ""
     data_disk: str = ""
@@ -717,8 +915,7 @@ class Facts:
 
     @property
     def home_on_data(self) -> bool:
-        dev = self.data_label or self.data_disk
-        return bool(dev) and self.home_source.startswith(dev)
+        return self.verified and bool(self.data_disk) and self.home_source == self.data_disk + "[/home]"
 
 
 def parse_facts(text: str) -> Facts:
@@ -727,6 +924,8 @@ def parse_facts(text: str) -> Facts:
         key, _, value = line.partition("=")
         if key == "user":
             f.user = value == "yes"
+        elif key in ("verified", "moving"):
+            setattr(f, key, value == "yes")
         elif key == "authorized":
             f.authorized = value == "yes"
         elif key == "helper":
@@ -838,6 +1037,8 @@ class Context:
             code, out, err = self.guest("facts", [self.spec.user, " ".join(self.pubkey().split()[:2]),
                                                   " ".join(SETUP_PACKAGES), " ".join(SETUP_SERVICES)],
                                         timeout=FACTS_SECONDS)
+            if code:
+                raise VmError(f"guest facts failed (exit {code})")
             return parse_facts(out.decode(errors="replace"))
         return self.memo("facts", make)
 
@@ -975,6 +1176,8 @@ def _p_setup(c: Context) -> Finding:
     stopped = [s for s in SETUP_SERVICES if f.services.get(s) != "active"]
     want = setup_hash(c.pubkey())
     parts = f.setup.split()
+    if parts[:1] == ["done"] and (len(parts) != 3 or not parts[1].isdigit() or not SHA_RE.fullmatch(parts[2])):
+        return Finding(DRIFTED, "invalid setup.sh completion status", "run-setup")
     ran = parts[2] if len(parts) >= 3 and parts[0] == "done" else ""
     problems = []
     if missing:
@@ -996,15 +1199,47 @@ def _p_setup(c: Context) -> Finding:
     return Finding(OK, f"setup.sh's packages and services are there (files {want[:12]})")
 
 
+def _attached(c: Context) -> bool:
+    """Require one unambiguous binding in every definition before using the guest's serial."""
+    s, lv = c.spec, c.backend
+    path = lv.vol_path(s.pool, s.data_volume)
+    bindings = []
+    for info in _definitions(lv, s.domain):
+        disks = [d for d in info.disks if d.serial == "scout-data" or
+                 d.source in (path, f"{s.pool}/{s.data_volume}")]
+        if not disks:
+            bindings.append(None)
+            continue
+        d = disks[0]
+        if (len(disks) != 1 or d.serial != "scout-data" or d.device != "disk" or not path or
+                d.source not in (path, f"{s.pool}/{s.data_volume}")):
+            raise VmError(f"unverified data disk {d.source.rpartition('/')[2]} in {s.domain}; expected "
+                          f"{s.pool}/{s.data_volume}. Preserve both copies and check the disk definitions")
+        bindings.append(d.target)
+    if len(set(bindings)) != 1:
+        raise VmError("live and persistent data disk definitions differ; preserve both copies")
+    return bindings[0] is not None
+
+
+def _definitions(lv: Any, domain: str) -> list[DomainInfo]:
+    infos = [lv.info(domain)]
+    if lv.state(domain) != "shut off":
+        infos.append(lv.info(domain, live=True))
+    return infos
+
+
 def _p_data_disk(c: Context) -> Finding:
     f = c.facts()
     if f is None:
         return Finding(UNKNOWN, "the guest agent does not answer")
-    if f.home_on_data:
+    attached = _attached(c)
+    if not attached and (f.data_disk or f.data_label):
+        return Finding(UNKNOWN, "guest sees a data disk missing from the domain definition; preserve both copies")
+    if attached and f.home_on_data:
         return Finding(OK, f"/home/{c.spec.user} is on the data disk")
     disk = c.info().data_disk()
-    where = "the domain has a data disk, unused" if disk else "the domain has no data disk"
-    return Finding(DRIFTED, f"/home/{c.spec.user} is on the OS disk ({where})", "move-home")
+    where = "data migration or mount verification incomplete" if disk else "the domain has no data disk"
+    return Finding(DRIFTED, f"/home/{c.spec.user} and Tailscale need checking ({where})", "move-home")
 
 
 def _scout_port(port: int) -> bool:
@@ -1138,7 +1373,7 @@ def _r_record_host_key(c: Context, why: str) -> str:
 def _r_install_key(c: Context, why: str) -> str:
     code, out, err = c.guest("install-key", [c.spec.user, c.pubkey()])
     if code != 0:
-        raise VmError(f"installing Scout's key failed (exit {code}: {scrub(err.decode(errors='replace'), 200)})")
+        raise VmError(f"installing Scout's key failed (exit {code})")
     return f"Scout's public key is in {c.spec.user}'s authorized_keys"
 
 
@@ -1176,48 +1411,85 @@ def copy_in(c: Context, data: bytes, dest: str, mode: str = "0600") -> None:
         code, _, err = c.guest("put", [dest, "first" if n == 0 else "more", sha if last else "-", mode],
                                data=chunk)
         if code != 0:
-            raise VmError(f"copying {dest} into the VM failed (exit {code}: {scrub(err.decode(errors='replace'), 200)})")
+            raise VmError(f"copying {dest} into the VM failed (exit {code})")
 
 
 def _r_run_setup(c: Context, why: str) -> str:
     """setup.sh as root through the agent: the files of §5.4 copied in first (their tar's sha256 checked there), run
     detached in the guest (systemd-run), followed until it ends or the time is up."""
     f = c.facts()
+    if (_attached(c) or (f and (f.data_disk or f.data_label))) and (not f or not f.home_on_data):
+        raise VmError("setup blocked until both data mounts and subordinate ID mappings are verified")
     want = setup_hash(c.pubkey())
     if f is None or not f.setup.startswith("running"):
         copy_in(c, setup_tar(c.pubkey()), "/var/lib/scout-setup/incoming.tar")
+        c.flags["guest_pending"] = True
         code, out, err = c.guest("setup-start", [want])
         if code != 0:
-            raise VmError(f"setup.sh could not start (exit {code}: {scrub(err.decode(errors='replace'), 200)})")
+            raise VmError(f"setup.sh could not start (exit {code})")
         c.notify(f"vm {c.spec.name}: setup.sh runs as root in the VM (packages, Brave, podman, the desktop image); "
                  "a first run takes 10 to 20 minutes")
+    c.flags["guest_pending"] = True
     end = c.clock() + c.limit(SETUP_SECONDS)
     while True:
         code, out, _ = c.guest("setup-status", [])
         text = out.decode(errors="replace")
         state = next((ln[6:] for ln in text.splitlines() if ln.startswith("setup=")), "none")
         if state.startswith("done"):
+            c.flags["guest_pending"] = False
             parts = state.split()
             if parts[1:2] != ["0"]:
-                tail = [ln[4:] for ln in text.splitlines() if ln.startswith("log:")][-3:]
-                raise VmError(f"setup.sh ended with exit {parts[1] if len(parts) > 1 else '?'}: "
-                              f"{scrub(' | '.join(tail), 300)}")
+                status = parts[1] if len(parts) > 1 and parts[1].isdigit() else "unknown"
+                raise VmError(f"setup.sh ended with exit {status}; see /var/lib/scout-setup/setup.log in the VM")
             return f"setup.sh ran as root through the guest agent (files {want[:12]})"
         if not state.startswith("running"):
-            raise VmError(f"setup.sh is {state.split()[0] if state else 'not running'} in the VM")
+            raise VmError("setup.sh interrupted in the VM; see /var/lib/scout-setup/setup.log")
         if c.clock() >= end:
             raise VmError("setup.sh still runs in the VM; the next check follows it from there")
         c.sleep(SETUP_POLL_SECONDS)
 
 
-def _r_move_home(c: Context, why: str) -> str:
-    """/home/<user> (and the tailnet's state) onto the data disk, once: the volume made and attached when missing,
-    the files copied inside the VM and compared (paths, sizes, modes, owners), fstab, the copy mounted and compared
-    again, only then the old copy removed. Nothing in them is read by Scout."""
+def _unfinished_data(c: Context) -> dict | None:
+    """Only a successful create and recorded file identity can authorize another blank check."""
     s = c.spec
+    inventory = _read_state()
+    item = inventory.get("initializing", {}).get(s.name)
+    if item is None:
+        return None
+    if item.get("volume") != s.data_volume or any(item.get(k) != v for k, v in _scope(c).items()):
+        raise VmError("data declaration changed during initialization; restore it and inspect vms.json")
     if s.data_volume not in c.backend.volumes(s.pool):
+        if "stat" not in item:
+            return None
+    elif "stat" not in item:
+        raise VmError("unverified volume after interrupted creation; inspect vms.json, preserve both copies "
+                      "and move the uncertain disk aside once detached before retrying vm repair")
+    elif dict(item, kind="data") in inventory.get("volumes", []) and item == _identity(c, s.data_volume):
+        return item
+    raise VmError("data volume changed during initialization; preserve both copies, inspect vms.json "
+                  "and restore the recorded volume before retrying vm repair")
+
+
+def _r_move_home(c: Context, why: str) -> str:
+    """Bind over the originals. Never format a volume found by name, even if it looks empty."""
+    s = c.spec
+    attached = _attached(c)
+    fresh = not attached and s.data_volume not in c.backend.volumes(s.pool)
+    blank = _unfinished_data(c)
+    if blank:
+        sources = (blank["path"], f"{s.pool}/{s.data_volume}")
+        for domain in c.backend.domains():
+            if domain != s.domain and any(d.source in sources for info in _definitions(c.backend, domain)
+                                          for d in info.disks):
+                raise VmError("unfinished data volume used by another domain; preserve both copies and inspect it")
+    if fresh:
+        intent = dict(**_scope(c), volume=s.data_volume)
+        _update_state(lambda d: d.setdefault("initializing", {}).update({s.name: intent}))
         c.backend.vol_create(s.pool, s.data_volume, s.data_gb)
-    if c.info().data_disk() is None:
+        blank = _remember(c, s.data_volume, "data")
+    if not attached:
+        if not blank:
+            raise VmError("detached data volume already exists; preserve both copies and check its contents")
         c.backend.attach_disk(s.domain, s.pool, s.data_volume)
         c.cache.pop("info", None)
     end = c.clock() + c.limit(DATA_DEVICE_SECONDS)
@@ -1229,10 +1501,22 @@ def _r_move_home(c: Context, why: str) -> str:
         if c.clock() >= end:
             raise VmError("the data disk was attached but does not show up in the VM")
         c.sleep(2.0)
-    code, out, err = c.guest("move-home", [s.user], data=DATA_MOUNT.encode(), timeout=MOVE_HOME_SECONDS)
+    if not _attached(c) or (blank and _identity(c, s.data_volume) != blank):
+        raise VmError("data disk changed before migration; preserving both copies")
+    c.flags["guest_pending"] = True
+    mode = "yes" if fresh else "resume" if blank else "no"
+    code, out, err = c.guest("move-home", [s.user, mode],
+                             data=DATA_MOUNT.encode(), timeout=MOVE_HOME_SECONDS)
+    c.flags["guest_pending"] = False
     if code != 0:
         raise VmError(f"moving /home/{s.user} failed (exit {code}: {scrub(err.decode(errors='replace'), 300)}); "
-                      "the old copy stays in use")
+                      "both copies retained; inspect migration state before retrying")
+    c.cache.pop("facts", None)
+    after = c.facts()
+    if not after or not after.home_on_data:
+        raise VmError("data migration verification failed; preserve both copies and inspect both mounts")
+    if blank:
+        _update_state(lambda d: d["initializing"].pop(s.name))
     return f"/home/{s.user} and the tailnet's state are on the data disk {s.data_volume} (checked before and after)"
 
 
@@ -1251,11 +1535,11 @@ REPAIRS: tuple[Repair, ...] = (
            _r_install_key),
     Repair("update-helper", "install the helper into the Scout user's ~/.local/bin over Scout's own ssh (no root)",
            _r_update_helper),
+    Repair("move-home", "move /home/<user> to a data disk once (copy, compare, fstab, compare, retain both copies)",
+           _r_move_home, disruptive=True),
     # disruptive: apt may upgrade tor or podman (their services restart) and the desktop image is rebuilt
     Repair("run-setup", "run setup.sh as root through the agent, with the files of SETUP.md §5.4", _r_run_setup,
            disruptive=True),
-    Repair("move-home", "move /home/<user> to a data disk once (copy, compare, fstab, compare, remove the old copy)",
-           _r_move_home, disruptive=True),
     Repair("rebuild", "a fresh OS disk from the pinned image, the same data disk, cloud-init with a host key Scout "
                       "generated and recorded first", _r_rebuild, disruptive=True, at_startup=False),
 )
@@ -1378,13 +1662,19 @@ SEED_TOOLS: tuple[tuple[str, tuple[str, ...]], ...] = (
 
 IMAGE_SCRIPT = r"""set -eu
 uri=$1; pool=$2; vol=$3; url=$4; sha=$5
-if virsh -c "$uri" vol-info --pool "$pool" "$vol" >/dev/null 2>&1; then echo have; exit 0; fi
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+verify() {
+  virsh -c "$uri" vol-download --pool "$pool" "$vol" "$d/check"
+  got=$(sha256sum "$d/check" | cut -d' ' -f1)
+  [ "$got" = "$sha" ] || { echo "cached image sha256 is $got, not the pinned $sha" >&2; exit 3; }
+}
+if virsh -c "$uri" vol-info --pool "$pool" "$vol" >/dev/null 2>&1; then verify; echo have; exit 0; fi
 curl -fsSL --retry 3 -o "$d/image" "$url"
 got=$(sha256sum "$d/image" | cut -d' ' -f1)
 [ "$got" = "$sha" ] || { echo "the image's sha256 is $got, not the pinned $sha" >&2; exit 3; }
 virsh -c "$uri" vol-create-as "$pool" "$vol" "$(wc -c < "$d/image" | tr -d ' ')" --format qcow2 >/dev/null
 virsh -c "$uri" vol-upload --pool "$pool" "$vol" "$d/image"
+verify
 echo fetched
 """
 
@@ -1394,21 +1684,19 @@ d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; chmod 0700 "$d"
 tar -x -f - -C "$d"
 cd "$d"
 "$@" >/dev/null
-virsh -c "$uri" vol-delete --pool "$pool" "$vol" >/dev/null 2>&1 || true
-virsh -c "$uri" vol-create-as "$pool" "$vol" "$(wc -c < seed.iso | tr -d ' ')" --format raw >/dev/null
 virsh -c "$uri" vol-upload --pool "$pool" "$vol" seed.iso
 echo seeded
 """
 
 
-def user_data(spec: VmSpec, pubkey: str, host_private: str, host_public: str) -> str:
+def user_data(spec: VmSpec, pubkey: str, host_private: str, host_public: str, *, blank: bool = False) -> str:
     """The cloud-init user data of a VM Scout builds: the data disk mounted before anything else (bootcmd: the same
     script fstab and move-home use; the Scout user with the uid its files on the data disk have), the Scout user with
     Scout's public key, the host key Scout generated, no password login, the guest agent, then Tailscale (its state
     is on the data disk: the VM rejoins the tailnet as the same machine). setup.sh then runs through the agent."""
     doc = {
         "hostname": spec.hostname,
-        "bootcmd": [["sh", "-c", DATA_MOUNT]],
+        "bootcmd": [] if blank else [["sh", "-c", DATA_MOUNT]],
         "users": [{"name": spec.user, "shell": "/bin/bash", "lock_passwd": True,
                    "ssh_authorized_keys": [pubkey]}],
         "ssh_pwauth": False,
@@ -1423,6 +1711,10 @@ def user_data(spec: VmSpec, pubkey: str, host_private: str, host_public: str) ->
                                 "| sh"],
                    ["sh", "-c", "systemctl enable --now tailscaled && (tailscale status >/dev/null 2>&1 || true)"]],
     }
+    if not blank:
+        # cloud-init runs later modules even after a bootcmd error.
+        for command in doc["runcmd"][1:]:
+            command[2] = "test -f /run/scout-mounted || exit 1; " + command[2]
     return "#cloud-config\n" + yaml.safe_dump(doc, sort_keys=False, width=1000)
 
 
@@ -1448,6 +1740,129 @@ LOST_WITHOUT_DATA = ("the browser profiles and their sign-ins, the site profiles
                      "joins with `sudo tailscale up` on its console)")
 
 
+def _scope(c: Context) -> dict:
+    return dict(host=c.decl.hypervisor.host, uri=c.spec.uri, pool=c.spec.pool, domain=c.spec.domain)
+
+
+def _identity(c: Context, volume: str) -> dict:
+    path = c.backend.vol_path(c.spec.pool, volume)
+    if not path:
+        raise VmError(f"cannot resolve storage identity for {volume}")
+    # File-backed pools. The creation time distinguishes a replacement reusing the same inode.
+    stat = c.backend.hv.run(["stat", "-c", "%d:%i:%w", "--", path]).stdout.decode().strip()
+    if not stat or stat.endswith(":-"):
+        raise VmError(f"cannot prove file identity for {volume}; volume retained")
+    return dict(**_scope(c), volume=volume, path=path, stat=stat)
+
+
+def _remember(c: Context, volume: str, kind: str) -> dict:
+    item = _identity(c, volume)
+    def change(d: dict) -> None:
+        d.setdefault("volumes", []).append(dict(item, kind=kind))
+        if kind == "data" and c.spec.name in d.get("initializing", {}):
+            d["initializing"][c.spec.name] = item
+        if kind == "seed":
+            d.setdefault("pending_seeds", {})[c.spec.name] = item
+    _update_state(change)
+    return item
+
+
+def _clean_seed(c: Context) -> None:
+    s, lv = c.spec, c.backend
+    item = _read_state().get("pending_seeds", {}).get(s.name)
+    if not item:
+        return
+    vol = item["volume"]
+    if (dict(item, kind="seed") not in _read_state().get("volumes", []) or
+            any(item.get(k) != v for k, v in _scope(c).items())):
+        raise VmError(f"unverified seed {vol}; retained for inspection")
+    if vol not in lv.volumes(s.pool) and not lv.vol_path(s.pool, vol):
+        _update_state(lambda d: d["pending_seeds"].pop(s.name))
+        return
+    if _identity(c, vol) != item:
+        raise VmError(f"seed {vol} identity changed; retained for inspection")
+    sources = (item["path"], f"{s.pool}/{vol}")
+    if lv.state(s.domain) != "missing":
+        for live, info in enumerate(_definitions(lv, s.domain)):
+            disk = info.disk("sda")
+            if disk and disk.device == "cdrom" and disk.source in sources:
+                lv.eject(s.domain, live=bool(live))
+    for domain in lv.domains():
+        for info in _definitions(lv, domain):
+            if any(d.source in sources for d in info.disks):
+                raise VmError(f"seed {vol} still referenced; retained for inspection")
+    if _identity(c, vol) != item:
+        raise VmError(f"seed {vol} replaced; retained for inspection")
+    lv.vol_delete(s.pool, vol)
+    if vol in lv.volumes(s.pool):
+        raise VmError(f"failed to delete seed {vol}; run vm repair again")
+    _update_state(lambda d: d["pending_seeds"].pop(s.name))
+
+
+def _restore_pin(address: str, previous: str | None, generated: str) -> None:
+    p = known_hosts_path()
+    with _locked(p):
+        if known_key(address) != generated:
+            return
+        lines = [line for line in _known_lines() if line.split()[:1] != [address]]
+        if previous:
+            lines.append(f"{address} {previous}")
+        _write_atomic(p, "".join(line + "\n" for line in lines))
+
+
+def _rollback(c: Context, recovery: dict) -> None:
+    """Replayable until the previous definition, pin and power state are back. Keep the seed on any doubt."""
+    s, lv = c.spec, c.backend
+    old = recovery["xml"]
+    address = recovery["address"]
+    if recovery["scope"] != _scope(c) or address != c.host().address:
+        raise VmError("VM declaration changed during rebuild; restore the declaration before vm repair")
+    if known_key(address) not in (recovery["previous"], recovery["generated"]):
+        raise VmError("VM pin changed during rebuild; inspect known_hosts before vm repair")
+    data = recovery["data"]
+    if data and (data["volume"] != s.data_volume or _identity(c, s.data_volume) != data):
+        raise VmError("data volume changed during rebuild; preserve both copies and inspect vms.json")
+    state = lv.state(s.domain)
+    if state == "missing":
+        if old:
+            raise VmError("original domain disappeared during rebuild; inspect vms.json before recovery")
+    elif lv.info(s.domain).xml != old:
+        # libvirt normalizes XML on define. Identify our replacement by its staged disks instead.
+        for item in (recovery["os"], recovery["seed"]):
+            if _identity(c, item["volume"]) != item:
+                raise VmError("rebuild volume changed; preserve the disks and inspect vms.json")
+        for info in _definitions(lv, s.domain):
+            os_disk, seed = info.os_disk(), info.disk("sda")
+            if (not os_disk or os_disk.source != recovery["os"]["path"] or
+                    not seed or seed.device != "cdrom" or seed.source != recovery["seed"]["path"]):
+                raise VmError("unexpected domain during rebuild recovery; inspect vms.json before vm repair")
+        if state != "shut off":
+            # Even the immediate exception path may have lost contact mid-write.
+            c.reset()
+            manual = (f"Keep both disks and the seed. Check {s.domain} at the hypervisor console, wait for "
+                      "cloud-init, setup and disk migration to finish, then shut down cleanly from the guest "
+                      "and run `python -m scout vm repair`. Never force power off.")
+            try:
+                f = c.facts() if state == "running" else None
+            except (VmError, HypervisorError, OSError) as exc:
+                raise VmError(f"cannot verify replacement guest activity. {manual}") from exc
+            if (not f or f.moving or f.setup.startswith("running") or
+                    f.cloud_init not in ("done", "error", "disabled")):
+                raise VmError(f"replacement guest work still running or unverified. {manual}")
+            lv.shutdown(s.domain, force=False)
+            if lv.state(s.domain) != "shut off":
+                raise VmError(f"replacement did not stop. {manual}")
+        if old:
+            lv.define(old)
+        else:
+            lv.undefine(s.domain)
+    _restore_pin(address, recovery["previous"], recovery["generated"])
+    if recovery["state"] == "running":
+        lv.start(s.domain)
+    _update_state(lambda d: d["rebuilds"].pop(s.name))
+    c.reset()
+
+
 def rebuild(c: Context, why: str) -> str:
     """A fresh OS disk from the pinned image, the same data disk, cloud-init. Never for a VM a live task uses."""
     s, lv = c.spec, c.backend
@@ -1456,87 +1871,119 @@ def rebuild(c: Context, why: str) -> str:
         raise VmError(f"live tasks use the VM ({', '.join(busy)}): it is never rebuilt under them; run `python -m "
                       "scout vm repair` once they end")
     lost = ""
-    existing = lv.state(s.domain) != "missing"
+    original_state = lv.state(s.domain)
+    existing = original_state != "missing"
     if existing:
-        info = lv.info(s.domain)
-        have = info.data_disk()
-        if have is not None and have.source.rpartition("/")[2] != s.data_volume:
-            raise VmError(f"the domain's data disk is {have.source.rpartition('/')[2]}, not the declared "
-                          f"{s.data_volume}: a rebuild would not keep it; fix: set data_disk.volume in "
-                          f"{c.decl.source} to its name")
-        if have is None:
-            if lv.agent_ping(s.domain) is None:          # it can still be reached: the data disk first
-                c.notify(f"vm {s.name}: moving /home/{s.user} to a data disk before the rebuild")
-                _r_move_home(c, "before a rebuild")
-                c.cache.clear()
-            else:
-                lost = LOST_WITHOUT_DATA
-    else:
-        lost = "" if s.data_volume in lv.volumes(s.pool) else LOST_WITHOUT_DATA
-    data_new = s.data_volume not in lv.volumes(s.pool)
+        have = _attached(c)
+        if not have and lv.agent_ping(s.domain) is None:
+            f = c.facts()
+            if f and (f.data_disk or f.data_label):
+                raise VmError("guest data disk absent from domain definition; keeping both copies")
+            _r_move_home(c, "before a rebuild")
+            c.reset()
+            have = _attached(c)
+        if have:
+            f = c.facts()
+            if not f or not f.home_on_data:
+                raise VmError("data move incomplete or unverified; keeping both disks and the old VM. "
+                              "Verify both mounts and run vm repair before rebuilding")
+        elif s.data_volume in lv.volumes(s.pool):
+            raise VmError("detached data disk; keeping both copies until migration can be verified")
+    initializing = _unfinished_data(c)
+    if initializing and existing and have:
+        # A previous move finished both mounts but the client missed its acknowledgement.
+        _update_state(lambda d: d["initializing"].pop(s.name))
+        initializing = None
+    data_new = initializing is not None or s.data_volume not in lv.volumes(s.pool)
     if data_new:
-        lv.vol_create(s.pool, s.data_volume, s.data_gb)
+        lost = LOST_WITHOUT_DATA
+    # Keep an unfinished volume out of bootcmd. Only move-home may initialize it after cloud-init.
+    data_id = initializing if data_new else _identity(c, s.data_volume)
     # the base image, pinned by sha256, cached as a volume of the pool
-    r = lv.hv.run(["sh", "-c", IMAGE_SCRIPT, "scout-image", lv.uri, s.pool, s.image.volume, s.image.url,
+    cache = hashlib.sha256(json.dumps([_scope(c), s.image.sha256]).encode()).hexdigest()
+    image = _read_state().get("images", {}).get(cache)
+    if not image:
+        image = s.image.volume if s.image.volume in lv.volumes(s.pool) else "scout-base-" + secrets.token_hex(16)
+    r = lv.hv.run(["sh", "-c", IMAGE_SCRIPT, "scout-image", lv.uri, s.pool, image, s.image.url,
                    s.image.sha256], timeout=c.limit(IMAGE_SECONDS), check=False)
     if r.returncode != 0:
         from .vm_libvirt import _tail
         raise VmError(f"the base image could not be fetched on the hypervisor: {_tail(r.stderr)}")
-    # the host key: generated now, recorded just before the new VM's first boot (the old VM, still running until then,
-    # keeps the key Scout knows for it if anything below fails)
-    private, public = generate_host_key(s.name)
+    _update_state(lambda d: d.setdefault("images", {}).update({cache: image}))
     host = c.host()
-    # the seed
     tools = c.tools()
     tool = next((argv for name, argv in SEED_TOOLS if tools.get(name)), None)
     if tool is None:
         raise VmError("the hypervisor has no tool to make a cloud-init seed (cloud-localds, genisoimage, mkisofs, "
                       "xorriso); fix: install cloud-image-utils or genisoimage there")
-    meta = f"instance-id: {s.domain}-{int(time.time())}\nlocal-hostname: {s.hostname}\n"
-    seed = _seed_tar({"user-data": user_data(s, c.pubkey(), private, public), "meta-data": meta})
-    private = ""                                          # noqa: F841 - not kept longer than needed
-    lv.hv.run(["sh", "-c", SEED_SCRIPT, "scout-seed", lv.uri, s.pool, s.seed_volume, *tool], data=seed,
-              timeout=c.limit(300.0))
-    # the old domain goes (its OS disk is kept unless Scout made it); the new one is defined from the declaration
-    old_disks = []
-    if existing:
-        old = lv.info(s.domain).os_disk()
-        old_disks = [old.source] if old is not None else []
-        lv.shutdown(s.domain)
-        lv.undefine(s.domain)
     gen = _generation(c)
-    lv.vol_clone(s.pool, s.image.volume, s.os_volume(gen))
-    lv.vol_resize(s.pool, s.os_volume(gen), s.os_disk_gb)
-    paths = {}
-    for vol in (s.os_volume(gen), s.data_volume, s.seed_volume):
-        path = lv.vol_path(s.pool, vol)
-        if path is None:
-            raise VmError(f"the volume {vol} has no file in the pool {s.pool}: the domain names its disks by file")
-        paths[vol] = path
-    lv.define(domain_xml(DomainSpec(s.domain, s.memory_mb, s.vcpus, s.pool, s.os_volume(gen), s.data_volume,
-                                    s.seed_volume, s.network, s.arch, paths)))
-    lv.autostart(s.domain)
-    record_host_key(host.address, public, s.name, "generated by Scout for the VM it builds, before its first boot")
-    lv.start(s.domain)
+    os_vol = s.os_volume(gen)
+    lv.vol_clone(s.pool, image, os_vol)
+    lv.vol_resize(s.pool, os_vol, s.os_disk_gb)
+    os_id = _remember(c, os_vol, "os")
+    old = lv.info(s.domain) if existing else None
+    previous = known_key(host.address)
+    private, public = generate_host_key(s.name)
+    meta = f"instance-id: {s.domain}-{gen}\nlocal-hostname: {s.hostname}\n"
+    seed = _seed_tar({"user-data": user_data(s, c.pubkey(), private, public, blank=data_new), "meta-data": meta})
+    seed_vol = f"{s.domain}-seed-{secrets.token_hex(16)}.iso"
+    lv.virsh("vol-create-as", s.pool, seed_vol, "8M", "--format", "raw")
+    seed_id = _remember(c, seed_vol, "seed")
+    try:
+        lv.hv.run(["sh", "-c", SEED_SCRIPT, "scout-seed", lv.uri, s.pool, seed_vol, *tool], data=seed,
+                  timeout=c.limit(300.0))
+        current = _identity(c, s.data_volume) if s.data_volume in lv.volumes(s.pool) else None
+        if current != data_id or (existing and _attached(c) != have):
+            raise VmError("data disk changed during staging; old VM retained")
+        paths = {os_vol: os_id["path"], seed_vol: seed_id["path"]}
+        if data_id:
+            paths[s.data_volume] = data_id["path"]
+        xml = domain_xml(DomainSpec(s.domain, s.memory_mb, s.vcpus, s.pool, os_vol,
+                                    None if data_new else s.data_volume, seed_vol, s.network, s.arch, paths))
+        if old:
+            # Redefine in place with the original UUID. Never undefine an adopted UEFI domain.
+            import xml.etree.ElementTree as ET
+            uuid = ET.fromstring(old.xml).findtext("uuid")
+            if uuid:
+                xml = xml.replace("</name>", f"</name><uuid>{uuid}</uuid>", 1)
+        journal = dict(scope=_scope(c), xml=old.xml if old else None, state=original_state,
+                       address=host.address, previous=previous, generated=public, os=os_id, seed=seed_id,
+                       data=data_id)
+        _update_state(lambda d: d.setdefault("rebuilds", {}).update({s.name: journal}))
+        if old:
+            lv.shutdown(s.domain)
+        lv.define(xml)
+        record_host_key(host.address, public, s.name, "generated by Scout before first boot")
+        lv.start(s.domain)
+        c.reset()
+        if not _wait_agent(c, BOOT_SECONDS):
+            raise VmError("the rebuilt VM's guest agent did not answer")
+        code, result, _ = c.guest("cloud-init-wait", [], timeout=CLOUD_INIT_SECONDS)
+        if code or result.strip() != b"cloud_init=done":
+            raise VmError("cloud-init failed or did not finish")
+        if data_new:
+            _r_move_home(c, "initialize the new data disk")
+            c.reset()
+        f = c.facts()
+        if not _attached(c) or not f or not f.home_on_data:
+            raise VmError("rebuilt VM failed data mount or ID mapping verification")
+        lv.autostart(s.domain)
 
-    def note(d: dict) -> None:
-        d.setdefault("vms", {})[s.name] = {"built": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "generation": gen,
-                                           "host_key": fingerprint(public), "domain": s.domain}
-    _update_state(note)
+        def note(d: dict) -> None:
+            d["rebuilds"].pop(s.name)
+            d.setdefault("vms", {})[s.name] = {"built": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "generation": gen,
+                                               "host_key": fingerprint(public), "domain": s.domain}
+        _update_state(note)
+    except BaseException:
+        # The inventory is authoritative even if interrupted immediately after either atomic rename.
+        recovery = _read_state().get("rebuilds", {}).get(s.name)
+        if recovery:
+            _rollback(c, recovery)
+        _clean_seed(c)
+        raise
+    _clean_seed(c)
     c.flags["rebuilt"] = True
-    if not _wait_agent(c, BOOT_SECONDS):
-        raise VmError(f"the rebuilt VM's guest agent did not answer within {BOOT_SECONDS:.0f}s (cloud-init installs "
-                      "it from the network)")
-    c.guest("cloud-init-wait", [], timeout=CLOUD_INIT_SECONDS)
-    lv.eject(s.domain)
-    lv.vol_delete(s.pool, s.seed_volume)                   # the seed held the host key's private half
-    # Scout's own older OS disks: the one before this rebuild is kept, older ones go; a disk Scout did not make stays
-    mine = re.compile(rf"^{re.escape(s.domain)}-os-(\d+)\.qcow2$")
-    for v in lv.volumes(s.pool):
-        m = mine.match(v)
-        if m and int(m.group(1)) < gen - 1:
-            lv.vol_delete(s.pool, v)
-    kept = [d.rpartition("/")[2] for d in old_disks if not mine.match(d.rpartition("/")[2])]
+    kept = [old.os_disk().source.rpartition("/")[2]] if old and old.os_disk() else []
     said = (f"rebuilt as generation {gen} from {s.image.name} ({s.image.sha256[:12]}), data disk {s.data_volume} "
             f"{'new' if data_new else 'kept'}, host key {fingerprint(public)} recorded before the first boot")
     if lost:
@@ -1658,9 +2105,10 @@ def _repair_one(c: Context, force_rebuild: bool) -> VmReport:
         return _repair_locked(c, force_rebuild)
     try:
         with repair_lock(c.spec.name, c.left()):
+            _reconcile(c)
             return _repair_locked(c, force_rebuild)
-    except VmError as e:
-        return VmReport(c.spec.name, problem=str(e))
+    except (VmError, HypervisorError, OSError) as e:
+        return VmReport(c.spec.name, problem=scrub(e))
 
 
 def _repair_locked(c: Context, force_rebuild: bool) -> VmReport:
@@ -1690,6 +2138,8 @@ def _repair_locked(c: Context, force_rebuild: bool) -> VmReport:
         why = f"{check_name}: {f.evidence}"
         act = _run_repair(c, r, why)
         rep.actions.append(act)
+        if act.outcome == "failed" and r.name in ("move-home", "run-setup", "rebuild", "bootstrap-agent"):
+            break
         if act.outcome == "needs-rebuild":
             rep.rebuild_needed = True
         if c.left() is not None and c.left() <= 0:
@@ -1720,12 +2170,32 @@ def _run_repair(c: Context, r: Repair, why: str) -> Action:
         log_action(vm, r.name, why, 0.0, "needs-rebuild", "a task's startup never rebuilds")
         return Action(r.name, why, "needs-rebuild", "a rebuild is needed; a task's startup never rebuilds: `python -m "
                                                     "scout vm repair` (or the next unattended session) does it")
-    if r.disruptive:
-        busy = live_tasks()
-        if busy:
-            detail = f"waits: live tasks use the VM ({', '.join(busy)}); run `python -m scout vm repair` after them"
-            log_action(vm, r.name, why, 0.0, "waits", detail)
-            return Action(r.name, why, "waits", detail)
+    if not r.disruptive and r.name != "bootstrap-agent":
+        return _perform(c, r, why)
+    try:
+        with use_lease(maintenance=True):
+            busy = live_tasks()
+            if busy:
+                raise VmError(f"live tasks use the VM ({', '.join(busy)}); run vm repair after them")
+            facts = c.cache.get("facts")
+            if facts and (facts.moving or (facts.setup.startswith("running") and r.name != "run-setup")):
+                raise VmError("guest maintenance is in progress; wait for it to finish")
+            p = _pending(c)
+            _write_atomic(p, r.name)
+            act = _perform(c, r, why)
+            inventory = _read_state()
+            if not c.flags.get("guest_pending") and not any(
+                    vm in inventory.get(key, {}) for key in ("pending_seeds", "rebuilds")):
+                p.unlink()
+            return act
+    except VmError as e:
+        detail = f"waits: {e}"
+        log_action(vm, r.name, why, 0.0, "waits", detail)
+        return Action(r.name, why, "waits", detail)
+
+
+def _perform(c: Context, r: Repair, why: str) -> Action:
+    vm = c.spec.name
     c.notify(f"vm {vm}: {r.name}: {scrub(why, 200)}")
     began = c.clock()
     try:

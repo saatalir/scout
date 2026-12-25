@@ -58,8 +58,8 @@ def parse_vol_list(text: str) -> list[str]:
         row = ln.strip()
         if not row:
             continue
-        name, sep, path = row.rpartition(" ")
-        names.append(name.strip() if sep and path.startswith("/") else row)
+        name, sep, path = row.partition(" /")
+        names.append(name.strip() if sep else row)
     return names
 
 
@@ -202,7 +202,7 @@ class DomainSpec:
     vcpus: int
     pool: str
     os_volume: str
-    data_volume: str
+    data_volume: str | None             # first build attaches a fresh disk after cloud-init
     seed_volume: str | None
     network: str
     arch: str = "x86_64"
@@ -224,6 +224,9 @@ def domain_xml(s: DomainSpec) -> str:
     cloud-init seed as a cdrom, one virtio NIC on the declared network, the guest agent's channel, a serial console
     and no graphics. Nothing listens anywhere: the VM's own services bind its loopback (rule 6)."""
     q = _xml_attr
+    data = ("    " + _disk(s, s.data_volume, "<driver name='qemu' type='qcow2'/>{source}"
+                          f"<target dev='vdb' bus='virtio'/><serial>{DATA_SERIAL}</serial>") + "\n"
+            if s.data_volume else "")
     seed = ("    " + _disk(s, s.seed_volume, "<driver name='qemu' type='raw'/>{source}<target dev='sda' bus='sata'/>"
                                          "<readonly/>", "cdrom") + "\n" if s.seed_volume else "")
     kib = s.memory_mb * 1024
@@ -242,8 +245,7 @@ def domain_xml(s: DomainSpec) -> str:
   <on_crash>destroy</on_crash>
   <devices>
     {_disk(s, s.os_volume, "<driver name='qemu' type='qcow2'/>{source}<target dev='vda' bus='virtio'/>")}
-    {_disk(s, s.data_volume, f"<driver name='qemu' type='qcow2'/>{{source}}<target dev='vdb' bus='virtio'/><serial>{DATA_SERIAL}</serial>")}
-{seed}    <interface type='network'><source network={q(s.network)}/><model type='virtio'/></interface>
+{data}{seed}    <interface type='network'><source network={q(s.network)}/><model type='virtio'/></interface>
     <channel type='unix'><target type='virtio' name='{AGENT_CHANNEL}'/></channel>
     <serial type='pty'/>
     <console type='pty'/>
@@ -306,8 +308,9 @@ class Libvirt:
                                   "there)")
         return r.stdout.decode(errors="replace").strip().splitlines()[0].strip() if r.stdout.strip() else "unknown"
 
-    def info(self, domain: str) -> DomainInfo:
-        return parse_domain(self.virsh("dumpxml", "--inactive", domain).stdout.decode(errors="replace"))
+    def info(self, domain: str, *, live: bool = False) -> DomainInfo:
+        opts = [] if live else ["--inactive"]
+        return parse_domain(self.virsh("dumpxml", *opts, domain).stdout.decode(errors="replace"))
 
     # -- power -----------------------------------------------------------------------------------------------------
     def start(self, domain: str) -> None:
@@ -319,9 +322,9 @@ class Libvirt:
             return
         self.virsh("start", domain)
 
-    def shutdown(self, domain: str, seconds: float = SHUTDOWN_SECONDS) -> str:
+    def shutdown(self, domain: str, seconds: float = SHUTDOWN_SECONDS, *, force: bool = True) -> str:
         """A clean shutdown within `seconds`, else `virsh destroy` (a power-off: the guest's disks are as after a
-        power cut). How it ended: "was-off", "clean", "destroyed"."""
+        power cut). How it ended: "was-off", "clean", "destroyed", or "waiting" when force=False."""
         if self.state(domain) in ("shut off", "missing"):
             return "was-off"
         self.virsh("shutdown", domain, check=False)
@@ -330,6 +333,8 @@ class Libvirt:
             if self.state(domain) == "shut off":
                 return "clean"
             self.sleep(2.0)
+        if not force:
+            return "waiting"
         self.virsh("destroy", domain, check=False)
         return "destroyed"
 
@@ -350,7 +355,7 @@ class Libvirt:
 
     def undefine(self, domain: str) -> None:
         """The definition only: every volume stays (the data disk above all)."""
-        self.virsh("undefine", domain, "--nvram", check=False)
+        self.virsh("undefine", domain, "--keep-nvram", check=False)
         if self.state(domain) != "missing":
             self.virsh("undefine", domain)
 
@@ -367,10 +372,8 @@ class Libvirt:
             args.append("--live")
         self.virsh(*args)
 
-    def eject(self, domain: str, target: str = "sda") -> None:
-        self.virsh("change-media", domain, target, "--eject", "--config", "--force", check=False)
-        if self.state(domain) == "running":
-            self.virsh("change-media", domain, target, "--eject", "--live", "--force", check=False)
+    def eject(self, domain: str, target: str = "sda", *, live: bool = False) -> None:
+        self.virsh("change-media", domain, target, "--eject", "--live" if live else "--config", "--force")
 
     # -- volumes -------------------------------------------------------------------------------------------------------
     def volumes(self, pool: str) -> list[str]:
@@ -393,7 +396,7 @@ class Libvirt:
         self.virsh("vol-resize", "--pool", pool, volume, f"{size_gb}G")
 
     def vol_delete(self, pool: str, volume: str) -> None:
-        self.virsh("vol-delete", "--pool", pool, volume, check=False)
+        self.virsh("vol-delete", "--pool", pool, volume)
 
     # -- the guest agent -------------------------------------------------------------------------------------------------
     def agent(self, domain: str, command: dict, *, timeout: float = 20.0) -> Any:

@@ -47,6 +47,10 @@ def name_filter() -> str | None:
     return None
 
 
+def container_path(key):
+    return next((p.parent for p in CONTAINERS.glob("*/cid") if p.read_text() == key), CONTAINERS / key)
+
+
 cmd = args[0]
 ROOT.mkdir(parents=True, exist_ok=True)
 with (ROOT / "calls.log").open("a") as _log:
@@ -151,6 +155,9 @@ if cmd == "ps":
             return f.read_text().strip() if f.exists() else "running"
         print("\n".join(f"{n}|{status(n)}" for n in names))
         sys.exit(0)
+    if "--no-trunc" in args:
+        print("\n".join((CONTAINERS / n / "cid").read_text() for n in names))
+        sys.exit(0)
     print("\n".join(names if fmt else [f"id-{n}" for n in names]))
     sys.exit(0)
 if cmd == "run":
@@ -164,17 +171,19 @@ if cmd == "run":
     (d / "run.json").write_text(json.dumps(args))
     if name.startswith("scout-vpn") and VPN_SAYS == "region":
         (d / "status").write_text("exited")
-    print(f"id-{name}")
+    cid = os.urandom(32).hex()
+    (d / "cid").write_text(cid)
+    print(cid)
     sys.exit(0)
 if cmd == "rm":
     import shutil
-    shutil.rmtree(CONTAINERS / args[-1], ignore_errors=True)
+    shutil.rmtree(container_path(args[-1]), ignore_errors=True)
     sys.exit(0)
 if cmd == "exec":
     i = 1
     while args[i] in ("-i", "-d", "-t"):
         i += 1
-    d = CONTAINERS / args[i]
+    d = container_path(args[i])
     if not d.is_dir():
         print(f"Error: no container with name or ID {args[i]!r} found", file=sys.stderr)
         sys.exit(125)

@@ -17,7 +17,7 @@ the fix (`BUILD_FAILURES`).
 
 Limits, by design:
 - No Tor route: with the task's Tor choice on, the desktop is not opened (it would leave without Tor).
-- Files the desktop's browser downloads stay in the container until `desktop_close` copies them out; each passes
+- Files the desktop's browser downloads stay in the container until `desktop_close` or file hand-off cleanup copies them out; each passes
   the same verification as any download. Removing the container removes everything else.
 """
 
@@ -257,6 +257,18 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def copy_download(d: Any, file: dict, destination: Path):
+    """Fetch and verify a finished download, for both desktop_close and file hand-offs."""
+    from .tools import web
+    name = file["name"]
+    data = d.fetch(name)
+    if "bytes" in file and len(data) != file["bytes"]:
+        raise OSError(f"{name} changed during desktop copy")
+    kind = web.sniff_kind(data[:4096], "")
+    return web.verify_bytes(data, f"desktop:{d.name}/{name}", "", web.safe_name(name, kind),
+                            destination, kind=kind, expected_kind="any", names=[name])
+
+
 class Desktop:
     def __init__(self, profile: Profile, name: str, notify: Callable[[str], Any] = _say):
         if profile.host.kind == "local":
@@ -274,8 +286,14 @@ class Desktop:
 
     @property
     def container(self) -> str:
-        """The container's name on the VM (scout-browser's `desk`)."""
-        return "scout-desk-" + self.name
+        """The immutable ID returned by podman run. A name can be reused by another task."""
+        cid = self.info.get("container_id")
+        if not isinstance(cid, str) or not re.fullmatch("[0-9a-f]{64}", cid):
+            raise hosts.BrowserHostError("missing or invalid desktop container ID; check the VM manually")
+        return cid
+
+    def command(self, action: str, *args: str, timeout: float = 60.0) -> dict:
+        return self.helper(action, self.name, "--container-id", self.container, *args, timeout=timeout)
 
     def backend(self, **kw: Any):
         """V2 C4: the computer-use backend of this desktop (one ssh connection to its desk-helper)."""
@@ -290,19 +308,15 @@ class Desktop:
         self._go_on()
         ensure_image(self.profile.host, self.notify, image=image)
         self._go_on()
-        try:                                       # a desktop left over from a crashed run of this task
-            self.helper("desktop-stop", self.name, timeout=STOP_SECONDS)
-        except hosts.BrowserHostError:
-            pass
-        self._go_on()
-        self.info = self.helper("desktop-start", self.name, "--url", url, "--geometry", geometry,
-                                timeout=START_SECONDS)
+        self.info = self.helper("desktop-start", self.name, "--require-id", "--url", url,
+                                "--geometry", geometry, timeout=START_SECONDS)
+        _ = self.container  # validate before opening the tunnel
         try:
             self._go_on()
             self._open_tunnel()
             self._go_on()
-        except DesktopCancelled:
-            self.stop()                            # made after the caller left: nobody would ever close it
+        except Exception:
+            self.stop()                            # cancelled or the tunnel failed: nobody else would close it
             raise
         return {"desktop": self.name, "size": f"{self.info['width']}x{self.info['height']}",
                 "live_view": self.live_view}
@@ -336,7 +350,8 @@ class Desktop:
             old_pid, old_start = self.adopted_tunnel
             if process_start(old_pid) == old_start:
                 pid, started = old_pid, old_start
-        return {"profile": self.profile.name, "info": {k: self.info.get(k) for k in ("view_port", "width", "height")},
+        info = {k: self.info.get(k) for k in ("container_id", "view_port", "width", "height")}
+        return {"profile": self.profile.name, "info": info,
                 "live_view": self.live_view, "local_port": getattr(self, "local_port", None), "tunnel_pid": pid,
                 "tunnel_started": started}
 
@@ -346,10 +361,8 @@ class Desktop:
         tunnel is the one left running when it is still there (the same process: pid and start time), else a new
         one on the same local port when it is free."""
         d = cls(profile, name, notify)
-        running = d.helper("desktop-list", timeout=60).get("desktops", [])
-        if name not in running:
-            raise hosts.BrowserHostError(f"the desktop {name} is no longer running on the VM")
         d.info = dict(kept.get("info") or {})
+        d.command("desktop-check")
         if not d.info.get("view_port"):
             raise hosts.BrowserHostError("the record does not say where the desktop's live view is")
         pid, started = kept.get("tunnel_pid"), kept.get("tunnel_started")
@@ -362,7 +375,7 @@ class Desktop:
         return d
 
     @classmethod
-    def release_kept(cls, task_id: str, kept: dict) -> None:
+    def release_kept(cls, task_id: str, kept: dict, before_stop: Callable[[Desktop], None] | None = None) -> None:
         """Remove only this task's container and original tunnel, without opening a new tunnel."""
         from .browser.config import load_browser_config
         name = desktop_name(task_id)
@@ -370,6 +383,9 @@ class Desktop:
             raise ValueError("the kept desktop name does not match the task")
         cfg = load_browser_config()
         d = cls(cfg.profile(kept.get("profile") or cfg.search.profile), name)
+        d.info = dict(kept.get("info") or {})
+        if before_stop:
+            before_stop(d)
         pid, started = kept.get("tunnel_pid"), kept.get("tunnel_started")
         if pid and started:
             d.adopted_tunnel = (int(pid), started)
@@ -399,15 +415,15 @@ class Desktop:
         return DesktopScreen(self)
 
     def files(self) -> list[dict]:
-        return self.helper("desktop-files", self.name).get("files", [])
+        return self.command("desktop-files")["files"]
 
     def fetch(self, file: str) -> bytes:
-        got = self.helper("desktop-fetch", self.name, file, timeout=180)
-        return base64.b64decode(got["data_b64"])
+        got = self.command("desktop-fetch", file, timeout=180)
+        return base64.b64decode(got["data_b64"], validate=True)
 
     def stop(self) -> None:
         try:
-            self.helper("desktop-stop", self.name, timeout=60)
+            self.command("desktop-stop", timeout=STOP_SECONDS)
         finally:
             self._end_adopted_tunnel()
             if self.tunnel is not None and self.tunnel.poll() is None:
@@ -428,21 +444,21 @@ class DesktopScreen:
         self.d = desktop
 
     def shot(self) -> bytes:
-        return base64.b64decode(self.d.helper("desktop-shot", self.d.name, timeout=45)["png_b64"])
+        return base64.b64decode(self.d.command("desktop-shot", timeout=45)["png_b64"])
 
     def click(self, x: int, y: int) -> None:
-        self.d.helper("desktop-act", self.d.name, "--click", f"{x},{y}")
+        self.d.command("desktop-act", "--click", f"{x},{y}")
         time.sleep(1.0)
 
     def type_text(self, text: str) -> None:
-        self.d.helper("desktop-act", self.d.name, "--type", text, timeout=150)
+        self.d.command("desktop-act", "--type", text, timeout=150)
 
     def key(self, key: str) -> None:
-        self.d.helper("desktop-act", self.d.name, "--key", key)
+        self.d.command("desktop-act", "--key", key)
         time.sleep(1.0)
 
     def scroll(self, dy: int) -> None:
-        self.d.helper("desktop-act", self.d.name, "--scroll", str(max(1, abs(dy) // 140) * (1 if dy > 0 else -1)))
+        self.d.command("desktop-act", "--scroll", str(max(1, abs(dy) // 140) * (1 if dy > 0 else -1)))
         time.sleep(0.5)
 
     def at(self, x: int, y: int) -> dict | None:

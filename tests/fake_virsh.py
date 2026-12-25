@@ -139,7 +139,7 @@ def first_boot(name: str, d: dict) -> None:
         g["agent"] = g["agent_enabled"] = True
     if data.get("tailscale"):
         g["tailscale"] = data["tailscale"]
-    g["cloud_init"] = "done"
+    g["cloud_init"] = os.environ.get("FAKE_CLOUD_INIT", "done")
     gp.write_text(json.dumps(g, indent=1))
 
 
@@ -209,6 +209,9 @@ def virsh(args: list[str]) -> None:
     if args[:1] == ["-c"]:
         args = args[2:]
     cmd, rest = args[0], args[1:]
+    if cmd == os.getenv("FAKE_FAIL_ONCE") and not (ROOT / "failed").exists():
+        (ROOT / "failed").touch()
+        die("injected failure")
     pos = positional(rest)
     if cmd == "list":
         print("\n".join(sorted(p.stem for p in DOMAINS.glob("*.json"))) if DOMAINS.exists() else "")
@@ -232,7 +235,7 @@ def virsh(args: list[str]) -> None:
     if cmd == "domstate":
         print(d["state"])
     elif cmd == "dumpxml":
-        print(dom_xml(name, d))
+        print(dom_xml(name, d if "--inactive" in rest else dict(d, disks=d.get("live_disks", d["disks"]))))
     elif cmd == "start":
         if d["state"] == "running":
             die("error: Domain is already active")
@@ -309,6 +312,8 @@ def volume(cmd: str, rest: list[str], pos: list[str]) -> None:
         if p.exists():
             die(f"error: storage volume '{name}' exists already")
         p.write_text("")
+    elif cmd == "vol-download":
+        shutil.copyfile(p, pos[1])
     elif cmd == "vol-upload":
         shutil.copyfile(pos[1], p)
     elif cmd == "vol-clone":
@@ -375,6 +380,10 @@ def op_facts(name, d, gp, g, args, data):
         out.append(f"service={s}={(g.get('services') or {}).get(s, 'inactive')}")
     dp = data_disk(d)
     data = load_json(dp) if dp else {}
+    if g.get("home_on_data") and data.get("complete") and not g.get("bad_mount"):
+        out.append("verified=yes")
+    if g.get("moving"):
+        out.append("moving=yes")
     out.append(f"home_source={'/dev/vdb[/home]' if g.get('home_on_data') else '/dev/vda1'}")
     out.append(f"data_label={'/dev/vdb' if dp and data.get('formatted') else ''}")
     out.append(f"data_disk={'/dev/vdb' if dp else ''}")
@@ -433,7 +442,7 @@ def op_setup_start(name, d, gp, g, args, data):
 
 
 def op_setup_status(name, d, gp, g, args, data):
-    log = "log:E: Unable to locate package nothing\n" if os.environ.get("FAKE_SETUP_FAIL") else "log:== Done\n"
+    log = "log:password=short123\n" if os.environ.get("FAKE_SETUP_FAIL") else "log:== Done\n"
     return 0, f"setup={g.get('setup', 'none')}\n{log}", ""
 
 
@@ -450,7 +459,9 @@ def op_move_home(name, d, gp, g, args, data):
     u = args[0]
     user = g.get("users", {}).get(u, {"uid": 1000, "gid": 1000})
     disk = load_json(dp)
-    disk.update({"formatted": True, "home": g.pop("home", {}), "user": [u, user["uid"], user["gid"]],
+    if args[1] == "resume" and dp.stat().st_size and not disk.get("complete"):
+        return 4, "", "nonblank disk"
+    disk.update({"complete": True, "formatted": True, "home": g.pop("home", {}), "user": [u, user["uid"], user["gid"]],
                  "tailscale": g.get("tailscale", "")})
     dp.write_text(json.dumps(disk, indent=1))
     g["home_on_data"] = True
@@ -535,6 +546,10 @@ def main() -> None:
     ROOT.mkdir(parents=True, exist_ok=True)
     with (ROOT / "calls.log").open("a") as log:
         log.write(json.dumps([me, *args]) + "\n")
+    if me == "stat":
+        st = Path(args[-1]).stat()
+        print(f"{st.st_dev}:{st.st_ino}:{st.st_birthtime if hasattr(st, 'st_birthtime') else 1}")
+        return
     if me == "virsh":
         return virsh(args)
     if me == "sudo":
