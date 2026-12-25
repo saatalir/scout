@@ -15,10 +15,10 @@ Use a macOS or Linux checkout. Install Python 3.12 with venv support, Git and en
 
 ## 2. Recreate the code environment
 
-For a fresh public checkout, start in a parent directory. If you already have the source, start at the virtual environment step. To reproduce a known release, check out its recorded revision in a new directory before installing dependencies.
+The public release branch is [main](https://github.com/stamatiskantiloros-sk/scout/tree/main). Use a Git clone for the full verification procedure. A ZIP download lacks the Git index used to inspect tracked files. For a fresh public checkout, start in a parent directory. If you already have the source, start at the virtual environment step. To reproduce a known release, check out its recorded revision in a new directory before installing dependencies.
 
 ```bash
-git clone https://github.com/stamatiskantiloros-sk/scout.git online-scout
+git clone --branch main --single-branch https://github.com/stamatiskantiloros-sk/scout.git online-scout
 cd online-scout
 git rev-parse HEAD
 git status --short

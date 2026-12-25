@@ -131,6 +131,8 @@ Use `SCOUT_ROUTER=litellm` only with a proxy exposing Scout's role names ([Appen
 
 ### 4.1 Python environment
 
+Use a [Git clone](REBUILD.md#2-recreate-the-code-environment) for verification. A source ZIP supports installation and CLI use. The repository audit test requires `git ls-files`, so both pytest commands require a checkout with Git metadata.
+
 ```bash
 # Start in the cloned or unpacked directory containing pyproject.toml and scout/.
 python3.12 -m venv .venv
@@ -1211,7 +1213,7 @@ Scout starts one at a time there (a lock on the VM, for every Scout process) and
 another Scout process is using. Each client holds a shared lock on the VM over SSH for each container in use.
 This also protects tasks whose clients have separate Scout homes. Closing the connection releases the lock.
 
-**How to check.** Start with `--no-down`. The full test deliberately drops the tunnel. Reserve it for an idle guest.
+**How to check.** Both variants send a direct request from the guest to an IP echo service to compare with the VPN exit. Skip this check unless direct access is authorized. Start with `--no-down`. The full test deliberately drops the tunnel. Reserve it for an idle guest.
 
 ```bash
 python scripts/vpn_check.py --no-down

@@ -77,7 +77,7 @@ These are the measured figures for the setup this guide describes.
 
 ## 3. Install Strata (once)
 
-Strata installs per user under `~/.local/share/strata`, and its launcher is `~/.local/bin/strata`. Install it with the official installer for your platform. Then make sure `~/.local/bin` is on your `PATH`; non-interactive SSH shells may not include it, so use the full path there.
+Strata installs per user under `~/.local/share/strata`, and its launcher is `~/.local/bin/strata`. Follow the [upstream Strata installation guide](https://github.com/annujk/strata/blob/main/docs/INSTALL.md) for your platform. Then make sure `~/.local/bin` is on your `PATH`; non-interactive SSH shells may not include it, so use the full path there.
 
 ```bash
 strata --version                 # e.g. "strata 0.2.12 (build 0.1.58; python 3.12…)"

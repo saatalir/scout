@@ -30,7 +30,7 @@ Setup installs OpenSSH, Brave, Tor, a virtual display, the live view and rootles
 
 ## Verify from the workstation
 
-Use the repository root and activated Python environment. These are live checks. Pick only routes you intend to use. The browser check visits example.org and prints the exit address for proxied profiles. Keep output private.
+Use the repository root and activated Python environment. These are live checks. Pick only routes you intend to use. The browser check visits example.org and prints the exit address for proxied profiles. Keep output private. The VPN check sends a direct request from the guest to an IP echo service for comparison with the VPN exit. Only run it when direct access is authorized. The `--no-down` flag skips tunnel disruption alone.
 
 ```bash
 python -m scout doctor

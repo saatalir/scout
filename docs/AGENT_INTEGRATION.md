@@ -30,6 +30,7 @@ import json
 import os
 import subprocess
 import tempfile
+import yaml
 
 root = Path.cwd().resolve()
 python = root / ".venv" / "bin" / "python"
@@ -38,7 +39,17 @@ if not python.is_file() or not (root / "scout").is_dir():
 base = Path.home() / ".online-scout-runs"
 base.mkdir(mode=0o700, exist_ok=True)
 run = Path(tempfile.mkdtemp(prefix="request-", dir=base))
-env = dict(os.environ, SCOUT_TASKS_DIR=str(run / "tasks"),
+home = run / "home"
+home.mkdir(mode=0o700)
+config = yaml.safe_load((root / "config/browsers.yaml").read_text())
+config["profiles"]["local-research"].update(port=0, stop_on_exit=True)
+config["search"]["local_profile"] = "local-research"
+browser_file = run / "browsers.yaml"
+browser_file.write_text(yaml.safe_dump(config))
+env = dict(os.environ, SCOUT_HOME=str(home), SCOUT_BROWSERS_FILE=str(browser_file),
+           SCOUT_VAULT_FILE=str(home / "vault"),
+           SCOUT_SITE_PROFILES_FILE=str(home / "site-profiles.yaml"),
+           SCOUT_TASKS_DIR=str(run / "tasks"),
            SCOUT_LIBRARY_DIR=str(run / "library"), SCOUT_VM_MANAGE="off",
            SCOUT_COMPUTER_DRIVE="no", SCOUT_WHERE="local")
 objective = "Read https://example.org/ and report the title and source URL."
@@ -56,6 +67,8 @@ record = json.loads(records[0].read_text())
 print({key: record.get(key) for key in ("id", "status", "pause_reason")})
 print("Process exit", result.returncode, "Private workspace", run)
 ```
+
+The local profile uses a fresh browser directory and a dynamically selected port. This avoids attaching to a browser already listening on the default port. The trial also starts with an empty vault and site profile registry. Never sign in to a personal account in this session.
 
 Pass untrusted objectives as a single argument with `shell=False`, as above. Keep the caller's own credentials out of the child environment. The example inherits the current shell, so run it in a dedicated environment with only the required settings. It redirects standard input and is unsuitable for interactive approval. For supervised work, use a real terminal and `ask`.
 

@@ -58,7 +58,7 @@ python -m scout doctor --where local --no-tor
 
 ### Run a small task
 
-This example permits **direct Internet access**, uses a local browser and declines ordinary irreversible submissions. Choose another route if direct access is inappropriate.
+This example permits **direct Internet access**, uses a local browser and declines ordinary irreversible submissions. Choose another route if direct access is inappropriate. Use a fresh Scout home and a dedicated browser with no signed-in sessions. The default local profile can reconnect to an existing browser on port 9311, and `deny` permits vault-backed sign-in. For a temporary profile and isolated vault, use the [agent example](docs/AGENT_INTEGRATION.md#run-one-bounded-request).
 
 ```bash
 python -m scout run --where local --routes direct --approvals deny \
