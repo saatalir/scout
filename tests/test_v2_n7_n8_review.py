@@ -385,3 +385,39 @@ def test_a_run_with_no_time_left_ends_short_and_never_crashes():
                 hard_limit_minutes=0.0).run()
     assert rec.pause_reason == "wall" and rec.status != "running"     # out of time: the job's ended-short
     assert jobs.judge(jobs.Outcome(1, rec.status, rec.pause_reason)).name == "ended-short"
+
+
+# -- 13: a check that never returns never keeps the process alive ------------------------------------------------------
+
+def test_a_call_abandoned_after_its_time_limit_never_keeps_the_process_alive(tmp_path):
+    code = ("import threading\n"
+            "from scout import resilience\n"
+            "f = resilience.start(threading.Event().wait)\n"          # a report check that never returns
+            "try:\n"
+            "    resilience.wait_for(f, 0.1)\n"
+            "except resilience.DeadlineExceeded:\n"
+            "    print('gave up waiting', flush=True)\n"
+            "try:\n"
+            "    resilience.run_with_time_limit(threading.Event().wait, 0.1)\n"
+            "except resilience.DeadlineExceeded:\n"
+            "    print('and again', flush=True)\n")
+    out = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=30 * SLOW,
+                         env={**os.environ, "PYTHONPATH": str(ROOT)})
+    assert out.returncode == 0 and out.stdout.split("\n")[:2] == ["gave up waiting", "and again"], out
+
+
+def test_the_daemon_pool_is_bounded_and_runs_queued_work_in_turn():
+    from scout import resilience
+    pool = resilience.DaemonPool(2)
+    hold = threading.Event()
+    hung = [pool.submit(hold.wait, 30) for _ in range(3)]       # two run, one waits for a worker
+    wait_for(lambda: hung[0].running() and hung[1].running(), 5 * SLOW, what="two workers busy")
+    assert not hung[2].running() and len(pool._threads) == 2
+    later = pool.submit(lambda: 7)
+    assert later.cancel() or later.result(1) == 7
+    hold.set()
+    assert all(f.result(5 * SLOW) is True for f in hung)
+    assert pool.submit(lambda x: x * 2, 21).result(5) == 42
+    with pytest.raises(ZeroDivisionError):
+        pool.submit(lambda: 1 / 0).result(5)
+    assert all(t.daemon for t in pool._threads) and len(pool._threads) == 2
