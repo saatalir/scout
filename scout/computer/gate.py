@@ -1351,6 +1351,7 @@ class Situation:
                                             # it does not show, or a point where it shows nothing, is unknown
     generation: Any = None                  # the backend's connection the table was read on (`generation`)
     surface: str | None = None              # the app in front by its own name, never its title (`Facts.surface`)
+    pointer_allowed: Callable[[float, float], bool] | None = None  # local binding at the table read
 
     def __post_init__(self) -> None:
         if self.elements is not None:
@@ -1366,12 +1367,13 @@ class Situation:
         r = backend.elements(timeout)
         if not r.ok:
             r = backend.elements(timeout)
+        allowed = getattr(backend, "pointer_allowed", None)
         f = facts or Facts()
         table = tuple(r.value) if r.ok else None
         partial = getattr(backend, "partial", None) if r.ok else None
         return cls(table, mapping, source, getattr(backend, "platform", "linux"), f.app, f.url,
                    f.captcha or table_shows_captcha(table), f.page, bool(getattr(backend, "disposable", False)),
-                   str(partial) if partial else None, getattr(backend, "generation", None), f.surface)
+                   str(partial) if partial else None, getattr(backend, "generation", None), f.surface, allowed)
 
     @property
     def readable(self) -> bool:
@@ -1433,7 +1435,7 @@ class Situation:
         """An event position where nothing but containers is (nothing a button can press, type into or tick), the
         nearest to `near`: where a held button is let go when it must not go up on what it went down on (a refused
         release). None without a table or a mapping, or when every spot holds something. A grid of at most
-        FREE_SPOT_GRID² spots of the table's pixels."""
+        FREE_SPOT_GRID² spots of the table's pixels. On a local desktop only points the binding allows count."""
         m = self.source or self.mapping
         if self.elements is None or m is None:
             return None
@@ -1445,6 +1447,8 @@ class Situation:
             for px in range(sx // 2, m.shot_w, sx):
                 d = (px - ox) ** 2 + (py - oy) ** 2
                 if (best_d is None or d < best_d) and self.hits((px, py)) == []:
+                    if self.pointer_allowed is not None and not self.pointer_allowed(*m.to_screen(px, py)):
+                        continue
                     best, best_d = (px, py), d
         if best is None:
             return None
@@ -1868,6 +1872,9 @@ def _r_unreadable(line: Line) -> str | None:
 def _r_no_pointer(line: Line) -> str | None:
     if isinstance(line.cmd, (c.HoldMouse, c.ReleaseMouse)) and line.pointer is None:
         return "where the pointer is is not known in this turn: move first"
+    if isinstance(line.cmd, c.HoldMouse) and line.situation.pointer_allowed is not None:
+        if line.situation.free_spot(line.pointer) is None:
+            return "no blank spot inside the app to let go if the hold is cancelled: use click or drag"
     return None
 
 
@@ -2035,7 +2042,7 @@ GATE_RULES: tuple[GateRule, ...] = (
              doc="any line that presses, types or puts a key down when the element table cannot be read (read "
                  "twice), in every mode: look again"),
     GateRule("no-pointer", DENIED, _r_no_pointer,
-             doc="hold mouse or release mouse with no known pointer in this turn: move first"),
+             doc="hold or release with no known pointer, or a local hold with nowhere to cancel"),
     GateRule("typed-tab", DENIED, _r_typed_tab,
              doc="a Tab inside typed text, except in a document, an editor or a terminal: press tab on its own line"),
     GateRule("shell-keys", DENIED, _r_shell_keys,

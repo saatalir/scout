@@ -539,6 +539,12 @@ its pid and its start time, so a later process that reuses the pid is never take
 - tells which app owns a window by the X server's own account (the X-Resource extension, built into Xorg), never by
   what an app claims about itself; a screenshot taken while a window appeared or vanished is all black.
 
+**Mouse holds and typing on X11 and macOS.** With real input enabled, Scout checks for a blank spot in the
+visible part of the bound app before asking you to approve a `hold mouse`. If it cannot find one, it refuses the
+hold. If you decline the release, Scout looks again for a blank spot inside the app to release the button.
+Scout checks the keyboard focus before every character, so if the app moves focus to a password field mid-word,
+Scout stops before sending the next character.
+
 If you run Scout inside **tmux**, the tmux session must be attached: Scout asks tmux which terminals show it and
 never binds to them (detached, or inside GNU screen, which cannot say, Scout does not use your desktop).
 
