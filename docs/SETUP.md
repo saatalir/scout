@@ -1371,6 +1371,17 @@ The eval runners name the model they measured in the report, and a passed gate w
 (`evals/strata_pin.json` keeps one entry per model, so switching back to a measured model finds its results); a gate
 measured while the engine changed its model pins nothing.
 
+**G5 task gate.** Run `python -m evals.phase_tasks --phase 7 --phase-only --repeats 3`. All five tasks must
+run once in each repeat, with at least three repeats and an overall phase-7 pass rate of at least 85%.
+A shorter run or a skipped task still produces a summary, exits with status 1 and leaves the pins alone.
+
+The sign-in task uses a temporary local browser configuration and vault. Its browsers stop on release.
+The download checks compare the filed bytes and published hash source with the fixture, check its request
+log for the interrupted transfer, range retry, hash lookups and refusals, and read the report for the named
+failures. The lead retry must close the original lead and link it to the filed item without a model call.
+The desktop task needs the VM. It waits for the app's ready signal and reads its recorded presses before
+removing the desktop.
+
 **Unattended runs** (`resume --unattended`, used by schedules) first decide what needs no model: a task that is
 finished, waits for a person, is already running, or whose last run was on another host is skipped with exit
 status 0, and nothing taken from a flag or the setting (the approval mode, the Tor choice) is written for a run that did not start (a campaign notes the reason in its

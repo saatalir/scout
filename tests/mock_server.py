@@ -35,6 +35,7 @@ def _fake_args(schema: dict) -> dict:
     return out
 
 
+G5 = False
 LOOPBACK_URL = re.compile(r"http://(?:127\.0\.0\.1|localhost):\d+/[^\s)\"',]+")
 
 
@@ -55,8 +56,8 @@ def _reply(body: dict) -> dict:
 
     if tools and not has_image:
         names = [t["function"]["name"] for t in tools]
-        local = _loopback_urls(msgs)
-        if "finish" in names and tool_turns >= 3:
+        local = _loopback_urls(msgs) if G5 else []
+        if not local and "finish" in names and tool_turns >= 3:
             fn, args = "finish", {"summary": "done"}
         elif "save_to_library" in names and tool_turns < len(local):
             fn, args = "save_to_library", {"url": local[tool_turns], "title": "test", "kind": "other"}
@@ -122,4 +123,7 @@ async def chat(req: Request):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8099)
-    uvicorn.run(app, host="127.0.0.1", port=ap.parse_args().port, log_level="warning")
+    ap.add_argument("--g5", action="store_true")
+    args = ap.parse_args()
+    G5 = args.g5
+    uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")

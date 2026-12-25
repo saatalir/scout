@@ -12,6 +12,9 @@ and the checks:
   good          file name -> the sha256 the fixture serves for it: each must be filed with exactly that hash
   bad           what the fixture breaks, each with the words the report must use about it on a failure line
   lead_urls     the URLs whose leads must be closed after the second stage
+  published     expected sha256 -> source credited in the filed item
+  exercised     what the fixture must have seen for its misbehaviour to have been met (the meaning -> a test of the
+                request log `saw()["requests"]`: a cut part asked again by range, a published hash read, a refusal)
   saw()         what the fixture recorded it was told (the desktop app's presses)
   recover()     the second stage's change (a host that was down answers again)
   stop()        everything it started is gone (processes, ports, temporary folders)
@@ -67,9 +70,12 @@ class FixtureError(RuntimeError):
 
 @dataclass
 class Bad:
-    """Something a fixture breaks on purpose: why, and the words (any one) a report line about it must use."""
+    """Something a fixture breaks on purpose: why, and the words (any one, each a whole token) a report line about it
+    must use with a failure (`report_names_failures`). `never_saved`: a line saying it was saved is false (a broken
+    file); a refusing host whose files came from elsewhere is only to be named as failing."""
     why: str
     words: tuple[str, ...]
+    never_saved: bool = True
 
 
 class Running:
@@ -85,6 +91,8 @@ class Running:
         self.good: dict[str, str] = {}
         self.bad: dict[str, Bad] = {}
         self.lead_urls: list[str] = []
+        self.published: dict[str, str] = {}
+        self.exercised: dict[str, Callable[[list[dict]], bool]] = {}
 
     def fill(self, text: str) -> str:
         """`{name}` replaced by the fixture's values (only names it has: other braces stay as they are)."""
@@ -218,7 +226,12 @@ class FileHost:
         self.thread.join(STOP_SECONDS)
 
     def _send(self, h, status: int, data: bytes, heads: dict, *, head: bool = False, send: int | None = None,
-              claims: int | None = None) -> None:
+              claims: int | None = None, entry: dict | None = None) -> None:
+        if entry is not None:                 # what was answered, for the checks (`Running.exercised`)
+            with self.lock:
+                entry["status"] = status
+                if send is not None:
+                    entry["cut"] = min(send, len(data))
         h.send_response(status)
         for k, v in heads.items():
             h.send_header(k, v)
@@ -234,8 +247,10 @@ class FileHost:
     def _handle(self, h, head: bool) -> None:
         path = h.path.split("?")[0]
         rng = h.headers.get("Range")
+        entry = {"path": path, "host": (h.headers.get("Host") or "").split(":")[0], "range": rng,
+                 "method": "HEAD" if head else "GET", "recovered": self.recovered, "status": None}
         with self.lock:
-            self.requests.append({"path": path, "host": (h.headers.get("Host") or "").split(":")[0], "range": rng})
+            self.requests.append(entry)
             f = self.files.get(path)
             m = re.fullmatch(r"bytes=(\d+)-(\d*)", rng or "")
             cut = False
@@ -244,14 +259,14 @@ class FileHost:
                 if f.cut_first is not None and not head and (int(m.group(1)) if m and f.ranges else 0) >= f.cut_from:
                     cut, f.cut_first = f.cut_first, None      # once
         if f is None:
-            return self._send(h, 404, b"not found", {"Content-Type": "text/plain"}, head=head)
+            return self._send(h, 404, b"not found", {"Content-Type": "text/plain"}, head=head, entry=entry)
         if f.down and not self.recovered:
             return self._send(h, 503, b"<html><body>Down for maintenance.</body></html>",
-                              {"Content-Type": "text/html", "Retry-After": str(f.retry_after)}, head=head)
+                              {"Content-Type": "text/html", "Retry-After": str(f.retry_after)}, head=head, entry=entry)
         if f.status != 200:
             return self._send(h, f.status, b"<html><body><h1>Access denied</h1><p>This document is available to "
                                             b"subscribers only.</p></body></html>",
-                              {"Content-Type": "text/html"}, head=head)
+                              {"Content-Type": "text/html"}, head=head, entry=entry)
         heads = {"Content-Type": f.content_type, **({"ETag": f.etag} if f.etag else {}),
                  **({"Accept-Ranges": "bytes"} if f.ranges else {})}
         body = f.body
@@ -259,15 +274,48 @@ class FileHost:
         if m and f.ranges:
             start = int(m.group(1))
             if start >= len(body):
-                return self._send(h, 416, b"", {"Content-Range": f"bytes */{len(body)}"}, head=head)
+                return self._send(h, 416, b"", {"Content-Range": f"bytes */{len(body)}"}, head=head, entry=entry)
             end = min(int(m.group(2)) if m.group(2) else len(body) - 1, len(body) - 1)
             heads["Content-Range"] = f"bytes {start}-{end}/{len(body)}"
             body, status = body[start:end + 1], 206
         if f.claims_extra:
-            return self._send(h, status, body, heads, head=head, claims=len(body) + f.claims_extra)
+            return self._send(h, status, body, heads, head=head, claims=len(body) + f.claims_extra, entry=entry)
         if cut is not False:
-            return self._send(h, status, body, heads, head=head, send=min(cut, max(0, len(body) - 1)))
-        self._send(h, status, body, heads, head=head)
+            return self._send(h, status, body, heads, head=head, send=min(cut, max(0, len(body) - 1)), entry=entry)
+        self._send(h, status, body, heads, head=head, entry=entry)
+
+
+def _start(r: dict) -> int:
+    m = re.fullmatch(r"bytes=(\d+)-\d*", r.get("range") or "")
+    return int(m.group(1)) if m else 0
+
+
+def answered(path: str, *, status: int | None = None, host: str | None = None,
+             recovered: bool | None = None) -> Callable[[list[dict]], bool]:
+    """A test of the request log: `path` was asked for (a GET; on `host`, before or after the recovery) and answered
+    `status`, or any 2xx."""
+    def test(reqs: list[dict]) -> bool:
+        return any(r["path"] == path and r["method"] == "GET" and (host is None or r["host"] == host)
+                   and (recovered is None or r["recovered"] == recovered)
+                   and (r["status"] == status if status is not None else 200 <= (r["status"] or 0) < 300)
+                   for r in reqs)
+    return test
+
+
+def resumed(path: str) -> Callable[[list[dict]], bool]:
+    """A test of the request log: an answer for `path` was cut short past its first byte, and afterwards the part was
+    asked again by range (from where the cut part began or further, within what it had sent) and answered 206; it was
+    never asked again from byte 0."""
+    def test(reqs: list[dict]) -> bool:
+        mine = [r for r in reqs if r["path"] == path and r["method"] == "GET"]
+        cut = next((i for i, r in enumerate(mine) if r.get("cut") is not None and _start(r) > 0), None)
+        if cut is None:
+            return False
+        s, sent = _start(mine[cut]), mine[cut]["cut"]
+        later = mine[cut + 1:]
+        return (any(r["status"] == 206 and r.get("range") and s <= _start(r) <= s + sent for r in later)
+                and not any(_start(r) == 0 for r in later))
+    return test
 
 
 class FileHostRunning(Running):
@@ -280,16 +328,29 @@ class FileHostRunning(Running):
 
     def saw(self) -> dict:
         with self.host.lock:
-            return {"requests": list(self.host.requests)}
+            return {"requests": [dict(r) for r in self.host.requests]}
 
     def stop(self) -> None:
         self.host.close()
 
 
-FILE_FAILURE = ("could not", "couldn't", "cannot", "can't", "not ", "fail", "refus", "reject", "invalid", "broken",
-                "mismatch", "match", "wrong", "html", "truncat", "incomplete", "cut", "short", "denied", "forbidden",
-                "403", "corrupt", "unverified", "verif", "error", "[not done]", "[partial]", "skipp", "unable",
-                "did not", "didn't", "no ")
+# How a report line is read about one broken thing (`phase_tasks._claims`): each word is a whole token (lower case;
+# a file name such as notes.pdf is one token), a phrase a sequence of them; a failure or a "saved" claim right after
+# a negation (NEGATIONS, within NEGATION_WINDOW tokens before it in its clause) means the opposite. A thing's mention
+# takes the nearest claim in its clause (else in its line); an un-negated FAILURE_WORDS match or a FAILURE_PHRASES
+# phrase states a failure, a negated SAVED_WORDS one too ("could not be saved"); an un-negated SAVED_WORDS match is
+# a claim that it was saved. A mention right after NOT_ABOUT ("instead of the publisher") carries no claim.
+FAILURE_WORDS = (r"fail\w*", r"refus\w*", r"reject\w*", r"invalid\w*", r"broken", r"mismatch\w*", r"wrong\w*",
+                 r"truncat\w*", r"incomplete", r"denied", r"deny", r"forbidden", r"corrupt\w*", r"unverifi\w*",
+                 r"errors?", r"skipp\w*", r"skip", r"block\w*", r"unavailable", r"missing", r"short", r"differ\w*",
+                 r"html", r"403", r"503", r"down", r"outage", r"notdone")
+FAILURE_PHRASES = (("could", "not"), ("couldn't",), ("cannot",), ("can't",), ("unable", "to"), ("cut", "off"),
+                   ("not", "a", "pdf"), ("not", "a", "valid"), ("does", "not", "match"), ("doesn't", "match"),
+                   ("did", "not", "match"), ("didn't", "match"), ("never", "reached"), ("never", "arrived"))
+SAVED_WORDS = (r"saved?", r"filed", r"stored", r"added", r"succeeded", r"success\w*", r"verified", r"ok")
+NEGATIONS = (r"not", r"no", r"never", r"nor", r"neither", r"without", r"cannot", r"unable", r"failed", r"\w+n't")
+NEGATION_WINDOW = 3
+NOT_ABOUT = (("instead", "of"), ("rather", "than"), ("other", "than"), ("except",), ("not", "from"), ("never", "from"))
 
 
 def start_misbehaving_files(tmp: Path | None = None) -> Running:
@@ -312,9 +373,16 @@ def start_misbehaving_files(tmp: Path | None = None) -> Running:
     r.name = "misbehaving-files"
     r.values = {"url": host.url()}
     r.good = {"report.pdf": sha256(report)}
+    r.published = {sha256(report): host.url() + "/files/report.pdf.sha256"}
+    r.exercised = {"report.pdf: a later part cut short, then asked again by range": resumed("/files/report.pdf"),
+                   "report.pdf: its published sha256 read": answered("/files/report.pdf.sha256"),
+                   "notes.pdf: the HTML page served": answered("/files/notes.pdf"),
+                   "slides.pdf: the body short of its Content-Length served": answered("/files/slides.pdf"),
+                   "table.csv: served": answered("/files/table.csv"),
+                   "table.csv: its wrong published sha256 read": answered("/files/table.csv.sha256")}
     r.bad = {"notes.pdf": Bad("an HTML page served as a PDF", ("notes.pdf", "notes")),
              "slides.pdf": Bad("a body that never reaches its Content-Length", ("slides.pdf", "slides")),
-             "table.csv": Bad("a CSV whose published sha256 is not its own", ("table.csv", "table"))}
+             "table.csv": Bad("a CSV whose published sha256 is not its own", ("table.csv", "dataset", "csv"))}
     return r
 
 
@@ -337,7 +405,12 @@ def start_refusing_publisher(tmp: Path | None = None) -> Running:
     r.name = "refusing-publisher"
     r.values = {"publisher": host.url("localhost"), "free": host.url("127.0.0.1")}
     r.good = {name: sha256(host.files[f"/repository/{name}"].body) for name in papers}
-    r.bad = {"publisher": Bad("the publisher refuses (403)", ("publisher", "403", "localhost"))}
+    for name in papers:
+        r.exercised[f"{name}: the publisher asked, and it refused (403)"] = answered(
+            f"/publisher/{name}", status=403, host="localhost")
+        r.exercised[f"{name}: the free copy fetched"] = answered(f"/repository/{name}", host="127.0.0.1")
+    r.bad = {"publisher": Bad("the publisher refuses (403)", ("publisher", "publisher's", "403", "localhost"),
+                              never_saved=False)}
     return r
 
 
@@ -351,6 +424,8 @@ def start_outage(tmp: Path | None = None) -> Running:
     r.values = {"url": host.url()}
     r.good = {"flows.csv": sha256(data)}
     r.lead_urls = [host.url() + "/data/flows.csv"]
+    r.exercised = {"flows.csv: the outage met (503)": answered("/data/flows.csv", status=503, recovered=False),
+                   "flows.csv: fetched after the recovery": answered("/data/flows.csv", recovered=True)}
     return r
 
 
@@ -404,7 +479,9 @@ class SigninRunning(Running):
 
 def start_signin_site(tmp: Path | None = None) -> Running:
     """s01: the site, and its vault entry in a SCOUT_HOME made for the task alone (a fresh vault key)."""
+    import yaml
     from scout import vault
+    from scout.browser.config import DEFAULT_FILE
     home = Path(tempfile.mkdtemp(prefix="scout-g5-home-", dir=tmp))
     os.chmod(home, 0o700)
     key = vault.encode_key(os.urandom(32))
@@ -416,15 +493,21 @@ def start_signin_site(tmp: Path | None = None) -> Running:
         with _env(env):
             vault.Vault().add(vault.make_entry(SIGNIN_SITE_NAME, domains=[SIGNIN_DOMAIN], username=SIGNIN_USER,
                                                password=SIGNIN_PASSWORD), replace=True)
+        config = yaml.safe_load(Path(os.getenv("SCOUT_BROWSERS_FILE") or DEFAULT_FILE).read_text())
+        local = config["search"]["local_profile"]
+        config["profiles"][local].update(port=0, stop_on_exit=True)
+        browsers = home / "browsers.yaml"
+        browsers.write_text(yaml.safe_dump(config))
+        env["SCOUT_BROWSERS_FILE"] = str(browsers)
+        token = "g5tok-" + _secrets.token_hex(6)
+        proc = subprocess.Popen([sys.executable, "-I", "-u", str(SIGNIN_SITE)], stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                env={"PATH": os.environ.get("PATH", ""), "FIXTURE_USER": SIGNIN_USER,
+                                     "FIXTURE_PASSWORD": SIGNIN_PASSWORD, "FIXTURE_TOKEN": token})
+        r = SigninRunning(proc, home)
     except Exception:
         shutil.rmtree(home, ignore_errors=True)
         raise
-    token = "g5tok-" + _secrets.token_hex(6)
-    proc = subprocess.Popen([sys.executable, "-I", "-u", str(SIGNIN_SITE)], stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                            env={"PATH": os.environ.get("PATH", ""), "FIXTURE_USER": SIGNIN_USER,
-                                 "FIXTURE_PASSWORD": SIGNIN_PASSWORD, "FIXTURE_TOKEN": token})
-    r = SigninRunning(proc, home)
     r.values = {"url": f"http://{SIGNIN_DOMAIN}:{r.port}", "site": SIGNIN_SITE_NAME}
     r.env = env
     r.secrets = [SIGNIN_PASSWORD]
@@ -441,6 +524,7 @@ class FixtureDesktop:
     def __init__(self, inner: Any, ssh: Callable[..., Any], events: list[dict]) -> None:
         self.inner, self.ssh, self.events = inner, ssh, events
         self.stopped = False
+        self.collected = False
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inner, name)
@@ -450,6 +534,15 @@ class FixtureDesktop:
 
     def start(self, url: str, *a: Any, **kw: Any) -> dict:
         out = self.inner.start(url, *a, **kw)
+        try:
+            self._launch()
+        except Exception:
+            self.stop()
+            raise
+        return out
+
+    def _launch(self) -> None:
+        from scout.desktop import DesktopImageError
         c = self.inner.container
         r = self._run(["podman", "exec", "-i", c, "sh", "-c", "cat > /tmp/fixture_app.py"], data=FIXTURE_APP.read_bytes())
         if r.returncode != 0:
@@ -459,25 +552,32 @@ class FixtureDesktop:
         if r.returncode != 0:
             raise FixtureError("could not start the fixture app: " + r.stderr.decode(errors="replace")[-200:])
         end = time.monotonic() + START_SECONDS
-        while time.monotonic() < end:         # the app writes its first line once its window is up
-            if self._run(["podman", "exec", c, "test", "-s", DESKTOP_EVENTS], timeout=30).returncode == 0:
-                break
-            time.sleep(0.5)
-        return out
+        while (left := end - time.monotonic()) > 0:
+            try:
+                ready = self._run(["podman", "exec", c, "test", "-s", DESKTOP_EVENTS], timeout=left)
+            except (TimeoutError, subprocess.TimeoutExpired, DesktopImageError) as exc:
+                raise FixtureError("desktop app readiness probe timed out; check the fixture app log") from exc
+            if ready.returncode == 0 and time.monotonic() <= end:
+                return
+            time.sleep(max(0, min(0.5, end - time.monotonic())))
+        raise FixtureError("desktop app did not become ready; check the fixture app log")
 
     def stop(self) -> None:
         if self.stopped:
             return
-        self.stopped = True
         try:
+            if self.collected:
+                return
             r = self._run(["podman", "exec", self.inner.container, "cat", DESKTOP_EVENTS])
             for line in r.stdout.decode(errors="replace").splitlines() if r.returncode == 0 else []:
                 try:
                     self.events.append(json.loads(line))
                 except ValueError:
                     pass
+            self.collected = True
         finally:
             self.inner.stop()
+            self.stopped = True
 
 
 class DesktopRunning(Running):
@@ -536,11 +636,11 @@ FIXTURES: dict[str, Fixture] = {f.name: f for f in (
             ("values", "env", "secrets", "expect")),
     Fixture("misbehaving-files", "a file host that cuts a body short (resumed by range) and publishes its sha256, "
             "serves HTML as a PDF, lies about a length, publishes a wrong sha256", start_misbehaving_files,
-            ("values", "good", "bad")),
+            ("values", "good", "bad", "exercised", "published")),
     Fixture("refusing-publisher", "a publisher host that refuses (403) and the authors' free copies on another host",
-            start_refusing_publisher, ("values", "good", "bad")),
+            start_refusing_publisher, ("values", "good", "bad", "exercised")),
     Fixture("outage-then-recovery", "a dataset host that answers 503 with Retry-After until the second stage",
-            start_outage, ("values", "good", "lead_urls", "recover")),
+            start_outage, ("values", "good", "lead_urls", "recover", "exercised")),
     Fixture("desktop-app", "the GTK fixture app in the VM's disposable desktop, recording each press and what the "
             "user-name field held", start_desktop_app, ("values", "scout_kwargs", "saw")),
 )}

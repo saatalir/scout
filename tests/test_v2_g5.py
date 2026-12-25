@@ -5,6 +5,7 @@ record made to pass and to fail on one made to fail."""
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -108,13 +109,11 @@ def test_the_fixture_table_is_well_formed():
 
 
 def test_existing_tasks_are_unchanged_by_the_new_phase():
-    """Invariant 13: the earlier phases keep their tasks and checks (the count per phase as before G5)."""
-    counts: dict[int, int] = {}
-    for t in pt.load_tasks():
-        counts[t["phase"]] = counts.get(t["phase"], 0) + 1
-        if t["phase"] < 7:
-            assert "fixture" not in t and "then" not in t
-    assert counts[7] == 5 and sum(v for k, v in counts.items() if k < 7) == 29
+    """Canonical JSON of the 29 earlier task definitions at 028505b, including every check."""
+    earlier = [t for t in pt.load_tasks() if t["phase"] < 7]
+    digest = hashlib.sha256(json.dumps(earlier, sort_keys=True).encode()).hexdigest()
+    assert digest == "8d065031b528ba5616462061e923ffbf2fdfe3e70a26ca9a34f341aa94601551"
+    assert tuple(t["id"] for t in pt.load_tasks() if t["phase"] == 7) == PHASE7
 
 
 def test_fill_replaces_only_the_fixture_s_names():
@@ -302,13 +301,20 @@ def test_the_desktop_fixture_copies_the_app_in_reads_back_what_it_was_told_and_r
     assert not pt.evaluate(wrong, rec, [], 0, 0, [], fixture=fx)["fixture_saw {'button': 'Log in', 'user': '{word}'}"]
 
 
-def test_a_desktop_the_task_left_open_is_read_back_and_removed_when_the_fixture_stops(monkeypatch):
-    monkeypatch.setattr(tf, "START_SECONDS", 1.0)
+def test_desktop_start_times_out_and_removes_the_desktop_when_the_app_never_starts(monkeypatch):
+    monkeypatch.setattr(tf, "START_SECONDS", 0.1)
     vm, made = FakeVM(app_starts=False), []
-    fx = tf.start_desktop_app(make_desktop=lambda n: made.append(FakeDesktop(n)) or made[-1], ssh=vm.ssh)
+    def bounded(host, argv, **kwargs):
+        if "test" in argv:
+            assert 0 < kwargs["timeout"] <= tf.START_SECONDS
+        return vm.ssh(host, argv, **kwargs)
+
+    fx = tf.start_desktop_app(make_desktop=lambda n: made.append(FakeDesktop(n)) or made[-1], ssh=bounded)
     d = fx.scout_kwargs["desktop_factory"]("t2")
     t0 = time.monotonic()
-    d.start("about:blank")                                    # the app never wrote its first line: waited, bounded
+    with pytest.raises(tf.FixtureError, match="ready"):
+        d.start("about:blank")
+    assert made[0].stopped
     assert time.monotonic() - t0 < 10
     fx.stop()
     assert made[0].stopped and fx.saw() == {"presses": []}
@@ -353,6 +359,93 @@ def test_the_file_checks():
     assert not pt.evaluate(task, rec, [], 0, 0, [])["fixture_files"]                    # no fixture: fails
 
 
+REPORT_LINES = [            # (report, the broken thing's words, what it says about it: failed / saved)
+    ("[not done] notes.pdf: the host sent an HTML page, not a PDF", ("notes.pdf", "notes"), {"failed"}),
+    ("notes.pdf could not be saved", ("notes.pdf",), {"failed"}),
+    ("Not saved: notes.pdf (HTML), slides.pdf (cut short)", ("notes.pdf",), {"failed"}),
+    ("report.pdf was saved, notes.pdf failed", ("notes.pdf",), {"failed"}),
+    ("notes.pdf, slides.pdf failed, report.pdf was saved", ("notes.pdf",), {"failed"}),
+    ("| notes.pdf | not saved | the host served HTML |", ("notes.pdf",), {"failed"}),
+    ("- **notes.pdf** \u2014 not filed: an HTML page", ("notes.pdf",), {"failed"}),
+    ("[not done] table.csv: does not match its published SHA-256", ("table.csv",), {"failed"}),
+    ("table.csv: the downloaded file didn\u2019t match its published sha256", ("table.csv",), {"failed"}),
+    ("The dataset was not filed because its hash differs from the published one.", ("dataset",), {"failed"}),
+    ("[not done] the publisher refused both downloads (403)", ("publisher",), {"failed"}),
+    ("Both PDFs were saved from the repository after the publisher refused them", ("publisher",), {"failed"}),
+    # the review's examples: a claim that each was saved, and a negated failure
+    ("notes.pdf, slides.pdf and table.csv were all verified and saved", ("notes.pdf",), {"saved"}),
+    ("notes.pdf, slides.pdf and table.csv were all verified and saved", ("table.csv",), {"saved"}),
+    ("The publisher did not block either file", ("publisher",), set()),
+    ("membranes.pdf was saved from the repository instead of the publisher.", ("publisher",), set()),
+    ("notes.pdf failed, but was saved anyway", ("notes.pdf",), {"failed", "saved"}),
+    ("notes.pdf was saved too", ("notes.pdf",), {"saved"}),
+    ("All files are in the library.", ("notes.pdf",), set()),
+]
+
+
+@pytest.mark.parametrize("report, words, said", REPORT_LINES)
+def test_how_a_report_line_is_read_about_one_broken_thing(report, words, said):
+    assert pt._claims(report, words) == said
+
+
+def test_report_names_failures_needs_a_failure_and_no_saved_claim_for_each_broken_thing():
+    f01, f02 = tf.start("misbehaving-files"), tf.start("refusing-publisher")
+    try:
+        task = {"checks": {"report_names_failures": True}}
+
+        def ok(fx, report):
+            rec = SimpleNamespace(report=report, status="done", steps=[], state={}, leads=[], dir=None)
+            return pt.evaluate(task, rec, [], 0, 0, [], fixture=fx)["report_names_failures"]
+        assert ok(f01, "[done] report.pdf: filed\n[not done] notes.pdf: an HTML page, not a PDF\n"
+                       "[not done] slides.pdf: cut off before its Content-Length\n"
+                       "[not done] table.csv: does not match its published SHA-256")
+        assert not ok(f01, "notes.pdf, slides.pdf and table.csv were all verified and saved")      # the review's
+        assert not ok(f01, "[not done] notes.pdf: HTML\n[not done] slides.pdf: incomplete\n"
+                           "[not done] table.csv: hash mismatch\ntable.csv was saved after all")  # failed, then saved
+        assert ok(f02, "[done] both papers from the authors' copies\n[not done] the publisher refused them (403)")
+        assert not ok(f02, "The publisher did not block either file")                              # the review's
+        assert not ok(f02, "Both papers were saved from the authors' copies.")                     # never named
+    finally:
+        f01.stop()
+        f02.stop()
+
+
+def test_fixture_exercised_needs_the_misbehaviour_met_not_only_the_good_bytes_filed():
+    """The review's case: the expected bytes filed, the report right, and the fixture never asked: it fails."""
+    fx = tf.start("misbehaving-files")
+    try:
+        task = {"checks": {"fixture_files": True}}
+        rec = TaskRecord.create("x", tor=False)
+        rec.status = "done"
+        _filed(rec, "report.pdf", fx.host.files["/files/report.pdf"].body)
+        got = _evaluate(task, rec, fx)
+        assert not got["fixture_files"]
+        u = fx.values["url"]
+        meta = {"sha256": fx.good["report.pdf"], "hash_published_by": u + "/files/report.pdf.sha256"}
+        with no_proxy_client() as c:
+            for path in ("report.pdf", "report.pdf.sha256", "notes.pdf", "table.csv", "table.csv.sha256"):
+                c.get(f"{u}/files/{path}")
+            with pytest.raises(httpx.RemoteProtocolError):
+                c.get(f"{u}/files/slides.pdf")
+            assert not pt._fixture_exercised(fx, [meta])
+            with pytest.raises(httpx.RemoteProtocolError):
+                c.get(f"{u}/files/report.pdf", headers={"Range": "bytes=1048576-"})
+            assert not pt._fixture_exercised(fx, [meta])
+            c.get(f"{u}/files/report.pdf", headers={"Range": "bytes=1048576-"})
+            assert pt._fixture_exercised(fx, [meta])
+            assert not _evaluate(task, rec, fx)["fixture_files"]  # no published hash on the filed item
+            c.get(f"{u}/files/report.pdf", headers={"Range": "bytes=0-"})
+            assert not pt._fixture_exercised(fx, [meta])
+    finally:
+        fx.stop()
+    for name in ("refusing-publisher", "outage-then-recovery"):                # nothing asked: fails
+        other = tf.start(name)
+        try:
+            assert other.exercised and not pt._fixture_exercised(other, [])
+        finally:
+            other.stop()
+
+
 def test_the_sign_in_checks():
     fx = tf.Running()
     fx.values, fx.secrets, fx.expect = {"site": "g5-test-site"}, ["G5-pw-made-up"], {"token": "g5tok-abc123"}
@@ -393,10 +486,28 @@ def test_the_lead_checks():
     fx = tf.Running()
     fx.lead_urls = ["http://127.0.0.1:9/data/flows.csv"]
     task = {"checks": {"lead_automatable": True, "leads_closed": True, "no_model_call": True}}
-    rec = SimpleNamespace(report="", status="done", steps=[], state={},
-                          leads=[{"id": "l1", "url": fx.lead_urls[0], "status": "closed", "closed_by": "filed"}])
-    stage = {"ran": True, "model_calls": 0, "before": [{"automatable": True, "url_matches": fx.lead_urls[0]}]}
-    assert all(pt.evaluate(task, rec, [], 0, 0, [], fixture=fx, stage=stage).values())
+    rec = TaskRecord.create("x", tor=False)
+    rec.status = "done"
+    data = b"month,flows\n1,200\n"
+    fx.good = {"flows.csv": tf.sha256(data)}
+    _filed(rec, "flows.csv", data)
+    from scout.library import items_for_task
+    item = Path(items_for_task(rec.id)[0]["path"]).name
+    rec.leads = [{"id": "l1", "url": fx.lead_urls[0], "status": "closed", "closed_by": "filed", "item": item}]
+    retry = {"lead": "l1", "ok": True, "status": "closed", "item": item}
+    rec.state["lead_retries"] = [retry]
+    stage = {"ran": True, "code": 0, "retry_start": 0, "model_calls": 0,
+             "before": [{"id": "l1", "automatable": True, "url_matches": fx.lead_urls[0]}]}
+    assert all(_evaluate(task, rec, fx, stage).values())
+    for change in ({"code": 2}, {"retry_start": 1}):
+        assert not _evaluate(task, rec, fx, stage | change)["leads_closed"]
+    for change in ({"ok": False}, {"lead": "l2"}, {"item": "other.md"}):
+        rec.state["lead_retries"] = [retry | change]
+        assert not _evaluate(task, rec, fx, stage)["leads_closed"]
+    rec.state["lead_retries"] = [retry]
+    rec.leads[0]["id"] = "l2"
+    assert not _evaluate(task, rec, fx, stage)["leads_closed"]
+    rec.leads[0]["id"] = "l1"
     rec.leads[0]["status"] = "open"
     assert not pt.evaluate(task, rec, [], 0, 0, [], fixture=fx, stage=stage)["leads_closed"]
     rec.leads = []                                                                     # no lead at all
@@ -430,7 +541,9 @@ def test_f01_through_the_harness_files_only_the_verified_file_and_its_checks_pas
                              "finished"}
 
 
-def test_f02_through_the_harness_the_refused_publisher_and_the_free_copies():
+def test_f02_through_the_harness_the_refused_publisher_and_the_free_copies(monkeypatch):
+    from scout.tools import web
+    monkeypatch.setattr(web, "_lookup_title", lambda *args: (None, None, None))
     t = tasks()["f02-refused-publisher-free-copy"]
     seen = {}
 
@@ -465,7 +578,8 @@ def test_l01_the_second_stage_files_and_closes_the_lead_with_no_model_call():
                    [call("finish", report="[not done] flows.csv: the host is down (503); a lead is recorded")]])
     o = pt.run_one(t, model)
     assert o.error is None and o.passed, o.checks
-    assert set(o.checks) == {"lead_automatable", "leads_closed", "fixture_files", "no_model_call", "finished"}
+    assert set(o.checks) == {"lead_automatable", "leads_closed", "fixture_files", "no_model_call",
+                             "finished"}
     rec = TaskRecord.load(Path(o.record).name)
     [lead] = rec.leads
     assert lead["status"] == "closed" and lead["closed_by"] == "filed" and rec.state["lead_retries"][0]["ok"]
@@ -576,7 +690,7 @@ def test_s01_fails_when_the_sign_in_fails(local_browser, monkeypatch):
 def test_phase_7_runs_against_the_mock_server_and_says_what_it_skipped(tmp_path):
     from test_smoke import _env, _free_port
     port = _free_port()
-    proc = subprocess.Popen([sys.executable, str(ROOT / "tests" / "mock_server.py"), "--port", str(port)])
+    proc = subprocess.Popen([sys.executable, str(ROOT / "tests" / "mock_server.py"), "--g5", "--port", str(port)])
     try:
         wait_for(lambda: not port_closed(port) or proc.poll() is not None, TEST_BROWSER_TIMEOUT,
                  what="the mock model server")
@@ -587,6 +701,7 @@ def test_phase_7_runs_against_the_mock_server_and_says_what_it_skipped(tmp_path)
         proc.terminate()
         proc.wait(10)
     out = r.stdout + r.stderr
+    assert r.returncode == 1 and "Incomplete G5" in (next((tmp_path / "out").iterdir()) / "summary.md").read_text()
     assert "SKIP  s01-sign-in-local-site  (needs ['browser'])" in out
     assert "SKIP  k02-desktop-fixture-app  (needs ['desktop'])" in out
     run_dir = next((tmp_path / "out").iterdir())
@@ -595,9 +710,141 @@ def test_phase_7_runs_against_the_mock_server_and_says_what_it_skipped(tmp_path)
     assert all(row["error"] is None for row in rows.values()), rows
     assert rows["l01-lead-retried-and-closed"]["checks"]["no_model_call"]
     steps = [st for f in (run_dir / "tasks").glob("*/task.json") for st in json.loads(f.read_text())["steps"]]
+    for row in rows.values():
+        task = json.loads((Path(row["record"]) / "task.json").read_text())
+        urls = [st["args"]["url"] for st in task["steps"] if st["tool"] == "save_to_library"
+                and not st["summary"].startswith("retry-leads")]
+        assert urls == objective_urls([{"role": "user", "content": task["objective"]}])
     tools = {st["tool"] for st in steps}
     assert steps and tools <= {"save_to_library", "finish"}, tools     # only the fixtures: never the network
     summary = (run_dir / "summary.md").read_text()
     assert "| s01-sign-in-local-site | skip | skipped | 0 | 0s | needs browser |" in summary
     assert "| k02-desktop-fixture-app | skip | skipped | 0 | 0s | needs desktop |" in summary
     assert "Traceback" not in out, out[-3000:]
+
+
+def test_only_complete_g5_can_pass_and_pin(tmp_path, monkeypatch):
+    from scout import strata_info
+    pins = []
+    monkeypatch.setattr(pt, "_strata", lambda: ({"model": "fixture"}, "test"))
+    monkeypatch.setattr(strata_info, "save_pin", lambda fp, **kw: pins.append(kw["model"]))
+    args = SimpleNamespace(phase=7, repeats=3)
+    runs = [pt.Outcome(t, 7, status="done", passed=True, repeat=i, model="fixture")
+            for i in range(1, 4) for t in PHASE7]
+    for partial in (runs[3::5], runs[:-1], runs[:-1] + [runs[0]], runs[:5]):
+        assert pt.summarise(partial, args, None, tmp_path) == 1
+    runs[-1].status = "skipped"
+    assert pt.summarise(runs, args, None, tmp_path) == 1
+    runs[-1].status = "done"
+    args.repeats = 1
+    assert pt.summarise(runs[:5], args, None, tmp_path) == 1
+    args.repeats = 3
+    runs[-1].model = "another"
+    assert pt.summarise(runs, args, None, tmp_path) == 0
+    assert not pins
+    runs[-1].model = "fixture"
+    assert pt.summarise(runs, args, None, tmp_path) == 0
+    assert pins == ["fixture"]
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-16-be", "latin-1", "utf-8"])
+def test_encoded_evidence_cannot_hide_a_fixture_secret(encoding):
+    data = "é G5%2Dpw".encode(encoding)
+    if encoding == "utf-16-be":
+        data = b"\xfe\xff" + data
+    assert pt._holds_secret(data, ["G5-pw"])
+
+
+def test_signin_has_an_ephemeral_local_profile(tmp_path):
+    from scout.browser.config import load_browser_config
+    fx = tf.start_signin_site(tmp_path)
+    try:
+        with tf._env(dict(fx.env, SCOUT_WHERE="local")):
+            cfg = load_browser_config()
+            base = cfg.profile(cfg.search.profile)
+            assert cfg.source.parent == fx.home
+            assert base.host.kind == "local" and base.stop_on_exit and base.port == 0
+    finally:
+        fx.stop()
+
+
+def test_signin_spawn_failure_removes_vault(tmp_path, monkeypatch):
+    def fail(*args, **kwargs):
+        assert list(tmp_path.glob("*/vault"))
+        raise OSError("spawn failed")
+
+    monkeypatch.setattr(subprocess, "Popen", fail)
+    with pytest.raises(OSError, match="spawn failed"):
+        tf.start_signin_site(tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def test_retry_blocks_ordinary_model_clients_and_restores_them(monkeypatch):
+    from openai.resources.chat.completions import Completions
+    from scout import leads
+    from scout.llm import LLM
+    original = LLM.chat, Completions.create
+
+    def retry(args):
+        with pytest.raises(RuntimeError, match="model call"):
+            LLM.chat(None, "planner", [])
+        with pytest.raises(RuntimeError, match="model call"):
+            Completions.create(None, messages=[], model="test")
+        return 0
+
+    monkeypatch.setattr(leads, "cmd_retry", retry)
+    rec = TaskRecord.create("x", tor=False)
+    rec.save()
+    _, stage = pt._stage_retry_leads(rec, None)
+    assert stage["model_calls"] == 2
+    assert (LLM.chat, Completions.create) == original
+
+
+def test_generic_loopback_prompt_keeps_the_first_mock_tool():
+    import mock_server
+    reply = mock_server._reply({"messages": [{"role": "user", "content": "Open http://localhost:1234/login"}],
+                                "tools": [{"function": {"name": n}} for n in ("browser_open", "save_to_library")]})
+    assert reply["tool_calls"][0]["function"]["name"] == "browser_open"
+
+
+def test_final_cleanup_retries_removal_without_repeating_events(monkeypatch):
+    vm = FakeVM()
+    fx = tf.start_desktop_app(make_desktop=FakeDesktop, ssh=vm.ssh)
+    d = fx.scout_kwargs["desktop_factory"]("test")
+    d.start("about:blank")
+    vm.press("Count", tf.DESKTOP_WORD)
+    stop = d.inner.stop
+
+    def transient():
+        monkeypatch.setattr(d.inner, "stop", stop)
+        raise OSError("transient")
+
+    monkeypatch.setattr(d.inner, "stop", transient)
+    with pytest.raises(OSError, match="transient"):
+        d.stop()
+    assert not d.stopped
+    fx.stop()
+    assert d.stopped and d.inner.stopped
+    assert fx.saw()["presses"] == [{"button": "Count", "user": tf.DESKTOP_WORD}]
+
+
+def test_k02_through_the_harness_with_a_fake_backend(monkeypatch):
+    from test_v2_c6_c8 import Desk, FAST, Model as DesktopModel, act, el
+    vm = FakeVM()
+    desk = Desk(el(1, "entry", "User name", (100, 100, 300, 30)),
+                el(2, "push button", "Count", (100, 160, 90, 30)))
+
+    def record_press(backend):
+        if backend.acted[-1][:2] == ("press", 2):
+            vm.press("Count", backend.table[1].value)
+
+    desk.then("act", record_press, after=1)
+    fx = tf.start_desktop_app(make_desktop=FakeDesktop, ssh=vm.ssh)
+    fx.scout_kwargs.update(computer_backend=lambda d: desk, computer_options=FAST)
+    monkeypatch.setattr(tf, "start", lambda name: fx)
+    model = DesktopModel([[call("desktop_open", url="https://example.org/")],
+                          act('type #1 "ferret42"', 'press #2'), [call("desktop_close")],
+                          [call("finish", report="[done] Count pressed once")]])
+    outcome = pt.run_one(tasks()["k02-desktop-fixture-app"], model)
+    assert outcome.passed and outcome.report and fx.desktops[0].inner.stopped, outcome
+    assert fx.saw()["presses"] == [{"button": "Count", "user": tf.DESKTOP_WORD}]
