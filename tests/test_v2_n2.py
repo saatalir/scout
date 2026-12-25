@@ -1110,6 +1110,7 @@ def test_a_region_switch_that_fails_changes_nothing(vm):
     out = s._vpn_region({"region": "France", "reason": "a French catalogue"})
     assert "error" in out and not out.get("changed") and "stays DE Frankfurt" in out["error"]
     assert rec.vpn_region == "DE Frankfurt" and rec.state.get("vpn_region_changes", []) == [] and moved == []
+    assert "scout-vpn-france" not in vpn.reserved(vm.host)
     t = vpn.RegionTransport(None, rec, vm.host, lambda t: None)
     assert t.region() == "DE Frankfurt"                                 # HTTP stays with the browser
     vm.says("ok")
@@ -1396,3 +1397,45 @@ def test_long_custom_profile_preserves_region_identity(tmp_path, monkeypatch):
     for region in ("US East", "US East Streaming Optimized"):
         name = vpn.derived_name(base, region)
         assert len(name) <= 40 and profiles[name].vpn_region == region
+
+
+def test_failed_destinations_leave_room_for_another_switch(vm):
+    rec = record(["vpn"], browser_route="vpn")
+    rec.vpn_region = "DE Frankfurt"
+    s = scout.agent.Scout(rec, llm=FakeLLM([]), client_factory=mock_client)
+    old = s._browser = SimpleNamespace(profile="research-vpn-de-frankfurt", close=lambda: None)
+    vpn.ensure(vm.host, rec.vpn_region, lambda _: None)
+
+    def fail():
+        raise RuntimeError("no CDP")
+
+    s._new_browser = lambda to: SimpleNamespace(profile=to, start=fail, close=lambda: None)
+    for region in ("France", "UK London"):
+        out = s._vpn_region({"region": region, "reason": "local catalogue"})
+        assert "startup failed" in out["error"] and s._browser is old
+        assert set(vpn.reserved(vm.host)) == {"scout-vpn-de-frankfurt"}
+        assert not vpn._leased_elsewhere(vm.host, vpn.container_name(region))
+    # A destination already in use by this process must keep its lease on failure.
+    vpn.ensure(vm.host, "France", lambda _: None)
+    assert "startup failed" in s._vpn_region({"region": "France", "reason": "local catalogue"})["error"]
+    assert vpn._leased_elsewhere(vm.host, "scout-vpn-france")
+    s._new_browser = lambda to: SimpleNamespace(profile=to, start=lambda: None)
+    assert s._vpn_region({"region": "Japan", "reason": "local catalogue"})["changed"]
+    assert set(vm.running()) == {"scout-vpn-de-frankfurt", "scout-vpn-france", "scout-vpn-jp-tokyo"}
+
+
+def test_failed_switch_leaves_another_process_using_the_destination(vm):
+    import select
+    other = ensure_in_another_process("France")
+    try:
+        assert select.select([other.stdout], [], [], 120)[0]
+        assert "ok" in json.loads(other.stdout.readline())
+        # The child uses the normal port table, while the parent fixture uses temporary ports.
+        vm.mp.setattr(vpn, "port_for", lambda region: vpn.PROXY_PORTS[1 + vpn._place(region)])
+        with pytest.raises(ValueError, match="no CDP"):
+            with vpn.switch_destination(vm.host, "France", lambda _: None, task="switch"):
+                raise ValueError("no CDP")
+        assert vpn.reserved(vm.host)["scout-vpn-france"] == [other.pid]
+        assert vpn._leased_elsewhere(vm.host, "scout-vpn-france")
+    finally:
+        other.communicate(timeout=10)

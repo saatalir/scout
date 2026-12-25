@@ -1298,6 +1298,22 @@ def forget() -> None:
         _LEASES.clear()
 
 
+@contextmanager
+def switch_destination(host: Any, region: str, notify: Callable[[str], Any], *, task: str) -> Iterator[None]:
+    """Keep the destination only if preparation succeeds. Reservations are process-wide, so serialize
+    the ownership check through browser startup with other ensures in this process."""
+    name = container_name(region)
+    with _ENSURE_LOCK:
+        held = (host.target, name) in _LEASES or os.getpid() in reserved(host).get(name, ())
+        try:
+            ensure_cached(host, region, notify, task=task)
+            yield
+        except BaseException:
+            if not held:
+                release(host, name)
+            raise
+
+
 def ensure_cached(host: Any, region: str | None = None, notify: Callable[[str], Any] | None = None, *,
                   task: str | None = None) -> str:
     """`ensure`, unless one passed for this host, region and configuration less than FRESH_SECONDS ago (each HTTP

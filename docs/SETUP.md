@@ -1201,7 +1201,8 @@ Every region has its own two ports on the VM, for good. **The model may ask for 
 `vpn_region`, only in a task that lists vpn, never in a sub-agent): when a page says it is not available in the
 current country, or the task is about one country's content; at most 2 changes a task, each recorded with its reason,
 and counted only once the new region's container is up. If the task already has a VPN browser, Scout opens a
-guarded tab in the new profile before closing the old session. A failed launch leaves the old session in place. Never a way around a site that
+guarded tab in the new profile before closing the old session. If the switch fails, Scout keeps the old session and releases
+any reservation it acquired solely for the failed switch. A region change is never a way around a site that
 refuses the VPN: a 403, 429 or 451 to the vpn browser marks the host, the browser does not open it again on the vpn in
 any region, including on a redirect. A VPN refusal can move HTTP tools to another listed route. Bot challenges, 451s and active waits stop
 fallback. The shipped VPN profile sends loopback page requests through the proxy too. Restart existing VPN browsers
