@@ -946,7 +946,7 @@ class Scout:
         p, here = cfg.profiles.get(saved), cfg.profiles.get(default)
         if p is None or not p.base:
             why = "it no longer exists"
-        elif site_profiles.profile_route(cfg, saved) != self._browser_way():
+        elif site_profiles.profile_way(cfg, saved) != self._browser_way():
             why = f"it does not go the way of this task's browser ({routing.shown([self._browser_way()])})"
         elif here is not None and p.host.name != here.host.name:
             why = f"it runs on {p.host.name}, and this task's browser runs on {here.host.name}"
@@ -1118,12 +1118,12 @@ class Scout:
         if not known:
             here = cfg.profiles.get(current)
             base = (here.base if here is not None and here.base else current)
-            way = site_profiles.profile_route(cfg, base)
+            way = site_profiles.profile_way(cfg, base)         # N2: a vpn way names its region
             if way != self._browser_way():
                 return signin.refused(f"the task's browser profile {base} does not go the way of this task's Tor "
                                       "choice, so no site profile is made from it", gate="site-profile-tor")
             # only the entry's domains no site profile of this route has yet (one site profile per site and route)
-            owned = {d for p in site_profiles.site_profiles(cfg) if site_profiles.profile_route(cfg, p.name) == way
+            owned = {d for p in site_profiles.site_profiles(cfg) if site_profiles.profile_way(cfg, p.name) == way
                      for d in p.sites}
             free = [d for d in entry.domains if d not in owned]
             name = _profile_name(entry.site, cfg)
@@ -1777,6 +1777,9 @@ class Scout:
         if name == "api_query":
             return self._api_query(client, a)
         if name == "vpn_region":
+            if self.rec.state.get("parent"):           # N2: a sub-agent uses its parent's region, never its own
+                return {"error": "vpn_region is not for a sub-agent: it uses its parent task's vpn region; say in "
+                                 "your report why another region would help"}
             return self._vpn_region(a)
         raise ValueError(f"unknown tool {name!r}; tools: {', '.join(TOOL_NAMES)}")
 

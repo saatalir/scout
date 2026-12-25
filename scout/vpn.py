@@ -479,6 +479,20 @@ def _by_record(c: RuleContext):
     return r, "kept in the task's record" + (f" (chosen by {last['rule']})" if last.get("rule") else "")
 
 
+def _by_slot(c: RuleContext):
+    """The task's --slot is a site profile based on one region's profile: that region (its sign-ins live there)."""
+    slot = getattr(c.rec, "slot", None) if c.rec is not None else None
+    if not slot:
+        return None
+    try:
+        from .browser.config import load_browser_config
+        p = load_browser_config().profiles.get(slot)
+    except Exception:  # noqa: BLE001 - a config that cannot be read: the browser itself says what is wrong
+        return None
+    region = supported(p.vpn_region) if p is not None and p.vpn_region else None
+    return (region, f"the task's site profile {slot} exits there") if region else None
+
+
 def _by_asked(c: RuleContext):
     asked = (c.rec.state.get("vpn_region_asked") or {}) if c.rec is not None else {}
     r = asked.get("region")
@@ -491,8 +505,8 @@ def _by_near(c: RuleContext):
     r = nearest(loc) if loc else None
     if r is None:
         return None
-    how = "the VM's own country" if r.country == loc.get("country") else f"the nearest to the VM ({loc['country']})"
-    return r.name, f"{how}: the exit looks like the VM's own place"
+    # Only the region chosen and how: the VM's own country stays in $SCOUT_HOME/vpn.json (never the record or trace)
+    return r.name, "the region nearest to the VM, chosen by proximity: the exit looks like the VM's own place"
 
 
 def _by_any(c: RuleContext):
@@ -503,6 +517,8 @@ def _by_any(c: RuleContext):
 REGION_RULES: tuple[RegionRule, ...] = (
     RegionRule("setting", "SCOUT_VPN_REGION is set: the person's override wins", _by_setting),
     RegionRule("record", "the task already has a region: it keeps it from its first run to its last", _by_record),
+    RegionRule("slot", "the task's --slot is a site profile of one region: its sign-ins live in that region",
+               _by_slot),
     RegionRule("asked", "the model asked for a region before the vpn route first opened for the task", _by_asked),
     RegionRule("near", "PIA's region in the VM's own country, else the nearest one (the VM's location, learnt once)",
                _by_near),

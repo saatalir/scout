@@ -216,7 +216,7 @@ def test_the_region_table_and_the_region_rules_are_well_formed():
         assert vpn.REGION_RE.fullmatch(r.name)
         name = f"research-vpn-{vpn.slug(r.name)}"
         assert len(name) <= 40 and re.fullmatch(site_profiles.NAME_RE_TEXT, name)   # the VM helper's rule
-    assert [r.name for r in vpn.REGION_RULES] == ["setting", "record", "asked", "near", "any"]
+    assert [r.name for r in vpn.REGION_RULES] == ["setting", "record", "slot", "asked", "near", "any"]
     assert all(r.meaning and callable(r.choose) for r in vpn.REGION_RULES)
     assert vpn.MAX_VPN_CONTAINERS >= 2 and vpn.MAX_REGION_CHANGES >= 1
 
@@ -404,7 +404,7 @@ def test_the_region_setting_is_checked(monkeypatch):
 def test_each_region_rule(vm, monkeypatch):
     rec = record(["vpn"])
     c = vpn.choose(rec, vm.host)                                          # near: the VM is in Germany, near Frankfurt
-    assert (c.region, c.rule) == ("DE Frankfurt", "near") and "own country" in c.why
+    assert (c.region, c.rule) == ("DE Frankfurt", "near") and "proximity" in c.why
     assert vpn.fix(rec, c) and rec.vpn_region == "DE Frankfurt" and rec.state["vpn_region"]["rule"] == "near"
     assert vpn.choose(rec, vm.host).rule == "record"                      # kept from now on
     monkeypatch.setenv("SCOUT_VPN_REGION", "UK London")                   # the person's override wins
@@ -416,6 +416,32 @@ def test_each_region_rule(vm, monkeypatch):
     assert (c.region, c.rule) == ("JP Tokyo", "asked") and "Japanese catalogue" in c.why
     vpn.fix(fresh, c)
     assert fresh.vpn_region == "JP Tokyo" and "vpn_region_asked" not in fresh.state
+
+
+def test_the_record_and_the_trace_never_hold_the_vm_s_own_country(vm, monkeypatch):
+    """Finding 10: with the VM in UA, task.json and the trace said `nearest to the VM (UA)`."""
+    import re
+    monkeypatch.setenv("FAKE_VM_LOCATION", '{"country": "UA", "loc": "50.45,30.52"}')
+    monkeypatch.setattr(routes, "start_check", routes.real_start_check)
+    notes: list[str] = []
+    rec = scout.agent.Scout(record(["vpn"]), llm=FakeLLM([[call("finish", report="done")]]),
+                            client_factory=lambda r: mock_client(), notify=notes.append, verify=False).run()
+    assert rec.vpn_region and "proximity" in rec.state["vpn_region"]["why"]
+    written = "\n".join(p.read_text(errors="replace") for p in rec.dir.rglob("*") if p.is_file())
+    assert not re.search(r"\bUA\b", written + "\n".join(notes))
+    assert '"UA"' in vpn.path().read_text()                              # kept in SCOUT_HOME only
+
+
+def test_a_region_slot_gives_the_task_its_region(vm):
+    cfg = load_browser_config()
+    de = site_profiles.SiteProfile(name="bank-de", sites=("bank.example",), base="research-vpn-de-frankfurt",
+                                   port=9401)
+    rec = record(["vpn"])
+    rec.slot = "bank-de"
+    vm.mp.setattr("scout.browser.config.load_browser_config", lambda *a: site_profiles.merge(
+        cfg, {"bank-de": de}, source=vm.tmp / "sp.yaml"))
+    c = vpn.choose(rec, vm.host)
+    assert (c.region, c.rule) == ("DE Frankfurt", "slot")
 
 
 def test_near_takes_the_nearest_region_when_the_vm_s_country_has_none():
@@ -518,6 +544,16 @@ def test_the_tool_is_offered_only_while_the_task_lists_the_vpn():
                                                        client_factory=mock_client))
     assert "vpn_region" not in names(scout.agent.Scout(record(["vpn"], parent="t0"), llm=FakeLLM([]),
                                                        client_factory=mock_client))     # never in a sub-agent
+
+
+def test_a_sub_agent_cannot_change_its_region_even_by_calling_the_tool(vm):
+    """Finding 8: `_offered` hid the tool from a child, and the dispatch still took the call."""
+    rec = record(["vpn"], parent="t0")
+    rec.vpn_region = "DE Frankfurt"
+    s = scout.agent.Scout(rec, llm=FakeLLM([]), client_factory=mock_client)
+    out = s.call(mock_client(), "vpn_region", {"region": "France", "reason": "French content"})
+    assert "not for a sub-agent" in out["error"]
+    assert rec.vpn_region == "DE Frankfurt" and "vpn_region_changes" not in rec.state
 
 
 def test_a_region_asked_mid_run_applies_to_the_next_request(vm):
@@ -977,6 +1013,38 @@ def test_a_vpn_task_never_moves_to_a_site_profile_of_another_way(vm):
     assert site_profiles.slot_problem(cfg2, "bank-de", "vpn:uk-london")
     uk = site_profiles.SiteProfile(name="bank-uk", sites=("bank.example",), base="research-vpn-uk-london", port=9402)
     site_profiles.merge(cfg, {"bank-de": de, "bank-uk": uk}, source=vm.tmp / "sp.yaml")   # one per site and way
+
+
+def test_region_site_profiles_work_for_sign_in_resume_and_slot(vm):
+    """Finding 6: a Frankfurt task with a matching `bank-de` profile: sign-in refused to make a site profile,
+    resume dropped the saved one, and both slot checks refused `bank-de` as if the task were `vpn:auto`."""
+    import scout.cli as cli
+    site_profiles.add("bank-de", ["bank.example"], base="research-vpn-de-frankfurt")
+    site_profiles.add("bank", ["bank.example"], base="research")
+    assert not cli._slot_refused("bank-de", cli._browser_goes_tor(["vpn"]))          # run: the region comes later
+    assert cli._slot_refused("bank", cli._browser_goes_tor(["vpn"]))                 # another route: refused
+    rec = record(["vpn"], browser_route="vpn")
+    rec.vpn_region = "DE Frankfurt"
+    assert cli._browser_way_of(rec) == "vpn:de-frankfurt" and not cli._slot_refused("bank-de", cli._browser_way_of(rec))
+    rec.vpn_region = "UK London"
+    assert cli._slot_refused("bank-de", cli._browser_way_of(rec))                    # the region is checked
+    rec.vpn_region = "DE Frankfurt"
+    rec.state["browser_profile"] = "bank-de"                                         # resume: the saved one
+    s = scout.agent.Scout(rec, llm=FakeLLM([]), client_factory=mock_client)
+    assert s._resumed_profile(load_browser_config(), "research-vpn-de-frankfurt") == "bank-de"
+    moved = []
+
+    def switch(to):
+        left, b.profile = b.profile, to
+        moved.append(to)
+        return left
+    b = s._browser = SimpleNamespace(profile="research-vpn-de-frankfurt", page=None, switch=switch,
+                                     _goto=lambda url: None, run=lambda coro, timeout=0: {"ok": True})
+    entry = SimpleNamespace(site="shop.example", domains=("shop.example",))
+    assert s._sign_in_profile(entry, "https://shop.example/login") is None          # sign-in: made and moved
+    made = load_browser_config().profile(moved[0])
+    assert made.base == "research-vpn-de-frankfurt" and made.vpn_region == "DE Frankfurt"
+    assert site_profiles.profile_way(load_browser_config(), moved[0]) == "vpn:de-frankfurt"
 
 
 # -- the doctor ------------------------------------------------------------------------------------------------------

@@ -317,12 +317,18 @@ def move_for(cfg, url: str, *, current: str, tor) -> Move | None:
 
 
 def slot_problem(cfg, slot: str, tor) -> str | None:
-    """`--slot`: the site profile must exist and go the task's browser route (`tor`: a route name, or the old Tor
-    bool). None when it may be used."""
+    """`--slot`: the site profile must exist and go the task's browser way (`tor`: a way such as "vpn:de-frankfurt",
+    a route name, or the old Tor bool; a bare "vpn" is a vpn task whose region is not known yet: the route alone is
+    checked, and the region once it is, by the agent). None when it may be used."""
     p = cfg.profiles.get(slot)
     if p is None or not p.base:
         have = ", ".join(sorted(x.name for x in site_profiles(cfg))) or "none"
         return f"no site profile {slot!r} (site profiles: {have}; see `python -m scout profile list`)"
+    if tor == "vpn":                     # N2: the task's vpn region is not known yet (before its run): the route
+        if profile_route(cfg, slot) != "vpn":                      # alone here; the region is checked at the run
+            return (f"the site profile {slot} goes {_route(profile_way(cfg, slot))}, and this task's browser goes "
+                    "the vpn route: a task never changes its route")
+        return None
     if profile_way(cfg, slot) != _want(tor):
         return (f"the site profile {slot} goes {_route(profile_way(cfg, slot))}, and this task's {_choice(tor)}: a "
                 "task never changes its route")
