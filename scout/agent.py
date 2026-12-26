@@ -1193,7 +1193,7 @@ class Scout:
             if refused:
                 return refused
         moved = self._site_move(str(a.get("url") or "")) if name == "browser_open" else None
-        with input_guard.watching(self._input_problem):
+        with input_guard.watching(self._input_problem, self.deadline.remaining):
             out = self.browser.call(name, a, approve=self._gate)
         if name == "browser_download":
             out = self._register(out)
@@ -1309,7 +1309,7 @@ class Scout:
             return self._signed(site, stay, url=url)
         login = signin.SignIn(self.browser, entry, approve=self._gate, secrets=self._secrets,
                               guard=self._guard_for(entry))
-        with input_guard.watching(self._input_problem):
+        with input_guard.watching(self._input_problem, self.deadline.remaining):
             result = login.run()
         self._hide_on(entry.domains)
         try:                                               # the browser tools act on the page as it is now
@@ -1533,7 +1533,7 @@ class Scout:
                                client_factory=self._signup_client,
                                secrets=self._secrets, guard=guard, register=register, store=store,
                                task_id=self.rec.id, terms_ok=signup.terms_allowed(), excluded=excluded)
-        with input_guard.watching(self._input_problem):
+        with input_guard.watching(self._input_problem, self.deadline.remaining):
             result = create.run()
         try:                                               # the browser tools act on the page as it is now
             self.browser.run(self.browser._read(), timeout=60)
@@ -1844,7 +1844,7 @@ class Scout:
                                  "reached): use the vision tools there"}
             return {"error": "no desktop is open: desktop_open first (only for what the browser cannot do)"}
         try:
-            with input_guard.watching(self._input_problem):
+            with input_guard.watching(self._input_problem, self.deadline.remaining):
                 t = self._computer.act(str(a.get("commands") or ""))
         except computer_loop.DesktopLost as e:
             return self._desktop_lost(str(e))
@@ -1926,7 +1926,7 @@ class Scout:
 
     def _vision_call(self, name: str, a: dict) -> Any:
         self.vision.actions = self.browser.actions        # vision steps appear in the task's trace
-        with input_guard.watching(self._input_problem):
+        with input_guard.watching(self._input_problem, self.deadline.remaining):
             out = self.vision.call(name, a)
         if self._browser is not None and self._browser.page is not None and not self._browser.page.is_closed():
             self.rec.state["browser_url"] = self._browser.page.url
@@ -1960,7 +1960,7 @@ class Scout:
         if self._computer is None:
             return {"error": "a desktop playbook runs on an open desktop with computer use: desktop_open first"}
         try:
-            with input_guard.watching(self._input_problem):
+            with input_guard.watching(self._input_problem, self.deadline.remaining):
                 out = computer_routines.run_routine(pb, params, self._computer, remember=self._remember_turn)
         except computer_loop.DesktopLost as e:
             return self._desktop_lost(str(e))
@@ -2075,6 +2075,28 @@ class Scout:
         self._deferred_shown = True
         self._nudge(deferred.for_model(self.rec.state))
 
+    def _late_approval(self, question: object, decision: dict) -> None:
+        """Append only to the same unanswered question. Never overwrite another run."""
+        from .task import task_lock
+
+        rec = self.rec
+        with task_lock(rec.dir), rec.write_lock():
+            if self._pending_question is not question or rec.pending_approval != decision["action"]:
+                return
+            try:
+                current = TaskRecord.load(rec.id)
+            except (OSError, ValueError, TypeError):
+                return  # the separate event still records the answer
+            if (current.updated != rec.updated or current.pending_approval != rec.pending_approval
+                    or current.id != rec.id):
+                return
+            for record in (current, rec):
+                record.pending_approval = None
+                record.state.setdefault("approvals", []).append({**decision, "late": True})
+            # Write only the audited fields on the latest saved snapshot, never this worker's copy.
+            current.save()
+            rec.updated = current.updated
+
     def _approval(self, a: dict, url: str | None = None, action: Action | None = None) -> Any:
         """S4: what the action is (scout.approvals.ACTION_CLASSES) and the task's approval mode decide: no approval
         needed, the person, Scout itself within limits (auto), or no one (deny). Every decision is recorded with
@@ -2086,15 +2108,27 @@ class Scout:
         # Reading the live URL and saving the pending question can both block.
         if hit := self._budget_exhausted():
             return _NotDispatched(*hit)
+        question = self._pending_question = object()
         self.rec.pending_approval = summary
         self.rec.save()
         if hit := self._budget_exhausted():
             self.rec.pending_approval = None
             return _NotDispatched(*hit)
+        if why := self._input_problem():
+            self.rec.pending_approval = None
+            raise input_guard.Stopped(why)
         d = self.approvals.decide(action, url, self.ask_approval)
-        self.rec.pending_approval = None
-        self.rec.state.setdefault("approvals", []).append({"action": summary, "url": shown_url,
-                                                           "approved": d.approved, "by": d.how, "class": d.cls})
+        decision = {"action": summary, "url": shown_url, "approved": d.approved, "by": d.how, "class": d.cls}
+        late = self._run_over() or not resilience.tool_remaining() or self._pending_question is not question
+        if late:
+            # A worker can outlive the caller's timeout. Retain the answer as audit evidence
+            # only, without clearing a newer question or saving this worker's stale record.
+            trace.event(self.rec.dir, "late_approval", **decision)
+            self._late_approval(question, decision)
+            raise input_guard.Stopped("Approval answered after cancellation. No input was sent.")
+        with self.rec.write_lock():
+            self.rec.pending_approval = None
+            self.rec.state.setdefault("approvals", []).append(decision)
         if not d.approved:
             self._deny(d.gate or "approval-person", summary, url=shown_url,
                        why=None if d.how == "human" else d.how.removeprefix("denied: "))

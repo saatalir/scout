@@ -1139,15 +1139,15 @@ class BrowserRunner:
             if gated:
                 if not approve(action):
                     return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
-                return self._approved_act(eid, lambda loc: loc.click(timeout=15000))
-            return self.run(self._act(eid, lambda loc: loc.click(timeout=15000)))
+                return self._approved_act(eid, input_guard.click)
+            return self.run(self._act(eid, input_guard.click))
         if name == "browser_type":
             if el.type == "password":
                 self._denied("password", f'type into "{el.name or eid}" (a password field)', self.view.url)
                 return {"error": "this is a password field: the agent never enters passwords. For a site in "
                                  "the vault use sign_in (Scout fills it from the vault); otherwise hand_to_human so the "
                                  "person signs in through the live view."}
-            return self.run(self._act(eid, lambda loc: loc.fill(str(a.get("text", "")), timeout=15000)))
+            return self.run(self._act(eid, lambda loc: loc.fill(str(a.get("text", "")), timeout=input_guard.timeout_ms(15000))))
         if name == "browser_select":
             option = str(a.get("option", ""))
             if el.options and option not in el.options:
@@ -1165,8 +1165,8 @@ class BrowserRunner:
                 action = replace(action, summary=f'Choose "{option}" in "{el.name}" on {self.current_url()}')
                 if not approve(action):
                     return {"decision": "denied", "note": "The human did not approve; nothing was chosen."}
-                return self._approved_act(eid, lambda loc: loc.select_option(label=option, timeout=15000))
-            return self.run(self._act(eid, lambda loc: loc.select_option(label=option, timeout=15000)))
+                return self._approved_act(eid, lambda loc: loc.select_option(label=option, timeout=input_guard.timeout_ms(15000)))
+            return self.run(self._act(eid, lambda loc: loc.select_option(label=option, timeout=input_guard.timeout_ms(15000))))
         if name == "browser_download":
             if self.is_submit_like(eid):
                 return {"error": f'"{el.name}" looks like it submits or commits something: use click_submit'}
@@ -1182,7 +1182,7 @@ class BrowserRunner:
             summary = str(a.get("action_summary") or f'Click "{el.name}" on {self.current_url()}')
             if not approve(self._action(eid, el, summary)):
                 return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
-            return self._approved_act(eid, lambda loc: loc.click(timeout=15000))
+            return self._approved_act(eid, input_guard.click)
         raise ValueError(f"unknown browser tool {name!r}")
 
     async def _download(self, eid: str, a: dict) -> Any:
@@ -1196,7 +1196,7 @@ class BrowserRunner:
         self._remote_order.clear()
         try:
             input_guard.check()
-            await loc.click(timeout=15000)
+            await input_guard.click(loc)
         except PWTimeout:
             return {"error": f"element {eid} did not respond in time (covered or disabled?); re-read the page"}
         except PWError as e:

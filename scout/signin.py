@@ -1057,7 +1057,7 @@ class SignIn:
             self._check_input()
             self._filled.append(h)
             self._every_filled.append(h)
-            await h.fill(text, timeout=FILL_TIMEOUT_MS)
+            await h.fill(text, timeout=input_guard.timeout_ms(FILL_TIMEOUT_MS))
         try:
             self.r.run(go(), timeout=max(30, FILL_TIMEOUT_MS / 1000 + 10))
         except Stop:
@@ -1136,7 +1136,7 @@ class SignIn:
             self._check_input()
             self.submitted = True                     # from here on, the attempt counts (ATTEMPT_LIMIT)
             if bh is not None:
-                await bh.click(timeout=LOAD_TIMEOUT_MS)
+                await bh.click(timeout=input_guard.timeout_ms(LOAD_TIMEOUT_MS))
             elif anchor.form[1] >= 0:
                 # never Enter in a form: Enter submits with the form's default button, which may be a hidden one
                 # with a formaction or formmethod of its own. requestSubmit() with no submitter uses the form's own
@@ -1144,7 +1144,7 @@ class SignIn:
                 if not await h.evaluate(REQUEST_SUBMIT_JS):
                     raise Stop(refused("could not submit the sign-in form", NEXT_HAND_OFF))
             else:                                     # fields outside any form (a script sends them): Enter
-                await h.press("Enter", timeout=LOAD_TIMEOUT_MS)
+                await h.press("Enter", timeout=input_guard.timeout_ms(LOAD_TIMEOUT_MS))
             for state in ("domcontentloaded", "load"):
                 try:
                     await page.wait_for_load_state(state, timeout=LOAD_TIMEOUT_MS)

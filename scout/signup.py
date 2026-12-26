@@ -73,7 +73,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import parse_qsl, urlsplit
 
-from . import signin, sitematch
+from . import input_guard, signin, sitematch
 from .approvals import normalise, page_kinds
 from .independence import registrable_domain
 from .config import ROOT, scout_home
@@ -1490,7 +1490,7 @@ class SignUp(signin.SignIn):
             f = signin.Field(k=b.k, type="checkbox", autocomplete="", names=b.names, form=b.form, frame=b.frame)
             h, _ = await self._checked(f, button, secret_step=True)
             self._check_input()
-            await h.check(timeout=signin.FILL_TIMEOUT_MS)
+            await h.check(timeout=input_guard.timeout_ms(signin.FILL_TIMEOUT_MS))
         try:
             self.r.run(go(), timeout=30)
         except signin.Stop:

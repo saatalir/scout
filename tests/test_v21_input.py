@@ -225,3 +225,105 @@ def test_vision_key_late_yes_reports_budget():
     reply, = tool_results(rec)
     assert not keys and rec.state["approvals"][0]["approved"]
     assert "budget" in reply["error"] and "did not approve" not in str(reply)
+
+
+def test_local_accessibility_rechecks_the_clock_after_backend_lookup(monkeypatch):
+    from scout.computer.local_x11 import LocalX11Backend
+    from test_v2_c11 import local_scout
+
+    now = [0]
+    lookup = LocalX11Backend._lookup
+
+    def late(self, element):
+        found = lookup(self, element)
+        now[0] = 60
+        return found
+
+    monkeypatch.setattr(LocalX11Backend, "_lookup", late)
+    scout, made, _, _ = local_scout([[call("desktop_open")], act("press #1")], monkeypatch=monkeypatch)
+    scout.deadline = resilience.Deadline(60, clock=lambda: now[0])
+    rec = scout.run()
+    assert now[0] == 60 and rec.pause_reason == "wall"
+    assert not made["bus"].log["acted"]
+    assert "budget" in str(tool_results(rec)[1])
+
+
+@pytest.mark.parametrize("late", [True, False])
+def test_browser_actionability_wait_is_bounded_and_checked_before_click(late):
+    scout, clock = scripted([], ask=lambda summary: True)
+    clock.now = 59
+    attempts = []
+
+    async def click(*, timeout, trial=False):
+        attempts.append((trial, timeout))
+        if trial:
+            clock.now = 60 if late else 59.5
+
+    with input_guard.watching(scout._input_problem, scout.deadline.remaining):
+        if late:
+            with pytest.raises(input_guard.Stopped, match="budget"):
+                asyncio.run(input_guard.click(SimpleNamespace(click=click)))
+            assert attempts == [(True, 1000)]
+        else:
+            asyncio.run(input_guard.click(SimpleNamespace(click=click)))
+            assert attempts == [(True, 1000), (False, 500)]
+
+
+def test_stop_during_pending_question_save_suppresses_prompt(monkeypatch):
+    asked = []
+    scout, _ = scripted([], ask=lambda summary: asked.append(summary) or True)
+    scout.stop = threading.Event()
+    save = scout.rec.save
+
+    def stop_after_saving():
+        save()
+        if scout.rec.pending_approval:
+            scout.stop.set()
+
+    monkeypatch.setattr(scout.rec, "save", stop_after_saving)
+    with pytest.raises(input_guard.Stopped, match="stopped"):
+        scout._gate("Send")
+    assert not asked and scout.rec.pending_approval is None
+
+
+@pytest.mark.parametrize("resumed", [False, True])
+def test_delayed_answer_after_tool_timeout_cannot_overwrite_a_resumed_record(resumed):
+    from scout import trace
+
+    waiting, answer, done = threading.Event(), threading.Event(), threading.Event()
+
+    def ask(summary):
+        waiting.set()
+        assert answer.wait(8)
+        return True
+
+    scout, _ = scripted([call("click_submit")], steps=2, ask=ask)
+    scout.tool_seconds = 0.25
+    posted = []
+
+    def submit(name, args, *, approve):
+        try:
+            if approve("Send now"):
+                posted.append(name)
+        finally:
+            done.set()
+
+    scout._browser = SimpleNamespace(call=submit, actions=[], view=None, page=None, close=lambda: None)
+    try:
+        rec = scout.run()
+        assert waiting.is_set() and not done.is_set()
+        if resumed:
+            current = TaskRecord.load(rec.id)
+            current.pending_approval = "A later question"
+            current.save()
+    finally:
+        answer.set()
+    assert done.wait(5)
+    assert not posted
+    saved = TaskRecord.load(rec.id)
+    assert any(e["kind"] == "late_approval" and e["approved"] for e in trace.read(saved.dir))
+    if resumed:
+        assert saved.pending_approval == "A later question" and not saved.state.get("approvals")
+    else:
+        decision, = saved.state["approvals"]
+        assert decision["approved"] and decision["late"] and saved.pending_approval is None
