@@ -339,6 +339,15 @@ def test_wait_reacquire_honors_hard_deadline_at_parallel_one_without_new_model_t
     p2_started = threading.Event()
     p2_finished_at = [0.0]
     p1_unwound_while_p2_active = [False]
+    checkpoints = []
+    original_save = TaskRecord.save
+
+    def capture_terminal(record):
+        original_save(record)
+        if record.state.get("parent") and record.pause_reason == "wall":
+            checkpoints.append(TaskRecord.load(record.id))
+
+    monkeypatch.setattr(TaskRecord, "save", capture_terminal)
 
     def p2_hold_slot(messages, idx):
         p2_started.set()
@@ -405,6 +414,9 @@ def test_wait_reacquire_honors_hard_deadline_at_parallel_one_without_new_model_t
     p1_child = TaskRecord.load(by_id["p1"]["task_id"])
     assert p1_child.status == status and p1_child.pause_reason == "wall"
     assert len(out.files) == int(filed) and p1_child.files == out.files
+    first = checkpoints[0]
+    assert first.steps == p1_child.steps and first.messages == p1_child.messages
+    assert first.state["deferred_candidates"] == p1_child.state["deferred_candidates"]
     assert p1_child.steps[-1].tool == "team_work" and not p1_child.steps[-1].ok
     assert [row["doi"] for row in out.state["deferred_candidates"]["items"]] == ["10.1234/later"]
     replies = [m for m in p1_child.messages if m["role"] == "tool"]
@@ -706,7 +718,7 @@ def test_malformed_persisted_rows_and_numeric_fields_in_stale_cleanup_and_for_mo
     session.close()
 
 
-def test_live_view_and_prompt_message_strictly_bounded_to_3500_chars_with_32_long_claims():
+def test_projection_limit_with_maximum_claims():
     now = 10_000.0
     parts = {}
     for i in range(1, team.MAX_PARTS + 1):

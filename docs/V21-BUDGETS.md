@@ -16,6 +16,8 @@ The other three get a `NOT RUN` reply each. If they contain usable identifiers, 
   that decision and the enclosing step. If an action uses the last available step and needs a person,
   Scout preserves the handoff without charging an extra step.
 - A wall deadline stops admission of new work, including a queued call waiting for a worker.
+  Scout checks again before browser and desktop input. An approval received after cancellation
+  stays in the task audit trail and cannot authorize the action. Cleanup can still release held keys.
   A call already underway can take time to finish or clean up. Closing reports, session notes and
   verification can also take time. The configured minutes do not guarantee a process exit time.
 - A stop or stall prevents new library publication. If a transaction has already begun, the result can
@@ -72,7 +74,7 @@ This example shows a skipped request for a file.
 - Scout checks identifiers before titles. Without strong identifiers, it uses normalized Unicode titles.
   A file request stays open if the attachment is missing, empty, a symlink or an invalid path.
   A sibling's filing frees a place before the 50-candidate limit applies. Scout keeps up to 50
-  short hashes in `recent_drops` so repeated overflow within that window only increments `dropped` once.
+  sets of short identifier hashes in `recent_drops` so repeated overflow within that window only increments `dropped` once.
 - Scout records future call IDs and names with safe placeholders. Each skipped call gets an adjacent
   reply before any queued images or reminders. The record is saved before the closing model turn.
   Calls after a finish, handoff or route outage get replies without creating budget candidates.

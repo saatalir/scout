@@ -140,6 +140,8 @@ This file is for coding agents. It gives you the facts you need to change this r
 | `scout/cli.py` | `run --team` saves `state["team_mode"]` on the parent before job publication. Only the record decides on resume. `show` marks team tasks. `team TASK_ID [--json]` reads a saved snapshot and parent liveness. | `build_parser()`, `main()`, `_team()` |
 | `scout/team.py` | [Bounded worker coordination](docs/V21-TEAMS.md). Use the compact board projection for inspection. | `for_model(state)` |
 | `scout/deferred.py` | [Deferred work and action budgets](docs/V21-BUDGETS.md). `show` lists retained candidates. The team snapshot and comparison use `snapshot_count` to validate the retained count. | `state["deferred_candidates"]`, `snapshot_count()` |
+| `scout/input_guard.py` | Recheck stop requests and deadlines immediately before browser and desktop input. | `watching()`, `check()`, `timeout_ms()` |
+| `evals/phase_tasks.py` | [G4 team comparison](docs/V21-EVAL.md) with separate results and no pin writes. | `_team_summary()`, `_reported_children()` |
 
 ## 3. Invariants — do not break these
 

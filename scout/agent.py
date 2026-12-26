@@ -3324,10 +3324,15 @@ class Scout:
         if (end and end.tool == "finish" and end.ok and not end.call_id and self.rec.status in ("done", "partial")
                 and end.summary and self.rec.report.startswith(end.summary)):
             for tc in msgs[last]["tool_calls"]:
-                if tc.get("function", {}).get("name") == "finish":
-                    if tc["id"] not in answered:
-                        by_call[tc["id"]] = end
-                    break
+                if tc.get("function", {}).get("name") != "finish":
+                    continue
+                cid = tc.get("id")
+                if cid in answered:
+                    if answered[cid].get("content") == "ok":
+                        break
+                    continue  # a challenge to an earlier proposal
+                by_call[cid] = end
+                break
         replies = []
         repaired = 0
         for tc in msgs[last]["tool_calls"]:
@@ -3931,6 +3936,15 @@ class Scout:
             else:
                 t0 = time.perf_counter()
                 self._tool_now = name
+                waiting = self._team_handle() if name == team.TOOL_NAME and args.get("action") == "wait" else None
+                if waiting is not None:
+                    def checkpoint_wait(summary: str) -> None:
+                        remember(idx, logged_args)
+                        rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": summary})
+                        self._reply_not_run(calls[idx + 1:], "time budget expired", summary,
+                                            record_deferred=True, kind="wall")
+                        rec.log(name, logged_args, False, summary, time.perf_counter() - t0, call_id=c.id)
+                    waiting.part.wait_checkpoint = checkpoint_wait
                 try:
                     limit = None if name == "research_subtasks" else self.tool_seconds   # it has its own budgets
                     if name == "sign_up" and limit is not None:     # S5: it waits for the confirmation mail
@@ -3939,15 +3953,6 @@ class Scout:
                         limit = max(limit, OPEN_SECONDS)
                     result = self._run_tool(limit, client, name, args)
                     ok = not (isinstance(result, dict) and (result.get("error") or result.get("verified") is False))
-                except team.WaitDeadline as exc:
-                    # No more inference after yielding the slot. Checkpoint this attempted wait and
-                    # preserve any later filings in the same response for the parent's merge.
-                    remember(idx, logged_args)
-                    rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": str(exc)})
-                    self._reply_not_run(calls[idx + 1:], "time budget expired", str(exc),
-                                        record_deferred=True, kind="wall")
-                    rec.log(name, logged_args, False, str(exc), time.perf_counter() - t0, call_id=c.id)
-                    raise
                 except resilience.PublicationPending as e:
                     result, ok = {"publication": "unknown", "note": str(e)}, True
                 except DeadlineExceeded as e:
@@ -3962,6 +3967,8 @@ class Scout:
                     result, ok = {"error": f"{type(e).__name__}: {str(e).splitlines()[0][:300] if str(e) else ''}"}, False
                     result.update(_http_error_facts(e))     # N12: the status and the URL that answered, structured
                 finally:
+                    if waiting is not None:
+                        waiting.part.wait_checkpoint = None
                     self._tool_now = None       # a timed-out tool still running must not name the next one
                     if name == "desktop_open":  # a start still running after this is abandoned (C4)
                         with self._desktop_opening_lock:
@@ -3975,6 +3982,10 @@ class Scout:
                     return self._skip_remaining_calls(calls[idx:], result.kind, result.why)
                 remember(idx, logged_args)
                 self._saw_hosts(name, args, result)       # N3: the hosts this call brought up
+                if (sig is not None and name == team.TOOL_NAME and args.get("action") == "take_gap"
+                        and isinstance(result, dict) and result.get("claimed") and not result.get("renewed")):
+                    # Each new assignment is progress. Repeated renewals and empty polls still hit R4.
+                    st["calls"].pop(sig, None)
                 if sig is not None and _partial_progress(result):
                     st["calls"][sig] = 1        # F1: a download that moved on is called again, as it asks
                 self._guard_hints(name)

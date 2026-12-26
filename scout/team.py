@@ -210,6 +210,9 @@ _ARXIV_ID_PAT = r"(?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?"
 _ARXIV_PATH_RE = re.compile(rf"^/(?:abs/({_ARXIV_ID_PAT})|pdf/({_ARXIV_ID_PAT})(?:\.pdf)?)$", re.I)
 _ARXIV_RAW_RE = re.compile(rf"^(?:arxiv:\s*)?({_ARXIV_ID_PAT})(?:\.pdf)?$", re.I)
 
+# Redact a quoted parameter as a whole before splitting prose at quotes. Otherwise
+# the first half of a URL can be stripped while its quoted value survives.
+_QUOTED_URL_PARAM = re.compile(r"""([?&#][\w.-]+\s*=\s*)(?:"[^"]*(?:"|$)|'[^']*(?:'|$))""")
 _SCHEME_URL_RE = re.compile(
     r"(?:[a-z][a-z0-9+.-]{1,15}://|mailto:|javascript:|data:|file:)[^\s\"'<>[\]{}]+",
     re.I,
@@ -257,12 +260,15 @@ def _h(text: str, length: int = 16) -> str:
 def _valid_float(val: Any) -> float | None:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return None
-    f = float(val)
+    try:
+        f = float(val)
+    except OverflowError:
+        return None
     return f if math.isfinite(f) else None
 
 
 def _safe_int(val: Any, default: int = 0, *, low: int | None = None) -> int:
-    if isinstance(val, bool) or not isinstance(val, int):
+    if isinstance(val, bool) or not isinstance(val, int) or val.bit_length() > 63:
         return default
     if low is not None and val < low:
         return default
@@ -424,6 +430,7 @@ def _replace_urls_in_prose(text: str) -> str:
             return m.group(0)
         return "[url omitted]" + tail
 
+    text = _QUOTED_URL_PARAM.sub(r"\1omitted", text)
     out = _SCHEME_URL_RE.sub(_scheme_sub, text)
     out = _SCHEME_REL_RE.sub("[url omitted]", out)
     out = _WWW_URL_RE.sub("[url omitted]", out)
@@ -645,7 +652,7 @@ def _normalize_board(raw: Any, now: float, *, scrub: Any = None) -> dict[str, An
 
     if isinstance(raw.get("parts"), dict):
         for pid, row in raw["parts"].items():
-            if not (isinstance(pid, str) and re.fullmatch(r"p\d+", pid) and isinstance(row, dict)):
+            if not (isinstance(pid, str) and re.fullmatch(r"p[0-9]{1,19}", pid) and isinstance(row, dict)):
                 continue
             status = row.get("status") if isinstance(row.get("status"), str) and row.get("status") in _PART_STATUSES else "stale"
             p_upd = _valid_float(row.get("updated_at"))
@@ -655,7 +662,7 @@ def _normalize_board(raw: Any, now: float, *, scrub: Any = None) -> dict[str, An
             out["parts"][pid] = {
                 "part_id": pid,
                 "n": _safe_int(row.get("n"), int(pid[1:]), low=0),
-                "fanout": _safe_int(row.get("fanout"), out["fanout"], low=0),
+                "fanout": min(out["fanout"], _safe_int(row.get("fanout"), out["fanout"], low=0)),
                 "question": clean_text(row.get("question"), MAX_QUESTION_CHARS, scrub=scrub),
                 "origin": "recruited" if row.get("origin") == "recruited" else "planned",
                 "parent_part_id": parent_pid or None,
@@ -845,21 +852,16 @@ def _enforce_bounds(board: dict[str, Any]) -> None:
             break
     if len(board["recruits"]) > MAX_RECRUITS_LOG:
         del board["recruits"][:-MAX_RECRUITS_LOG]
-    if len(board["parts"]) > MAX_BOARD_PARTS:
-        cur_fanout = _safe_int(board.get("fanout"), 0, low=0)
-        old_pids = [
-            pid for pid, p in sorted(
-                board["parts"].items(),
-                key=lambda kv: (
-                    _safe_int(kv[1].get("fanout"), 0, low=0) if isinstance(kv[1], dict) else 0,
-                    _safe_int(kv[1].get("n"), 0, low=0) if isinstance(kv[1], dict) else 0,
-                    str(kv[0]),
-                ),
-            )
-            if isinstance(p, dict) and _safe_int(p.get("fanout"), 0, low=0) < cur_fanout and p.get("status") in TERMINAL_STATUSES
-        ]
-        while len(board["parts"]) > MAX_BOARD_PARTS and old_pids:
-            board["parts"].pop(old_pids.pop(0), None)
+    # During recovery there is no live scheduler. Even a damaged snapshot with
+    # impossible future fan-outs must be able to shed completed history.
+    history = sorted(
+        (pid for pid, row in board["parts"].items()
+         if row.get("status") in TERMINAL_STATUSES
+         and (not board.get("active_run_id") or row["fanout"] < board["fanout"])),
+        key=lambda pid: (board["parts"][pid]["fanout"], board["parts"][pid]["n"], pid),
+    )
+    while len(board["parts"]) > MAX_BOARD_PARTS and history:
+        del board["parts"][history.pop(0)]
 
     # Hard byte ceiling: trim oldest revisions, resolved gaps, findings, recruits, then old fan-out parts
     while _board_bytes(board) > MAX_BOARD_BYTES:
@@ -890,19 +892,8 @@ def _enforce_bounds(board: dict[str, Any]) -> None:
             board["findings"].pop(0)
             board["findings_dropped"] = _safe_int(board.get("findings_dropped"), 0, low=0) + 1
             continue
-        cur_fanout = _safe_int(board.get("fanout"), 0, low=0)
-        old_pid = next(
-            (pid for pid, p in sorted(
-                board["parts"].items(),
-                key=lambda kv: (
-                    _safe_int(kv[1].get("fanout"), 0, low=0) if isinstance(kv[1], dict) else 0,
-                    _safe_int(kv[1].get("n"), 0, low=0) if isinstance(kv[1], dict) else 0,
-                ),
-            ) if isinstance(p, dict) and _safe_int(p.get("fanout"), 0, low=0) < cur_fanout),
-            None,
-        )
-        if old_pid is not None:
-            board["parts"].pop(old_pid, None)
+        if history:
+            del board["parts"][history.pop(0)]
             continue
         if drop_gap():
             continue
@@ -2765,7 +2756,13 @@ class TeamSession:
                     child.status = status
                     child.pause_reason = "wall"
                     child.report = summary
-                    child.save()
+                    # The stop handler freezes the child under this same lock. The
+                    # first terminal checkpoint must include its entire last batch.
+                    if part.wait_checkpoint is not None:
+                        part.wait_checkpoint(summary)
+                        steps = len(child.steps)
+                    else:
+                        child.save()
         with self._cond:
             outcome: dict[str, Any] = {
                 "status": status,

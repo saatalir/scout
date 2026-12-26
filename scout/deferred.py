@@ -335,8 +335,11 @@ def _recent_drops(state: dict | None) -> list[dict[str, str]]:
         return []
     recent = []
     for row in raw[-MAX_CANDIDATES:]:
+        # Early V2.1 snapshots retained a single untyped digest per dropped item.
+        if isinstance(row, str):
+            row = {"legacy": row}
         if isinstance(row, dict):
-            clean = {k: v for k, v in row.items() if k in ("doi", "arxiv", "title")
+            clean = {k: v for k, v in row.items() if k in ("doi", "arxiv", "title", "legacy")
                      and isinstance(v, str) and re.fullmatch(r"[a-f0-9]{24}", v)}
             if clean:
                 recent.append(clean)
@@ -391,6 +394,13 @@ def _combine(items: list[dict], entry: dict) -> int:
 
 
 def _track_drop(recent: list[dict[str, str]], row: dict[str, str]) -> int:
+    if "legacy" in row:
+        if any(row["legacy"] in old.values() for old in recent):
+            return 0
+    else:
+        for i, old in enumerate(recent):
+            if old.get("legacy") in row.values():
+                recent[i] = row.copy()  # upgrade on a match, keeping both identifiers
     matches = _combine(recent, row)
     if not matches:
         recent.append(row)

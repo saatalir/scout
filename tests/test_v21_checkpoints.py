@@ -306,3 +306,32 @@ def test_enriched_overflow_deduplicates_across_reload_and_siblings():
     deferred.record(state, "download_file", {"doi": "10.1234/paper"}, limit=1)
     assert deferred.counts(state) == (1, 1)
     assert first["arxiv"] not in json.dumps(state) and second["doi"] not in json.dumps(state)
+
+
+def test_recover_legacy_finish_after_a_challenge():
+    rec = TaskRecord.create("Survey", tor=False)
+    rec.messages = [
+        {"role": "assistant", "tool_calls": [
+            {"id": key, "function": {"name": "finish"}} for key in ("first", "second", "third")]},
+        {"role": "tool", "tool_call_id": "first", "content": "Not finished yet. Check sources."},
+    ]
+    rec.status, rec.report = "done", "Completed review."
+    rec.log("finish", {}, True, rec.report)
+    loaded = TaskRecord.load(rec.id)
+    Scout(loaded, llm=FakeLLM([]), client_factory=mock_client, verify=False)._repair_transcript()
+    assert [r["tool_call_id"] for r in loaded.messages[1:]] == ["first", "second", "third"]
+    assert rec.report in loaded.messages[2]["content"]
+    assert loaded.messages[3]["content"].startswith("NOT RUN")
+
+
+def test_legacy_overflow_digest_matches_enriched_retry():
+    import hashlib
+
+    state = {}
+    deferred.record(state, "save_to_library", {"title": "Original"}, limit=1)
+    old = hashlib.sha256(b"2401.12345").hexdigest()[:24]
+    state["deferred_candidates"].update(dropped=1, recent_drops=[old])
+    for ids in ({"arxiv": "2401.12345", "doi": "10.1234/linked"}, {"doi": "10.1234/linked"}):
+        state = json.loads(json.dumps(state))
+        deferred.record(state, "download_file", ids, limit=1)
+        assert deferred.counts(state) == (1, 1)
