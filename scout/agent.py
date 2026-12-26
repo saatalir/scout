@@ -212,7 +212,9 @@ How to work
 - Use the cheapest tool that can do the step: search_papers (academic APIs) first for papers and their metadata;
   fetch_page for a URL you know; web_search only for pages the APIs do not cover. Download a PDF only when the
   objective asks for files, using the pdf_url from search results.
-- Save every item the objective asks for with save_to_library, with full metadata (title, authors, year, doi or
+- For a report-only ranked listing, do not call save_to_library. Once the ranking is verified and the required
+  rigor checks are met, finish promptly with the requested report. Always honor explicit filing requests.
+- Save every item the objective asks you to file with save_to_library, with full metadata (title, authors, year, doi or
   arxiv id, source_url, source) and short notes (abstract or summary). To file a PDF or dataset, give save_to_library
   its url: Scout downloads, verifies and files it in one step (or pass download_path after download_file).
   A large file may need several calls: when a result says partial, call the same tool again with the same arguments.
@@ -226,7 +228,7 @@ How to work
   difference; do not search for your own answer.
 - For a dataset, download the archive its own page offers (the dataset page's Download link, often a .zip) rather
   than single files, unless the objective names a file.
-- Be efficient: decide what the objective needs, get it, save it, finish. Metadata from search_papers is enough to
+- Be efficient: decide what the objective needs, get it, save as requested, finish. Metadata from search_papers is enough to
   save a paper: do not fetch its page or web-search it again to "confirm". Fetch a page only when the objective needs
   its content. Two or three searches are usually enough; refine the query instead of repeating similar ones.
   Stop as soon as the objective is met.

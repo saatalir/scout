@@ -1715,3 +1715,31 @@ def test_latest_listing_cannot_fall_back_to_an_old_sort_parameter():
     current = captured(1, query="q=hydrogen&page=1&size=5&rank=POPULAR%2Bdown", data=answer(sort="cited"))
     with pytest.raises(ar.Refused, match="did not send it"):
         ar.check(ar.read_proposal(proposal(1)), [old, current])
+
+
+def test_ranked_report_prompt_preserves_rigor_and_explicit_filing():
+    prompt = " ".join(scout.agent.SYSTEM.split())
+    assert "report-only ranked listing, do not call save_to_library" in prompt
+    assert "required rigor checks are met, finish promptly" in prompt
+    assert "honor explicit filing requests" in prompt
+
+
+def test_stored_listing_restores_private_filter_and_encoded_sort_from_one_call():
+    p = proposal(1)
+    p["params"].append({"name": "expand", "kind": "filter"})
+    old = captured(1, query="q=hydrogen&page=1&size=5&sort=relevance&expand=FALSE")
+    recipe = ar.check(ar.read_proposal(p), [old])
+    ar.keep(recipe)
+    assert ar.Recipe.from_template(recipe.template()).param("filter").value is None
+    latest = captured(1, query="q=fuel&page=1&size=5&sort=POPULAR%2Bdown&expand=TRUE", data=answer(sort="cited"))
+    runner = Runner([old, latest], visible(sort="cited"), old.page_url)
+    sent = []
+
+    def reply(request):
+        sent.append(dict(request.url.params))
+        return httpx.Response(200, json=answer(sort="cited"))
+
+    with mock_client(reply) as c:
+        out = session(runner, Extractor(None)).query(c, {})
+    assert out["lookup"] == "reused" and sent == [latest.query]
+    assert out["parameters"]["expand"] == "TRUE" and out["parameters"]["sort"] == "POPULAR+down"

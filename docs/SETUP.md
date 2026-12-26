@@ -1137,8 +1137,10 @@ on open and after a sort action. Visible sort controls and a short preview prece
 For ranked results, choose the requested order with the page's own control first. Use `browser_read` if
 the page is still loading. Then call `api_query` without parameters to keep the filters and sort of the
 latest matching request, even when an earlier request finishes later. Use the returned `next_parameters`
-for further pages. Learning and parameter-free replay on a captured listing both check that matching
-titles or identifiers appear in the visible order. A changed set of request fields requires fresh verification.
+for further pages. For a report-only ranking, Scout is prompted to finish after verification and the required
+rigor checks. Explicit requests to file items still apply. Learning and parameter-free replay on a captured
+listing both check that matching titles or identifiers appear in the visible order. A changed set of request
+fields requires fresh verification.
 Replay reads a bounded stream and keeps rate-limit headers even for oversized answers.
 Scout keeps captures with their original
 document and reuses the values from one matching listing request before applying explicit parameter changes.
