@@ -566,6 +566,10 @@ class BrowserRunner:
         except Exception:  # noqa: BLE001 - a page that went away, a body that cannot be read: nothing kept
             pass
 
+    @property
+    def sort_pending(self) -> bool:
+        return self._pending_sort is not None
+
     def api_calls(self, wait: float = 0.0) -> list:
         """The JSON calls the current page made so far (in memory); `wait`: at most this long for the script requests
         in flight and the captures in progress to finish first."""

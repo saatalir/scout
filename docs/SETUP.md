@@ -1137,6 +1137,8 @@ on open and after a sort action. Visible sort controls and a short preview prece
 Scout prioritizes sorting widgets over repeated links. A radio can take its visible label from an
 unambiguous adjacent label even when the page has no matching radio ID. After a sort, Scout waits for
 a changed listing and a fresh matching response before suggesting an API query.
+While a sort is pending, use `browser_read` to refresh the page. Scout refuses API replay
+until the sort settles. It checks the first five results in order, or all results for a shorter answer.
 For ranked results, choose the requested order with the page's own control first. Use `browser_read` if
 the page is still loading. Then call `api_query` without parameters to keep the filters and sort of the
 latest matching request, even when an earlier request finishes later. Use the returned `next_parameters`

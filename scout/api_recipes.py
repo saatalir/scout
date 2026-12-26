@@ -91,7 +91,7 @@ PAGE_TEXT_CHARS = 1500           # the visible page text the extractor is shown
 MAX_RESULTS = 25                 # results returned per api_query
 RESULT_TEXT = 300                # characters per result field
 CHECK_ITEMS = 10                 # items of an answer compared with the visible page
-MIN_MATCHES = 3                  # ... at least this many (or all, when fewer) must be on the page, and half of them
+MIN_MATCHES = 5                  # verify the leading five, or every item in a shorter answer
 MIN_SPACING_SECONDS = 1.0        # between two calls to one host
 MAX_CAPTURES = 2                 # concurrent response body reads per browser
 VALUE_CHARS = 500                # a parameter value given by the model, at most
@@ -1244,6 +1244,7 @@ def on_page(answer: Answer, visible: str) -> tuple[int, int]:
     page = " " + _norm_text(visible) + " "
     first = answer.items[:CHECK_ITEMS]
     cursor = hits = 0
+    anchors = []
     for item in first:
         for k in ("doi", "arxiv", "isbn", "id", "title"):
             v = _norm_text(item.get(k) or "")
@@ -1257,11 +1258,17 @@ def on_page(answer: Answer, visible: str) -> tuple[int, int]:
             pos = page.find(needle, cursor)
             if pos < 0:
                 raise Refused("mismatch", "the results do not follow the visible order; check the page's sort control")
+            anchors.append(needle)
             cursor = pos + len(needle) - 1
             hits += 1
             break
         else:
             break
+    # A spotlight can supply a false first match. Within the matched span, a later
+    # repeat of a leader after its successor makes the apparent order ambiguous.
+    last = [page.rfind(key, 0, cursor + 1) for key in anchors]
+    if last != sorted(last):
+        raise Refused("mismatch", "the results do not follow the visible order; check the page's sort control")
     return hits, len(first)
 
 
@@ -1846,6 +1853,8 @@ class Session:
     # -- the tool ------------------------------------------------------------------------------------------------
     def query(self, client: Any, a: dict) -> dict:
         from .redact import of_record
+        if getattr(self.browser(), "sort_pending", False):
+            return {"error": "The sort is still loading. Use browser_read before api_query.", "reason": "no-recipe"}
         given = a.get("parameters") or {}
         if contains_secret(a, of_record(self.rec)):
             return {"error": "task secret in API parameters", "reason": "invented"}
@@ -2051,8 +2060,8 @@ class Session:
                 raise Refused("malformed", "the latest listing uses different parameter types") from None
             self._from_page = {p.name: p.value for old, p in zip(recipe.params, params) if old.value != p.value}
             return replace(recipe, params=params)
-        if changed or (current and listing_calls(calls)):
-            raise Refused("malformed", "the current listing has a different endpoint or result shape")
+        if changed:
+            raise Refused("malformed", "the current listing has a different result shape")
         if current:
             raise Refused("no-recipe", "no matching listing yet; browser_read and check the visible order")
         return recipe

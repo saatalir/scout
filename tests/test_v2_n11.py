@@ -1772,6 +1772,12 @@ def test_visible_ranking_requires_leaders_and_allows_duplicate_mentions():
     rows = answer(size=10)["results"]
     ranked = ar.Answer(rows)
     with pytest.raises(ar.Refused, match="leading"):
+        ar.check_visible(ar.Answer(rows[:5]), visible(size=3))
+    spotlight = "Spotlight " + rows[0]["title"] + " "
+    ar.check_visible(ranked, spotlight + visible(size=10))
+    with pytest.raises(ar.Refused, match="visible order"):
+        ar.check_visible(ranked, spotlight + " ".join(r["title"] for r in [rows[1], rows[0], *rows[2:]]))
+    with pytest.raises(ar.Refused, match="leading"):
         ar.check_visible(ranked, visible(page=2, size=5))
     ar.check_visible(ranked, "Spotlight " + rows[3]["title"] + " " + visible(size=10))
     ids = [{"title": "Shared study title", "doi": row["ids"]["doi"]} for row in rows]
@@ -1802,6 +1808,10 @@ def test_prefetched_page_is_not_replayed_as_the_visible_listing(reuse):
             ar.check_call(ar.read_proposal(proposal(1)), runner.calls, visible())
         sent.clear()
         mismatch = session(runner, Extractor(None)).query(c, {})
+        runner.calls = [replace(runner.calls[0], path="/recommendations",
+                                url=runner.calls[0].url.replace("/api/search", "/recommendations"))]
+        unrelated = session(runner, Extractor(None)).query(c, {})
+        assert unrelated["reason"] == "no-recipe" and not sent
     assert mismatch["reason"] == "no-recipe" and not sent
     assert [r.id for r in ar.load()] == [out["recipe"]]
 
@@ -1838,8 +1848,13 @@ def test_unsettled_sort_withholds_stale_api_hint_and_preserves_gate(site, monkey
 
     monkeypatch.setattr(Site, "do_GET", serve)
     monkeypatch.setattr(ar, "SETTLE_SECONDS", 1.0)
-    run_task(site, [("browser_open", {"url": url(site, "/unchanged")}), click, click, finish], lambda m: "")
-    opened, refused, unchanged = seen
+    def query(messages):
+        seen.append(json.loads(next(m["content"] for m in reversed(messages) if m["role"] == "tool")))
+        return [call("api_query", goal="Read the sorted list")]
+
+    run_task(site, [("browser_open", {"url": url(site, "/unchanged")}), click, click, query, finish], lambda m: "")
+    opened, refused, unchanged, blocked = seen
+    assert "sort is still loading" in blocked["error"]
     assert "api" in opened and len(opened["sort_controls"]) == 2
     assert "private" not in str(opened) and "opaque" not in str(opened)
     assert "click_submit" in refused["error"]
