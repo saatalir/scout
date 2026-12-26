@@ -166,7 +166,7 @@ PLAYBOOK_TOOL = _tool(
 TOOLS = (TOOLS[:-3] + BROWSER_TOOLS + [signin.SIGN_IN_TOOL, signup.SIGN_UP_TOOL] + VISION_TOOLS + DESKTOP_TOOLS + [PLAYBOOK_TOOL]
          + TOOLS[-3:])   # keep request_approval, hand_to_human, finish last
 # Also reserve conditional tools, which are absent from TOOLS until a turn needs them.
-RESERVED_TOOLS = {t["function"]["name"] for t in TOOLS} | {"computer_act", "api_query", "vpn_region"}
+RESERVED_TOOLS = {t["function"]["name"] for t in TOOLS} | {"computer_act", "api_query", "vpn_region", "session_notes"}
 RESEARCH = register(research.TOOLS, reserved=RESERVED_TOOLS)
 TOOLS = [tool.schema for tool in RESEARCH.values()] + TOOLS
 TOOL_NAMES = [t["function"]["name"] for t in TOOLS]

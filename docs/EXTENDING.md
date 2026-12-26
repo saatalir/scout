@@ -92,6 +92,9 @@ for item in snapshot["items"]:
 | `status`, `attachment` | `metadata_only` with `null`, or `attachment` with `sha256`, `reconstructed` and `proof`. |
 | `attachment.proof` | `null` if absent. Otherwise the existing hash-bound citation checks, `confidence` (`low`, `medium`, `high`) and `flagged` boolean. Check values include `confirmed`, `disagrees`, `unreadable`, `unstated` and `unresolved`. |
 
+Legacy entries labelled `pdf` are reported as `other`. The format alone cannot identify a paper.
+Always check `attachment` to determine whether Scout saved a file.
+
 A matching SHA-256 means the current bytes match both stored hashes. It says nothing about
 authenticity or the truth of claims. A reconstructed file remains unverified even with a hash match
 and high citation confidence. Scout does no new citation analysis here.

@@ -120,6 +120,10 @@ def _item(root: int, entry: dict, line: int) -> dict:
         if meta.get("task_id", "") != entry["task_id"] or meta["title"] != entry.get("title"):
             raise _Invalid("index_mismatch")
         kind, route = meta.get("kind"), meta.get("route")
+        # Older tasks sometimes supplied a format instead of a content type.
+        # This label alone establishes neither a paper nor an attachment.
+        if kind == "pdf":
+            kind = "other"
         if kind not in ("paper", "dataset", "page", "other") or route not in ("document", "audio", "video"):
             raise _Invalid("invalid_metadata")
         attachment = _attachment(folder, md, entry, meta)

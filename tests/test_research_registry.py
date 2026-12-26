@@ -36,7 +36,7 @@ def test_registry_preserves_planner_order_rigor_and_progress(monkeypatch):
 
 
 def test_rejects_duplicate_and_conditional_or_static_names():
-    for name in (*agent.TOOL_NAMES, "api_query", "vpn_region", "computer_act", "../outside", ""):
+    for name in (*agent.TOOL_NAMES, "api_query", "vpn_region", "computer_act", "session_notes", "../outside", ""):
         extra = replace(research.PAPERS, schema=schema(name, "duplicate", {}))
         with pytest.raises(ValueError):
             register((*research.TOOLS, extra), reserved=agent.RESERVED_TOOLS)

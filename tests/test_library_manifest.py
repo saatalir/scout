@@ -54,6 +54,15 @@ def test_metadata_then_attachment_keeps_original_task_and_id(tmp_path):
     assert SECRET not in json.dumps([first, second])
 
 
+def test_legacy_pdf_label_does_not_imply_a_paper_or_an_attachment():
+    md, _ = library.save_item(library.Item("Legacy reference", kind="pdf"), task_id="previous")
+    report = library_manifest()
+    assert not report["issues"]
+    [item] = report["items"]
+    assert item["kind"] == "other" and item["status"] == "metadata_only" and item["attachment"] is None
+    assert library.read_front_matter(md)["kind"] == "pdf"
+
+
 def test_cli_redacts_reconstructed_and_hash_bound_proof_details(tmp_path, capsys):
     md, file = _file_item(tmp_path, reconstructed=True)
     assert library.record_proof(md, {"sha256": library.sha256_file(file), "confidence": "low",
