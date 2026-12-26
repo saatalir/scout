@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import json
 import sys
-from importlib.util import find_spec
 from types import SimpleNamespace
 
 import pytest
 
-from scout import agent, cli, jobs, liveness
+from scout import agent, cli, deferred, jobs, liveness
 from scout.task import TaskRecord
 
 
@@ -147,11 +146,9 @@ def test_unreadable_record_does_not_expose_contents(capsys):
 
 
 def test_new_team_before_first_assignment_with_integrated_board(capsys):
-    if find_spec("scout.team") is None:
-        pytest.skip("the team module is built separately")
     rec = TaskRecord.create("compare")
-    rec.state.update(team_mode=True, private="private state",
-                     deferred_candidates={"items": [{"title": "private candidate"}], "count": 1, "dropped": 0})
+    rec.state.update(team_mode=True, private="private state")
+    deferred.record(rec.state, "save_to_library", {"title": "private candidate"})
     rec.save()
     assert cli.main(["team", rec.id, "--json"]) == 0
     output = capsys.readouterr().out
