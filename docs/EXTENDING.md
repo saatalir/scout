@@ -47,6 +47,22 @@ TOOLS = (PAPERS, DATASETS, CATALOG)
   restricted tools and resumed records. See [the registry tests](../tests/test_research_registry.py).
   Run `python -m pytest -q tests/test_research_registry.py tests/test_v2_n12.py`, then the full suite.
 
+## Extend coordinated research
+
+The same registry and worker permissions apply to planned and recruited researchers.
+A protocol change belongs in [team.py](../scout/team.py). Keep the action list, schema,
+handler and [operator reference](V21-TEAMS.md) together. The parent owns concurrency,
+stop signals, record writes and worker budgets. Never grant a new research tool permission
+to start workers, change routes or approve an action.
+
+Keep board data bounded and safe to show to another worker. Store any new record field
+with a default. Check actual dispatch from a resumed child and a recruited child, then
+exercise one-slot scheduling, stop during a wait and an interrupted save. Run
+`python -m pytest -q tests/test_v21_*.py tests/test_research_registry.py` before the full suite.
+
+For downstream ingestion, take inventory from the manifest below. A board post, claim
+or [deferred candidate](V21-BUDGETS.md) is a lead. It cannot prove that a file exists.
+
 ## Inspect the library inbox offline
 
 A future reader can inventory what Scout has already filed before deciding what to ingest.

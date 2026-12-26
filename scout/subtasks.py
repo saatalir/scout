@@ -190,6 +190,7 @@ class Part:
     result: Any = None                  # what the thread returned (a TaskRecord, or a dict for a part not started)
     done: bool = False
     thread: threading.Thread | None = None
+    wait_checkpoint: Callable[[str], None] | None = None  # active only during a synchronous team wait
 
     def touch(self) -> None:
         self.last_progress = time.monotonic()

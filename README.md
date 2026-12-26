@@ -25,6 +25,7 @@ You choose the model endpoint, browser location, permitted network routes and ap
 | --- | --- |
 | Check a fact or collect sources | `run` with `--rigor quick` or `standard` |
 | Research a question from independent sources | `--rigor thorough` and the [research rules](docs/RIGOR.md) |
+| Coordinate workers on a shared board | `run --team` and the [V2.1 operating guide](docs/V21.md). Live tests are pending. |
 | Account for every requested document | `--targets` with a [citation list](docs/AGENT_INTEGRATION.md#track-a-list-of-documents) |
 | Continue after a time or step limit | `complete TASK_ID --create-only` to prepare the remaining work |
 | Use a site that requires human attention | `show TASK_ID`, then follow the handoff instructions |
@@ -90,6 +91,7 @@ python -m scout leads TASK_ID --open
 | --- | --- | --- |
 | Stop the current run | `python -m scout stop TASK_ID` | Requests a graceful stop |
 | Continue an eligible task | `python -m scout resume TASK_ID` | Uses its saved choices |
+| Inspect research coordination | `python -m scout team TASK_ID --json` | Reads the saved board, parent liveness and unverified candidate count offline |
 | Inspect a blocked route | `python -m scout doctor --task TASK_ID` | Checks the task's configuration |
 | Check a dropped file | `python -m scout handoffs TASK_ID` | Verifies and may file it and close the handoff |
 | Retry due temporary failures | `python -m scout retry-leads TASK_ID --automatable` | Retries eligible leads without a model |

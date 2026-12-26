@@ -378,7 +378,14 @@ class PublicationPending(DeadlineExceeded):
 
 # A watched save and its caller race for this one decision. Cancellation wins until the
 # library is ready to publish. After that cancellation cannot undo a write.
-_commit: contextvars.ContextVar[Future | None] = contextvars.ContextVar("commit", default=None)
+@dataclass
+class _Publication:
+    gate: Future
+    stopped: Callable[[], bool]
+    lock: threading.Lock
+
+
+_commit: contextvars.ContextVar[_Publication | None] = contextvars.ContextVar("commit", default=None)
 _tool_end: contextvars.ContextVar[float | None] = contextvars.ContextVar("tool_end", default=None)
 
 
@@ -388,20 +395,27 @@ def tool_remaining() -> float:
 
 
 def begin_commit() -> None:
-    gate = _commit.get()
-    if gate is not None and (not tool_remaining() or not gate.set_running_or_notify_cancel()):
-        raise DeadlineExceeded("the step ended before publication")
+    publication = _commit.get()
+    if publication is None:
+        return
+    # A parent freezes a stalled worker under this same lock. Check the flag here,
+    # even during the stop grace period and between the caller's polling intervals.
+    # Release the lock before I/O. Once running, the durable recovery protocol owns the write.
+    with publication.lock:
+        if publication.stopped() or not tool_remaining() or not publication.gate.set_running_or_notify_cancel():
+            raise DeadlineExceeded("the step ended before publication")
 
 
 def committed(result: dict) -> None:
     """The durable answer, available if optional proof work outlives the step."""
-    gate = _commit.get()
-    if gate is not None and gate.running():
-        gate.set_result(result)
+    publication = _commit.get()
+    if publication is not None and publication.gate.running():
+        publication.gate.set_result(result)
 
 
 def run_watched(fn: Callable[..., T], args: tuple, seconds: float | None, *, poll: float,
-                stopped: Callable[[], bool], linger: float, filing: bool = False) -> T:
+                stopped: Callable[[], bool], linger: float, filing: bool = False,
+                start_by: Deadline | None = None, commit_lock: threading.Lock | None = None) -> T:
     """run_with_time_limit that also looks every `poll` seconds whether the run was asked to stop (`stopped()`,
     which may also tell the step to end: a desktop turn's Executor.stop). Once it was, the step gets `linger` seconds
     more to return (a desktop turn letting go of what it holds); then StopWaiting. `seconds` None: no time limit.
@@ -410,9 +424,10 @@ def run_watched(fn: Callable[..., T], args: tuple, seconds: float | None, *, pol
     import time as _time
     end = None if seconds is None else _time.monotonic() + seconds
     gate = Future() if filing else None
+    publication = _Publication(gate, stopped, commit_lock or threading.Lock()) if filing else None
 
     def work():
-        token = _commit.set(gate)
+        token = _commit.set(publication)
         clock_token = _tool_end.set(end)
         try:
             return fn(*args)
@@ -429,6 +444,15 @@ def run_watched(fn: Callable[..., T], args: tuple, seconds: float | None, *, pol
                 raise StopWaiting("the run was asked to stop before this step started; it never ran")
         limits = [x for x in (end, None if asked_at is None else asked_at + linger) if x is not None]
         left = min(limits) - _time.monotonic() if limits else None
+        # Wall time bounds admission to the worker pool. Do not truncate an
+        # in-flight tool's cleanup, or turn a queue timeout into an attempted step.
+        if start_by is not None and not future.running() and not future.done():
+            queued = start_by.remaining()
+            if queued <= 0:
+                if future.cancel():
+                    raise DeadlineExceeded("the task deadline passed before this step started")
+            else:
+                left = queued if left is None else min(left, queued)
         if left is not None and left <= 0:
             if gate is not None and not gate.cancel():
                 if gate.done():

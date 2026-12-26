@@ -41,6 +41,7 @@ import re
 import threading
 import time
 from contextlib import AsyncExitStack
+from contextvars import Context, copy_context
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -49,7 +50,7 @@ from urllib.parse import urlparse
 from playwright.async_api import Error as PWError
 from playwright.async_api import TimeoutError as PWTimeout
 
-from .. import api_recipes
+from .. import api_recipes, input_guard
 from ..approvals import Action, FormFacts, needs_person, page_action, passive
 from ..tools import web
 from . import api_capture, hosts
@@ -429,7 +430,7 @@ class BrowserRunner:
         self._downloads: list[Any] = []
         self._watched: set[int] = set()
         self.dialogs: list[str] = []
-        self.accept_confirms = False
+        self._confirm_context: Context | None = None
         self.actions: list[dict] = []                # successful actions, by element label (B5 traces)
         self.remote_dir: str | None = None           # a remote browser saves downloads here, on its own host
         self._remote: dict[str, dict] = {}           # download guid -> {url, name, state}
@@ -621,6 +622,13 @@ class BrowserRunner:
             except PWError as e:
                 return {"error": f"the page could not call it: {str(e).splitlines()[0][:160]}"}
         return self.run(go(), timeout=90)
+
+    @property
+    def accept_confirms(self) -> bool:
+        # The dialog listener can run in the context that opened the page.
+        # Only the approved click's own task and tool budgets count here.
+        owner = self._confirm_context
+        return owner is not None and owner.run(input_guard.problem) is None
 
     async def _on_dialog(self, dialog) -> None:
         kind, msg = dialog.type, (dialog.message or "")[:200]
@@ -966,6 +974,7 @@ class BrowserRunner:
         for attempt in range(3):                      # B3: navigation retries
             try:
                 self._navigation_denial = None
+                input_guard.check()  # a sign-up confirmation link can itself commit the account
                 resp = await page.goto(url, wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
                 out = await self._read(opened=True)
                 if resp is not None and resp.status >= 400:
@@ -998,6 +1007,7 @@ class BrowserRunner:
         try:
             if await loc.count() == 0:
                 return {"error": f"element {eid} is no longer on the page (it changed): call browser_read"}
+            input_guard.check()
             await action(loc)
         except PWTimeout:
             return {"error": f"element {eid} did not respond in time (covered or disabled?); re-read the page, "
@@ -1011,6 +1021,17 @@ class BrowserRunner:
         if before is None:
             await asyncio.sleep(0.5)                   # let script-driven changes settle
         return await self._follow_popup(await self._read(sort_before=before))
+
+    def _approved_act(self, eid: str, action: Callable[[Any], Awaitable[None]]) -> dict:
+        owner = self._confirm_context = copy_context()
+        try:
+            out = self.run(self._act(eid, action))
+        finally:
+            if self._confirm_context is owner:
+                self._confirm_context = None
+        if isinstance(out, dict) and "error" not in out:
+            out["decision"] = "approved"
+        return out
 
     def is_submit_like(self, eid: str) -> bool:
         el = self.view.element(eid) if self.view else None
@@ -1081,7 +1102,10 @@ class BrowserRunner:
 
     def call(self, name: str, a: dict, approve: Callable[[Action], bool]) -> Any:
         el = self.view.element(str(a.get("element_id", "")).strip()) if self.view and "element_id" in a else None
-        out = self._call(name, a, approve)
+        try:
+            out = self._call(name, a, approve)
+        except input_guard.Stopped as e:
+            return {"error": str(e)}
         ok = not (isinstance(out, dict) and (out.get("error") or out.get("decision") == "denied"))
         if ok and name not in ("browser_read", "browser_screenshot", "browser_scroll"):
             self.actions.append({"tool": name, "args": dict(a), "label": el.name if el else None,
@@ -1115,22 +1139,15 @@ class BrowserRunner:
             if gated:
                 if not approve(action):
                     return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
-                self.accept_confirms = True
-                try:
-                    out = self.run(self._act(eid, lambda loc: loc.click(timeout=15000)))
-                finally:
-                    self.accept_confirms = False
-                if isinstance(out, dict) and "error" not in out:
-                    out["decision"] = "approved"
-                return out
-            return self.run(self._act(eid, lambda loc: loc.click(timeout=15000)))
+                return self._approved_act(eid, input_guard.click)
+            return self.run(self._act(eid, input_guard.click))
         if name == "browser_type":
             if el.type == "password":
                 self._denied("password", f'type into "{el.name or eid}" (a password field)', self.view.url)
                 return {"error": "this is a password field: the agent never enters passwords. For a site in "
                                  "the vault use sign_in (Scout fills it from the vault); otherwise hand_to_human so the "
                                  "person signs in through the live view."}
-            return self.run(self._act(eid, lambda loc: loc.fill(str(a.get("text", "")), timeout=15000)))
+            return self.run(self._act(eid, lambda loc: loc.fill(str(a.get("text", "")), timeout=input_guard.timeout_ms(15000))))
         if name == "browser_select":
             option = str(a.get("option", ""))
             if el.options and option not in el.options:
@@ -1148,15 +1165,8 @@ class BrowserRunner:
                 action = replace(action, summary=f'Choose "{option}" in "{el.name}" on {self.current_url()}')
                 if not approve(action):
                     return {"decision": "denied", "note": "The human did not approve; nothing was chosen."}
-                self.accept_confirms = True
-                try:
-                    out = self.run(self._act(eid, lambda loc: loc.select_option(label=option, timeout=15000)))
-                finally:
-                    self.accept_confirms = False
-                if isinstance(out, dict) and "error" not in out:
-                    out["decision"] = "approved"
-                return out
-            return self.run(self._act(eid, lambda loc: loc.select_option(label=option, timeout=15000)))
+                return self._approved_act(eid, lambda loc: loc.select_option(label=option, timeout=input_guard.timeout_ms(15000)))
+            return self.run(self._act(eid, lambda loc: loc.select_option(label=option, timeout=input_guard.timeout_ms(15000))))
         if name == "browser_download":
             if self.is_submit_like(eid):
                 return {"error": f'"{el.name}" looks like it submits or commits something: use click_submit'}
@@ -1172,14 +1182,7 @@ class BrowserRunner:
             summary = str(a.get("action_summary") or f'Click "{el.name}" on {self.current_url()}')
             if not approve(self._action(eid, el, summary)):
                 return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
-            self.accept_confirms = True                # the approved action's own "are you sure?" dialog
-            try:
-                out = self.run(self._act(eid, lambda loc: loc.click(timeout=15000)))
-            finally:
-                self.accept_confirms = False
-            if isinstance(out, dict) and "error" not in out:
-                out["decision"] = "approved"
-            return out
+            return self._approved_act(eid, input_guard.click)
         raise ValueError(f"unknown browser tool {name!r}")
 
     async def _download(self, eid: str, a: dict) -> Any:
@@ -1192,7 +1195,8 @@ class BrowserRunner:
         self._downloads.clear()
         self._remote_order.clear()
         try:
-            await loc.click(timeout=15000)
+            input_guard.check()
+            await input_guard.click(loc)
         except PWTimeout:
             return {"error": f"element {eid} did not respond in time (covered or disabled?); re-read the page"}
         except PWError as e:
@@ -1383,6 +1387,11 @@ class BrowserScreen:
     async def _page(self):
         return await self.r._ensure()
 
+    async def _input_page(self):
+        page = await self._page()
+        input_guard.check()
+        return page
+
     async def _settle(self) -> None:
         page = await self._page()
         try:
@@ -1399,25 +1408,25 @@ class BrowserScreen:
 
     def click(self, x: int, y: int) -> None:
         async def go():
-            await (await self._page()).mouse.click(x, y)
+            await (await self._input_page()).mouse.click(x, y)
             await self._settle()
         self.r.run(go())
 
     def type_text(self, text: str) -> None:
         async def go():
-            await (await self._page()).keyboard.type(text, delay=15)
+            await (await self._input_page()).keyboard.type(text, delay=15)
             await asyncio.sleep(0.3)
         self.r.run(go())
 
     def key(self, key: str) -> None:
         async def go():
-            await (await self._page()).keyboard.press(PW_KEYS.get(key, key))
+            await (await self._input_page()).keyboard.press(PW_KEYS.get(key, key))
             await self._settle()
         self.r.run(go())
 
     def scroll(self, dy: int) -> None:
         async def go():
-            await (await self._page()).mouse.wheel(0, dy)
+            await (await self._input_page()).mouse.wheel(0, dy)
             await asyncio.sleep(0.5)
         self.r.run(go())
 

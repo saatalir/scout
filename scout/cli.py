@@ -7,6 +7,8 @@
     python -m scout list
     python -m scout library manifest --json [--task <task id>]   # inspect the inbox offline
     python -m scout show <task id>
+    python -m scout run --team "…"        # coordinated research for this task, including resumes
+    python -m scout team <task id> [--json]   # read the saved board and count unverified candidates
     python -m scout resume <task id>
     python -m scout run --rigor thorough --session 2h "…"   # a campaign: sessions of 2 hours (RG8)
     python -m scout resume <task id> --session 2h          # the next session, from compacted notes (RG9)
@@ -297,6 +299,83 @@ def _campaign_args(p: argparse.ArgumentParser) -> None:
                    help="run as a campaign session of this length (2h, 90m, 1h30m): it ends paused with progress notes")
     p.add_argument("--until", metavar="YYYY-MM-DD", help="campaign: no session after this date")
     p.add_argument("--max-sessions", type=int, metavar="N", help="campaign: end after N sessions")
+
+
+def _team_snapshot(task_id: str) -> tuple[TaskRecord, str]:
+    """Read both snapshots in the same task directory without following substituted links."""
+    import stat
+    from . import liveness
+    from .task import tasks_dir
+
+    def snapshot(name: str) -> dict:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        with os.fdopen(fd, encoding="utf-8") as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise ValueError("not a regular snapshot")
+            value = json.load(stream)
+            if not isinstance(value, dict):
+                raise ValueError("not an object")
+            return value
+
+    folder = os.open(tasks_dir() / task_id, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        rec = TaskRecord.from_dict(snapshot("task.json"))
+        try:
+            run = snapshot(liveness.FILE)
+        except FileNotFoundError:
+            run = None
+        except (ValueError, RecursionError):
+            return rec, liveness.UNKNOWN
+        return rec, liveness.classify_snapshot(rec, run)[0]
+    finally:
+        os.close(folder)
+
+
+def _team(a) -> int:
+    """Read the parent record only. Board entries describe saved work, even after the run has died."""
+    from .deferred import snapshot_count
+    from .schedule import TASK_ID_RE
+
+    if not TASK_ID_RE.fullmatch(a.task_id):
+        print("error: use a task id from `python -m scout list`", file=sys.stderr)
+        return 2
+    try:
+        rec, kind = _team_snapshot(a.task_id)
+    except FileNotFoundError:
+        print(f"error: no task {a.task_id!r}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
+        print(f"error: cannot read task {a.task_id!r}. Check its saved record.", file=sys.stderr)
+        return 1
+    if rec.id != a.task_id:
+        print("error: the saved task id differs from the requested id", file=sys.stderr)
+        return 2
+    if not isinstance(rec.state, dict):
+        print("error: check the saved task state", file=sys.stderr)
+        return 1
+    parent = rec.state.get("parent")
+    if parent:
+        ref = parent if isinstance(parent, str) and TASK_ID_RE.fullmatch(parent) else "the parent task ID"
+        print(f"error: this task is a worker. Use {ref} to inspect its team.", file=sys.stderr)
+        return 2
+    enabled = rec.state.get("team_mode") is True
+    board = {}
+    if enabled:
+        from .team import for_model
+        board = for_model(rec.state)
+    count = snapshot_count(rec.state)
+    if count is None:
+        print("error: check the deferred candidates in the saved task record", file=sys.stderr)
+        return 1
+    if a.json:
+        print(json.dumps({"task_id": rec.id, "team_mode": enabled, "liveness": kind,
+                          "board": board, "unverified_deferred_candidates": count}))
+    else:
+        print(f"Task {rec.id} | Team mode {'on' if enabled else 'off'} | Parent run {kind}")
+        print(f"Unverified deferred candidates: {count}")
+        if enabled:
+            print("Saved board:", json.dumps(board, indent=2))
+    return 0
 
 
 def _status(a) -> int:
@@ -1048,6 +1127,8 @@ def build_parser() -> argparse.ArgumentParser:
     manifest.add_argument("--json", action="store_true", help="emit the versioned manifest")
     run = sub.add_parser("run", help="run a new task")
     run.add_argument("objective")
+    run.add_argument("--team", action="store_true",
+                     help="coordinate research workers on a shared board (off by default, kept on resume)")
     g = run.add_mutually_exclusive_group()
     g.add_argument("--tor", dest="tor", action="store_true", default=None)
     g.add_argument("--no-tor", dest="tor", action="store_false")
@@ -1146,6 +1227,9 @@ def build_parser() -> argparse.ArgumentParser:
     hof.add_argument("task_id", nargs="?", help="a task id, or a hand-off id (<task id>-h<n>)")
     show = sub.add_parser("show", help="print a task record")
     show.add_argument("task_id")
+    team = sub.add_parser("team", help="inspect the saved research board and unverified candidate count offline")
+    team.add_argument("task_id")
+    team.add_argument("--json", action="store_true", help="emit the saved snapshot and parent run liveness as JSON")
     sub.add_parser("list", help="list tasks")
     vau = sub.add_parser("vault", help="site credentials for sign-in, in an encrypted file (V2 S2)")
     vsub = vau.add_subparsers(dest="vault_cmd", required=True)
@@ -1238,12 +1322,16 @@ def build_parser() -> argparse.ArgumentParser:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     """`argv` read as `main` reads it (SystemExit with argparse's message when it is not valid)."""
-    return build_parser().parse_args(argv)
+    ap = build_parser()
+    a = ap.parse_args(argv)
+    # Retain historical abbreviations, but never start a team from an abbreviated flag.
+    if a.cmd == "run" and a.team and "--team" not in argv[:argv.index("--") if "--" in argv else None]:
+        ap.error("spell out --team to opt in to coordinated research")
+    return a
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = build_parser()
-    a = ap.parse_args(argv)
+    a = parse_args(sys.argv[1:] if argv is None else argv)
 
     # Set right after parsing: everything below may load the browser config.
     if getattr(a, "where", None):
@@ -1263,6 +1351,9 @@ def main(argv: list[str] | None = None) -> int:
             for issue in result["issues"]:
                 print(f"index line {issue['line'] or '-'}: {issue['reason']}")
         return 1 if result["issues"] else 0
+
+    if a.cmd == "team":
+        return _team(a)
 
     if a.cmd == "job":                                 # V2 N7
         return _job(a)
@@ -1343,6 +1434,8 @@ def main(argv: list[str] | None = None) -> int:
         for s in r.steps:
             print(f"[{s.n:>2}] {s.tool:<16} {'ok ' if s.ok else 'ERR'} {s.seconds:>5.1f}s  {s.summary[:110]}")
         _print_result(r)
+        if r.state.get("team_mode") is True:
+            print(f"Team mode on | Saved board: python -m scout team {r.id}")
         if r.handoffs:                                     # S6
             from .handoffs import describe
             print(f"\nHand-offs ({len(r.handoffs)}):")
@@ -1352,6 +1445,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nRefused by safety gates ({len(r.denial_hints)}):")
             print("\n".join(for_show(r.denial_hints)))
         _show_ledger(r)                                    # V2 N4, N6
+        from .deferred import for_show as deferred_lines
+        deferred_out = deferred_lines(r.state)             # V2.1: unfiled candidates skipped at a budget stop
+        if deferred_out:
+            print("\n" + "\n".join(deferred_out))
         from .progress import for_show as progress_lines
         guard = progress_lines(r.state)                    # V2 N12: stale steps and the guard's actions
         if guard:
@@ -1536,11 +1633,13 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             if _slot_refused(a.slot, _browser_goes_tor(routes)):   # S1: before the record exists
                 return 2
-            rec = TaskRecord.create(a.objective, routes=routes)
+            rec = TaskRecord.new(a.objective, routes=routes)
             rec.slot = a.slot
             rec.desktop, rec.app = desktop, app
             rec.targets = targets or []
             rec.approvals = task_mode
+            if a.team:
+                rec.state["team_mode"] = True
             given_settings(rec)
             rec.save()                                # the values fixed per task are on disk before a job can
             jobs.note_task(rec.id)                    # resume it (V2 N7: its restarts resume this task)

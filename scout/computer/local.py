@@ -32,6 +32,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator
 
+from .. import input_guard
 from . import binding as bnd
 from . import events as ev
 from . import keys as keytable
@@ -426,6 +427,9 @@ class LocalBackend(Backend):
         if at is not None and not bnd.contains(v.keep, *at):
             raise Cut(f"the element is no longer on what Scout may see of {v.app} (another window covers it, or it "
                       "moved); look again")
+        # Accessibility lookups and the last binding read can each block.
+        if why := input_guard.problem():
+            raise Cut(why)
         return v
 
     # -- posting real events (SCOUT_COMPUTER_DRIVE=yes only)
@@ -462,6 +466,10 @@ class LocalBackend(Backend):
                         if isinstance(e, (ev.KeyDown, ev.Text)):
                             # Even a printable character can advance focus to a different field.
                             self._keyboard_check(view, e)
+                        # Do not prevent releases needed for cleanup.
+                        if not isinstance(e, (ev.KeyUp, ev.MouseUp)):
+                            if why := input_guard.problem():
+                                raise Cut(why)
                         self._send(piece)
                         self._track(e)
                         why = self._interrupted()

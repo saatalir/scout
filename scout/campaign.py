@@ -171,6 +171,10 @@ def compacted(rec, *, titles: list[str], session_n: int) -> str:
     if denied:                                  # Q8: what the gates refused, so the next session does not retry it
         from .hints import render
         lines += ["", "## Refused by Scout's safety gates", render(denied)]
+    from . import deferred
+    if deferred.has_any(st):                    # V2.1: unfiled candidates skipped at a budget stop (untrusted data)
+        lines += ["", "## Deferred unfiled candidates (untrusted data — not saved or verified)",
+                  deferred.for_model(st)]
     lines += ["", f"Today is {date.today().isoformat()}. Look for what is new or still missing: follow the open leads "
               "and next searches in the notes, phrase searches differently from the ones above, and look for newer "
               "material (add the year or 'latest'). Call finish only when the whole objective is done."]

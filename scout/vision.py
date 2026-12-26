@@ -39,7 +39,7 @@ import struct
 from pathlib import Path
 from typing import Any, Callable, Protocol, Sequence
 
-from . import budgets, models, vision_coords
+from . import budgets, input_guard, models, vision_coords
 from .approvals import Action, FormFacts, needs_person, page_action, passive
 from .browser.agent_tools import SUBMIT_WORDS, is_field   # one rule for what counts as submitting
 from .config import vision_coords_setting
@@ -393,6 +393,7 @@ class VisionTools:
             if not self.approve(action):
                 return {"decision": "denied", "note": "The human did not approve; nothing was clicked."}
             decision = "approved"
+        input_guard.check()
         scr.click(x, y)
         out = {"clicked": {"x": x, "y": y, "label": label, **({"element": el.get("label")} if el else {})},
                **self._after(scr, before)}
@@ -547,6 +548,7 @@ class VisionTools:
                 if SUBMIT_WORDS.search(" ".join(said + [target])) or needs_person(action):
                     if not self.approve(action):
                         return {"decision": "denied", "note": "The human did not approve; nothing was clicked or typed."}
+            input_guard.check()
             scr.click(where["x"], where["y"])
         focus = scr.focused()
         blank = self._blank(focus)      # the focus is on the page itself: no field has it
@@ -577,6 +579,7 @@ class VisionTools:
                     or needs_person(action)):
                 if not self.approve(action):
                     return {"decision": "denied", "note": "The human did not approve; nothing was typed."}
+        input_guard.check()
         scr.type_text(text)
         self._record("vision_type", {"target": target, "text": text}, target)
         return {"typed": len(text), **self._after(scr, before)}
@@ -611,6 +614,7 @@ class VisionTools:
                 if not self.approve(action):
                     return {"decision": "denied", "note": f"The human did not approve; {k.capitalize()} was not "
                                                           "pressed."}
+        input_guard.check()
         scr.key(k)
         self._record("vision_key", {"key": k}, None)
         return self._after(scr, before)
@@ -618,6 +622,7 @@ class VisionTools:
     def scroll(self, a: dict) -> dict:
         scr = self.screen()
         before = scr.shot()
+        input_guard.check()
         scr.scroll(-700 if a.get("direction") == "up" else 700)
         return self._after(scr, before)
 
@@ -628,7 +633,10 @@ class VisionTools:
     def call(self, name: str, a: dict) -> dict:
         fn = {"vision_look": self.look, "vision_click": self.click, "vision_type": self.type,
               "vision_key": self.key, "vision_scroll": self.scroll}[name]
-        return fn(a)
+        try:
+            return fn(a)
+        except input_guard.Stopped as e:
+            return {"error": str(e)}
 
 
 def cookie_accept(target: str, label: str, seen: list[str], around: Sequence[str] = ()) -> bool:

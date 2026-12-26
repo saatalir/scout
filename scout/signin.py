@@ -68,7 +68,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import unquote, unquote_plus, urlsplit
 
-from . import sitematch
+from . import input_guard, sitematch
 from .approvals import CARD_FIELD, Action, normalise, page_action
 
 ATTEMPT_LIMIT = 1          # sign-in attempts per site and task that may fail; the next one is refused
@@ -1044,13 +1044,20 @@ class SignIn:
             raise Stop(problem)
         return h, bh
 
+    @staticmethod
+    def _check_input() -> None:
+        if why := input_guard.problem():
+            raise Stop(refused(why))
+
     def _fill(self, f: Field, value: Callable[[], str], what: str, button: Button | None, secret_step: bool) -> None:
         async def go():
             h, _ = await self._checked(f, button, secret_step=secret_step)
             await h.evaluate("el => Element.prototype.setAttribute.call(el, 'data-scout-secret', '1')")
+            text = value()
+            self._check_input()
             self._filled.append(h)
             self._every_filled.append(h)
-            await h.fill(value(), timeout=FILL_TIMEOUT_MS)
+            await h.fill(text, timeout=input_guard.timeout_ms(FILL_TIMEOUT_MS))
         try:
             self.r.run(go(), timeout=max(30, FILL_TIMEOUT_MS / 1000 + 10))
         except Stop:
@@ -1126,9 +1133,10 @@ class SignIn:
         async def go():
             page = await self.r._ensure()
             h, bh = await self._checked(anchor, button, secret_step=secret_step)
+            self._check_input()
             self.submitted = True                     # from here on, the attempt counts (ATTEMPT_LIMIT)
             if bh is not None:
-                await bh.click(timeout=LOAD_TIMEOUT_MS)
+                await bh.click(timeout=input_guard.timeout_ms(LOAD_TIMEOUT_MS))
             elif anchor.form[1] >= 0:
                 # never Enter in a form: Enter submits with the form's default button, which may be a hidden one
                 # with a formaction or formmethod of its own. requestSubmit() with no submitter uses the form's own
@@ -1136,7 +1144,7 @@ class SignIn:
                 if not await h.evaluate(REQUEST_SUBMIT_JS):
                     raise Stop(refused("could not submit the sign-in form", NEXT_HAND_OFF))
             else:                                     # fields outside any form (a script sends them): Enter
-                await h.press("Enter", timeout=LOAD_TIMEOUT_MS)
+                await h.press("Enter", timeout=input_guard.timeout_ms(LOAD_TIMEOUT_MS))
             for state in ("domcontentloaded", "load"):
                 try:
                     await page.wait_for_load_state(state, timeout=LOAD_TIMEOUT_MS)
@@ -1169,8 +1177,11 @@ class SignIn:
         action = Action(summary=self._summary(caption, s.url), url=s.url, names=names,
                         form=form_facts(facts.get("form")), kind=self.KIND)
         action = page_action(action, facts.get("page"))
-        if not self.approve(action):
-            raise Stop(self._not_approved())
+        try:
+            if not self.approve(action):
+                raise Stop(self._not_approved())
+        except input_guard.Stopped as e:
+            raise Stop(refused(str(e))) from None
 
     KIND = "sign-in"                     # the action class the submit declares (scout/approvals.py)
 

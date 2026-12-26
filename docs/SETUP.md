@@ -1475,6 +1475,11 @@ python -m scout resume <id> --no-tor                # a flag equal to the record
                                                     # a different value exits with status 2 and names the record's value
 ```
 
+**Coordinated research (V2.1, live tests pending).** Add `--team` to `run` to let workers coordinate on a bounded
+board. `resume` and supervised restarts keep the recorded choice. Inspect it offline with
+`python -m scout team TASK_ID --json`. In either mode, Scout checks the budget before each action and counts
+deferred candidates as unverified and unfiled. See the [operating guide](V21.md) for a fixed-budget comparison.
+
 **Approvals (S4).** A task's approval mode is its own, from its first run to its last: `--approvals` on `run`,
 else `SCOUT_APPROVALS`, else `auto`. The record keeps it, a flag on `resume` cannot change it, and changing
 `SCOUT_APPROVALS` later changes nothing for a task already started (attended or unattended): start a new task for
@@ -1515,7 +1520,11 @@ of a field or an editable area inside a label) and a button's own caption (an im
 With `SCOUT_AUTO_APPROVE_DOMAINS`, an auto approval needs both the page and the site the form submits to on the
 list (for the vision tools too). `request_approval` names the page the browser is on now (not on the desktop). Every decision is in the record
 (`state.approvals`: the action, the URL, approved or not, by whom, the class) and logged as a `request_approval`
-step. `SCOUT_AUTO_APPROVE_PAYMENTS` is retired: when it is still set, `run` and `resume` print a note.
+step. Scout checks the remaining budget and stop requests again before sending input. If time runs out while
+you answer or Scout checks the screen, your answer stays in the record and the tool reports why it stopped.
+An approval alone does not establish that the action ran.
+
+`SCOUT_AUTO_APPROVE_PAYMENTS` is retired: when it is still set, `run` and `resume` print a note.
 A record made before Version 2 stored these values has none: `--tor`/`--no-tor` and `--approvals` on `resume` then
 set them, but only when the run starts, so a run that is refused or skipped fixes nothing. Such a task with no Tor
 choice is always skipped by `resume --unattended`: run it once by hand, and Scout asks the Tor question (or takes

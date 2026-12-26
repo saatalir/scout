@@ -56,6 +56,24 @@ SCRUBBED = "[secret]"
 MIN_USERNAME = 6
 CLEAN_MAX = 200_000          # strings remembered as clean; past that the memo starts over
 
+# A parameter name can be encoded, empty or unfamiliar. Match the boundary,
+# not a list of secret names. Word-based URL removal would leave a quoted tail.
+_QUOTED_QUERY = re.compile(
+    r"""(?:[?&#;]|%(?:25){0,2}(?:3f|23|26|3b))[^\s?&#;=]*?\s*(?:=|%(?:25){0,2}3d)\s*"""
+    r"""(?:\\?["'‘’“”«»\x60]|%(?:25){0,2}(?:22|27|60|e2%80%9[89cd])|&(?:quot|apos|#\w+);)""",
+    re.I,
+)
+
+
+def before_quoted_query(text: str) -> str:
+    """Keep the useful prefix of a note before removing URLs.
+
+    Quoted values can span words and have mismatched or missing end quotes.
+    Discard the ambiguous suffix instead of guessing where a credential ends.
+    """
+    match = _QUOTED_QUERY.search(text)
+    return text[:match.start()] if match else text
+
 
 class _Keep:
     """A rule: the value is structure, left as it is."""

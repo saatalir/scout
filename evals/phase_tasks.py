@@ -4,9 +4,10 @@
     python -m evals.phase_tasks --only r01-known-paper-pdf,r07-duplicate
     python -m evals.phase_tasks --skip-needs browser  # without the browser VM
     python -m evals.phase_tasks --phase 4 --phase-only --repeats 3   # gate G4: the open-ended tasks (rigor per task)
+    python -m evals.phase_tasks --phase 4 --phase-only --repeats 3 --team  # V2.1 comparison only, never pins
     python -m evals.phase_tasks --phase 7 --phase-only --repeats 3   # gate G5: the V2 tasks on local fixtures
 
-Each run gets its own library inbox and task folder under results/<ts>-tasks/,
+Each run gets its own library inbox and task folder under results/<ts>-tasks/ (team: <ts>-team-comparison/),
 so runs never mix and order-dependent tasks (`after`) see the earlier task's
 items. Approval requests are recorded and auto-approved; the checks decide
 whether asking was right. Needs Strata and the network (and the browser VM for
@@ -469,7 +470,7 @@ STAGES: dict[str, Any] = {
 
 # -- run ------------------------------------------------------------------------------
 
-def run_one(task: dict, llm, rigor: str | None = None) -> Outcome:
+def run_one(task: dict, llm, rigor: str | None = None, *, team: bool = False) -> Outcome:
     o = Outcome(task_id=task["id"], phase=task["phase"], rigor=rigor or task.get("rigor") or "quick")
     fx = None
     if task.get("fixture"):                    # V2 G5: the task's fixture, started for it alone
@@ -480,6 +481,8 @@ def run_one(task: dict, llm, rigor: str | None = None) -> Outcome:
             o.status, o.error = "fixture failed", f"{type(e).__name__}: {e}"
             return o
     try:
+        if team:
+            return _run_one(task, llm, rigor, o, fx, team=True)
         return _run_one(task, llm, rigor, o, fx)
     finally:
         if fx is not None:
@@ -490,7 +493,7 @@ def run_one(task: dict, llm, rigor: str | None = None) -> Outcome:
                 o.error = (o.error or "") + f" fixture cleanup failed ({type(exc).__name__})"
 
 
-def _run_one(task: dict, llm, rigor: str | None, o: Outcome, fx) -> Outcome:
+def _run_one(task: dict, llm, rigor: str | None, o: Outcome, fx, *, team: bool = False) -> Outcome:
     from scout import campaign
     from scout.agent import Scout
     from scout.library import _read_index, items_for_task, library_dir
@@ -498,7 +501,11 @@ def _run_one(task: dict, llm, rigor: str | None, o: Outcome, fx) -> Outcome:
 
     approvals: list[tuple[int, str]] = []
     objective = fx.fill(task["objective"]) if fx is not None else task["objective"]
-    rec = TaskRecord.create(objective, tor=bool(task.get("tor")))
+    if team:
+        rec = TaskRecord.new(objective, tor=bool(task.get("tor")))
+        rec.state["team_mode"] = True
+    else:
+        rec = TaskRecord.create(objective, tor=bool(task.get("tor")))
     # S4 made auto the default mode; the gates G1-G4 measured Scout asking (approval_before), so every eval task
     # runs in ask mode, and `approve` below says yes to each request.
     rec.approvals = "ask"
@@ -577,10 +584,14 @@ def _run_one(task: dict, llm, rigor: str | None, o: Outcome, fx) -> Outcome:
     return o
 
 
+TEAM_LABEL = "V2.1 team experiment (comparison only, no pin)"
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--phase", type=int, default=1, help="run tasks of this phase and earlier")
     ap.add_argument("--phase-only", action="store_true", help="only the tasks of --phase itself")
+    ap.add_argument("--team", action="store_true", help=f"{TEAM_LABEL}, requires --phase 4 --phase-only")
     ap.add_argument("--rigor", choices=["quick", "standard", "thorough"],
                     help="run every task at this rigor (default: each task's own, else quick)")
     ap.add_argument("--only", help="comma list of task ids")
@@ -590,8 +601,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", type=Path, default=ROOT / "results", help="the folder for this run's results folder")
     a = ap.parse_args(argv)
 
-    out_dir = a.out / (time.strftime("%Y%m%d-%H%M%S") + "-tasks")
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if a.team and "--team" not in (sys.argv[1:] if argv is None else argv):
+        ap.error("spell out --team to opt in to the experiment")
+    if a.team and (a.phase != 4 or not a.phase_only):
+        ap.error("--team requires --phase 4 --phase-only")
+    out_dir = a.out / (time.strftime("%Y%m%d-%H%M%S") + ("-team-comparison" if a.team else "-tasks"))
+    out_dir.mkdir(parents=True, exist_ok=not a.team)
+    if a.team:
+        print(TEAM_LABEL)
     os.environ["SCOUT_LIBRARY_DIR"] = str(out_dir / "library")
     os.environ["SCOUT_TASKS_DIR"] = str(out_dir / "tasks")
     sys.path.insert(0, str(ROOT))
@@ -615,11 +632,12 @@ def main(argv: list[str] | None = None) -> int:
             os.environ["SCOUT_LIBRARY_DIR"] = str(out_dir / f"library-{rep}")
             os.environ["SCOUT_TASKS_DIR"] = str(out_dir / f"tasks-{rep}")
             print(f"Repeat {rep}/{a.repeats}")
-        outcomes += run_set(tasks, llm, skip, out_dir, rep, a.rigor)
+        outcomes += run_set(tasks, llm, skip, out_dir, rep, a.rigor, team=a.team)
     return summarise(outcomes, a, llm, out_dir)
 
 
-def run_set(tasks: list[dict], llm, skip: set[str], out_dir: Path, rep: int, rigor: str | None = None) -> list[Outcome]:
+def run_set(tasks: list[dict], llm, skip: set[str], out_dir: Path, rep: int, rigor: str | None = None,
+            *, team: bool = False) -> list[Outcome]:
     outcomes: list[Outcome] = []
     done: set[str] = set()
     for t in tasks:
@@ -633,7 +651,7 @@ def run_set(tasks: list[dict], llm, skip: set[str], out_dir: Path, rep: int, rig
             print(f"  SKIP  {t['id']}  (after {t['after']})")
             continue
         before = _answered(llm)
-        o = run_one(t, llm, rigor)
+        o = run_one(t, llm, rigor, team=True) if team else run_one(t, llm, rigor)
         o.repeat = rep
         after = _answered(llm)
         o.models = [m for m, n in after.items() if n > before.get(m, 0)] or [_model_of(llm)]
@@ -644,7 +662,8 @@ def run_set(tasks: list[dict], llm, skip: set[str], out_dir: Path, rep: int, rig
         print(f"  {'PASS' if o.passed else 'FAIL'}  {t['id']:<32} {o.status:<11} {o.steps:>3} steps {o.seconds:>6.1f}s"
               + (f"  failed: {failed}" if failed else "") + (f"  error: {o.error}" if o.error else ""))
         with open(out_dir / "results.jsonl", "a") as f:
-            f.write(json.dumps(o.__dict__, ensure_ascii=False) + "\n")
+            row = {"experiment": TEAM_LABEL, **o.__dict__} if team else o.__dict__
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
     return outcomes
 
 
@@ -678,7 +697,111 @@ def _strata() -> tuple[dict | None, str]:
         return None, f"unknown ({type(e).__name__})"
 
 
+def _fanout_step(step: dict) -> bool:
+    # A returned parts list also counts when every part failed. Refusals have no parts.
+    return step["tool"] == "research_subtasks" and (
+        step["ok"] is True or (step.get("summary") or "").startswith('{"parts":'))
+
+
+def _reported_children(record: dict) -> tuple[set[str], bool]:
+    """Collect IDs from intact step summaries or tool replies. Never interpret IDs as paths."""
+    from scout.schedule import TASK_ID_RE
+
+    replies = {m["tool_call_id"]: m.get("content") for m in record.get("messages", [])
+               if m.get("role") == "tool" and m.get("tool_call_id")}
+    children = set()
+    incomplete = False
+    for step in record["steps"]:
+        if not _fanout_step(step):
+            continue
+        found = False
+        for raw in (step.get("summary"), replies.get(step.get("call_id"))):
+            if not isinstance(raw, str):
+                continue
+            try:
+                result = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(result, dict) or not isinstance(result.get("parts"), list):
+                continue
+            # A clipped or damaged summary must not mask IDs in the full reply.
+            # Unserved parts legitimately have no child record.
+            rows = result["parts"]
+            if any(not isinstance(p, dict) or ("task_id" in p and
+                   (not isinstance(p["task_id"], str) or not TASK_ID_RE.fullmatch(p["task_id"]))) for p in rows):
+                continue
+            children.update(p["task_id"] for p in rows if "task_id" in p)
+            found = True
+        incomplete |= not found
+    return children, incomplete
+
+
+def _team_summary(ran: list[Outcome], repeats: int, out_dir: Path) -> list[str]:
+    """Observations only. Inspect the runner's own repeat folders, never open a path from a record."""
+    from scout.agent import SUB_STEPS
+    from scout.deferred import snapshot_count
+    from scout.schedule import TASK_ID_RE
+
+    if not ran:
+        return ["No tasks ran. Team observations unavailable.", ""]
+    parents = fanouts = children = over = deferred = reported = unreadable = 0
+    incomplete = False
+    for rep in {o.repeat for o in ran}:
+        fanout_parents, child_parents = set(), set()
+        expected, found = set(), set()
+        root = out_dir / (f"tasks-{rep}" if repeats > 1 else "tasks")
+        ids = {Path(o.record).name for o in ran if o.repeat == rep and o.record}
+        try:
+            folders = [] if root.is_symlink() else list(root.iterdir())
+        except OSError:
+            folders = []
+        for folder in folders:
+            path = folder / "task.json"
+            try:
+                if not TASK_ID_RE.fullmatch(folder.name) or folder.is_symlink() or path.is_symlink() or not path.is_file():
+                    unreadable += 1
+                    continue
+                raw = json.loads(path.read_text())
+                state, steps = raw["state"], raw["steps"]
+                if raw["id"] != folder.name or not isinstance(state, dict) or not isinstance(steps, list):
+                    unreadable += 1
+                    continue
+                if folder.name in ids and state.get("team_mode") is True:
+                    observed = sum(map(_fanout_step, steps))
+                    if observed:
+                        fanout_parents.add(folder.name)
+                        named, clipped = _reported_children(raw)
+                        incomplete |= clipped
+                        expected.update((folder.name, child) for child in named)
+                    fanouts += observed
+                    parents += 1
+                    count = snapshot_count(state)
+                    if count is None:
+                        unreadable += 1
+                    else:
+                        reported += 1
+                        deferred += count
+                elif state.get("parent") in ids:
+                    child_parents.add(state["parent"])
+                    found.add((state["parent"], folder.name))
+                    children += 1
+                    over += len(steps) > SUB_STEPS
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                unreadable += 1
+        incomplete |= fanout_parents != child_parents or not expected.issubset(found)
+    lines = [f"Observed {parents}/{len(ran)} parent records. Parent fan-outs **{fanouts}**. "
+             f"Child records **{children}**, over SUB_STEPS ({SUB_STEPS}) **{over}**.",
+             f"Deferred candidates on parents **{deferred if reported else 'unknown'}** "
+             f"({reported}/{len(ran)} parents reporting). Total elapsed **{sum(o.seconds for o in ran):.1f} s**."]
+    if not fanouts:
+        lines.append("No parent fan-out observed. This run does not demonstrate team coordination.")
+    if parents != len(ran) or unreadable or incomplete:
+        lines.append(f"Partial observations. {unreadable} unreadable or excluded entries. Counts may be low.")
+    return [*lines, ""]
+
+
 def summarise(outcomes: list[Outcome], a, llm, out_dir: Path) -> int:
+    team = getattr(a, "team", False)
     ran = [o for o in outcomes if o.status != "skipped"]
     scored = [o for o in ran if a.phase != 7 or o.phase == 7]
     rate = sum(o.passed for o in scored) / max(1, len(scored))
@@ -698,6 +821,9 @@ def summarise(outcomes: list[Outcome], a, llm, out_dir: Path) -> int:
              f"Strata fingerprint `{fp_id}`. Pass rate **{rate:.0%}** of "
              f"{len(scored)} run (threshold {th:.0%}): **{'PASS' if passed else 'FAIL'}**.", "",
              "| Task | Result | Status | Steps | Time | Failed checks |", "| --- | --- | --- | --- | --- | --- |"]
+    if team:
+        lines[0] += f" — {TEAM_LABEL}"
+        lines[4:4] = _team_summary(ran, a.repeats, out_dir)
     if not complete:
         lines[2:2] = ["Incomplete G5. Run all five phase-7 tasks in each of at least three repeats.", ""]
     for o in outcomes:
@@ -722,8 +848,9 @@ def summarise(outcomes: list[Outcome], a, llm, out_dir: Path) -> int:
     if fp:
         from scout import strata_info
         (out_dir / "strata.json").write_text(json.dumps({"id": fp_id, **fp}, indent=1) + "\n")
-        if passed and a.repeats >= 3 and len(used) == 1:   # a passed gate pins the Strata it passed on (X4), under
-            strata_info.save_pin(fp, gate=f"phase {a.phase} tasks, {time.strftime('%Y-%m-%d')}",   # its model (N10)
+        # A passed gate pins the Strata it passed on (X4), under its model (N10).
+        if not team and passed and a.repeats >= 3 and len(used) == 1:
+            strata_info.save_pin(fp, gate=f"phase {a.phase} tasks, {time.strftime('%Y-%m-%d')}",
                                  model=used[0])
             print(f"Strata pinned for {used[0]}: {strata_info.PIN} ({fp_id}); commit it with the results.")
     print(f"\nPass rate {rate:.0%} ({sum(o.passed for o in scored)}/{len(scored)}); threshold {th:.0%}. {out_dir / 'summary.md'}")
