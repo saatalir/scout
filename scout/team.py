@@ -23,7 +23,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Callable
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote, urlsplit, urlunsplit
 
 from . import engine as engines
 from . import subtasks
@@ -40,7 +40,7 @@ TOOL_NAME = "team_work"
 BOARD_KEY = "team_board"
 MODE_KEY = "team_mode"
 
-ACTIONS = ("status", "update", "post", "gap", "claim", "release", "recruit", "wait", "retire")
+ACTIONS = ("status", "update", "post", "gap", "take_gap", "claim", "release", "recruit", "wait", "retire")
 FINDING_KINDS = ("discovery", "saved", "lead", "note")
 GAP_KINDS = ("gap", "conflict")
 CLAIM_KINDS = ("source", "retrieval", "topic", "verify")
@@ -106,6 +106,8 @@ TEAM_WORK_TOOL = _tool(
     "'update' (record short in-flight progress), "
     "'post' (share a discovery with a DOI, arXiv id, or opaque ref: source_id; arbitrary URLs are replaced with opaque refs), "
     "'gap' (record a research gap or source conflict, or resolve one via resolve_id), "
+    "'take_gap' (after wait or completing your assignment, volunteer before finish if time remains. "
+    "Optional gap_id, otherwise oldest free conflict then oldest gap. Resolve via gap or release the returned key), "
     "'claim' (atomically claim a source/retrieval work target; set independent_check=true only for explicit independent verification), "
     "'release' (release your active claim), "
     "'recruit' (request a bounded distinct follow-up part queued at the parent, with optional short handoff), "
@@ -147,6 +149,10 @@ TEAM_WORK_TOOL = _tool(
             "type": "string",
             "description": "For gap: existing gap id (e.g. g1) to mark resolved.",
         },
+        "gap_id": {
+            "type": "string",
+            "description": "For take_gap: optional open gap id (e.g. g1). Repeat to renew your one lease.",
+        },
         "target": {
             "type": "string",
             "description": "For claim/release: DOI, arXiv id, or opaque work key; for wait: part_id (e.g. p2) or claim key.",
@@ -157,7 +163,7 @@ TEAM_WORK_TOOL = _tool(
         },
         "ttl_seconds": {
             "type": "number",
-            "description": "For claim: optional lease duration in seconds (bounded).",
+            "description": "For claim or take_gap: optional lease duration in seconds (bounded).",
         },
         "independent_check": {
             "type": "boolean",
@@ -196,21 +202,48 @@ TEAM_WORK_TOOL = _tool(
 
 # -- sanitization, URL stripping, source IDs & claim keys ---------------------------------------------------------
 
-_DOI_URL_RE = re.compile(r"https?://(?:dx\.)?doi\.org/(10\.\d{1,9}/[^\s\"'<>()\[\]{}]+)", re.I)
-_DOI_RAW_RE = re.compile(r"^(?:doi:\s*)?(10\.\d{1,9}/[^\s\"'<>()\[\]{}]+)$", re.I)
-_ARXIV_URL_RE = re.compile(
-    r"https?://arxiv\.org/(?:abs|pdf)/((?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?(?:\.pdf)?)", re.I)
-_ARXIV_RAW_RE = re.compile(r"^(?:arxiv:\s*)?((?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?)(?:\.pdf)?$", re.I)
-_URL_SCHEME_RE = re.compile(r"(?:https?|ftp|file|javascript|data|mailto):[^\s\"'<>()\[\]{}]+", re.I)
-_WWW_URL_RE = re.compile(r"\bwww\.[a-z0-9.-]+\.[a-z]{2,}(?:/[^\s\"'<>()\[\]{}]*)?", re.I)
-_BARE_HOST_PATH_RE = re.compile(
-    r"(?<![a-z0-9_:/.-])\b((?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|io|co|ai|uk|de|fr|eu|info|biz|app|dev|site|xyz)"
-    r"(?:\.[a-z]{2})?)/[^\s\"'<>()\[\]{}]+",
+_DOI_RESOLVER_HOSTS = frozenset({"doi.org", "dx.doi.org"})
+_ARXIV_RESOLVER_HOSTS = frozenset({"arxiv.org", "www.arxiv.org", "export.arxiv.org"})
+_DOI_FULL_RE = re.compile(r"(10\.\d{1,9})/([A-Za-z0-9._:/;()+-]+)")
+_DOI_RAW_PREFIX_RE = re.compile(r"^(?:doi:\s*)?(10\.\d{1,9}/.+)$", re.I)
+_ARXIV_ID_PAT = r"(?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?"
+_ARXIV_PATH_RE = re.compile(rf"^/(?:abs/({_ARXIV_ID_PAT})|pdf/({_ARXIV_ID_PAT})(?:\.pdf)?)$", re.I)
+_ARXIV_RAW_RE = re.compile(rf"^(?:arxiv:\s*)?({_ARXIV_ID_PAT})(?:\.pdf)?$", re.I)
+
+_SCHEME_URL_RE = re.compile(
+    r"(?:[a-z][a-z0-9+.-]{1,15}://|mailto:|javascript:|data:|file:)[^\s\"'<>[\]{}]+",
     re.I,
 )
+_SCHEME_REL_RE = re.compile(r"(?<![a-z0-9:/.-])//[^\s\"'<>()\[\]{}]+")
+_WWW_URL_RE = re.compile(r"\bwww\.[^\s\"'<>()\[\]{}]+", re.I)
+_CRED_TOKEN_RE = re.compile(
+    r"[^\s\"'<>()\[\]{}]+(?:(?::|%3a|%253a)[^\s\"'<>()\[\]{}@]+)(?:@|%40|%2540)[^\s\"'<>()\[\]{}]+",
+    re.I,
+)
+_BARE_HOST_PATH_RE = re.compile(
+    r"(?:(?<![a-z0-9_:/.-])[^\s\"'<>()\[\]{}@]+(?:@|%40|%2540)|(?<![a-z0-9_:/.-])\b)"
+    r"((?:[a-z0-9-]+\.)+(?:com|org|net|edu|gov|io|co|ai|uk|de|fr|eu|info|biz|app|dev|site|xyz|example|local|internal)"
+    r"(?:\.[a-z]{2})?)(?::\d{1,5})?(?:/|\?|#|%3f|%23|%253f|%2523)[^\s\"'<>()\[\]{}]*",
+    re.I,
+)
+_PREF_ID_TOKEN_RE = re.compile(
+    r"\b(?:doi:|arxiv:|pmid:|isbn:|zenodo:|item:|ref:|work:|source:|topic:|10\.\d{1,9}/|"
+    r"(?:\d{4}\.\d{4,5}(?:v\d+)?)(?=[?#]|%3f|%23|%253f|%2523))[^\s\"'<>()\[\]{}]*",
+    re.I,
+)
+_QUERY_PARAM_RE = re.compile(
+    r"[^\s\"'<>()\[\]{}]*(?:\?|%3f|%253f)[a-z0-9_.-]+(?:=|%3d|%253d)[^\s\"'<>()\[\]{}]+",
+    re.I,
+)
+_GAP_KEY_RE = re.compile(r"gap:g[0-9]{1,23}")
 _TEAM_MARKERS_RE = re.compile(
     r"end\s+of\s+team\s+(?:board|handoff)|team\s+(?:board|handoff)|#{2,}", re.I)
 _ALLOWED_REF_PREFIXES = ("doi:", "arxiv:", "pmid:", "isbn:", "zenodo:", "item:", "ref:", "work:", "source:", "topic:")
+_SENSITIVE_DELIMS = frozenset("?#@\\&=")
+_WRAPPER_OVERHEAD = len(BOARD_BEGIN) + len(BOARD_END) + 2
+_PART_STATUSES = frozenset({"queued", "running", "waiting", "retiring"}) | TERMINAL_STATUSES
+_RECRUIT_STATUSES = frozenset({"queued", "started", "refused"}) | TERMINAL_STATUSES
+_CLAIM_STORAGE_KEY_RE = re.compile(r"^c:[0-9a-f]{16}$")
 _STOP_WORDS = frozenset(
     "a an and are as at be by for from has have how in into is it its of on or that the this to was were what "
     "when where which who with".split()
@@ -219,6 +252,21 @@ _STOP_WORDS = frozenset(
 
 def _h(text: str, length: int = 16) -> str:
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:length]
+
+
+def _valid_float(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    f = float(val)
+    return f if math.isfinite(f) else None
+
+
+def _safe_int(val: Any, default: int = 0, *, low: int | None = None) -> int:
+    if isinstance(val, bool) or not isinstance(val, int):
+        return default
+    if low is not None and val < low:
+        return default
+    return val
 
 
 def _apply_scrub(value: Any, scrub: Any) -> str:
@@ -233,8 +281,123 @@ def _apply_scrub(value: Any, scrub: Any) -> str:
         return ""
 
 
-def _trim_id_tail(val: str) -> str:
-    return val.strip().rstrip(".,;:!?)\"'")
+def _unquote_bounded(text: str, passes: int = 3) -> str:
+    cur = text
+    for _ in range(passes):
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _has_sensitive_delims(text: str, *, allow_space: bool = False) -> bool:
+    for sample in (text, _unquote_bounded(text)):
+        if "://" in sample:
+            return True
+        for ch in sample:
+            o = ord(ch)
+            if o < 32 or o == 127 or ch in _SENSITIVE_DELIMS:
+                return True
+            if not allow_space and ch.isspace():
+                return True
+    return False
+
+
+def _trim_prose_token(token: str) -> tuple[str, str]:
+    """Trim trailing sentence punctuation and unmatched closing parens from a prose token."""
+    core = token
+    tail: list[str] = []
+    while core:
+        ch = core[-1]
+        if ch in ".,;:!?\"'":
+            tail.append(ch)
+            core = core[:-1]
+            continue
+        if ch == ")" and core.count(")") > core.count("("):
+            tail.append(ch)
+            core = core[:-1]
+            continue
+        break
+    return core, "".join(reversed(tail))
+
+
+def _validate_doi(raw_val: str, *, from_url: bool = False) -> str | None:
+    val = raw_val.strip()
+    if not val or _has_sensitive_delims(val):
+        return None
+    decoded = unquote(val) if from_url else val
+    if _has_sensitive_delims(decoded) or "%" in decoded or ".." in decoded or "//" in decoded:
+        return None
+    m = _DOI_FULL_RE.fullmatch(decoded)
+    if not m:
+        return None
+    suffix = m.group(2)
+    if suffix.startswith("/") or suffix.endswith("/"):
+        return None
+    return norm_doi(decoded)
+
+
+def _validate_arxiv_path(path: str) -> str | None:
+    if not path or _has_sensitive_delims(path):
+        return None
+    decoded = unquote(path)
+    if _has_sensitive_delims(decoded) or "%" in decoded or ".." in decoded or "//" in decoded:
+        return None
+    m = _ARXIV_PATH_RE.fullmatch(decoded)
+    if not m:
+        return None
+    return norm_arxiv(m.group(1) or m.group(2))
+
+
+def _validate_raw_arxiv(raw_val: str) -> str | None:
+    val = raw_val.strip()
+    if not val or _has_sensitive_delims(val):
+        return None
+    m = _ARXIV_RAW_RE.fullmatch(val)
+    return norm_arxiv(m.group(1)) if m else None
+
+
+def _parse_resolver_url(raw: str) -> str | None:
+    """Safely parse a clean doi.org or arxiv.org resolver URL into 'doi:...' or 'arxiv:...'.
+    Discards query and fragment on clean resolver URLs; rejects credentials (raw or escaped),
+    backslashes, non-standard ports, and invalid or unsafe paths."""
+    if "://" not in raw or "\\" in raw:
+        return None
+    try:
+        u = urlsplit(raw)
+        port = u.port
+    except ValueError:
+        return None
+    scheme = (u.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        return None
+    if u.username is not None or u.password is not None or "@" in u.netloc or "%" in u.netloc:
+        return None
+    if port is not None and ((scheme == "http" and port != 80) or (scheme == "https" and port != 443)):
+        return None
+    host = (u.hostname or "").lower().rstrip(".")
+    if host in _DOI_RESOLVER_HOSTS:
+        raw_path = u.path[1:] if u.path.startswith("/") else u.path
+        d = _validate_doi(raw_path, from_url=True)
+        return f"doi:{d}" if d else None
+    if host in _ARXIV_RESOLVER_HOSTS:
+        a = _validate_arxiv_path(u.path)
+        return f"arxiv:{a}" if a else None
+    return None
+
+
+def _extract_canonical_id(text: str) -> str | None:
+    if "://" in text:
+        return _parse_resolver_url(text)
+    m = _DOI_RAW_PREFIX_RE.fullmatch(text)
+    if m:
+        d = _validate_doi(m.group(1))
+        return f"doi:{d}" if d else None
+    a = _validate_raw_arxiv(text)
+    if a:
+        return f"arxiv:{a}"
+    return None
 
 
 def _norm_url_for_hash(raw: str) -> str:
@@ -250,19 +413,24 @@ def _norm_url_for_hash(raw: str) -> str:
 
 
 def _replace_urls_in_prose(text: str) -> str:
-    def _doi_sub(m: re.Match) -> str:
-        d = norm_doi(_trim_id_tail(m.group(1)))
-        return f"doi:{d}" if d else "[url omitted]"
+    def _scheme_sub(m: re.Match) -> str:
+        core, tail = _trim_prose_token(m.group(0))
+        resolved = _parse_resolver_url(core)
+        return (resolved if resolved else "[url omitted]") + tail
 
-    def _arxiv_sub(m: re.Match) -> str:
-        a = norm_arxiv(_trim_id_tail(m.group(1)))
-        return f"arxiv:{a}" if a else "[url omitted]"
+    def _pref_id_sub(m: re.Match) -> str:
+        core, tail = _trim_prose_token(m.group(0))
+        if not _has_sensitive_delims(core):
+            return m.group(0)
+        return "[url omitted]" + tail
 
-    out = _DOI_URL_RE.sub(_doi_sub, text)
-    out = _ARXIV_URL_RE.sub(_arxiv_sub, out)
-    out = _URL_SCHEME_RE.sub("[url omitted]", out)
+    out = _SCHEME_URL_RE.sub(_scheme_sub, text)
+    out = _SCHEME_REL_RE.sub("[url omitted]", out)
     out = _WWW_URL_RE.sub("[url omitted]", out)
+    out = _CRED_TOKEN_RE.sub("[url omitted]", out)
     out = _BARE_HOST_PATH_RE.sub("[url omitted]", out)
+    out = _PREF_ID_TOKEN_RE.sub(_pref_id_sub, out)
+    out = _QUERY_PARAM_RE.sub("[url omitted]", out)
     return out
 
 
@@ -289,9 +457,12 @@ def _looks_like_url(text: str) -> bool:
     low = text.strip().lower()
     if not low:
         return False
-    if "://" in low or low.startswith(("www.", "http:", "https:", "ftp:", "file:", "javascript:", "data:", "mailto:")):
+    if "://" in low or low.startswith(("//", "www.", "http:", "https:", "ftp:", "file:", "javascript:", "data:", "mailto:")):
         return True
-    if any(c in low for c in ("?", "&", "#")) and ("/" in low or "." in low):
+    if _CRED_TOKEN_RE.search(text):
+        return True
+    unq = _unquote_bounded(low)
+    if any(c in unq for c in ("?", "&", "#")) and ("/" in unq or "." in unq or "=" in unq):
         return True
     if not any(low.startswith(p) for p in _ALLOWED_REF_PREFIXES):
         if _BARE_HOST_PATH_RE.search(low) or re.match(r"^[a-z0-9-]+(?:\.[a-z0-9-]+)+/", low):
@@ -301,25 +472,19 @@ def _looks_like_url(text: str) -> bool:
 
 def normalize_source_id(raw: Any, *, scrub: Any = None) -> tuple[str, bool]:
     """Normalize a source identifier for findings/gaps: prefers DOI or arXiv, otherwise an opaque
-    reference (e.g. ``ref:...``). Arbitrary URLs are NEVER stored; they are replaced with a
-    deterministic opaque hash ``ref:<12-hex>``. Returns ``(normalized_id, replaced_url)``."""
+    reference (e.g. ``ref:...``). Arbitrary URLs and sensitive query/fragment/credential material are
+    NEVER stored; they are replaced with a deterministic opaque hash ``ref:<12-hex>``.
+    Returns ``(normalized_id, replaced_url)``."""
     if raw is None:
         return "", False
     text = _apply_scrub(raw, scrub).strip()
     if not text:
         return "", False
     text = text[:512]
-    m = _DOI_URL_RE.fullmatch(text) or _DOI_RAW_RE.fullmatch(text)
-    if m:
-        d = norm_doi(_trim_id_tail(m.group(1)))
-        if d:
-            return f"doi:{d}"[:MAX_SOURCE_ID_CHARS], False
-    m = _ARXIV_URL_RE.fullmatch(text) or _ARXIV_RAW_RE.fullmatch(text)
-    if m:
-        a = norm_arxiv(_trim_id_tail(m.group(1)))
-        if a:
-            return f"arxiv:{a}"[:MAX_SOURCE_ID_CHARS], False
-    if _looks_like_url(text):
+    canon = _extract_canonical_id(text)
+    if canon:
+        return canon[:MAX_SOURCE_ID_CHARS], False
+    if _looks_like_url(text) or _has_sensitive_delims(text):
         return f"ref:{_h(_norm_url_for_hash(text), 12)}", True
     plain = _plain_prompt(text)
     if not plain:
@@ -332,6 +497,8 @@ def normalize_source_id(raw: Any, *, scrub: Any = None) -> tuple[str, bool]:
             prefix = p
             body = plain[len(p):]
             break
+    if prefix in ("doi:", "arxiv:") or _has_sensitive_delims(plain):
+        return f"ref:{_h(plain.lower(), 12)}", False
     safe_body = re.sub(r"[^A-Za-z0-9._:/-]+", "-", body).strip("-/")
     safe_body = re.sub(r"-{2,}", "-", safe_body).replace("..", ".")
     if not safe_body or "//" in safe_body:
@@ -342,26 +509,21 @@ def normalize_source_id(raw: Any, *, scrub: Any = None) -> tuple[str, bool]:
 
 def normalize_claim_key(raw: Any, *, scrub: Any = None) -> tuple[str, bool]:
     """Normalize a claim target into a canonical key. DOI/arXiv keep canonical IDs; arbitrary URLs
-    become deterministic opaque hashes ``ref:<12-hex>`` so two workers claiming the same URL
-    collide atomically without storing the raw URL."""
+    or sensitive inputs become deterministic opaque hashes ``ref:<12-hex>`` so two workers claiming
+    the same URL collide atomically without storing raw URLs or sensitive material."""
     if raw is None:
         return "", False
     text = _apply_scrub(raw, scrub).strip()
     if not text:
         return "", False
     text = text[:512]
-    m = _DOI_URL_RE.fullmatch(text) or _DOI_RAW_RE.fullmatch(text)
-    if m:
-        d = norm_doi(_trim_id_tail(m.group(1)))
-        if d:
-            return f"doi:{d}"[:MAX_CLAIM_KEY_CHARS], False
-    m = _ARXIV_URL_RE.fullmatch(text) or _ARXIV_RAW_RE.fullmatch(text)
-    if m:
-        a = norm_arxiv(_trim_id_tail(m.group(1)))
-        if a:
-            return f"arxiv:{a}"[:MAX_CLAIM_KEY_CHARS], False
-    if _looks_like_url(text):
+    canon = _extract_canonical_id(text)
+    if canon:
+        return canon[:MAX_CLAIM_KEY_CHARS], False
+    if _looks_like_url(text) or _has_sensitive_delims(text, allow_space=True):
         return f"ref:{_h(_norm_url_for_hash(text), 12)}", True
+    if text.lower().startswith(("doi:", "arxiv:")):
+        return f"ref:{_h(text.lower(), 12)}", False
     cleaned = clean_text(text, MAX_CLAIM_KEY_CHARS, scrub=None).lower()
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     if not cleaned:
@@ -441,64 +603,194 @@ def _empty_board(now: float) -> dict[str, Any]:
     }
 
 
-def _normalize_board(raw: Any, now: float) -> dict[str, Any]:
-    """Return a clean deep-copied schema-v1 board dict from possibly partial/legacy state."""
+def _norm_waiting_for(raw: Any, *, scrub: Any = None) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    kind = str(raw.get("kind") or "").strip().lower()
+    if kind not in WAIT_KINDS:
+        return None
+    target_raw = raw.get("target")
+    if kind == "claim":
+        target, _ = normalize_claim_key(target_raw, scrub=scrub)
+    else:
+        target = clean_text(target_raw, 24, scrub=scrub)
+    since = _valid_float(raw.get("since"))
+    until = _valid_float(raw.get("until"))
+    out: dict[str, Any] = {"kind": kind}
+    if "target" in raw or target:
+        out["target"] = target
+    if since is not None:
+        out["since"] = round(since, 3)
+    if until is not None:
+        out["until"] = round(until, 3)
+    return out
+
+
+def _normalize_board(raw: Any, now: float, *, scrub: Any = None) -> dict[str, Any]:
+    """Return a clean deep-copied schema-v1 board dict from possibly partial/legacy/malformed state."""
     base = _empty_board(now)
     if not isinstance(raw, dict):
         return base
     out = copy.deepcopy(base)
     out["version"] = SCHEMA_VERSION
-    for k in ("fanout", "next_part", "next_finding", "next_gap", "next_recruit", "revision",
-              "revisions_dropped", "findings_dropped", "gaps_dropped"):
-        v = raw.get(k)
-        if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
-            out[k] = v
-    if out["next_part"] < 1:
-        out["next_part"] = 1
-    if out["next_finding"] < 1:
-        out["next_finding"] = 1
-    if out["next_gap"] < 1:
-        out["next_gap"] = 1
-    if out["next_recruit"] < 1:
-        out["next_recruit"] = 1
+    for k in ("fanout", "revision", "revisions_dropped", "findings_dropped", "gaps_dropped"):
+        out[k] = _safe_int(raw.get(k), 0, low=0)
+    for k in ("next_part", "next_finding", "next_gap", "next_recruit"):
+        out[k] = _safe_int(raw.get(k), 1, low=1)
     if isinstance(raw.get("active_run_id"), str) and raw["active_run_id"]:
-        out["active_run_id"] = raw["active_run_id"][:64]
-    if isinstance(raw.get("updated_at"), (int, float)) and not isinstance(raw.get("updated_at"), bool):
-        out["updated_at"] = round(float(raw["updated_at"]), 3)
+        out["active_run_id"] = clean_text(raw["active_run_id"], 64, scrub=scrub) or None
+    upd = _valid_float(raw.get("updated_at"))
+    if upd is not None:
+        out["updated_at"] = round(upd, 3)
+
     if isinstance(raw.get("parts"), dict):
         for pid, row in raw["parts"].items():
-            if isinstance(pid, str) and re.fullmatch(r"p\d+", pid) and isinstance(row, dict):
-                out["parts"][pid] = copy.deepcopy(row)
+            if not (isinstance(pid, str) and re.fullmatch(r"p\d+", pid) and isinstance(row, dict)):
+                continue
+            status = row.get("status") if isinstance(row.get("status"), str) and row.get("status") in _PART_STATUSES else "stale"
+            p_upd = _valid_float(row.get("updated_at"))
+            parent_pid = clean_text(row.get("parent_part_id"), 24, scrub=scrub) if isinstance(row.get("parent_part_id"), str) else ""
+            task_id = clean_text(row.get("task_id"), 120, scrub=scrub) if isinstance(row.get("task_id"), str) else ""
+            run_id = clean_text(row.get("run_id"), 64, scrub=scrub) if isinstance(row.get("run_id"), str) else ""
+            out["parts"][pid] = {
+                "part_id": pid,
+                "n": _safe_int(row.get("n"), int(pid[1:]), low=0),
+                "fanout": _safe_int(row.get("fanout"), out["fanout"], low=0),
+                "question": clean_text(row.get("question"), MAX_QUESTION_CHARS, scrub=scrub),
+                "origin": "recruited" if row.get("origin") == "recruited" else "planned",
+                "parent_part_id": parent_pid or None,
+                "handoff": clean_text(row.get("handoff"), MAX_HANDOFF_CHARS, scrub=scrub),
+                "status": status,
+                "detail": clean_text(row.get("detail"), MAX_DETAIL_CHARS, scrub=scrub),
+                "waiting_for": _norm_waiting_for(row.get("waiting_for"), scrub=scrub),
+                "task_id": task_id or None,
+                "saved": _safe_int(row.get("saved"), 0, low=0),
+                "steps": _safe_int(row.get("steps"), 0, low=0),
+                "updated_at": round(p_upd, 3) if p_upd is not None else round(now, 3),
+                "run_id": run_id or None,
+            }
+
     if isinstance(raw.get("findings"), list):
-        out["findings"] = [copy.deepcopy(x) for x in raw["findings"] if isinstance(x, dict)]
+        for row in raw["findings"]:
+            if not isinstance(row, dict):
+                continue
+            sid, _ = normalize_source_id(row.get("source_id"), scrub=scrub)
+            summary = clean_text(row.get("summary"), MAX_SUMMARY_CHARS, scrub=scrub)
+            if not summary and not sid:
+                continue
+            at = _valid_float(row.get("at"))
+            out["findings"].append({
+                "id": clean_text(row.get("id"), 24, scrub=scrub),
+                "part_id": clean_text(row.get("part_id"), 24, scrub=scrub),
+                "source_id": sid,
+                "summary": summary,
+                "kind": row.get("kind") if row.get("kind") in FINDING_KINDS else "discovery",
+                "rev": _safe_int(row.get("rev"), 0, low=0),
+                "at": round(at, 3) if at is not None else 0.0,
+            })
+
     if isinstance(raw.get("gaps"), list):
-        out["gaps"] = [copy.deepcopy(x) for x in raw["gaps"] if isinstance(x, dict)]
+        for row in raw["gaps"]:
+            if not isinstance(row, dict):
+                continue
+            topic = clean_text(row.get("topic"), MAX_TOPIC_CHARS, scrub=scrub)
+            detail = clean_text(row.get("detail"), MAX_DETAIL_CHARS, scrub=scrub)
+            if not topic and not detail:
+                continue
+            sids: list[str] = []
+            for s in (row.get("source_ids") if isinstance(row.get("source_ids"), list) else [])[:MAX_SOURCE_IDS_PER_GAP]:
+                ns, _ = normalize_source_id(s, scrub=scrub)
+                if ns and ns not in sids:
+                    sids.append(ns)
+            status = "resolved" if row.get("status") == "resolved" else "open"
+            resolved_by = (clean_text(row.get("resolved_by"), 24, scrub=scrub) or None
+                           if status == "resolved" and isinstance(row.get("resolved_by"), str) else None)
+            at = _valid_float(row.get("at"))
+            out["gaps"].append({
+                "id": clean_text(row.get("id"), 24, scrub=scrub),
+                "part_id": clean_text(row.get("part_id"), 24, scrub=scrub),
+                "kind": "conflict" if row.get("kind") == "conflict" else "gap",
+                "topic": topic,
+                "detail": detail,
+                "source_ids": sids,
+                "status": status,
+                "resolved_by": resolved_by,
+                "rev": _safe_int(row.get("rev"), 0, low=0),
+                "at": round(at, 3) if at is not None else 0.0,
+            })
+
     if isinstance(raw.get("claims"), dict):
         for ck, row in raw["claims"].items():
-            if isinstance(ck, str) and isinstance(row, dict):
-                # Re-key any non-hashed key safely so dict keys never hold raw text
-                safe_k = ck if ck.startswith("c:") and len(ck) <= 24 else _claim_storage_key(
-                    str(row.get("key") or ck),
-                    verify_owner=str(row.get("owner")) if row.get("independent_check") else None,
-                )
-                out["claims"][safe_k] = copy.deepcopy(row)
+            if not (isinstance(ck, str) and isinstance(row, dict)):
+                continue
+            key, _ = normalize_claim_key(row.get("key"), scrub=scrub)
+            owner = clean_text(row.get("owner"), 24, scrub=scrub)
+            indep = bool(row.get("independent_check"))
+            claimed_at = _valid_float(row.get("claimed_at"))
+            expires_at = _valid_float(row.get("expires_at"))
+            run_id = clean_text(row.get("run_id"), 64, scrub=scrub) if isinstance(row.get("run_id"), str) else ""
+            safe_k = ck if _CLAIM_STORAGE_KEY_RE.fullmatch(ck) else _claim_storage_key(
+                key or ck,
+                verify_owner=owner if indep else None,
+            )
+            out["claims"][safe_k] = {
+                "key": key,
+                "label": clean_text(row.get("label"), MAX_LABEL_CHARS, scrub=scrub),
+                "kind": row.get("kind") if row.get("kind") in CLAIM_KINDS else "source",
+                "owner": owner,
+                "run_id": run_id or None,
+                "independent_check": indep,
+                "claimed_at": round(claimed_at, 3) if claimed_at is not None else 0.0,
+                "expires_at": round(expires_at, 3) if expires_at is not None else 0.0,
+                "rev": _safe_int(row.get("rev"), 0, low=0),
+            }
+
     if isinstance(raw.get("recruits"), list):
-        out["recruits"] = [copy.deepcopy(x) for x in raw["recruits"] if isinstance(x, dict)]
+        for row in raw["recruits"]:
+            if not isinstance(row, dict):
+                continue
+            status = row.get("status") if isinstance(row.get("status"), str) and row.get("status") in _RECRUIT_STATUSES else "unserved"
+            apid = clean_text(row.get("assigned_part_id"), 24, scrub=scrub) if isinstance(row.get("assigned_part_id"), str) else ""
+            at = _valid_float(row.get("at"))
+            out["recruits"].append({
+                "id": clean_text(row.get("id"), 24, scrub=scrub),
+                "by_part_id": clean_text(row.get("by_part_id"), 24, scrub=scrub),
+                "question": clean_text(row.get("question"), MAX_QUESTION_CHARS, scrub=scrub),
+                "handoff": clean_text(row.get("handoff"), MAX_HANDOFF_CHARS, scrub=scrub),
+                "status": status,
+                "assigned_part_id": apid or None,
+                "reason": clean_text(row.get("reason"), MAX_DETAIL_CHARS, scrub=scrub),
+                "rev": _safe_int(row.get("rev"), 0, low=0),
+                "at": round(at, 3) if at is not None else 0.0,
+            })
+
     if isinstance(raw.get("revisions"), list):
-        out["revisions"] = [copy.deepcopy(x) for x in raw["revisions"] if isinstance(x, dict)]
+        for row in raw["revisions"]:
+            if not isinstance(row, dict):
+                continue
+            at = _valid_float(row.get("at"))
+            out["revisions"].append({
+                "rev": _safe_int(row.get("rev"), 0, low=0),
+                "at": round(at, 3) if at is not None else 0.0,
+                "part_id": clean_text(row.get("part_id"), 24, scrub=scrub),
+                "op": clean_text(row.get("op"), 32, scrub=scrub),
+                "target": clean_text(row.get("target"), MAX_REV_TARGET_CHARS, scrub=scrub),
+                "summary": clean_text(row.get("summary"), MAX_REV_SUMMARY_CHARS, scrub=scrub),
+            })
+
     return out
 
 
 def _append_revision(board: dict[str, Any], *, now: float, part_id: str, op: str,
                      target: str = "", summary: str = "", scrub: Any = None) -> int:
-    board["revision"] = int(board.get("revision", 0)) + 1
+    board["revision"] = _safe_int(board.get("revision"), 0, low=0) + 1
     rev = board["revision"]
     board["updated_at"] = round(now, 3)
     entry = {
         "rev": rev,
         "at": round(now, 3),
-        "part_id": str(part_id)[:24],
-        "op": str(op)[:32],
+        "part_id": clean_text(part_id, 24, scrub=scrub),
+        "op": clean_text(op, 32, scrub=scrub),
         "target": clean_text(target, MAX_REV_TARGET_CHARS, scrub=scrub),
         "summary": clean_text(summary, MAX_REV_SUMMARY_CHARS, scrub=scrub),
     }
@@ -507,125 +799,165 @@ def _append_revision(board: dict[str, Any], *, now: float, part_id: str, op: str
     if len(revs) > MAX_REVISIONS:
         drop = len(revs) - MAX_REVISIONS
         del revs[:drop]
-        board["revisions_dropped"] = int(board.get("revisions_dropped", 0)) + drop
+        board["revisions_dropped"] = _safe_int(board.get("revisions_dropped"), 0, low=0) + drop
     return rev
+
+
+def _board_bytes(data: Any) -> int:
+    return len(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
+def _leases_fit(board: dict[str, Any], claims: dict[str, Any]) -> bool:
+    """Never accept more non-prunable work than the board can retain alongside its workers."""
+    keys = {c["key"] for c in claims.values()}
+    pinned = [g for g in board["gaps"] if f"gap:{g.get('id')}" in keys]
+    # Reserve room for scheduling metadata, including a wait target, and all
+    # original questions (up to four UTF-8 bytes per character). Labels are optional.
+    reserve = 512 + MAX_PARTS * (1024 + 4 * MAX_QUESTION_CHARS)
+    required = _board_bytes([{sk: dict(c, label="") for sk, c in claims.items()}, pinned])
+    return required + reserve <= MAX_BOARD_BYTES
 
 
 def _enforce_bounds(board: dict[str, Any]) -> None:
     """Keep rec.state['team_board'] strictly bounded in cardinality and total UTF-8 byte size."""
+    leased = {c["key"] for c in board["claims"].values() if isinstance(c.get("key"), str)}
+
+    def drop_gap(*, resolved_only: bool = False) -> bool:
+        # A lease must always point to a question its owner can still resolve.
+        for i, gap in enumerate(board["gaps"]):
+            if gap.get("status") != "resolved" and (resolved_only or f"gap:{gap.get('id')}" in leased):
+                continue
+            board["gaps"].pop(i)
+            board["gaps_dropped"] += 1
+            return True
+        return False
+
     if len(board["revisions"]) > MAX_REVISIONS:
         drop = len(board["revisions"]) - MAX_REVISIONS
         del board["revisions"][:drop]
-        board["revisions_dropped"] = int(board.get("revisions_dropped", 0)) + drop
+        board["revisions_dropped"] = _safe_int(board.get("revisions_dropped"), 0, low=0) + drop
     if len(board["findings"]) > MAX_FINDINGS:
         drop = len(board["findings"]) - MAX_FINDINGS
         del board["findings"][:drop]
-        board["findings_dropped"] = int(board.get("findings_dropped", 0)) + drop
-    if len(board["gaps"]) > MAX_GAPS:
-        # Prefer dropping oldest resolved gaps before open ones
-        resolved_idx = [i for i, g in enumerate(board["gaps"]) if g.get("status") == "resolved"]
-        while len(board["gaps"]) > MAX_GAPS and resolved_idx:
-            board["gaps"].pop(resolved_idx.pop(0))
-            board["gaps_dropped"] = int(board.get("gaps_dropped", 0)) + 1
-            resolved_idx = [i - 1 for i in resolved_idx]
-        if len(board["gaps"]) > MAX_GAPS:
-            drop = len(board["gaps"]) - MAX_GAPS
-            del board["gaps"][:drop]
-            board["gaps_dropped"] = int(board.get("gaps_dropped", 0)) + drop
+        board["findings_dropped"] = _safe_int(board.get("findings_dropped"), 0, low=0) + drop
+    while len(board["gaps"]) > MAX_GAPS:
+        if not (drop_gap(resolved_only=True) or drop_gap()):
+            break
     if len(board["recruits"]) > MAX_RECRUITS_LOG:
         del board["recruits"][:-MAX_RECRUITS_LOG]
-    # Prior runs are history. Current parts are also live scheduler records.
-    previous = [pid for pid, row in board["parts"].items()
-                if row.get("fanout") != board["fanout"] and row.get("status") in TERMINAL_STATUSES]
-    while len(board["parts"]) > MAX_BOARD_PARTS and previous:
-        del board["parts"][previous.pop(0)]
-
-    def _size() -> int:
-        return len(json.dumps(board, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    if len(board["parts"]) > MAX_BOARD_PARTS:
+        cur_fanout = _safe_int(board.get("fanout"), 0, low=0)
+        old_pids = [
+            pid for pid, p in sorted(
+                board["parts"].items(),
+                key=lambda kv: (
+                    _safe_int(kv[1].get("fanout"), 0, low=0) if isinstance(kv[1], dict) else 0,
+                    _safe_int(kv[1].get("n"), 0, low=0) if isinstance(kv[1], dict) else 0,
+                    str(kv[0]),
+                ),
+            )
+            if isinstance(p, dict) and _safe_int(p.get("fanout"), 0, low=0) < cur_fanout and p.get("status") in TERMINAL_STATUSES
+        ]
+        while len(board["parts"]) > MAX_BOARD_PARTS and old_pids:
+            board["parts"].pop(old_pids.pop(0), None)
 
     # Hard byte ceiling: trim oldest revisions, resolved gaps, findings, recruits, then old fan-out parts
-    while _size() > MAX_BOARD_BYTES:
+    while _board_bytes(board) > MAX_BOARD_BYTES:
         if len(board["revisions"]) > 8:
             drop = max(1, len(board["revisions"]) // 4)
             del board["revisions"][:drop]
-            board["revisions_dropped"] = int(board.get("revisions_dropped", 0)) + drop
+            board["revisions_dropped"] = _safe_int(board.get("revisions_dropped"), 0, low=0) + drop
             continue
-        resolved = next((i for i, g in enumerate(board["gaps"]) if g.get("status") == "resolved"), None)
-        if resolved is not None:
-            board["gaps"].pop(resolved)
-            board["gaps_dropped"] = int(board.get("gaps_dropped", 0)) + 1
+        if drop_gap(resolved_only=True):
             continue
         if len(board["findings"]) > 5:
             board["findings"].pop(0)
-            board["findings_dropped"] = int(board.get("findings_dropped", 0)) + 1
+            board["findings_dropped"] = _safe_int(board.get("findings_dropped"), 0, low=0) + 1
             continue
         if len(board["recruits"]) > 4:
             board["recruits"].pop(0)
             continue
-        if len(board["gaps"]) > 5:
-            board["gaps"].pop(0)
-            board["gaps_dropped"] = int(board.get("gaps_dropped", 0)) + 1
-            continue
-        if previous:
-            del board["parts"][previous.pop(0)]
-            continue
-        # Labels and display text can cost four bytes per character. Preserve
-        # the keys needed for release, and the original tasks in the session.
-        if any(c.get("label") for c in board["claims"].values()):
-            for claim in board["claims"].values():
-                claim["label"] = ""
+        if len(board["gaps"]) > 5 and drop_gap():
             continue
         if board["revisions"]:
             board["revisions"].pop(0)
-            board["revisions_dropped"] = int(board.get("revisions_dropped", 0)) + 1
+            board["revisions_dropped"] = _safe_int(board.get("revisions_dropped"), 0, low=0) + 1
             continue
         if board["recruits"]:
             board["recruits"].pop(0)
             continue
         if board["findings"]:
             board["findings"].pop(0)
-            board["findings_dropped"] += 1
+            board["findings_dropped"] = _safe_int(board.get("findings_dropped"), 0, low=0) + 1
             continue
-        for row in board["parts"].values():
-            for field in ("question", "handoff", "detail"):
-                if isinstance(row.get(field), str):
-                    row[field] = row[field][:60]
-        if _size() > MAX_BOARD_BYTES and board["gaps"]:
-            board["gaps"].pop(0)
-            board["gaps_dropped"] += 1
+        cur_fanout = _safe_int(board.get("fanout"), 0, low=0)
+        old_pid = next(
+            (pid for pid, p in sorted(
+                board["parts"].items(),
+                key=lambda kv: (
+                    _safe_int(kv[1].get("fanout"), 0, low=0) if isinstance(kv[1], dict) else 0,
+                    _safe_int(kv[1].get("n"), 0, low=0) if isinstance(kv[1], dict) else 0,
+                ),
+            ) if isinstance(p, dict) and _safe_int(p.get("fanout"), 0, low=0) < cur_fanout),
+            None,
+        )
+        if old_pid is not None:
+            board["parts"].pop(old_pid, None)
             continue
-        break
+        if drop_gap():
+            continue
+        # Only live work remains. Shed optional display text before touching
+        # questions, claim keys or assigned gaps. The scheduler keeps its own handoffs.
+        for rows, field in ((board["claims"], "label"), (board["parts"], "detail"), (board["parts"], "handoff")):
+            if any(row.get(field) for row in rows.values()):
+                for row in rows.values():
+                    row[field] = ""
+                break
+        else:
+            break
 
 
 def _release_stale_board(board: dict[str, Any], *, now: float, keep_run_id: str | None = None,
                          scrub: Any = None, reason: str = "stale-restart") -> bool:
-    """Release expired or prior-run claim leases and mark interrupted in-flight parts stale/unserved."""
+    """Release expired, malformed, or prior-run claim leases and mark interrupted in-flight parts stale/unserved."""
     changed = False
-    claims = board.get("claims") or {}
+    claims = board.get("claims")
+    if not isinstance(claims, dict):
+        board["claims"] = {}
+        claims = board["claims"]
+        changed = True
     for ck in list(claims):
         row = claims.get(ck)
         if not isinstance(row, dict):
             claims.pop(ck, None)
             changed = True
             continue
-        exp = float(row.get("expires_at") or 0)
+        exp = _valid_float(row.get("expires_at"))
         rid = row.get("run_id")
+        key, _ = normalize_claim_key(row.get("key"), scrub=scrub)
+        malformed = exp is None or not key
         stale_run = keep_run_id is None or rid != keep_run_id
-        expired = exp <= now
+        expired = malformed or exp <= now
         if stale_run or expired:
             claims.pop(ck, None)
             op = "expire" if (expired and not stale_run) else "stale_release"
-            why = "lease expired" if op == "expire" else reason
+            why = "malformed lease" if malformed else ("lease expired" if op == "expire" else reason)
             _append_revision(
-                board, now=now, part_id=str(row.get("owner") or "parent"),
-                op=op, target=str(row.get("key") or ""),
+                board, now=now, part_id=clean_text(row.get("owner") or "parent", 24, scrub=scrub) or "parent",
+                op=op, target=key,
                 summary=f"released claim ({why})", scrub=scrub,
             )
             changed = True
 
-    parts = board.get("parts") or {}
+    parts = board.get("parts")
+    if not isinstance(parts, dict):
+        board["parts"] = {}
+        parts = board["parts"]
+        changed = True
     for pid, p in list(parts.items()):
         if not isinstance(p, dict):
+            parts.pop(pid, None)
+            changed = True
             continue
         st = p.get("status")
         rid = p.get("run_id")
@@ -674,15 +1006,49 @@ def _release_stale_board(board: dict[str, Any], *, now: float, keep_run_id: str 
 def release_stale(state: dict[str, Any], *, scrub: Any = None, now: float | None = None,
                   reason: str = "stale-restart") -> bool:
     """Release stale leases and interrupted in-flight statuses in ``state['team_board']`` on resume/restart.
-    Does not create a board when none exists."""
+    Validates/sanitizes persisted rows and does not create a board when none exists."""
     if not isinstance(state, dict) or not isinstance(state.get(BOARD_KEY), dict):
         return False
     ts = time.time() if now is None else float(now)
-    board = _normalize_board(state[BOARD_KEY], ts)
+    raw = state[BOARD_KEY]
+    board = _normalize_board(raw, ts, scrub=scrub)
     changed = _release_stale_board(board, now=ts, keep_run_id=None, scrub=scrub, reason=reason)
+    if not changed and board != raw:
+        _enforce_bounds(board)
+        changed = True
     if changed:
         state[BOARD_KEY] = board
     return changed
+
+
+def _gap_view(row: dict[str, Any], *, scrub: Any, owner: str = "", compact: bool = True) -> dict[str, Any]:
+    """Project only known data fields, including when taking a gap from an earlier run."""
+    entry = {
+        "id": clean_text(row.get("id"), 24, scrub=scrub),
+        "part_id": clean_text(row.get("part_id"), 24, scrub=scrub),
+        "kind": "conflict" if row.get("kind") == "conflict" else "gap",
+        "topic": clean_text(row.get("topic"), 80 if compact else MAX_TOPIC_CHARS, scrub=scrub),
+        "detail": clean_text(row.get("detail"), 160 if compact else MAX_DETAIL_CHARS, scrub=scrub),
+        "status": "resolved" if row.get("status") == "resolved" else "open",
+    }
+    sids = []
+    for s in (row.get("source_ids") if isinstance(row.get("source_ids"), list) else [])[:MAX_SOURCE_IDS_PER_GAP]:
+        ns, _ = normalize_source_id(s, scrub=scrub)
+        if ns and ns not in sids:
+            sids.append(ns)
+    if sids:
+        entry["source_ids"] = sids
+    if entry["status"] == "resolved" and row.get("resolved_by"):
+        entry["resolved_by"] = clean_text(row.get("resolved_by"), 24, scrub=scrub)
+    elif owner:
+        entry["owner"] = owner
+    return entry
+
+
+def _serialized_chars(view: dict[str, Any]) -> int:
+    pretty_len = len(json.dumps(view, ensure_ascii=False))
+    compact_wrapped_len = len(json.dumps(view, ensure_ascii=False, separators=(",", ":"))) + _WRAPPER_OVERHEAD
+    return max(pretty_len, compact_wrapped_len)
 
 
 def for_model(state: dict[str, Any], *, scrub: Any = None, now: float | None = None,
@@ -693,20 +1059,21 @@ def for_model(state: dict[str, Any], *, scrub: Any = None, now: float | None = N
         return {}
     raw = state[BOARD_KEY]
     ts = time.time() if now is None else float(now)
-    fanout = raw.get("fanout") if isinstance(raw.get("fanout"), int) and not isinstance(raw.get("fanout"), bool) else 0
-    revision = raw.get("revision") if isinstance(raw.get("revision"), int) and not isinstance(raw.get("revision"), bool) else 0
+    fanout = _safe_int(raw.get("fanout"), 0, low=0)
+    revision = _safe_int(raw.get("revision"), 0, low=0)
+    self_id = clean_text(part_id, 24, scrub=scrub) if part_id else ""
 
     raw_parts = raw.get("parts") if isinstance(raw.get("parts"), dict) else {}
     parts_list: list[dict[str, Any]] = []
     cur_fanout_count = 0
     for pid, row in sorted(raw_parts.items(), key=lambda kv: (
-        int(kv[1].get("fanout", 0)) if isinstance(kv[1], dict) and isinstance(kv[1].get("fanout"), int) else 0,
-        int(kv[1].get("n", 0)) if isinstance(kv[1], dict) and isinstance(kv[1].get("n"), int) else 0,
+        _safe_int(kv[1].get("fanout"), 0, low=0) if isinstance(kv[1], dict) else 0,
+        _safe_int(kv[1].get("n"), 0, low=0) if isinstance(kv[1], dict) else 0,
         str(kv[0]),
     )):
         if not isinstance(row, dict):
             continue
-        p_fanout = row.get("fanout") if isinstance(row.get("fanout"), int) and not isinstance(row.get("fanout"), bool) else 0
+        p_fanout = _safe_int(row.get("fanout"), 0, low=0)
         if fanout > 0 and 0 < p_fanout < fanout:
             continue
         if fanout == 0 or p_fanout in (0, fanout):
@@ -722,20 +1089,22 @@ def for_model(state: dict[str, Any], *, scrub: Any = None, now: float | None = N
         detail = clean_text(row.get("detail"), 140, scrub=scrub)
         if detail:
             entry["detail"] = detail
-        if isinstance(row.get("saved"), int) and not isinstance(row.get("saved"), bool) and row["saved"] > 0:
-            entry["saved"] = row["saved"]
-        if isinstance(row.get("steps"), int) and not isinstance(row.get("steps"), bool) and row["steps"] > 0:
-            entry["steps"] = row["steps"]
+        saved = _safe_int(row.get("saved"), 0, low=0)
+        if saved > 0:
+            entry["saved"] = saved
+        steps = _safe_int(row.get("steps"), 0, low=0)
+        if steps > 0:
+            entry["steps"] = steps
         parts_list.append(entry)
 
-    # Active unexpired claims only
+    # Active unexpired claims only (skip malformed / non-finite timestamps safely)
     raw_claims = raw.get("claims") if isinstance(raw.get("claims"), dict) else {}
-    claims_list: list[dict[str, Any]] = []
+    claims_list: list[tuple[float, dict[str, Any]]] = []
     for row in raw_claims.values():
         if not isinstance(row, dict):
             continue
-        exp = row.get("expires_at")
-        if not isinstance(exp, (int, float)) or isinstance(exp, bool) or float(exp) <= ts:
+        exp = _valid_float(row.get("expires_at"))
+        if exp is None or exp <= ts:
             continue
         key, _ = normalize_claim_key(row.get("key"), scrub=scrub)
         if not key:
@@ -745,12 +1114,13 @@ def for_model(state: dict[str, Any], *, scrub: Any = None, now: float | None = N
             "kind": row.get("kind") if row.get("kind") in CLAIM_KINDS else "source",
             "owner": clean_text(row.get("owner"), 24, scrub=scrub),
             "independent_check": bool(row.get("independent_check")),
-            "expires_in_s": max(1, int(round(float(exp) - ts))),
+            "expires_in_s": max(1, int(round(exp - ts))),
         }
         lbl = clean_text(row.get("label"), 80, scrub=scrub)
         if lbl and lbl.lower() != key.lower():
             c_entry["label"] = lbl
-        claims_list.append((float(row.get("claimed_at") or 0), c_entry))
+        claimed_at = _valid_float(row.get("claimed_at"))
+        claims_list.append((claimed_at if claimed_at is not None else 0.0, c_entry))
     claims_out = [c for _, c in sorted(claims_list, key=lambda x: x[0])]
 
     # Latest findings with sanitized source_ids (never arbitrary URLs)
@@ -779,27 +1149,10 @@ def for_model(state: dict[str, Any], *, scrub: Any = None, now: float | None = N
     raw_gaps = [g for g in (raw.get("gaps") if isinstance(raw.get("gaps"), list) else []) if isinstance(g, dict)]
     open_gaps = [g for g in raw_gaps if g.get("status") != "resolved"]
     resolved_gaps = [g for g in raw_gaps if g.get("status") == "resolved"]
-    picked_gaps = (open_gaps + resolved_gaps[-3:])[-MODEL_MAX_GAPS:]
-    gaps_out: list[dict[str, Any]] = []
-    for row in picked_gaps:
-        g_entry: dict[str, Any] = {
-            "id": clean_text(row.get("id"), 24, scrub=scrub),
-            "part_id": clean_text(row.get("part_id"), 24, scrub=scrub),
-            "kind": "conflict" if row.get("kind") == "conflict" else "gap",
-            "topic": clean_text(row.get("topic"), 80, scrub=scrub),
-            "detail": clean_text(row.get("detail"), 160, scrub=scrub),
-            "status": "resolved" if row.get("status") == "resolved" else "open",
-        }
-        sids = []
-        for s in (row.get("source_ids") if isinstance(row.get("source_ids"), list) else [])[:MAX_SOURCE_IDS_PER_GAP]:
-            ns, _ = normalize_source_id(s, scrub=scrub)
-            if ns and ns not in sids:
-                sids.append(ns)
-        if sids:
-            g_entry["source_ids"] = sids
-        if g_entry["status"] == "resolved" and row.get("resolved_by"):
-            g_entry["resolved_by"] = clean_text(row.get("resolved_by"), 24, scrub=scrub)
-        gaps_out.append(g_entry)
+    owners = {c["key"]: c["owner"] for c in claims_out if not c["independent_check"]}
+    open_gaps.sort(key=lambda g: f"gap:{g.get('id')}" in owners)
+    picked_gaps = (resolved_gaps[-3:] + open_gaps)[-MODEL_MAX_GAPS:]
+    gaps_out = [_gap_view(g, scrub=scrub, owner=owners.get(f"gap:{g.get('id')}", "")) for g in picked_gaps]
 
     # Recent recruits
     raw_recruits = raw.get("recruits") if isinstance(raw.get("recruits"), list) else []
@@ -826,7 +1179,7 @@ def for_model(state: dict[str, Any], *, scrub: Any = None, now: float | None = N
         if not isinstance(row, dict):
             continue
         rv: dict[str, Any] = {
-            "rev": int(row["rev"]) if isinstance(row.get("rev"), int) and not isinstance(row.get("rev"), bool) else 0,
+            "rev": _safe_int(row.get("rev"), 0, low=0),
             "part_id": clean_text(row.get("part_id"), 24, scrub=scrub),
             "op": clean_text(row.get("op"), 24, scrub=scrub),
         }
@@ -855,14 +1208,13 @@ def for_model(state: dict[str, Any], *, scrub: Any = None, now: float | None = N
         "recent_revisions": revs_out,
         "notice": BOARD_NOTICE,
     }
-    if part_id:
-        view["you"] = clean_text(part_id, 24, scrub=scrub)
+    if self_id:
+        view["you"] = self_id
 
-    def _chars() -> int:
-        return len(json.dumps(view, ensure_ascii=False))
-
-    # Enforce compact model-view size budget while keeping core status and claims intact
-    while _chars() > MAX_MODEL_VIEW_CHARS:
+    claims_omitted = 0
+    parts_omitted = 0
+    # Enforce hard 3500-char bound across the whole serialized projection (including prompt delimiters)
+    while _serialized_chars(view) > MAX_MODEL_VIEW_CHARS:
         if view["recent_revisions"]:
             view["recent_revisions"].pop(0)
             continue
@@ -885,17 +1237,59 @@ def for_model(state: dict[str, Any], *, scrub: Any = None, now: float | None = N
         if view["gaps"]:
             view["gaps"].pop(0)
             continue
-        # Last resort: shorten part questions/details
+        # Strip optional claim labels first to keep exact keys intact
+        stripped_label = False
+        for c in view["claims"]:
+            if "label" in c:
+                c.pop("label", None)
+                stripped_label = True
+                break
+        if stripped_label:
+            continue
+        # Shorten part questions/details before dropping active claims
         shortened = False
         for p in view["parts"]:
             if len(p.get("question", "")) > 60:
                 p["question"] = p["question"][:60]
                 shortened = True
-            if len(p.get("detail", "")) > 40:
-                p["detail"] = p["detail"][:40]
-                shortened = True
-        if not shortened:
-            break
+            if "detail" in p:
+                if len(p["detail"]) > 40:
+                    p["detail"] = p["detail"][:40]
+                    shortened = True
+                else:
+                    p.pop("detail", None)
+                    shortened = True
+        if shortened:
+            continue
+        # Drop excess active claims (preferring to keep caller's own claims) while reporting omitted count
+        if view["claims"]:
+            # Keep leases on active gaps and the caller's own claims visible longest.
+            drop_idx = min(range(len(view["claims"])), key=lambda i: (
+                bool(_GAP_KEY_RE.fullmatch(view["claims"][i]["key"])),
+                view["claims"][i].get("owner") == self_id,
+            ))
+            view["claims"].pop(drop_idx)
+            claims_omitted += 1
+            view["claims_omitted"] = claims_omitted
+            continue
+        # Extreme fallback: shorten part questions further, then drop oldest non-self parts
+        shortened_more = False
+        for p in view["parts"]:
+            if len(p.get("question", "")) > 24:
+                p["question"] = p["question"][:24]
+                shortened_more = True
+        if shortened_more:
+            continue
+        if view["parts"]:
+            drop_idx = next(
+                (i for i, p in enumerate(view["parts"]) if not self_id or p.get("part_id") != self_id),
+                0,
+            )
+            view["parts"].pop(drop_idx)
+            parts_omitted += 1
+            view["parts_omitted"] = parts_omitted
+            continue
+        break
 
     return view
 
@@ -932,6 +1326,10 @@ class _WaitSpec:
     until_mono: float
     dispatch_seq: int
     deadlock_woken: bool = False
+
+
+class WaitDeadline(PartStopped):
+    """The worker's own wall budget expired while it yielded capacity."""
 
 
 class TeamSession:
@@ -988,12 +1386,13 @@ class TeamSession:
         self._waiting: dict[str, _WaitSpec] = {}
         self._reacquire_queue: list[str] = []
         self._finalized: set[str] = set()
+        self._deadline_outcomes: dict[str, dict[str, Any]] = {}
         self._next_part_n = max((p.n for p in initial_parts), default=0) + 1
 
         now = self._clock()
-        self._board = _normalize_board(state.get(BOARD_KEY), now)
+        self._board = _normalize_board(state.get(BOARD_KEY), now, scrub=self._secrets)
         _release_stale_board(self._board, now=now, keep_run_id=None, scrub=self._secrets, reason="stale-restart")
-        self._board["fanout"] = int(self._board.get("fanout", 0)) + 1
+        self._board["fanout"] = _safe_int(self._board.get("fanout"), 0, low=0) + 1
         self._board["active_run_id"] = self._run_id
 
         for p in initial_parts:
@@ -1074,12 +1473,14 @@ class TeamSession:
             if not isinstance(row, dict):
                 claims.pop(ck, None)
                 continue
-            if float(row.get("expires_at") or 0) <= now:
+            exp = _valid_float(row.get("expires_at"))
+            if exp is None or exp <= now:
                 claims.pop(ck, None)
-                owner = str(row.get("owner") or "parent")
+                owner = clean_text(row.get("owner") or "parent", 24, scrub=self._secrets) or "parent"
+                key, _ = normalize_claim_key(row.get("key"), scrub=self._secrets)
                 _append_revision(
                     self._board, now=now, part_id=owner, op="expire",
-                    target=str(row.get("key") or ""),
+                    target=key,
                     summary="claim lease expired", scrub=self._secrets,
                 )
                 self._bump_substantive_locked(owner)
@@ -1126,7 +1527,8 @@ class TeamSession:
         row = self._board["claims"].get(sk)
         if not isinstance(row, dict):
             return True
-        return float(row.get("expires_at") or 0) <= self._clock()
+        exp = _valid_float(row.get("expires_at"))
+        return exp is None or exp <= self._clock()
 
     def _next_claim_expiry_locked(self, target_key: str = "") -> float | None:
         now = self._clock()
@@ -1136,7 +1538,10 @@ class TeamSession:
                 continue
             if target_key and row.get("key") != target_key:
                 continue
-            left = float(row.get("expires_at") or 0) - now
+            exp = _valid_float(row.get("expires_at"))
+            if exp is None:
+                continue
+            left = exp - now
             if left > 0 and (best is None or left < best):
                 best = left
         return best
@@ -1306,11 +1711,20 @@ class TeamSession:
         with self._cond:
             pid = self._part_ids.get(part.n)
             if pid and self._is_part_active_locked(pid):
+                now = self._clock()
                 row = self._board["parts"][pid]
-                row["task_id"] = str(task_id)[:120]
-                if attempt > 1:
-                    row["detail"] = f"attempt {attempt}"
-                row["updated_at"] = round(self._clock(), 3)
+                clean_tid = clean_text(task_id, 120, scrub=self._secrets)
+                att = _safe_int(attempt, 1, low=1)
+                row["task_id"] = clean_tid or None
+                if att > 1:
+                    row["detail"] = f"attempt {att}"
+                row["updated_at"] = round(now, 3)
+                _append_revision(
+                    self._board, now=now, part_id=pid, op="attempt", target=pid,
+                    summary=f"attempt {att}" + (f" ({clean_tid})" if clean_tid else ""),
+                    scrub=self._secrets,
+                )
+                _enforce_bounds(self._board)
                 persist = True
         if persist:
             self._persist()
@@ -1367,6 +1781,9 @@ class TeamSession:
         persist = False
         with self._cond:
             pid = self._part_ids.get(part.n, f"p{part.n}")
+            dl = self._deadline_outcomes.pop(pid, None)
+            if dl is not None and part.result is None:
+                merged = {**merged, **dl}
             row = self._board["parts"].get(pid)
             origin = row.get("origin", "planned") if isinstance(row, dict) else "planned"
             if not self._closed:
@@ -1381,14 +1798,16 @@ class TeamSession:
                     status = "unserved"
                 self._release_claims_for_part_locked(pid, reason=status)
                 now = self._clock()
+                saved = _safe_int(merged.get("saved"), 0, low=0)
+                steps = _safe_int(merged.get("steps"), 0, low=0)
                 if isinstance(row, dict):
                     row["status"] = status
                     row["waiting_for"] = None
                     row["run_id"] = None
-                    row["saved"] = int(merged.get("saved") or 0)
-                    row["steps"] = int(merged.get("steps") or 0)
+                    row["saved"] = saved
+                    row["steps"] = steps
                     if merged.get("task_id"):
-                        row["task_id"] = str(merged["task_id"])[:120]
+                        row["task_id"] = clean_text(merged["task_id"], 120, scrub=self._secrets) or None
                     if status in ("stalled", "stopped", "failed", "partial", "unserved"):
                         row["detail"] = clean_text(merged.get("summary") or status, MAX_DETAIL_CHARS, scrub=self._secrets)
                     row["updated_at"] = round(now, 3)
@@ -1397,7 +1816,7 @@ class TeamSession:
                         r["status"] = status
                 _append_revision(
                     self._board, now=now, part_id=pid, op="retire", target=pid,
-                    summary=f"{status} (saved={int(merged.get('saved') or 0)}, steps={int(merged.get('steps') or 0)})",
+                    summary=f"{status} (saved={saved}, steps={steps})",
                     scrub=self._secrets,
                 )
                 self._bump_substantive_locked(pid)
@@ -1571,7 +1990,7 @@ class TeamSession:
                 })
                 row = self._board["parts"].get(part_id)
                 if isinstance(row, dict):
-                    row["saved"] = int(row.get("saved") or 0) + 1
+                    row["saved"] = _safe_int(row.get("saved"), 0, low=0) + 1
                     row["updated_at"] = round(now, 3)
                 self._bump_substantive_locked(part_id)
                 _enforce_bounds(self._board)
@@ -1600,8 +2019,8 @@ class TeamSession:
             return self._op_post(part_id, args)
         if action == "gap":
             return self._op_gap(part_id, args)
-        if action == "claim":
-            return self._op_claim(part_id, args)
+        if action in ("claim", "take_gap"):
+            return self._op_claim(part_id, args, take_gap=action == "take_gap")
         if action == "release":
             return self._op_release(part_id, args)
         if action == "recruit":
@@ -1686,10 +2105,22 @@ class TeamSession:
             with self._cond:
                 if not self._is_part_active_locked(part_id):
                     return {"error": "part is no longer active"}
+                self._expire_claims_locked()
                 target_gap = next((g for g in self._board["gaps"] if g.get("id") == resolve_id), None)
                 if target_gap is None:
                     return {"error": f"unknown gap id {resolve_id!r}"}
+                if target_gap.get("status") == "resolved":
+                    return {"ok": False, "error": f"gap {resolve_id} is already resolved"}
+                sk = _claim_storage_key(f"gap:{resolve_id}")
+                lease = self._board["claims"].get(sk)
+                if lease and lease["owner"] != part_id:
+                    return {"ok": False, "owner": lease["owner"],
+                            "error": f"gap {resolve_id} is assigned to {lease['owner']}"}
                 now = self._clock()
+                if lease:
+                    del self._board["claims"][sk]
+                    _append_revision(self._board, now=now, part_id=part_id, op="release",
+                                     target=lease["key"], summary="gap resolved", scrub=self._secrets)
                 target_gap["status"] = "resolved"
                 target_gap["resolved_by"] = part_id
                 if note:
@@ -1703,7 +2134,8 @@ class TeamSession:
                 _enforce_bounds(self._board)
                 self._cond.notify_all()
             self._persist()
-            return {"ok": True, "action": "gap", "id": resolve_id, "status": "resolved", "rev": rev}
+            return {"ok": True, "action": "gap", "id": resolve_id, "status": "resolved",
+                    "released": bool(lease), "rev": rev, "notice": BOARD_NOTICE}
 
         kind = str(args.get("kind") or "gap").strip().lower()
         if kind not in GAP_KINDS:
@@ -1728,6 +2160,8 @@ class TeamSession:
             if not self._is_part_active_locked(part_id):
                 return {"error": "part is no longer active"}
             now = self._clock()
+            while any(g.get("id") == f"g{self._board['next_gap']}" for g in self._board["gaps"]):
+                self._board["next_gap"] += 1
             gid = f"g{self._board['next_gap']}"
             self._board["next_gap"] += 1
             rev = _append_revision(
@@ -1753,16 +2187,55 @@ class TeamSession:
         return {"ok": True, "action": "gap", "id": gid, "kind": kind, "topic": topic,
                 "detail": detail, "source_ids": sids, "rev": rev}
 
-    def _op_claim(self, part_id: str, args: dict[str, Any]) -> dict[str, Any]:
-        raw_target = args.get("target") or args.get("source_id")
-        key, url_replaced = normalize_claim_key(raw_target, scrub=self._secrets)
-        if not key:
-            return {"error": "claim requires a non-empty target (DOI, arXiv id, or opaque work key)"}
-        kind = str(args.get("kind") or "source").strip().lower()
-        if kind not in CLAIM_KINDS:
-            kind = "source"
+    def _select_gap_locked(self, part_id: str, args: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+        """Select under the same lock as the claim. An empty error with no gap means no work."""
+        if part_id not in self._active_holders or self._board["parts"][part_id]["status"] != "running":
+            return None, "only a running researcher can take a gap"
+        if args.get("independent_check"):
+            return None, "a gap has one owner. Claim a source separately for independent verification"
+        if "gap_id" in args and "target" in args:
+            return None, "specify only one gap id"
+        requested = ""
+        if "gap_id" in args or "target" in args:
+            raw = args.get("gap_id", args.get("target"))
+            requested = raw.strip().removeprefix("gap:") if isinstance(raw, str) else ""
+            if not _GAP_KEY_RE.fullmatch(f"gap:{requested}"):
+                return None, "specify a gap id such as g1, or omit it for the next free gap"
+
+        gaps = self._board["gaps"]
+        claims = self._board["claims"]
+        held = next((c["key"][4:] for c in claims.values()
+                     if c["owner"] == part_id and _GAP_KEY_RE.fullmatch(c["key"])), "")
+        if held and requested and requested != held:
+            return None, f"resolve or release gap:{held} before taking another gap"
+        if requested or held:
+            gap = next((g for g in gaps if g.get("id") == (requested or held)), None)
+            if gap is None:
+                return None, "unknown gap id"
+            if gap.get("status", "open") != "open":
+                return None, "gap is already resolved"
+            return gap, ""
+
+        # The board is in posting order. Stable selection breaks ties by age.
+        free = (g for g in gaps if g.get("status", "open") == "open"
+                and _GAP_KEY_RE.fullmatch(f"gap:{g.get('id')}")
+                and _claim_storage_key(f"gap:{g['id']}") not in claims)
+        return min(free, key=lambda g: g.get("kind") != "conflict", default=None), ""
+
+    def _op_claim(self, part_id: str, args: dict[str, Any], *, take_gap: bool = False) -> dict[str, Any]:
         independent = args.get("independent_check") is True
-        label = clean_text(args.get("label") or args.get("detail"), MAX_LABEL_CHARS, scrub=self._secrets)
+        url_replaced = False
+        if not take_gap:
+            raw_target = args.get("target") or args.get("source_id")
+            key, url_replaced = normalize_claim_key(raw_target, scrub=self._secrets)
+            if not key:
+                return {"error": "claim requires a non-empty target (DOI, arXiv id, or opaque work key)"}
+            if _GAP_KEY_RE.fullmatch(key):
+                return {"error": "use take_gap to claim a gap"}
+            kind = str(args.get("kind") or "source").strip().lower()
+            if kind not in CLAIM_KINDS:
+                kind = "source"
+            label = clean_text(args.get("label") or args.get("detail"), MAX_LABEL_CHARS, scrub=self._secrets)
         try:
             ttl = _parse_number(args.get("ttl_seconds"), default=self._claim_ttl,
                                 low=MIN_CLAIM_TTL_SECONDS, high=MAX_CLAIM_TTL_SECONDS)
@@ -1775,6 +2248,15 @@ class TeamSession:
             self._expire_claims_locked()
             now = self._clock()
             claims = self._board["claims"]
+            if take_gap:
+                gap, error = self._select_gap_locked(part_id, args)
+                if gap is None:
+                    return {"ok": not error, "action": "take_gap", "claimed": False,
+                            **({"error": error} if error else
+                               {"note": "No unclaimed open gaps. Continue your own work or finish."})}
+                kind = "topic"
+                key = f"gap:{gap['id']}"
+                label = clean_text(gap.get("topic") or gap.get("detail"), MAX_LABEL_CHARS, scrub=self._secrets)
             primary_sk = _claim_storage_key(key)
             existing = claims.get(primary_sk)
 
@@ -1791,69 +2273,58 @@ class TeamSession:
                 if len(cur_checks) >= MAX_INDEPENDENT_CHECKS:
                     return {"ok": False, "claimed": False, "conflict": True,
                             "error": f"independent check limit ({MAX_INDEPENDENT_CHECKS}) reached for {key}"}
-                if verify_sk not in claims and len(claims) >= MAX_ACTIVE_CLAIMS:
-                    return {"ok": False, "claimed": False, "error": f"active claim limit ({MAX_ACTIVE_CLAIMS}) reached"}
-                renewed = verify_sk in claims
-                rev = _append_revision(
-                    self._board, now=now, part_id=part_id, op="claim", target=key,
-                    summary="independent check renewed" if renewed else "independent check claimed",
-                    scrub=self._secrets,
-                )
-                claims[verify_sk] = {
-                    "key": key,
-                    "label": label,
-                    "kind": "verify",
-                    "owner": part_id,
-                    "run_id": self._run_id,
-                    "independent_check": True,
-                    "claimed_at": round(now, 3),
-                    "expires_at": round(now + ttl, 3),
-                    "rev": rev,
-                }
-                self._bump_substantive_locked(part_id)
-                _enforce_bounds(self._board)
-                self._cond.notify_all()
+                sk = verify_sk
+                kind = "verify"
+                summary = "independent check renewed" if sk in claims else "independent check claimed"
             else:
                 if isinstance(existing, dict) and existing.get("owner") != part_id:
-                    left = max(1, int(round(float(existing.get("expires_at") or 0) - now)))
+                    exp = _valid_float(existing.get("expires_at"))
+                    left = max(1, int(round((exp if exp is not None else now) - now)))
                     return {
                         "ok": False,
-                        "action": "claim",
+                        "action": "take_gap" if take_gap else "claim",
                         "claimed": False,
                         "conflict": True,
                         "key": key,
                         "owner": existing.get("owner"),
                         "expires_in_s": left,
-                        "note": (f"Already claimed by {existing.get('owner')} (expires in ~{left}s). "
+                        "note": ("Gap already assigned. Wait for release or volunteer for another gap." if take_gap else
+                                 f"Already claimed by {existing.get('owner')} (expires in ~{left}s). "
                                  "Use an alternate source, wait for release, or pass independent_check=true "
                                  "for explicit independent verification."),
                     }
-                if primary_sk not in claims and len(claims) >= MAX_ACTIVE_CLAIMS:
-                    return {"ok": False, "claimed": False, "error": f"active claim limit ({MAX_ACTIVE_CLAIMS}) reached"}
-                renewed = isinstance(existing, dict) and existing.get("owner") == part_id
-                rev = _append_revision(
-                    self._board, now=now, part_id=part_id, op="claim", target=key,
-                    summary="claim renewed" if renewed else f"claimed ({kind})",
-                    scrub=self._secrets,
-                )
-                claims[primary_sk] = {
-                    "key": key,
-                    "label": label,
-                    "kind": kind,
-                    "owner": part_id,
-                    "run_id": self._run_id,
-                    "independent_check": False,
-                    "claimed_at": round(now, 3),
-                    "expires_at": round(now + ttl, 3),
-                    "rev": rev,
-                }
-                self._bump_substantive_locked(part_id)
-                _enforce_bounds(self._board)
-                self._cond.notify_all()
+                sk = primary_sk
+                summary = "claim renewed" if sk in claims else f"claimed ({kind})"
+
+            renewed = sk in claims
+            if not renewed and len(claims) >= MAX_ACTIVE_CLAIMS:
+                return {"ok": False, "claimed": False, "error": f"active claim limit ({MAX_ACTIVE_CLAIMS}) reached"}
+            lease = {
+                "key": key,
+                "label": label,
+                "kind": kind,
+                "owner": part_id,
+                "run_id": self._run_id,
+                "independent_check": independent,
+                "claimed_at": round(now, 3),
+                "expires_at": round(now + ttl, 3),
+                "rev": self._board["revision"] + 1,
+            }
+            if not renewed and not _leases_fit(self._board, {**claims, sk: lease}):
+                return {"ok": False, "claimed": False,
+                        "error": "board byte limit reached. Release unused claims before taking more work"}
+            rev = _append_revision(self._board, now=now, part_id=part_id, op="claim", target=key,
+                                   summary=summary, scrub=self._secrets)
+            claims[sk] = lease
+            self._bump_substantive_locked(part_id)
+            _enforce_bounds(self._board)
+            self._cond.notify_all()
+            if take_gap:
+                assignment = _gap_view(gap, scrub=self._secrets, owner=part_id, compact=False)
         self._persist()
         out: dict[str, Any] = {
             "ok": True,
-            "action": "claim",
+            "action": "take_gap" if take_gap else "claim",
             "claimed": True,
             "renewed": renewed,
             "key": key,
@@ -1862,6 +2333,9 @@ class TeamSession:
             "ttl_seconds": round(ttl, 1),
             "rev": rev,
         }
+        if take_gap:
+            out.update(gap_id=assignment["id"], gap=assignment, notice=BOARD_NOTICE,
+                       note="Use gap with resolve_id when answered, or release this key to leave the gap open.")
         if url_replaced:
             out["note"] = "arbitrary URL replaced with deterministic opaque claim key"
         return out
@@ -2159,6 +2633,7 @@ class TeamSession:
 
         # Phase 1: Bounded event wait (0 active slots held, 0 engine slots held)
         wake_reason = "timeout"
+        deadline_unwound = False
         try:
             with self._cond:
                 while True:
@@ -2166,6 +2641,13 @@ class TeamSession:
                         self._waiting.pop(part_id, None)
                         raise PartStopped(f"part {part_id} stopped while waiting")
                     self._expire_claims_locked()
+                    if deadline is not None and deadline.expired:
+                        self._waiting.pop(part_id, None)
+                        self._active_holders.discard(part_id)
+                        self._started.discard(part_id)
+                        self._release_claims_for_part_locked(part_id, reason="deadline")
+                        deadline_unwound = True
+                        break
                     matched = self._wait_condition_met_locked(spec)
                     if matched is not None:
                         wake_reason = matched
@@ -2178,9 +2660,6 @@ class TeamSession:
                         self._check_deadlock_locked()
                         wake_reason = "deadlock_avoided"
                         break
-                    if deadline is not None and deadline.expired:
-                        wake_reason = "deadline"
-                        break
                     remaining = spec.until_mono - self._mono()
                     if remaining <= 0:
                         # Give parent one dispatch tick if queued work hasn't even been examined yet
@@ -2192,53 +2671,70 @@ class TeamSession:
                         wake_reason = "timeout"
                         break
                     wait_chunk = min(remaining, WAIT_POLL_CAP)
+                    if deadline is not None and deadline.seconds is not None:
+                        wait_chunk = min(wait_chunk, max(0.01, deadline.remaining()))
                     next_exp = self._next_claim_expiry_locked(spec.target if wait_for == "claim" else "")
                     if next_exp is not None:
                         wait_chunk = min(wait_chunk, max(0.01, next_exp))
                     self._cond.wait(timeout=wait_chunk)
 
                 # Phase 2: Transition to reacquire queue and safely reacquire active slot before next call
-                self._waiting.pop(part_id, None)
-                if part_id not in self._reacquire_queue:
-                    self._reacquire_queue.append(part_id)
-                self._changed.set()
+                if not deadline_unwound:
+                    self._waiting.pop(part_id, None)
+                    if part_id not in self._reacquire_queue:
+                        self._reacquire_queue.append(part_id)
+                    self._changed.set()
 
-                while True:
-                    if self._stopped or self._closed or part.stop.is_set():
-                        if part_id in self._reacquire_queue:
-                            self._reacquire_queue.remove(part_id)
-                            self._cond.notify_all()
-                        raise PartStopped(f"part {part_id} stopped while reacquiring capacity")
-                    # Do not beat parent's first dispatch of queued work after yielding on timeout
-                    yield_to_parent = (
-                        wake_reason == "timeout"
-                        and (self._planned_queue or self._recruit_queue)
-                        and not self._active_holders
-                        and self._dispatch_seq == spec.dispatch_seq
-                    )
-                    if (not yield_to_parent
-                            and len(self._active_holders) < self._parallel
-                            and self._reacquire_queue and self._reacquire_queue[0] == part_id):
-                        self._reacquire_queue.pop(0)
-                        self._active_holders.add(part_id)
-                        now = self._clock()
-                        row = self._board["parts"][part_id]
-                        row["status"] = "running"
-                        row["waiting_for"] = None
-                        row["updated_at"] = round(now, 3)
-                        _append_revision(
-                            self._board, now=now, part_id=part_id, op="wake", target=target_norm or wait_for,
-                            summary=f"woke ({wake_reason})", scrub=self._secrets,
+                    while True:
+                        if self._stopped or self._closed or part.stop.is_set():
+                            if part_id in self._reacquire_queue:
+                                self._reacquire_queue.remove(part_id)
+                                self._cond.notify_all()
+                            raise PartStopped(f"part {part_id} stopped while reacquiring capacity")
+                        if deadline is not None and deadline.expired:
+                            if part_id in self._reacquire_queue:
+                                self._reacquire_queue.remove(part_id)
+                            self._active_holders.discard(part_id)
+                            self._started.discard(part_id)
+                            self._release_claims_for_part_locked(part_id, reason="deadline")
+                            deadline_unwound = True
+                            break
+                        # Do not beat parent's first dispatch of queued work after yielding on timeout
+                        yield_to_parent = (
+                            wake_reason == "timeout"
+                            and (self._planned_queue or self._recruit_queue)
+                            and not self._active_holders
+                            and self._dispatch_seq == spec.dispatch_seq
                         )
-                        _enforce_bounds(self._board)
-                        part.touch()
-                        self._cond.notify_all()
-                        break
-                    if yield_to_parent:
-                        self._changed.set()
-                    self._cond.wait(timeout=WAIT_POLL_CAP)
+                        if (not yield_to_parent
+                                and len(self._active_holders) < self._parallel
+                                and self._reacquire_queue and self._reacquire_queue[0] == part_id):
+                            self._reacquire_queue.pop(0)
+                            self._active_holders.add(part_id)
+                            now = self._clock()
+                            row = self._board["parts"][part_id]
+                            row["status"] = "running"
+                            row["waiting_for"] = None
+                            row["updated_at"] = round(now, 3)
+                            _append_revision(
+                                self._board, now=now, part_id=part_id, op="wake", target=target_norm or wait_for,
+                                summary=f"woke ({wake_reason})", scrub=self._secrets,
+                            )
+                            _enforce_bounds(self._board)
+                            part.touch()
+                            self._cond.notify_all()
+                            break
+                        if yield_to_parent:
+                            self._changed.set()
+                        wait_chunk = WAIT_POLL_CAP
+                        if deadline is not None and deadline.seconds is not None:
+                            wait_chunk = min(wait_chunk, max(0.01, deadline.remaining()))
+                        self._cond.wait(timeout=wait_chunk)
         except PartStopped:
             raise
+
+        if deadline_unwound:
+            self._unwind_wait_deadline(part_id, part, target_norm or wait_for)
 
         self._persist()
         waited = round(max(0.0, self._mono() - t_start), 2)
@@ -2250,6 +2746,64 @@ class TeamSession:
             "waited_s": waited,
             "board": self.board_for_model(part_id),
         }
+
+    def _unwind_wait_deadline(self, part_id: str, part: Part, target_label: str) -> None:
+        """Unwind a parked waiter terminally when its hard deadline expires before reacquiring capacity."""
+        summary = "Stopped: time budget expired while waiting to reacquire team capacity."
+        status = "failed"
+        saved = 0
+        steps = 0
+        task_id: str | None = None
+        with part.lock:
+            child = part.child
+            if child is not None and not part.stop.is_set():
+                saved = len(getattr(child, "files", ()) or ())
+                steps = len(getattr(child, "steps", ()) or ())
+                task_id = getattr(child, "id", None)
+                status = "partial" if saved else "failed"
+                if getattr(child, "status", None) == "running":
+                    child.status = status
+                    child.pause_reason = "wall"
+                    child.report = summary
+                    child.save()
+        with self._cond:
+            outcome: dict[str, Any] = {
+                "status": status,
+                "saved": saved,
+                "steps": steps,
+                "summary": summary,
+            }
+            if task_id:
+                outcome["task_id"] = task_id
+            self._deadline_outcomes[part_id] = outcome
+            if not self._closed:
+                now = self._clock()
+                row = self._board["parts"].get(part_id)
+                if isinstance(row, dict) and row.get("status") not in TERMINAL_STATUSES:
+                    row["status"] = status
+                    row["waiting_for"] = None
+                    row["run_id"] = None
+                    row["saved"] = saved
+                    row["steps"] = steps
+                    if task_id:
+                        row["task_id"] = clean_text(task_id, 120, scrub=self._secrets) or None
+                    row["detail"] = clean_text(summary, MAX_DETAIL_CHARS, scrub=self._secrets)
+                    row["updated_at"] = round(now, 3)
+                for r in self._board["recruits"]:
+                    if r.get("assigned_part_id") == part_id:
+                        r["status"] = status
+                _append_revision(
+                    self._board, now=now, part_id=part_id, op="wake", target=target_label,
+                    summary=f"{status}: deadline expired while waiting to reacquire capacity",
+                    scrub=self._secrets,
+                )
+                self._bump_substantive_locked(part_id)
+                _enforce_bounds(self._board)
+            self._check_deadlock_locked()
+            self._cond.notify_all()
+            self._changed.set()
+        self._persist()
+        raise WaitDeadline(f"part {part_id} deadline expired while waiting to reacquire capacity")
 
     def _op_retire(self, part_id: str, args: dict[str, Any]) -> dict[str, Any]:
         detail = clean_text(args.get("detail") or args.get("summary"), MAX_DETAIL_CHARS, scrub=self._secrets)

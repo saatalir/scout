@@ -1489,6 +1489,7 @@ class SignUp(signin.SignIn):
         async def go():
             f = signin.Field(k=b.k, type="checkbox", autocomplete="", names=b.names, form=b.form, frame=b.frame)
             h, _ = await self._checked(f, button, secret_step=True)
+            self._check_input()
             await h.check(timeout=signin.FILL_TIMEOUT_MS)
         try:
             self.r.run(go(), timeout=30)

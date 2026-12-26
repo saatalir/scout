@@ -19,7 +19,7 @@ def test_multibyte_board_stays_bounded_without_releasing_work():
         parts = [Part(n + 1, str(n) + text) for n in range(team.MAX_PARTS)]
         session = team.TeamSession(state, parts, parallel=4, persist=store)
         workers = [session.worker_handle(session.next_to_start()) for _ in range(4)]
-        targets = [str(i) + text[:116] for i in range(team.MAX_ACTIVE_CLAIMS)]
+        targets = [str(i) + text[:45] for i in range(team.MAX_ACTIVE_CLAIMS)]
         for i, key in enumerate(targets):
             assert workers[i % 4].call(dict(action="claim", target=key, label=text))["claimed"]
         for i in range(6):

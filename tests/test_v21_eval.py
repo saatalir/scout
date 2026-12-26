@@ -251,3 +251,16 @@ def test_six_long_replies_do_not_hide_missing_records(tmp_path):
     folder.mkdir()
     (folder / "task.json").write_text(json.dumps({"id": ids[-1], "state": {"parent": "sample"}, "steps": []}))
     assert "Partial observations" not in " ".join(pt._team_summary([outcome], 1, tmp_path))
+
+
+def test_invalid_worker_directory_cannot_count_as_a_child(tmp_path):
+    parent = tmp_path / "tasks" / "sample"
+    child = parent.parent / "  "
+    parent.mkdir(parents=True)
+    child.mkdir()
+    content = {"id": "sample", "state": {"team_mode": True},
+               "steps": [{"tool": "research_subtasks", "ok": True, "summary": '{"parts":[]}'}]}
+    (parent / "task.json").write_text(json.dumps(content))
+    (child / "task.json").write_text(json.dumps({"id": child.name, "state": {"parent": "sample"}, "steps": []}))
+    summary = " ".join(pt._team_summary([pt.Outcome("sample", 4, record=str(parent))], 1, tmp_path))
+    assert "Child records **0**" in summary and "Partial observations" in summary

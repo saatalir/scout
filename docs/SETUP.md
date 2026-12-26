@@ -1520,7 +1520,11 @@ of a field or an editable area inside a label) and a button's own caption (an im
 With `SCOUT_AUTO_APPROVE_DOMAINS`, an auto approval needs both the page and the site the form submits to on the
 list (for the vision tools too). `request_approval` names the page the browser is on now (not on the desktop). Every decision is in the record
 (`state.approvals`: the action, the URL, approved or not, by whom, the class) and logged as a `request_approval`
-step. `SCOUT_AUTO_APPROVE_PAYMENTS` is retired: when it is still set, `run` and `resume` print a note.
+step. Scout checks the remaining budget and stop requests again before sending input. If time runs out while
+you answer or Scout checks the screen, your answer stays in the record and the tool reports why it stopped.
+An approval alone does not establish that the action ran.
+
+`SCOUT_AUTO_APPROVE_PAYMENTS` is retired: when it is still set, `run` and `resume` print a note.
 A record made before Version 2 stored these values has none: `--tor`/`--no-tor` and `--approvals` on `resume` then
 set them, but only when the run starts, so a run that is refused or skipped fixes nothing. Such a task with no Tor
 choice is always skipped by `resume --unattended`: run it once by hand, and Scout asks the Tor question (or takes

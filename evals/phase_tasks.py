@@ -740,6 +740,7 @@ def _team_summary(ran: list[Outcome], repeats: int, out_dir: Path) -> list[str]:
     """Observations only. Inspect the runner's own repeat folders, never open a path from a record."""
     from scout.agent import SUB_STEPS
     from scout.deferred import snapshot_count
+    from scout.schedule import TASK_ID_RE
 
     if not ran:
         return ["No tasks ran. Team observations unavailable.", ""]
@@ -757,7 +758,7 @@ def _team_summary(ran: list[Outcome], repeats: int, out_dir: Path) -> list[str]:
         for folder in folders:
             path = folder / "task.json"
             try:
-                if folder.is_symlink() or path.is_symlink() or not path.is_file():
+                if not TASK_ID_RE.fullmatch(folder.name) or folder.is_symlink() or path.is_symlink() or not path.is_file():
                     unreadable += 1
                     continue
                 raw = json.loads(path.read_text())

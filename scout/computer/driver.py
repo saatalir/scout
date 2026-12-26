@@ -23,6 +23,7 @@ import dataclasses
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
+from .. import input_guard
 from ..approvals import ApprovalPolicy
 from . import commands as c
 from . import events as ev
@@ -174,7 +175,12 @@ class Driver:
 
         def before(cmd: c.Command) -> "LineResult | c.Command | None":
             # Replay and target resolution can refuse a line before the gate sees it.
-            result = prepare(cmd)
+            try:
+                input_guard.check()
+                result = prepare(cmd)
+            except input_guard.Stopped as e:
+                self.executor.stop.set()
+                result = LineResult(cmd.line, cmd.shown(), "stopped", str(e))
             if isinstance(result, LineResult) and self.executor.held.buttons:
                 state["refused_held"] = True
             return result
@@ -218,6 +224,7 @@ class Driver:
             asked: list[bool] = []
 
             def ask(summary: str) -> bool:
+                input_guard.check()
                 if self.executor.stop.is_set():
                     return False
                 started = clock()
@@ -243,11 +250,16 @@ class Driver:
                     return LineResult(cmd.line, cmd.shown(), "refused", RECONNECTED)
             ruling = self.gate.decide(cmd, state["situation"], self.policy, held=state["held"],
                                       ask_human=ask, on_denial=self.on_denial, review=review if self.review else None)
+            # Keep the actual decision if the wait or the fresh screen read
+            # used up the task. The line result separately reports no input.
+            rulings.append(ruling)
             if ruling.runs and (asked or reviewed):
+                input_guard.check()
                 now = self.read(mapping, source)
                 current_pixels = None
                 if self.check_screen:
                     now, current_pixels = self.check_screen(now)
+                input_guard.check()
                 if ((reviewed and (now != state["situation"] or current_pixels != pixels))
                         or not self.gate.unchanged(cmd, state["situation"], now, state["held"])):
                     ruling = Ruling(ruling.verdict, False, f"refused: {CHANGED_WHILE_WAITING}")
@@ -260,7 +272,7 @@ class Driver:
                     ruling = Ruling(ruling.verdict, False, f"refused: {NOWHERE_TO_LET_GO}")
                 elif not held.buttons:
                     state["spare"], state["down"] = spot, state["situation"].at_screen(held.pointer)
-            rulings.append(ruling)
+            rulings[-1] = ruling
             if not ruling.runs:
                 return LineResult(cmd.line, cmd.shown(), "refused", ruling.how)
             if pin is not None:
@@ -268,6 +280,8 @@ class Driver:
             return replaced
 
         def after(cmd: c.Command, result: LineResult) -> None:
+            if result.status == "stopped" and self.executor.held.buttons:
+                state["refused_held"] = True
             if pin is not None:
                 pin(None)
             self.gate.ran(cmd, state["situation"], state["held"], ok=result.status in ("done", "no-input"))

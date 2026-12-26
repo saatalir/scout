@@ -156,12 +156,15 @@ def test_existing_url_reconciles_file_request_only_if_attachment_exists(monkeypa
         assert scout.call(object(), tool, args)["already_in_library"]
         assert deferred.has_any(rec.state)
     stored["file"] = "file.pdf"
-    assert scout.call(object(), tool, args)["already_in_library"]
+    absent = scout.call(object(), tool, args)
+    assert absent["already_in_library"] and not absent["has_file"] and "missing" in absent["error"]
+    assert "objective is done" not in absent["note"]
     assert deferred.has_any(rec.state)
     folder = agent.library_dir()
     folder.mkdir(exist_ok=True, parents=True)
     (folder / "file.pdf").write_bytes(b"fixture")
-    assert scout.call(object(), tool, args)["already_in_library"]
+    present = scout.call(object(), tool, args)
+    assert present["already_in_library"] and present["has_file"] and "objective is done" in present["note"]
     assert not deferred.has_any(rec.state)
 
 
@@ -202,7 +205,8 @@ def test_malformed_desktop_routine_cannot_leak_through_an_earlier_checkpoint(mon
         assert "private-token" not in data and "private-extra" not in data
 
 
-def test_finish_checkpoint_and_repaired_replies_preserve_call_order(monkeypatch):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_finish_checkpoint_and_repaired_replies_preserve_call_order(monkeypatch, legacy):
     rec = TaskRecord.create("Catalog", tor=False)
     batch = [filing(1), call("finish", report="Finished catalog."), filing(2)]
     checkpoints = []
@@ -224,11 +228,18 @@ def test_finish_checkpoint_and_repaired_replies_preserve_call_order(monkeypatch)
     assert block[1]["content"] == "ok" and block[2]["content"].startswith("NOT RUN")
     # Also recover snapshots that have an audited step but no matching tool reply.
     saved.messages.pop(turn + 2)
+    if legacy:
+        saved.steps[-1].call_id = None
+        saved.messages.pop(turn + 2)
+        saved.save()
+        saved = TaskRecord.load(saved.id)
     Scout(saved, llm=FakeLLM([]), client_factory=mock_client, verify=False)._repair_transcript()
     repaired = saved.messages[turn + 1:turn + 4]
     assert [r["tool_call_id"] for r in repaired] == [c.id for c in batch]
     assert "Finished catalog." in repaired[1]["content"] and "NOT RUN" not in repaired[1]["content"]
-    assert block[0] == repaired[0] and block[2] == repaired[2]
+    assert block[0] == repaired[0] and repaired[2]["content"].startswith("NOT RUN")
+    if not legacy:
+        assert block[2] == repaired[2]
 
 
 def test_cached_metadata_requires_a_real_attachment_to_close_a_file_request(tmp_path):
@@ -264,3 +275,34 @@ def test_linked_identifiers_coalesce_and_repeat_overflow_is_counted_once():
         deferred.record(state, "save_to_library", {"title": "Another paper"}, limit=1)
     assert deferred.counts(state) == (1, 1)
     assert "Another paper" not in json.dumps(state)
+
+
+def test_common_arxiv_id_does_not_merge_conflicting_dois():
+    state = {}
+    common = {"arxiv": "2401.12345"}
+    first = {**common, "doi": "10.1234/first"}
+    second = {**common, "doi": "10.1234/second"}
+    deferred.record(state, "save_to_library", first)
+    deferred.record(state, "download_file", second)
+    deferred.record(state, "save_to_library", common)
+    a, b = deferred.entries(state)
+    assert not deferred.needs_file(a) and deferred.needs_file(b)
+    assert deferred.mark_filed(state, **first, has_file=True) == 1
+    assert deferred.entries(state) == [b]
+
+
+def test_enriched_overflow_deduplicates_across_reload_and_siblings():
+    first = {"arxiv": "2401.12345"}
+    second = {**first, "doi": "10.1234/paper"}
+    state, child = {}, {}
+    for bucket, ids in ((state, first), (child, second)):
+        deferred.record(bucket, "save_to_library", {"title": "Original"}, limit=1)
+        deferred.record(bucket, "download_file", ids, limit=1)
+    state = json.loads(json.dumps(state))
+    deferred.record(state, "download_file", second, limit=1)
+    assert deferred.counts(state) == (1, 1)
+    deferred.merge(state, child, limit=1)
+    assert deferred.counts(state) == (1, 1)
+    deferred.record(state, "download_file", {"doi": "10.1234/paper"}, limit=1)
+    assert deferred.counts(state) == (1, 1)
+    assert first["arxiv"] not in json.dumps(state) and second["doi"] not in json.dumps(state)

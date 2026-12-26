@@ -50,6 +50,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable
 
+from .. import input_guard
 from . import commands as c
 from . import events as ev
 from . import keys as keytable
@@ -381,6 +382,11 @@ class Executor:
         return self._deadline - self.clock()
 
     def _budget(self, what: str) -> float:
+        # Recheck at each backend call, including after a blocking element or
+        # focus read. Cleanup uses RELEASE_TIMEOUT independently of this guard.
+        if why := input_guard.problem():
+            self.stop.set()
+            raise _Abort("stopped", why)
         if self.stop.is_set():
             raise _Abort("stopped", "the run was stopped")
         left = self._remaining()

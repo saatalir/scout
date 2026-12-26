@@ -327,17 +327,31 @@ def _read_bucket(state: dict[str, Any] | None) -> tuple[list[dict[str, Any]], in
     return items, dropped
 
 
-def _recent_drops(state: dict | None) -> list[str]:
-    """Remember a bounded window of overflow identities, never the dropped arguments."""
+def _recent_drops(state: dict | None) -> list[dict[str, str]]:
+    """One bounded set of hashed identifiers per overflow item. Never retain its arguments."""
     bucket = state.get(STATE_KEY) if isinstance(state, dict) else None
     raw = bucket.get("recent_drops") if isinstance(bucket, dict) else None
     if not isinstance(raw, list):
         return []
-    return [v for v in raw[-MAX_CANDIDATES:] if isinstance(v, str) and re.fullmatch(r"[a-f0-9]{24}", v)]
+    recent = []
+    for row in raw[-MAX_CANDIDATES:]:
+        if isinstance(row, dict):
+            clean = {k: v for k, v in row.items() if k in ("doi", "arxiv", "title")
+                     and isinstance(v, str) and re.fullmatch(r"[a-f0-9]{24}", v)}
+            if clean:
+                recent.append(clean)
+    return recent
+
+
+def _fingerprint(entry: dict[str, Any]) -> dict[str, str]:
+    keys = {k: entry[k] for k in ("doi", "arxiv") if entry.get(k)}
+    if not keys:
+        keys = {"title": _norm_title(entry.get("title")) or entry.get("title", "")}
+    return {k: hashlib.sha256(value.encode()).hexdigest()[:24] for k, value in keys.items()}
 
 
 def _store(state: dict[str, Any], items: list[dict[str, Any]], dropped: int,
-           recent: list[str] | None = None) -> dict[str, Any] | None:
+           recent: list[dict[str, str]] | None = None) -> dict[str, Any] | None:
     if not items and dropped <= 0:
         state.pop(STATE_KEY, None)
         return None
@@ -348,27 +362,48 @@ def _store(state: dict[str, Any], items: list[dict[str, Any]], dropped: int,
     return bucket
 
 
-def _add_entry(items: list[dict[str, Any]], dropped: int, entry: dict[str, Any], *,
-               limit: int, recent: list[str]) -> tuple[str, int]:
-    """One new item can link a DOI-only record and an arXiv-only record."""
-    matches = [i for i, existing in enumerate(items) if _matches(existing, entry)]
+def _combine(items: list[dict], entry: dict) -> int:
+    """Combine compatible rows and return the number of identities folded into the result.
+
+    Compare against the enriched identity at each step. An arXiv-only observation must
+    never bridge two distinct DOIs or transfer the second one's attachment request.
+    """
+    combined = entry.copy()
+    matches = []
+    for i, existing in enumerate(items):
+        if not _matches(existing, combined):
+            continue
+        matches.append(i)
+        for field in ("title", "doi", "arxiv", "kind", "source"):
+            if existing.get(field):
+                combined[field] = existing[field]
+        if needs_file(existing):
+            combined["needs_file"] = True
     if matches:
-        existing = items[matches[0]]
-        for other in [entry, *(items.pop(i) for i in reversed(matches[1:]))]:
-            for field in ("title", "doi", "arxiv", "kind", "source"):
-                if not existing.get(field) and other.get(field):
-                    existing[field] = other[field]
-            if needs_file(other):
-                existing["needs_file"] = True
+        first = items[matches[0]]
+        for k, v in combined.items():
+            first.setdefault(k, v)
+        if needs_file(combined) or needs_file(entry):
+            first["needs_file"] = True
+        for i in reversed(matches[1:]):
+            items.pop(i)
+    return len(matches)
+
+
+def _track_drop(recent: list[dict[str, str]], row: dict[str, str]) -> int:
+    matches = _combine(recent, row)
+    if not matches:
+        recent.append(row)
+        del recent[:-MAX_CANDIDATES]
+    return 1 - matches
+
+
+def _add_entry(items: list[dict[str, Any]], dropped: int, entry: dict[str, Any], *,
+               limit: int, recent: list[dict[str, str]]) -> tuple[str, int]:
+    if _combine(items, entry):
         return "merged", dropped
     if len(items) >= limit:
-        key = entry.get("doi") or entry.get("arxiv") or _norm_title(entry.get("title"))
-        fingerprint = hashlib.sha256(key.encode()).hexdigest()[:24]
-        if fingerprint not in recent:
-            recent.append(fingerprint)
-            del recent[:-MAX_CANDIDATES]
-            dropped += 1
-        return "dropped", dropped
+        return "dropped", max(1, dropped + _track_drop(recent, _fingerprint(entry)))
     items.append(entry)
     return "kept", dropped
 
@@ -488,7 +523,7 @@ def record_outcome(
     Returns `(status, entry)` where `status` is one of:
     - `"kept"`: newly appended within `limit`
     - `"merged"`: matched/enriched an existing deferred candidate
-    - `"dropped"`: distinct candidate discarded because `limit` was reached (`dropped` incremented)
+    - `"dropped"`: candidate did not fit. Only a new overflow identity increments `dropped`
     - `"already-filed"`: already satisfied by an entry in `filed` (respecting `needs_file`)
     - `"none"`: ineligible tool, non-dict args, or no surviving safe metadata
     """
@@ -536,15 +571,17 @@ def _merge_into(
     limit: int = MAX_CANDIDATES,
     scrub: Callable[[str], str] | None = None,
     child_source: str | None = None,
-    child_recent: list[str],
+    child_recent: list[dict[str, str]],
 ) -> dict[str, Any] | None:
     parent_raw, parent_dropped = _read_bucket(parent_state)
     if not parent_raw and not parent_dropped and not child_items and not child_dropped:
         return None
     items: list[dict[str, Any]] = []
     recent = _recent_drops(parent_state)
-    dropped = parent_dropped + child_dropped - min(child_dropped, len(set(child_recent) & set(recent)))
-    recent = list(dict.fromkeys(recent + child_recent))[-MAX_CANDIDATES:]
+    dropped = parent_dropped + max(0, child_dropped - len(child_recent))
+    for row in child_recent:
+        dropped += _track_drop(recent, row)
+    dropped = max(dropped, len(recent))
     for existing in parent_raw:
         clean = _sanitize_stored(existing, scrub=scrub)
         if clean is not None:
