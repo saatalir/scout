@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 import yaml
@@ -86,10 +88,69 @@ def test_read_only_even_without_an_inbox_or_with_writer_recovery_pending(capsys)
     assert not root.exists()
     library.save_item(library.Item("example"), task_id="a")
     (root / ".scout-lock").unlink()
+    assert len(library_manifest()["items"]) == 1
+    assert not (root / library.LOCK).exists()
     (root / library.PENDING).write_text("interrupted")
     before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
     assert library_manifest()["issues"] == [{"line": None, "reason": "pending_write"}]
     assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+def test_scan_never_includes_a_rolled_back_append(monkeypatch):
+    from scout import manifest
+    library.save_item(library.Item("original"), task_id="a")
+    start, flushed, release = Event(), Event(), Event()
+    original_item, fsync = manifest._item, os.fsync
+    index = (library.library_path() / library.INDEX).stat()
+
+    def fail_index(fd):
+        if not os.path.samestat(index, os.fstat(fd)):
+            return fsync(fd)
+        flushed.set()
+        assert release.wait(5)
+        raise OSError("failed after flush")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        def during_scan(root, entry, line):
+            if line == 1:
+                # The writer must be able to start during attachment inspection.
+                start.set()
+                assert flushed.wait(5)
+            return original_item(root, entry, line)
+
+        def append():
+            assert start.wait(5)
+            library.save_item(library.Item("uncommitted"), task_id="b")
+
+        monkeypatch.setattr(os, "fsync", fail_index)
+        monkeypatch.setattr(manifest, "_item", during_scan)
+        writer = pool.submit(append)
+        try:
+            result = library_manifest()
+            assert [r["line"] for r in result["items"]] == [1] and not result["issues"]
+            busy = library_manifest()
+            assert busy["items"] == [] and busy["issues"] == [{"line": None, "reason": "pending_write"}]
+        finally:
+            release.set()
+        with pytest.raises(OSError, match="failed after flush"):
+            writer.result()
+    monkeypatch.setattr(manifest, "_item", original_item)
+    assert library_manifest() == result
+
+
+@pytest.mark.parametrize("changes", [
+    {"flags": False}, {"flags": [""]}, {"flags": [123]}, {"checks": {}},
+    {"checks": {"title": "unstated"}}, {"checks": {"title": "confirmed"}, "source_class": "web"},
+    {"confidence": "medium", "checks": {"title": "disagrees"}},
+])
+def test_inconsistent_proof_is_never_exported_as_reliable(tmp_path, changes):
+    md, file = _file_item(tmp_path)
+    data = {"sha256": library.sha256_file(file), "confidence": "high", "checks": {"doi": "confirmed"}}
+    assert library.record_proof(md, data)
+    assert library_manifest()["items"][0]["attachment"]["proof"]["confidence"] == "high"
+    assert library.record_proof(md, {**data, **changes})
+    result = library_manifest()
+    assert result["items"] == [] and result["issues"] == [{"line": 1, "reason": "invalid_proof"}]
 
 
 @pytest.mark.parametrize("target", ["root", "index", "folder", "markdown", "attachment"])

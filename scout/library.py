@@ -42,6 +42,7 @@ from .config import ROOT
 from .resilience import begin_commit
 
 INDEX = ".scout-index.jsonl"
+LOCK = ".scout-lock"
 _SAVE_LOCK = threading.Lock()         # sub-agents save in parallel: dedup check + write must be one step
 VIDEO_HOSTS = ("youtube.com", "youtu.be", "vimeo.com")
 AUDIO_EXT = (".mp3", ".m4a", ".wav", ".ogg", ".flac")
@@ -181,7 +182,7 @@ def _exclusive(lib: Path):
     if not _SAVE_LOCK.acquire(timeout=LOCK_SECONDS):
         raise TimeoutError(message)
     try:
-        with open(lib / ".scout-lock", "a") as lock:
+        with open(lib / LOCK, "a") as lock:
             while True:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

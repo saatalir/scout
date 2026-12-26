@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import re
 import stat
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import yaml
@@ -57,6 +58,35 @@ def _file(parent: int, name: str):
         yield stream
 
 
+def _exists(root: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=root, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _snapshot(root: int) -> list[bytes]:
+    """Copy the index under the writer's lock. Never block a writer while hashing files."""
+    with ExitStack() as stack:
+        locked = _exists(root, library.LOCK)
+        if locked:
+            lock = stack.enter_context(_file(root, library.LOCK))
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise _Invalid("pending_write") from None
+        if _exists(root, library.PENDING):
+            raise _Invalid("pending_write")
+        with _file(root, library.INDEX) as index:
+            rows = index.readlines()
+        # A copied or legacy inbox may have no lock. A first writer creates it
+        # before touching the index and leaves it in place.
+        if not locked and _exists(root, library.LOCK):
+            raise _Invalid("pending_write")
+        return rows
+
+
 def _metadata(folder: int, name: str) -> dict:
     with _file(folder, name) as stream:
         header = stream.read(MAX_HEADER).split(b"\n---\n", 1)
@@ -84,7 +114,18 @@ def _proof(data, digest: str) -> dict | None:
     allowed = (proof.CONFIRMED, proof.DISAGREES, proof.UNSTATED, proof.UNREADABLE, proof.UNRESOLVED)
     if any(v not in allowed for v in checks.values()) or set(checks) - {c.name for c in proof.CHECKS}:
         raise _Invalid("invalid_proof")
-    flagged = bool(data.get("flags")) or any(v in proof.FLAGGED for v in checks.values())
+    flags = data.get("flags", [])
+    if not isinstance(flags, list) or not all(isinstance(s, str) and s.strip() for s in flags):
+        raise _Invalid("invalid_proof")
+    if proof.DISAGREES in checks.values() and level != "low":
+        raise _Invalid("invalid_proof")
+    if level == "high":
+        identified = any(c.identifies and c.name in checks for c in proof.CHECKS)
+        trusted = any(c.trusted and c.name == data.get("source_class") for c in proof.SOURCE_CLASSES)
+        if (not checks or any(v != proof.CONFIRMED for v in checks.values())
+                or not (identified or trusted or data.get("published_hash") is True)):
+            raise _Invalid("invalid_proof")
+    flagged = level == "low" or bool(flags) or any(v in proof.FLAGGED for v in checks.values())
     return {"confidence": level, "checks": checks, "flagged": flagged}
 
 
@@ -142,15 +183,8 @@ def library_manifest(inbox: Path | None = None, *, task_id: str | None = None) -
     """
     items, issues, seen = [], [], set()
     try:
-        with _directory(inbox if inbox is not None else library.library_path()) as root, \
-                _file(root, library.INDEX) as index:
-            try:
-                os.stat(library.PENDING, dir_fd=root, follow_symlinks=False)
-            except FileNotFoundError:
-                pass
-            else:
-                issues.append({"line": None, "reason": "pending_write"})
-            for line, raw in enumerate(index, 1):
+        with _directory(inbox if inbox is not None else library.library_path()) as root:
+            for line, raw in enumerate(_snapshot(root), 1):
                 if not raw.strip():
                     continue
                 try:
@@ -170,6 +204,8 @@ def library_manifest(inbox: Path | None = None, *, task_id: str | None = None) -
                     issues.append({"line": line, "reason": "missing_or_unsafe_item"})
                 except (ValueError, TypeError, RecursionError, OverflowError):
                     issues.append({"line": line, "reason": "invalid_data"})
-    except (OSError, _Invalid):
+    except _Invalid as exc:
+        issues.append({"line": None, "reason": str(exc)})
+    except OSError:
         issues.append({"line": None, "reason": "missing_or_unsafe_index"})
     return {"version": VERSION, "items": items, "issues": issues}

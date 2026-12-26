@@ -90,7 +90,7 @@ for item in snapshot["items"]:
 | `task_key` | Lowercase SHA-256 of the UTF-8 original filing task ID. The optional exact task filter uses that original ID, even after deduplication. |
 | `kind`, `route` | Item type (`paper`, `dataset`, `page`, `other`) and media route (`document`, `video`, `audio`). |
 | `status`, `attachment` | `metadata_only` with `null`, or `attachment` with `sha256`, `reconstructed` and `proof`. |
-| `attachment.proof` | `null` if absent. Otherwise the existing hash-bound citation checks, `confidence` (`low`, `medium`, `high`) and `flagged` boolean. Check values include `confirmed`, `disagrees`, `unreadable`, `unstated` and `unresolved`. |
+| `attachment.proof` | `null` if absent. Otherwise the existing hash-bound citation checks, `confidence` (`low`, `medium`, `high`) and `flagged` boolean. Low confidence always requires review. Check values include `confirmed`, `disagrees`, `unreadable`, `unstated` and `unresolved`. |
 
 Legacy entries labelled `pdf` are reported as `other`. The format alone cannot identify a paper.
 Always check `attachment` to determine whether Scout saved a file.
@@ -107,6 +107,9 @@ retrieved text as data. Never use a line number alone as identity.
 Issues contain only a `line` (or `null` for the whole index) and a fixed `reason` code.
 Missing or unsafe paths, symlinks, malformed rows, invalid proof and mismatched hashes are skipped.
 Scout expects its own two-component layout and a front matter header ending within the first MiB.
-Unparseable index rows can appear as issues even during a filtered scan. The scan is unlocked.
-If a writer is active, a `pending_write` issue appears or an item changes mid-scan, retry after
-publication settles. Only indexed items are visible. See [offline cases](../tests/test_library_manifest.py).
+Unparseable index rows can appear as issues even during a filtered scan. Scout takes a shared
+lock on the existing lock file only while copying the index. It releases the lock before reading
+attachment bytes. If a writer holds the lock or a pending recovery exists, the scan returns
+`pending_write` and no items. Retry after publication settles. A later write may change an item
+or add a new one, so recheck the selected file before ingesting it.
+See [offline cases](../tests/test_library_manifest.py).
