@@ -1447,6 +1447,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"\nRefused by safety gates ({len(r.denial_hints)}):")
             print("\n".join(for_show(r.denial_hints)))
         _show_ledger(r)                                    # V2 N4, N6
+        from .deferred import for_show as deferred_lines
+        deferred_out = deferred_lines(r.state)             # V2.1: unfiled candidates skipped at a budget stop
+        if deferred_out:
+            print("\n" + "\n".join(deferred_out))
         from .progress import for_show as progress_lines
         guard = progress_lines(r.state)                    # V2 N12: stale steps and the guard's actions
         if guard:

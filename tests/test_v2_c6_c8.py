@@ -439,16 +439,13 @@ def test_computer_act_is_offered_only_while_a_desktop_is_open():
     desk = Desk(NEW)
     s, model, _ = scout([[call("desktop_open", url="https://example.org/app")], [call("desktop_close")],
                          [call("finish", report="[done]")]], [desk])
-    offered = []
-    real = s._offered
-
-    def spy():
-        tools = real()
-        offered.append("computer_act" in [t["function"]["name"] for t in tools])
-        return tools
-    s._offered = spy
-    s.run()
-    assert offered[::2][:3] == [False, True, False]                 # asked twice a turn (the call, the trace) and COMPUTER_TOOL["function"]["name"] == "computer_act"
+    # Observe the actual planner requests. Trace bookkeeping must not affect the assertion.
+    from unittest.mock import patch
+    with patch.object(model, "chat", wraps=model.chat) as chat:
+        s.run()
+    exposed = [c.kwargs["tools"] for c in chat.call_args_list if c.kwargs.get("tools")]
+    desktop_tools = [[t for t in tools if t["function"]["name"] == "computer_act"] for tools in exposed]
+    assert desktop_tools == [[], [COMPUTER_TOOL], []]
 
 
 def test_without_the_desktop_helper_the_vision_tools_act_there_as_before():

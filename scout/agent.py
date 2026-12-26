@@ -19,7 +19,7 @@ import os
 import re
 import threading
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
@@ -46,6 +46,7 @@ from .tools import academic, research, web
 from .tools.registry import Reader, register, schema as _tool
 from .tools.research import PAPER_FALLBACK, PURPOSE
 from .tools import fetch as fetching, locations
+from . import deferred
 from . import leads
 from . import engine as engines
 from . import models as model_picking
@@ -339,6 +340,13 @@ class ModelUnavailable(RuntimeError):
     """The model did not answer after patient retries; the task is paused, not failed."""
 
 
+@dataclass(frozen=True)
+class _NotDispatched:
+    """The budget ran out before execution. Only the planner thread closes the batch."""
+    kind: str
+    why: str
+
+
 def _timed_out(e: BaseException) -> bool:
     """A model call that hit its time limit (slow, not unreachable)."""
     import openai
@@ -502,6 +510,8 @@ class Scout:
         self._computer: computer_loop.ComputerSession | None = None
         self._sees: dict[tuple, bool] = {}             # (role, model): whether it reads images (once a run each)
         self._pending_frames: list[dict] = []           # frame messages to add after this turn's tool results
+        self._pending_nudges: list[dict] = []           # V2.1: nudges buffered until all tool replies are appended
+        self._defer_nudges = False
         self._desktop_losses = 0
         self._desktop_kept = False                      # left running for a person (a hand-off)
         self._desktop_worker = threading.Lock()
@@ -531,6 +541,7 @@ class Scout:
         self._stop_watch: stopping.Watcher | None = None
         self._tool_now: str | None = None        # Q8: the tool being run, for the denial hints its gates record
         self._hints_shown = False                # Q8: the record's hints are shown once per run
+        self._deferred_shown = False             # V2.1: unfiled deferred candidates are shown once per run
         st = self.rec.state
         st.setdefault("calls", {})              # signature -> times called
         st.setdefault("fail_streak", 0)
@@ -714,6 +725,7 @@ class Scout:
             with self._files_lock:
                 leads.filed(self.rec, urls=[a.get("url"), a.get("source_url"), d.url if d else None, asked],
                             doi=a.get("doi"), arxiv=a.get("arxiv"), item=md.name)
+                deferred.mark_filed(self.rec.state, title=a.get("title"), doi=a.get("doi"), arxiv=a.get("arxiv"))
                 used = leads.route_used(self.rec, [d.url], worked=True) if d is not None and d.url else None
                 if used:                                   # N6: the route the file came by, for its outcome
                     self.rec.state.setdefault("item_routes", {})[md.name] = used
@@ -837,6 +849,9 @@ class Scout:
                 resilience.committed(result)
             return {**result, **self._proof(md, a, file, download)}
         healed = self._missing_proof(md, a, self.downloads[dp]) if file is not None else {}
+        with self._files_lock:
+            deferred.mark_filed(self.rec.state, title=meta.get("title") or a.get("title"),
+                                doi=meta.get("doi") or a.get("doi"), arxiv=meta.get("arxiv") or a.get("arxiv"))
         return {"saved": False, "already_in_library": True, "item": md.name, "has_file": bool(meta.get("file")),
                 "note": DONE_NOTE, **healed}
 
@@ -1711,9 +1726,15 @@ class Scout:
         self.rec.pending_approval = summary
         self.rec.save()
         try:
+            if self._budget_exhausted() or self._run_over():
+                return False
             return bool(self.ask_approval(summary))
         finally:
             self.rec.pending_approval = None
+            # Keep the person's actual answer in the desktop audit, but stop the
+            # executor before it posts any input if the wait used up the task.
+            if self._budget_exhausted() or self._run_over():
+                self._halt_desktop_turn()
 
     def _publish_computer(self, result: dict, session: Any, first: Any) -> dict:
         self._computer = session
@@ -1915,6 +1936,13 @@ class Scout:
         """The approval gate of click_submit, the vision tools and the playbooks' submit step (through
         click_submit): decided here and logged as its own step, before the action. The tools pass an Action with
         what they know (the element's names, the form's facts); a plain summary is an Action with nothing more."""
+        # Every internal decision costs a step in addition to the tool still
+        # in flight. A playbook or a sign-in may come through here repeatedly.
+        if self._used() + 2 > self.max_steps:
+            self.notify("approval refused: the approval and its enclosing action need two steps")
+            return False
+        if self.deadline.expired or self._run_over() or not resilience.tool_remaining():
+            return False
         if isinstance(action, str):
             action = Action(summary=action)
         # The site is the browser's page only while the browser is the screen: on the desktop there is no URL, so
@@ -1925,10 +1953,22 @@ class Scout:
         # S3: what the person is asked and what is recorded never carries a secret sign_in used
         action = replace(action, url=url, summary=self._secrets.scrub(action.summary))
         out = self._approval({"action_summary": action.summary}, url=url, action=action)
+        if isinstance(out, _NotDispatched):
+            return False
+        # A timed-out worker may return after its caller already logged the
+        # outer tool. Never spend another step on behalf of an abandoned turn.
+        if self._used() + 2 > self.max_steps or self._run_over() or not resilience.tool_remaining():
+            return False
         self.rec.log("request_approval", {"action_summary": action.summary, "url": url}, True,
                      f"{out['decision']} ({out['by']}; {out['class']})")
         self.notify(f"approval for {action.summary!r}: {out['decision']} ({out['by']}; {out['class']})")
-        return out["decision"] == "approved"
+        # The answer remains on the record even when it came too late to act.
+        if out["decision"] != "approved" or self._run_over() or not resilience.tool_remaining():
+            return False
+        if self._budget_exhausted():
+            self.notify("approval recorded, but the budget expired before the action could run")
+            return False
+        return True
 
     def _browser_page_url(self) -> str | None:
         """The page the browser is on now (R11): the live page while it is open, else the last page read; None
@@ -1965,6 +2005,13 @@ class Scout:
         self._hints_shown = True
         self._nudge(hints.render(self.rec.denial_hints))
 
+    def _show_deferred(self) -> None:
+        """V2.1: once per run, tell the planner about deferred unfiled candidates as untrusted data (no auto replay)."""
+        if self._deferred_shown or not deferred.has_any(self.rec.state):
+            return
+        self._deferred_shown = True
+        self._nudge(deferred.for_model(self.rec.state))
+
     def _approval(self, a: dict, url: str | None = None, action: Action | None = None) -> Any:
         """S4: what the action is (scout.approvals.ACTION_CLASSES) and the task's approval mode decide: no approval
         needed, the person, Scout itself within limits (auto), or no one (deny). Every decision is recorded with
@@ -1973,8 +2020,14 @@ class Scout:
         action = action or Action(summary=summary, url=url)
         # S3: what is recorded is scrubbed of the secrets sign_in used (the decision still judges the real URL)
         summary, shown_url = self._secrets.scrub(summary), self._secrets.scrub(url)
+        # Reading the live URL and saving the pending question can both block.
+        if hit := self._budget_exhausted():
+            return _NotDispatched(*hit)
         self.rec.pending_approval = summary
         self.rec.save()
+        if hit := self._budget_exhausted():
+            self.rec.pending_approval = None
+            return _NotDispatched(*hit)
         d = self.approvals.decide(action, url, self.ask_approval)
         self.rec.pending_approval = None
         self.rec.state.setdefault("approvals", []).append({"action": summary, "url": shown_url,
@@ -2056,11 +2109,17 @@ class Scout:
             with part.lock:
                 if part.stop.is_set():
                     break
-                child = TaskRecord.create(objective + attempt_note, routes=self.rec.routes)
+                previous = child
+                child = TaskRecord.new(objective + attempt_note, routes=self.rec.routes)
                 self._share_routes(child)
                 child.state["parent"] = self.rec.id
                 redact.share(child, self._secrets)     # S3: the part browses in this task's session
                 child.state["rigor"] = self.rigor
+                child.approvals = self.rec.approvals or self.approvals.mode
+                if previous is not None:
+                    # Only the last attempt is merged. Carry unfinished leads across the one permitted retry.
+                    deferred.merge(child.state, previous.state, scrub=self._secrets.scrub)
+                child.save()
                 part.child = child
                 liveness.write(child.dir)          # Q3: a sub-agent is live for as long as this process runs it
             part.touch()
@@ -2098,6 +2157,8 @@ class Scout:
             sufficiency.merge_searches(self.rec.state, child.state)
             hints.merge(child, self.rec)                 # Q8: a part's gate denials are the task's too
             leads.merge(child, self.rec)                 # N4: and its leads
+            deferred.merge(self.rec.state, child.state)  # V2.1: child's unfiled deferred candidates
+            deferred.prune_filed(self.rec.state, self.rec.files)
 
     def _merge_part(self, part: Part) -> dict:
         r = part.result
@@ -2358,10 +2419,15 @@ class Scout:
             t0 = time.perf_counter()
             self._engine.note_call(engines.CallStats())
             try:
+                effective_tools = tools if tools is not None else self._offered()
+                finish_only = final or (
+                    tools is not None and len(tools) == 1 and (tools[0].get("function") or {}).get("name") == "finish"
+                )
+                budget_note = None if finish_only else self._budget_note()
                 with model_picking.rebuilt_on_switch(self.llm):     # N10: a switch rebuilds the turn (below)
                     r = self.model_policy.call(
-                        self.llm.chat, "planner", self._prompt_messages(),
-                        tools=tools if tools is not None else self._offered(),
+                        self.llm.chat, "planner", self._prompt_messages(budget_note=budget_note),
+                        tools=effective_tools,
                         max_tokens=budget, max_retries=0, **({"tool_choice": tool_choice} if tool_choice else {}),
                         classify=_outage,
                         on_retry=self._on_outage_retry)
@@ -2420,7 +2486,7 @@ class Scout:
                         finish_reason=_finish_reason(r), prompt_tokens=getattr(r, "prompt_tokens", None),
                         completion_tokens=done, messages=len(self.rec.messages),
                         tools=[c.function.name for c in r.tool_calls], text_chars=len(r.text or ""),
-                        offered=len(tools if tools is not None else self._offered()))
+                        offered=len(effective_tools))
             self._progress()
             if not r.tool_calls and not (r.text or "").strip() and _finish_reason(r) == "length":
                 if not final and self.deadline.expired:
@@ -2452,26 +2518,35 @@ class Scout:
             tools = tools + [VPN_REGION_TOOL]
         return self._guard_offer(tools + [COMPUTER_TOOL] if self._computer is not None else tools)   # N12
 
-    def _prompt_messages(self) -> list[dict]:
+    def _prompt_messages(self, *, budget_note: str | None = None) -> list[dict]:
         """What the planner is sent: the record's messages, with the desktop's prompt section while one is open,
-        and the desktop's frames: the newest FRAMES_KEPT as images (when the planner reads them), older ones as one
+        an optional transient remaining-step note on regular turns (V2.1, never mutating the record), and the
+        desktop's frames: the newest FRAMES_KEPT as images (when the planner reads them), older ones as one
         line each saying what they showed (V2 C6). The record keeps only the frames' files and descriptions."""
         msgs = self.rec.messages
         noted = self._notes_message()                 # V2 C9: the person's notes for the app or site in front
         noted += self._route_notes_message()          # V2 N3: what earlier tasks learned about this run's hosts
         noted += self._api_recipes_message()          # V2 N11: recipes that worked for this run's sites
         frames = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("scout_frame")]
-        if not frames and self._computer is None:
+        if not frames and self._computer is None and not budget_note:
             return msgs + noted
         keep = set(frames[-computer_loop.FRAMES_KEPT:]) if frames and self._sees_images("planner") else set()
         out: list[dict] = []
+        note_placed = not budget_note
         for i, m in enumerate(msgs):
-            if i == 0 and self._computer is not None and m.get("role") == "system":
-                shot = self._computer.last.shot if self._computer.last is not None else None
-                m = {**m, "content": f"{m['content']}\n\n" + computer_prompt.section(
-                    getattr(self._computer.backend, "platform", "linux"), self._computer.coords,
-                    width=shot.width if shot else 0, height=shot.height if shot else 0,
-                    disposable=bool(getattr(self._computer.backend, "disposable", True)))}
+            if i == 0 and m.get("role") == "system":
+                additions = []
+                if self._computer is not None:
+                    shot = self._computer.last.shot if self._computer.last is not None else None
+                    additions.append(computer_prompt.section(
+                        getattr(self._computer.backend, "platform", "linux"), self._computer.coords,
+                        width=shot.width if shot else 0, height=shot.height if shot else 0,
+                        disposable=bool(getattr(self._computer.backend, "disposable", True))))
+                if budget_note:
+                    additions.append(budget_note)
+                    note_placed = True
+                if additions:
+                    m = {**m, "content": f"{m['content']}\n\n" + "\n\n".join(additions)}
             frame = m.get("scout_frame") if isinstance(m, dict) else None
             if frame:
                 parts = []
@@ -2489,6 +2564,8 @@ class Scout:
                     m = {"role": "user", "content": f"[Scout] An earlier frame was here and was removed to save "
                                                     f"room ({frame.get('what') or 'the desktop'})."}
             out.append(m)
+        if not note_placed and budget_note:
+            noted = [*noted, {"role": "user", "content": budget_note}]
         return out + noted
 
     def _where(self) -> "notes.Where":
@@ -2566,27 +2643,45 @@ class Scout:
     def _run_tool(self, limit: float | None, client: Any, name: str, args: dict) -> Any:
         """One tool call in its own thread, within `limit`; a stop is looked for while it runs (stop.CHECKS "tool").
         research_subtasks runs here, in this thread: it has its own budgets and checks (stop.CHECKS "sub-agents")."""
-        if name == "research_subtasks":
+        def dispatch():
+            # Check on the executing thread, after any queue or desktop setup.
+            if hit := self._budget_exhausted():
+                return _NotDispatched(*hit)
             return self.call(client, name, args)
+
+        if name == "research_subtasks":
+            return dispatch()
         end = time.monotonic() + limit if name == "api_query" and limit is not None else None
 
-
         def watched(fn):
+            started = False
+
             def invoke():
+                nonlocal started
+                started = True
                 token = api_recipes.DEADLINE.set(end)
                 try:
-                    return fn(client, name, args)
+                    return fn()
                 finally:
                     api_recipes.DEADLINE.reset(token)
-            return run_watched(invoke, (), limit, poll=stopping.POLL_SECONDS,
-                               filing=name == "save_to_library",
-                               stopped=lambda: self._stop_requested("tool"), linger=stopping.STOP_WAIT_SECONDS)
+            try:
+                return run_watched(invoke, (), limit, poll=stopping.POLL_SECONDS,
+                                   filing=name == "save_to_library",
+                                   stopped=lambda: self._stop_requested("tool"), linger=stopping.STOP_WAIT_SECONDS)
+            except DeadlineExceeded as e:
+                # The pool can cancel a queued call before invoke even runs.
+                # Keep StopWaiting, PublicationPending and in-flight failures intact.
+                if type(e) is DeadlineExceeded and not started and (hit := self._budget_exhausted()):
+                    return _NotDispatched(*hit)
+                raise
 
         if name not in ("computer_act", "run_playbook", "desktop_open", "desktop_close"):
-            return watched(self.call)
+            return watched(dispatch)
         cancel = threading.Event()
 
-        def guarded(*args):
+        def guarded():
+            if hit := self._budget_exhausted():
+                return _NotDispatched(*hit)
             if not self._desktop_worker.acquire(blocking=False):
                 return {"error": "The previous desktop turn is still stopping. Wait before sending another turn."}
             try:
@@ -2598,7 +2693,7 @@ class Scout:
                     session.driver.executor.stop = cancel
                     if self._stop_requested("tool"):
                         cancel.set()
-                return self.call(*args)
+                return dispatch()
             finally:
                 self._desktop_cancel = None
                 self._desktop_worker.release()
@@ -2618,7 +2713,11 @@ class Scout:
 
     # -- resilience bookkeeping ---------------------------------------------------------------------
     def _nudge(self, text: str) -> None:
-        self.rec.messages.append({"role": "user", "content": text})
+        msg = {"role": "user", "content": text}
+        if self._defer_nudges:
+            self._pending_nudges.append(msg)
+        else:
+            self.rec.messages.append(msg)
 
     def _failures_text(self, last: int = 6) -> str:
         return "\n".join(f"- {f}" for f in self.rec.failures[-last:]) or "- (none)"
@@ -2790,7 +2889,7 @@ class Scout:
         n = len(self.rec.files)
         return (f"\n\n_Task record: {n} item{'s' if n != 1 else ''} saved to the library by this task, "
                 f"{with_file} with a verified file._") + handoffs.report_section(self.rec) + self._proof_section() \
-            + self._targets_section()
+            + self._targets_section() + deferred.for_report(self.rec.state)
 
     def _targets_section(self) -> str:
         """N6: one outcome per target, computed from the record (scout/targets.py); a target with none becomes a
@@ -2821,6 +2920,25 @@ class Scout:
     def _used(self) -> int:
         """Steps used against max_steps: the whole task's, or this session's in a campaign."""
         return len(self.rec.steps) - self.step_base
+
+    def _budget_note(self) -> str:
+        """V2.1: short transient remaining step count for regular planner turns."""
+        left = max(0, self.max_steps - self._used())
+        label = "session step" if self.session_minutes else "step"
+        plural = "" if left == 1 else "s"
+        return f"[Scout] Budget: {left} {label}{plural} remaining ({self._used()}/{self.max_steps} used)."
+
+    def _budget_exhausted(self) -> tuple[str, str] | None:
+        """V2.1: (kind, reason) when step or wall budget is exhausted, else None."""
+        if self._used() >= self.max_steps:
+            if self.session_minutes:
+                return ("step-cap", f"the session's {self.max_steps} steps are used")
+            return ("step-cap", f"Stopped after {self.max_steps} steps.")
+        if self.deadline.expired:
+            if self.session_minutes:
+                return ("wall", f"the session's {self.deadline.seconds / 60:.0f} minutes are used")
+            return ("wall", f"Stopped: the {self.deadline.seconds / 60:.0f}-minute time budget is used up.")
+        return None
 
     def _titles(self) -> list[str]:
         out = []
@@ -2854,6 +2972,7 @@ class Scout:
             rec.messages = [rec.messages[0], rec.messages[1],
                             {"role": "user", "content": campaign.compacted(rec, titles=self._titles(), session_n=n)}]
             self._hints_shown = bool(rec.denial_hints)     # Q8: compacted() carries them
+            self._deferred_shown = deferred.has_any(st)    # V2.1: compacted() carries them
             self.notify(f"session {n}: transcript compacted (earlier sessions archived in sessions/)")
         for k, v in (("calls", {}), ("fail_streak", 0), ("steps_since_progress", 0), ("finish_challenged", False),
                      ("wrapup_sent", False), ("verified", False), ("sufficiency_refusals", 0)):
@@ -2886,12 +3005,17 @@ class Scout:
         notes = ""
         try:
             r = self._model_turn(tools=[SESSION_NOTES_TOOL], final=True)
-            for c in r.tool_calls:
-                if c.function.name == "session_notes":
-                    notes = str(json.loads(c.function.arguments or "{}").get("notes", ""))
-                    rec.messages.append(_assistant_dict(r.message))
-                    rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": "noted"})
-                    break
+            selected = next((c for c in r.tool_calls if c.function.name == "session_notes"), None)
+            if selected is not None:
+                notes = str(json.loads(selected.function.arguments or "{}").get("notes", ""))
+                turn = _assistant_dict(r.message)
+                for tc, c in zip(turn["tool_calls"], r.tool_calls):
+                    if c is not selected:
+                        tc["function"]["arguments"] = "{}"
+                rec.messages.append(turn)
+                for c in r.tool_calls:
+                    answer = "noted" if c is selected else "NOT RUN: only one session note can be recorded."
+                    rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": answer})
             notes = (notes or r.text or "").strip()
         except Exception as e:  # noqa: BLE001 - notes from the record instead
             self.notify(f"session notes: model failed ({type(e).__name__}); notes taken from the record")
@@ -2996,6 +3120,7 @@ class Scout:
                                 + json.dumps([d.path for d in copies]))
             self._show_hints()                                       # Q8: what the gates refused, once per run
             self._show_targets()                                     # N6: the target list, once per task
+            self._show_deferred()                                    # V2.1: unfiled deferred candidates, untrusted
             self._noprog.know(self._guard_known())                   # N12: targets set after the start are links too
             rec.status, rec.pause_reason = "running", None          # Q2: cleared when the task runs again
             rec.save()
@@ -3267,11 +3392,67 @@ class Scout:
                                          "note": "the run had already ended when the stop was seen"}
         w.consume()
 
+    def _skip_remaining_calls(self, calls: list, kind: str, why: str) -> bool:
+        """V2.1: answer every unrun call in a batch with an adjacent NOT RUN reply, capture safe deferred
+        candidates for skipped saves/downloads, then end via the existing step-cap/wall/session pathway."""
+        rec = self.rec
+        label = (
+            "session budget reached"
+            if self.session_minutes
+            else ("step cap reached" if kind == "step-cap" else "time budget expired")
+        )
+        why_clean = why if why.endswith(".") else f"{why}."
+        for c in calls:
+            name = getattr(getattr(c, "function", None), "name", "")
+            raw_args = getattr(getattr(c, "function", None), "arguments", None)
+            saved_deferred = False
+            if name in deferred.ELIGIBLE_TOOLS:
+                try:
+                    parsed = json.loads(raw_args or "{}")
+                except Exception:  # noqa: BLE001 - invalid JSON never crashes or stores arbitrary args
+                    parsed = None
+                if isinstance(parsed, dict):
+                    with self._files_lock:
+                        kept = deferred.record(
+                            rec.state,
+                            name,
+                            parsed,
+                            reason=kind,
+                            scrub=self._secrets.scrub,
+                        )
+                    saved_deferred = kept is not None
+            msg = f"NOT RUN: {label} ({why_clean}) No action was taken and nothing was saved."
+            if saved_deferred:
+                msg += " Recorded as an unfiled deferred candidate (not saved or verified)."
+            rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": self._secrets.scrub(msg)})
+        self._defer_nudges = False
+        self._flush_frames()
+        rec.save()  # A stalled closing turn can be frozen or interrupted. Keep the replies and candidates first.
+        trace.event(rec.dir, "note", text=f"budget reached ({kind}): skipped {len(calls)} remaining tool call(s)"[:300])
+        self.notify(f"budget reached ({kind}): skipped {len(calls)} remaining tool call(s)")
+        if self.session_minutes:
+            self._end_session(why)
+        else:
+            self._final_report(why, kind)
+        rec.save()
+        return True
+
     def _handle_calls(self, client: httpx.Client, calls: list) -> bool:
         """Run one turn's tool calls. Returns True when the task ended (finish or hand-off)."""
         rec, st = self.rec, self.rec.state
-        for c in calls:
+        self._defer_nudges = True
+        try:
+            return self._run_calls(client, calls, rec, st)
+        finally:
+            self._defer_nudges = False
+            self._flush_frames()
+
+    def _run_calls(self, client: httpx.Client, calls: list, rec: TaskRecord, st: dict) -> bool:
+        for idx, c in enumerate(calls):
             self._check_stop()
+            hit = self._budget_exhausted()
+            if hit is not None:
+                return self._skip_remaining_calls(calls[idx:], hit[0], hit[1])
             name = c.function.name
             try:
                 args = json.loads(c.function.arguments or "{}")
@@ -3386,6 +3567,8 @@ class Scout:
             else:
                 sig = _signature(name, args)
             pre = self._guard_before(name, args)          # V2 N12: refused, or stale before it runs
+            if hit := self._budget_exhausted():
+                return self._skip_remaining_calls(calls[idx:], *hit)
             if sig is not None and pre.refusal is None:   # R4 counts only a call N12 let through (a call refused
                 st["calls"][sig] = st["calls"].get(sig, 0) + 1   # while a host waits is no repeat of it)
             if pre.refusal is not None:
@@ -3426,6 +3609,13 @@ class Scout:
                     if name == "desktop_open":  # a start still running after this is abandoned (C4)
                         with self._desktop_opening_lock:
                             self._desktop_opening = None
+                if isinstance(result, _NotDispatched):
+                    # The queued call never ran. Preserve its prior R4 allowance on resume.
+                    if sig is not None:
+                        st["calls"][sig] -= 1
+                        if not st["calls"][sig]:
+                            del st["calls"][sig]
+                    return self._skip_remaining_calls(calls[idx:], result.kind, result.why)
                 self._saw_hosts(name, args, result)       # N3: the hosts this call brought up
                 if sig is not None and _partial_progress(result):
                     st["calls"][sig] = 1        # F1: a download that moved on is called again, as it asks
@@ -3454,6 +3644,7 @@ class Scout:
                 self._flush_frames()
                 return True
             self._after_step(name, ok, result)
+        self._defer_nudges = False
         self._flush_frames()
         return self._guard_after_turn()               # V2 N12: a nudge, finish now, or closed
 
@@ -3579,10 +3770,12 @@ class Scout:
                 pass
 
     def _flush_frames(self) -> None:
-        """C6: the desktop's frames of this turn, after all of its tool results (which must follow the assistant
-        turn directly)."""
+        """C6/V2.1: desktop frames and buffered nudges of this turn, after all of its tool results (which must
+        follow the assistant turn directly)."""
         frames, self._pending_frames = self._pending_frames, []
+        nudges, self._pending_nudges = self._pending_nudges, []
         self.rec.messages.extend(frames)
+        self.rec.messages.extend(nudges)
 
     def _hide_typed(self, call_id: str, shown: dict) -> None:
         """C6: the assistant turn's computer_act arguments as recorded: typed text by its length only."""
