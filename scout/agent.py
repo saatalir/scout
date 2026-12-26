@@ -285,14 +285,16 @@ def _recorded_args(name: str, raw: str) -> str | None:
 
 
 def _recorded_turn(msg) -> dict[str, Any]:
-    """The model's turn as the record keeps it (V2 C10 review): every call's typed values hidden before any of the
-    turn's calls runs, so a stop between two calls never leaves a later call's raw arguments in task.json."""
+    """Each step may checkpoint the entire turn. Leave future arguments out until dispatch.
+
+    Keep only the pre-sanitized desktop descriptions required for interrupted routines.
+    The original calls live in memory and never alias this copy.
+    """
     d = _assistant_dict(msg)
     for tc in d.get("tool_calls") or []:
         fn = tc["function"]
         shown = _recorded_args(fn["name"], fn["arguments"])
-        if shown is not None:
-            fn["arguments"] = shown
+        fn["arguments"] = shown or "{}"
     return d
 
 
@@ -563,6 +565,7 @@ class Scout:
         self._tool_now: str | None = None        # Q8: the tool being run, for the denial hints its gates record
         self._hints_shown = False                # Q8: the record's hints are shown once per run
         self._deferred_shown = False             # V2.1: unfiled deferred candidates are shown once per run
+        self._filed_meta_cache: deferred.FileMetaCache = {}   # V2.1: (mtime_ns, size) cache for prune_filed
         st = self.rec.state
         st.setdefault("calls", {})              # signature -> times called
         st.setdefault("fail_streak", 0)
@@ -746,7 +749,8 @@ class Scout:
             with self._files_lock, self.rec.write_lock():
                 leads.filed(self.rec, urls=[a.get("url"), a.get("source_url"), d.url if d else None, asked],
                             doi=a.get("doi"), arxiv=a.get("arxiv"), item=md.name)
-                deferred.mark_filed(self.rec.state, title=a.get("title"), doi=a.get("doi"), arxiv=a.get("arxiv"))
+                deferred.mark_filed(self.rec.state, title=a.get("title"), doi=a.get("doi"), arxiv=a.get("arxiv"),
+                                    has_file=d is not None)
                 used = leads.route_used(self.rec, [d.url], worked=True) if d is not None and d.url else None
                 if used:                                   # N6: the route the file came by, for its outcome
                     self.rec.state.setdefault("item_routes", {})[md.name] = used
@@ -761,12 +765,22 @@ class Scout:
             res["skipped"] = out["skipped"]
         return res
 
+    def _known_item(self, stored: dict, requested: dict) -> None:
+        """Reconcile a duplicate with earlier deferred work, preserving outstanding file requests."""
+        with self._files_lock, self.rec.write_lock():
+            deferred.mark_filed(self.rec.state,
+                                title=stored.get("title") or requested.get("title") or requested.get("expected_title"),
+                                doi=stored.get("doi") or requested.get("doi"),
+                                arxiv=stored.get("arxiv") or requested.get("arxiv"),
+                                has_file=bool(stored.get("file")))
+
     def _download(self, client: httpx.Client, a: dict) -> Any:
         existing = find_existing(url=a["url"])
         if existing is None and (a.get("doi") or a.get("arxiv")):    # N5: a work the library holds with its file
             known = find_existing(doi=a.get("doi"), arxiv=a.get("arxiv"))
             existing = known if known and known.get("file") else None
         if existing:
+            self._known_item(existing, a)
             return {"already_in_library": True, "item": existing["path"], "title": existing.get("title"),
                     "has_file": bool(existing.get("file")), "note": DONE_NOTE}
         out = self._fetch_from_locations(client, a, self.rec.downloads)
@@ -778,6 +792,7 @@ class Scout:
         if d.sha256:
             dup = find_existing(sha256=d.sha256)
             if dup:
+                self._known_item(dup, a)
                 Path(d.path).unlink(missing_ok=True)
                 return {"already_in_library": True, "item": dup["path"], "title": dup.get("title"),
                         "has_file": True, "note": DONE_NOTE}
@@ -796,6 +811,7 @@ class Scout:
             existing = find_existing(url=a["url"])
         if existing and existing.get("file"):
             healed = self._missing_proof(library_dir() / existing["path"], a)
+            self._known_item(existing, a)
             return {"saved": False, "already_in_library": True, "item": Path(existing["path"]).name, "has_file": True,
                     "note": DONE_NOTE, **healed}
         title = a.get("title", "").strip()
@@ -870,9 +886,7 @@ class Scout:
                 resilience.committed(result)
             return {**result, **self._proof(md, a, file, download)}
         healed = self._missing_proof(md, a, self.downloads[dp]) if file is not None else {}
-        with self._files_lock, self.rec.write_lock():
-            deferred.mark_filed(self.rec.state, title=meta.get("title") or a.get("title"),
-                                doi=meta.get("doi") or a.get("doi"), arxiv=meta.get("arxiv") or a.get("arxiv"))
+        self._known_item(meta, a)
         return {"saved": False, "already_in_library": True, "item": md.name, "has_file": bool(meta.get("file")),
                 "note": DONE_NOTE, **healed}
 
@@ -2261,8 +2275,11 @@ class Scout:
             sufficiency.merge_searches(self.rec.state, child.state)
             hints.merge(child, self.rec)                 # Q8: a part's gate denials are the task's too
             leads.merge(child, self.rec)                 # N4: and its leads
-            deferred.merge(self.rec.state, child.state)  # V2.1: child's unfiled deferred candidates
-            deferred.prune_filed(self.rec.state, self.rec.files)
+            # Free slots for items filed by any sibling before applying the retention limit.
+            incoming = dict(child.state)
+            for state in (self.rec.state, incoming):
+                deferred.prune_filed(state, self.rec.files, cache=self._filed_meta_cache)
+            deferred.merge(self.rec.state, incoming, child_id=child.id, scrub=self._secrets.scrub)
 
     def _merge_part(self, part: Part) -> dict:
         r = part.result
@@ -2714,27 +2731,20 @@ class Scout:
         noted = self._notes_message()                 # V2 C9: the person's notes for the app or site in front
         noted += self._route_notes_message()          # V2 N3: what earlier tasks learned about this run's hosts
         noted += self._api_recipes_message()          # V2 N11: recipes that worked for this run's sites
-        noted += self._team_board_message()           # V2.1: live sanitized team board snapshot (data only)
+        board = self._team_board_message()
+        noted += board  # Keep the board's delimited data intact, including its closing marker.
         frames = [i for i, m in enumerate(msgs) if isinstance(m, dict) and m.get("scout_frame")]
         if not frames and self._computer is None and not budget_note:
             return msgs + noted
         keep = set(frames[-computer_loop.FRAMES_KEPT:]) if frames and self._sees_images("planner") else set()
         out: list[dict] = []
-        note_placed = not budget_note
         for i, m in enumerate(msgs):
-            if i == 0 and m.get("role") == "system":
-                additions = []
-                if self._computer is not None:
-                    shot = self._computer.last.shot if self._computer.last is not None else None
-                    additions.append(computer_prompt.section(
-                        getattr(self._computer.backend, "platform", "linux"), self._computer.coords,
-                        width=shot.width if shot else 0, height=shot.height if shot else 0,
-                        disposable=bool(getattr(self._computer.backend, "disposable", True))))
-                if budget_note:
-                    additions.append(budget_note)
-                    note_placed = True
-                if additions:
-                    m = {**m, "content": f"{m['content']}\n\n" + "\n\n".join(additions)}
+            if i == 0 and self._computer is not None and m.get("role") == "system":
+                shot = self._computer.last.shot if self._computer.last is not None else None
+                m = {**m, "content": f"{m['content']}\n\n" + computer_prompt.section(
+                    getattr(self._computer.backend, "platform", "linux"), self._computer.coords,
+                    width=shot.width if shot else 0, height=shot.height if shot else 0,
+                    disposable=bool(getattr(self._computer.backend, "disposable", True)))}
             frame = m.get("scout_frame") if isinstance(m, dict) else None
             if frame:
                 parts = []
@@ -2752,8 +2762,19 @@ class Scout:
                     m = {"role": "user", "content": f"[Scout] An earlier frame was here and was removed to save "
                                                     f"room ({frame.get('what') or 'the desktop'})."}
             out.append(m)
-        if not note_placed and budget_note:
-            noted = [*noted, {"role": "user", "content": budget_note}]
+        if budget_note:
+            last_is_user = (
+                len(out) >= 3
+                and out[-1].get("role") == "user"
+                and isinstance(out[-1].get("content"), str)
+            )
+            resumed_hints = self._hints_shown and any(m.get("role") == "assistant" for m in out)
+            if not noted and last_is_user and not resumed_hints:
+                out[-1] = {**out[-1], "content": f"{out[-1]['content']}\n\n{budget_note}"}
+            elif noted and not board and noted[-1].get("role") == "user" and isinstance(noted[-1].get("content"), str):
+                noted = [*noted[:-1], {**noted[-1], "content": f"{noted[-1]['content']}\n\n{budget_note}"}]
+            else:
+                noted = [*noted, {"role": "user", "content": budget_note}]
         return out + noted
 
     def _where(self) -> "notes.Where":
@@ -3583,6 +3604,64 @@ class Scout:
                                          "note": "the run had already ended when the stop was seen"}
         w.consume()
 
+    def _hide_call_args(self, call_ids: set[str]) -> None:
+        """V2.1: replace raw arguments of unrun tool calls with '{}' in the latest assistant turn."""
+        if not call_ids:
+            return
+        for m in reversed(self.rec.messages):
+            if m.get("role") != "assistant":
+                continue
+            for tc in m.get("tool_calls") or []:
+                if tc.get("id") in call_ids:
+                    tc["function"] = {**tc.get("function", {}), "arguments": "{}"}
+            return
+
+    def _reply_not_run(self, calls: list, label: str, why: str, *, record_deferred: bool = False,
+                       kind: str = "step-cap") -> int:
+        """V2.1: redact unrun call arguments to '{}' and append one adjacent NOT RUN tool reply per call.
+        On budget stops (`record_deferred=True`), captures safe unfiled deferred candidates with truthful notices."""
+        rec = self.rec
+        why_clean = why if why.endswith(".") else f"{why}."
+        self._hide_call_args({c.id for c in calls if getattr(c, "id", None) is not None})
+        filed_meta: list[dict[str, Any]] | None = None
+        if record_deferred and rec.files:
+            with self._files_lock, rec.write_lock():
+                deferred.prune_filed(rec.state, rec.files, cache=self._filed_meta_cache)
+                filed_meta = deferred.load_filed_meta(rec.files, cache=self._filed_meta_cache)
+        for c in calls:
+            name = getattr(getattr(c, "function", None), "name", "")
+            raw_args = getattr(getattr(c, "function", None), "arguments", None)
+            msg = f"NOT RUN: {label} ({why_clean}) No action was taken and nothing was saved."
+            if record_deferred and name in deferred.ELIGIBLE_TOOLS:
+                try:
+                    parsed = json.loads(raw_args or "{}")
+                except Exception:  # noqa: BLE001 - invalid JSON never crashes or stores arbitrary args
+                    parsed = None
+                if isinstance(parsed, dict):
+                    with self._files_lock, self.rec.write_lock():
+                        outcome, kept = deferred.record_outcome(
+                            rec.state,
+                            name,
+                            parsed,
+                            reason=kind,
+                            scrub=self._secrets.scrub,
+                            filed=filed_meta,
+                        )
+                    if outcome == "kept" and kept is not None:
+                        msg += (" Recorded as an unfiled deferred candidate (not saved or verified). "
+                                f"UNTRUSTED DATA: {deferred.format_candidate(kept, quote_title=True)}")
+                    elif outcome == "merged" and kept is not None:
+                        msg += (" Already tracked as an unfiled deferred candidate (not saved or verified). "
+                                f"UNTRUSTED DATA: {deferred.format_candidate(kept, quote_title=True)}")
+                    elif outcome == "dropped":
+                        msg += (f" Not recorded as a deferred candidate (cap of {deferred.MAX_CANDIDATES} "
+                                "reached; dropped count incremented).")
+                    elif outcome == "already-filed":
+                        msg = (f"NOT RUN: {label} ({why_clean}) No action was taken; this item is already "
+                               "saved in the task record.")
+            rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": self._secrets.scrub(msg)})
+        return len(calls)
+
     def _skip_remaining_calls(self, calls: list, kind: str, why: str) -> bool:
         """V2.1: answer every unrun call in a batch with an adjacent NOT RUN reply, capture safe deferred
         candidates for skipped saves/downloads, then end via the existing step-cap/wall/session pathway."""
@@ -3592,35 +3671,12 @@ class Scout:
             if self.session_minutes
             else ("step cap reached" if kind == "step-cap" else "time budget expired")
         )
-        why_clean = why if why.endswith(".") else f"{why}."
-        for c in calls:
-            name = getattr(getattr(c, "function", None), "name", "")
-            raw_args = getattr(getattr(c, "function", None), "arguments", None)
-            saved_deferred = False
-            if name in deferred.ELIGIBLE_TOOLS:
-                try:
-                    parsed = json.loads(raw_args or "{}")
-                except Exception:  # noqa: BLE001 - invalid JSON never crashes or stores arbitrary args
-                    parsed = None
-                if isinstance(parsed, dict):
-                    with self._files_lock, self.rec.write_lock():
-                        kept = deferred.record(
-                            rec.state,
-                            name,
-                            parsed,
-                            reason=kind,
-                            scrub=self._secrets.scrub,
-                        )
-                    saved_deferred = kept is not None
-            msg = f"NOT RUN: {label} ({why_clean}) No action was taken and nothing was saved."
-            if saved_deferred:
-                msg += " Recorded as an unfiled deferred candidate (not saved or verified)."
-            rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": self._secrets.scrub(msg)})
+        skipped = self._reply_not_run(calls, label, why, record_deferred=True, kind=kind)
         self._defer_nudges = False
         self._flush_frames()
         rec.save()  # A stalled closing turn can be frozen or interrupted. Keep the replies and candidates first.
-        trace.event(rec.dir, "note", text=f"budget reached ({kind}): skipped {len(calls)} remaining tool call(s)"[:300])
-        self.notify(f"budget reached ({kind}): skipped {len(calls)} remaining tool call(s)")
+        trace.event(rec.dir, "note", text=f"budget reached ({kind}): skipped {skipped} remaining tool call(s)"[:300])
+        self.notify(f"budget reached ({kind}): skipped {skipped} remaining tool call(s)")
         if self.session_minutes:
             self._end_session(why)
         else:
@@ -3639,6 +3695,14 @@ class Scout:
             self._flush_frames()
 
     def _run_calls(self, client: httpx.Client, calls: list, rec: TaskRecord, st: dict) -> bool:
+        turn = rec.messages[-1] if rec.messages and rec.messages[-1].get("role") == "assistant" else {}
+        recorded = turn.get("tool_calls") or []
+
+        def remember(index: int, shown: dict) -> None:
+            # Use position as well as ID. A malformed model can repeat an ID within a turn.
+            if index < len(recorded) and recorded[index].get("id") == calls[index].id:
+                recorded[index]["function"]["arguments"] = json.dumps(shown, ensure_ascii=False)
+
         for idx, c in enumerate(calls):
             self._check_stop()
             hit = self._budget_exhausted()
@@ -3655,6 +3719,7 @@ class Scout:
                                                                  "Call the tool again with a valid JSON object."})})
                 continue
             if name == "finish":
+                remember(idx, args)
                 recent_failures = [s for s in rec.steps[-8:] if not s.ok]
                 if recent_failures and not st["finish_challenged"] and self._used() < self.max_steps - 2 \
                         and not self.deadline.expired and not self._noprog.finishing:
@@ -3736,11 +3801,30 @@ class Scout:
                 self._close_session("finish")
                 rec.log("finish", {}, True, rec.report[:200])
                 rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": "ok"})
+                if calls[idx + 1:]:
+                    self._reply_not_run(
+                        calls[idx + 1:],
+                        "task finished",
+                        "an earlier finish call in this batch ended the task",
+                        record_deferred=False,
+                    )
+                self._defer_nudges = False
+                self._flush_frames()
                 rec.save()
                 return True
             if name == "hand_to_human" and not st.get("parent"):
-                self._hand_over(args, call_id=c.id)
+                remember(idx, args)
+                self._hand_over(args, call_id=c.id, flush=False)
+                if calls[idx + 1:]:
+                    self._reply_not_run(
+                        calls[idx + 1:],
+                        "handed off to a person",
+                        "an earlier hand_to_human call in this batch handed the task off",
+                        record_deferred=False,
+                    )
+                self._defer_nudges = False
                 self._flush_frames()
+                rec.save()
                 return True
             handoff = None
             route_lost = None
@@ -3748,12 +3832,10 @@ class Scout:
             if name == "computer_act":
                 # C6: typed text never reaches the record, the events or the messages: the lines as shown()
                 logged_args = {"commands": computer_loop.shown_commands(str(args.get("commands") or ""))}
-                self._hide_typed(c.id, logged_args)
                 sig = None
             elif name == "run_playbook" and _is_desktop_playbook(args):
                 # C9: a desktop playbook's params are typed text: by their length only, as computer_act's
                 logged_args = {**args, "params": _shown_params(args.get("params"))}
-                self._hide_typed(c.id, logged_args)
                 sig = None
             else:
                 sig = _signature(name, args)
@@ -3764,11 +3846,13 @@ class Scout:
                 st["calls"][sig] = st["calls"].get(sig, 0) + 1   # while a host waits is no repeat of it)
             if pre.refusal is not None:
                 result, ok = pre.refusal, False
+                remember(idx, logged_args)
                 self._guard_judge(name, args, result, ok, pre, refused=True)
                 step = rec.log(name, logged_args, ok, _short(result, 500), call_id=c.id)
             elif sig is not None and st["calls"][sig] > 2 and name != "request_approval":   # R4: a third identical call
                 result, ok = {"error": f"You already made this exact {name} call {st['calls'][sig] - 1} times; "
                                        "its result is above. Change the arguments or use another tool."}, False
+                remember(idx, logged_args)
                 self._guard_judge(name, args, result, ok, pre, refused=True)
                 step = rec.log(name, logged_args, ok, _short(result, 500), call_id=c.id)
             else:
@@ -3807,6 +3891,7 @@ class Scout:
                         if not st["calls"][sig]:
                             del st["calls"][sig]
                     return self._skip_remaining_calls(calls[idx:], result.kind, result.why)
+                remember(idx, logged_args)
                 self._saw_hosts(name, args, result)       # N3: the hosts this call brought up
                 if sig is not None and _partial_progress(result):
                     st["calls"][sig] = 1        # F1: a download that moved on is called again, as it asks
@@ -3829,10 +3914,29 @@ class Scout:
             self.notify(f"[{step.n}] {name} {status} ({step.seconds:.1f}s)")
             rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": _short(result)})
             if route_lost is not None:
+                if calls[idx + 1:]:
+                    self._reply_not_run(
+                        calls[idx + 1:],
+                        "route unavailable",
+                        "an earlier call in this batch lost the allowed route",
+                        record_deferred=False,
+                    )
+                self._defer_nudges = False
+                self._flush_frames()
+                rec.save()
                 raise route_lost
             if handoff is not None:                 # S3/S5: sign_in or sign_up met what a person must do
-                self._hand_over(handoff)
+                self._hand_over(handoff, log_step=self._used() < self.max_steps, flush=False)
+                if calls[idx + 1:]:
+                    self._reply_not_run(
+                        calls[idx + 1:],
+                        "handed off to a person",
+                        "an earlier sign-in/sign-up call handed the task off to a person",
+                        record_deferred=False,
+                    )
+                self._defer_nudges = False
                 self._flush_frames()
+                rec.save()
                 return True
             self._after_step(name, ok, result)
         self._defer_nudges = False
@@ -3968,16 +4072,6 @@ class Scout:
         self.rec.messages.extend(frames)
         self.rec.messages.extend(nudges)
 
-    def _hide_typed(self, call_id: str, shown: dict) -> None:
-        """C6: the assistant turn's computer_act arguments as recorded: typed text by its length only."""
-        for m in reversed(self.rec.messages):
-            if m.get("role") != "assistant":
-                continue
-            for tc in m.get("tool_calls") or []:
-                if tc.get("id") == call_id:
-                    tc["function"] = {**tc.get("function", {}), "arguments": json.dumps(shown, ensure_ascii=False)}
-            return
-
     def _reattach_desktop(self) -> None:
         """V2 C6: a desktop an earlier run kept for a hand-off: found again (its container, its live view's tunnel)
         with computer use on it; when it is gone, the model is told so."""
@@ -4013,7 +4107,8 @@ class Scout:
         self.rec.messages.extend(self._pending_frames)
         self._pending_frames = []
 
-    def _hand_over(self, args: dict, call_id: str | None = None) -> None:
+    def _hand_over(self, args: dict, call_id: str | None = None, *, log_step: bool = True,
+                   flush: bool = True) -> None:
         """S6: end the task in a structured hand-off to a person (hand_to_human, or sign_in's own)."""
         rec, st = self.rec, self.rec.state
         reason = str(args.get("reason", "")).strip()
@@ -4047,11 +4142,15 @@ class Scout:
             "\nWhen the file is in the drop folder, run `python -m scout handoffs` (or resume the task): Scout "
             "checks it, files it and closes the hand-off." if h.get("drop") else "") + (
             f"\nWhen done, run `python -m scout resume {rec.id}`: Scout continues from there.")
-        rec.log("hand_to_human", args, True, reason)
+        if log_step:
+            rec.log("hand_to_human", args, True, reason)
+        else:
+            trace.event(rec.dir, "note", text="handed off after final allowed step (no extra step logged)")
         if call_id is not None:
             rec.messages.append({"role": "tool", "tool_call_id": call_id, "content": "handed over"})
-        self._flush_frames()
-        rec.save()
+        if flush:
+            self._flush_frames()
+            rec.save()
         self.notify(f"Needs a person: {reason}")
 
 

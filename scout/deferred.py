@@ -17,10 +17,14 @@ Invariants:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any, Callable
+
+import yaml
 
 from .library import norm_arxiv, norm_doi, read_front_matter
 
@@ -37,14 +41,30 @@ ALLOWED_REASONS = frozenset({"step-cap", "wall"})
 _CTRL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]+")
 _URL_RE = re.compile(r"\b(?:https?|ftp|file)://\S+", re.I)
 _USERINFO_RE = re.compile(r"\b[^\s/:@]+:[^\s/@]+@[^\s/]+(?:/\S*)?")
+_PATH_RE = re.compile(r"""(?:^|[\s"'(=])(?:[A-Za-z]:[\\/]|~?/(?!/)|\.{1,2}/)\S+""")
 _BEARER_RE = re.compile(r"\bbearer\s+\S+", re.I)
+_SECRET_KEY_NAMES = (
+    r"(?:password|passwd|pwd|token|access[_-]?token|refresh[_-]?token|auth[_-]?token|id[_-]?token|"
+    r"oauth[_-]?token|csrf[_-]?token|csrf|api[_-]?key|apikey|x-api-key|secret|client[_-]?secret|"
+    r"private[_-]?key|session[_-]?id|sessionid|sess[_-]?id|set-cookie|cookie|authorization|jwt|sig(?:nature)?)"
+)
+_SECRET_VALUE = (
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*$|'(?:\\.|[^'\\])*$|[^\s,;"'{}]+)"""
+)
 _SECRET_KV_RE = re.compile(
-    r"\b(?:password|passwd|pwd|token|access_token|auth_token|api[_-]?key|secret|client_secret|cookie|authorization)"
-    r"\s*[:=]\s*[^\s,;\"']+",
+    rf"""(?:["'])?\b{_SECRET_KEY_NAMES}\b(?:["'])?\s*[:=]\s*{_SECRET_VALUE}""",
     re.I,
 )
-_KEY_PREFIX_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{16,})")
-_PLACEHOLDER_ONLY_RE = re.compile(r"^(?:\[(?:url omitted|redacted|secret)\]|\s|[.,;:/|()-])+$", re.I)
+_KEY_PREFIX_RE = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|github_pat_[A-Za-z0-9_]{12,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{8,}|AKIA[0-9A-Z]{12,}|AIza[0-9A-Za-z_-]{16,}|"
+    r"eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,})"
+)
+_PLACEHOLDER_ONLY_RE = re.compile(r"^(?:\[(?:url omitted|redacted|secret)\]|\s|[.,;:/|(){}'\"-])+$", re.I)
+
+_SAFE_SOURCE_RE = re.compile(r"^(?:part-[1-9]\d{0,5}|child-[0-9a-f]{8})$")
+
+FileMetaCache = dict[str, tuple[int, int, dict[str, Any]]]
 
 _DOI_URL_PREFIX_RE = re.compile(r"^https?://(?:dx\.)?doi\.org/", re.I)
 _DOI_FULL_RE = re.compile(r"^10\.\d{4,9}/[A-Za-z0-9._;()/:+-]{1,180}$")
@@ -83,6 +103,9 @@ def _clean_title(raw: Any, scrub: Callable[[str], str] | None = None) -> str | N
     if not s:
         return None
     s = _URL_RE.sub("[url omitted]", s)
+    # Omit the full title if it carries a local path. Paths with spaces are ambiguous.
+    if _PATH_RE.search(s):
+        return None
     s = _USERINFO_RE.sub("[redacted]", s)
     s = _BEARER_RE.sub("Bearer [redacted]", s)
     s = _SECRET_KV_RE.sub("[redacted]", s)
@@ -141,17 +164,51 @@ def _clean_kind(raw: Any) -> str | None:
 
 
 def _clean_reason(raw: Any) -> str:
-    r = str(raw or "").strip().lower()
+    if not isinstance(raw, str):
+        return "step-cap"
+    r = raw.strip().lower()
     return r if r in ALLOWED_REASONS else "step-cap"
 
 
+def _safe_source(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip().lower()
+    return s if _SAFE_SOURCE_RE.fullmatch(s) else None
+
+
+def source_ref(*, part: int | None = None, child_id: str | None = None) -> str | None:
+    """Return a bounded, non-reversible provenance tag (`part-<n>` or `child-<sha256[:8]>`) or None."""
+    if isinstance(part, int) and not isinstance(part, bool) and 0 < part < 1_000_000:
+        return f"part-{part}"
+    if isinstance(child_id, str) and child_id:
+        digest = hashlib.sha256(child_id.encode("utf-8", "replace")).hexdigest()[:8]
+        return f"child-{digest}"
+    return None
+
+
+def needs_file(entry: dict[str, Any]) -> bool:
+    """True when a deferred candidate requires an attached file before it can be cleared."""
+    return bool(entry.get("needs_file") is True or entry.get("tool") == "download_file")
+
+
 def _norm_title(title: str | None) -> str:
-    if not title:
+    if not isinstance(title, str) or not title:
         return ""
-    s = title.lower()
+    s = unicodedata.normalize("NFKC", title).casefold()
     if _PLACEHOLDER_ONLY_RE.fullmatch(s):
         return ""
-    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+    return " ".join("".join(ch if ch.isalnum() else " " for ch in s).split())
+
+
+def _wants_file_from_args(tool: str, args: dict[str, Any]) -> bool:
+    if tool == "download_file":
+        return True
+    for key in ("url", "download_path"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return True
+    return False
 
 
 def sanitize_candidate(
@@ -160,12 +217,13 @@ def sanitize_candidate(
     *,
     reason: str = "step-cap",
     scrub: Callable[[str], str] | None = None,
-) -> dict[str, str] | None:
+) -> dict[str, Any] | None:
     """Build a safe unfiled candidate dict from a skipped save/download call, or None if ineligible/empty.
 
-    Never reads raw URL fields (`url`, `source_url`), paths (`download_path`, `filename`), notes, or arbitrary keys.
+    Never reads/stores raw URL values (`url`, `source_url`), paths (`download_path`, `filename`), notes, or
+    arbitrary keys. Tracks file-needed intent as a boolean only (`needs_file: True`).
     """
-    if tool not in ELIGIBLE_TOOLS or not isinstance(args, dict):
+    if not isinstance(tool, str) or tool not in ELIGIBLE_TOOLS or not isinstance(args, dict):
         return None
     raw_title = args.get("title") if tool == "save_to_library" else args.get("expected_title")
     raw_kind = args.get("kind") if tool == "save_to_library" else args.get("expected_kind")
@@ -174,7 +232,7 @@ def sanitize_candidate(
     arxiv = _clean_arxiv(args.get("arxiv"), scrub)
     if not (title or doi or arxiv):
         return None
-    entry: dict[str, str] = {"tool": tool, "reason": _clean_reason(reason), "status": "unfiled"}
+    entry: dict[str, Any] = {"tool": tool, "reason": _clean_reason(reason), "status": "unfiled"}
     if title:
         entry["title"] = title
     if doi:
@@ -184,22 +242,29 @@ def sanitize_candidate(
     kind = _clean_kind(raw_kind)
     if kind:
         entry["kind"] = kind
+    if _wants_file_from_args(tool, args):
+        entry["needs_file"] = True
     return entry
 
 
-def _sanitize_stored(raw: Any, *, scrub: Callable[[str], str] | None = None) -> dict[str, str] | None:
+def _sanitize_stored(
+    raw: Any,
+    *,
+    scrub: Callable[[str], str] | None = None,
+    default_source: str | None = None,
+) -> dict[str, Any] | None:
     """Re-sanitize an already-stored candidate (defense in depth on merge/render)."""
     if not isinstance(raw, dict):
         return None
     tool = raw.get("tool")
-    if tool not in ELIGIBLE_TOOLS:
+    if not isinstance(tool, str) or tool not in ELIGIBLE_TOOLS:
         return None
     title = _clean_title(raw.get("title"), scrub)
     doi = _clean_doi(raw.get("doi"), scrub)
     arxiv = _clean_arxiv(raw.get("arxiv"), scrub)
     if not (title or doi or arxiv):
         return None
-    entry: dict[str, str] = {"tool": tool, "reason": _clean_reason(raw.get("reason")), "status": "unfiled"}
+    entry: dict[str, Any] = {"tool": tool, "reason": _clean_reason(raw.get("reason")), "status": "unfiled"}
     if title:
         entry["title"] = title
     if doi:
@@ -209,23 +274,42 @@ def _sanitize_stored(raw: Any, *, scrub: Callable[[str], str] | None = None) -> 
     kind = _clean_kind(raw.get("kind"))
     if kind:
         entry["kind"] = kind
+    if raw.get("needs_file") is True or tool == "download_file":
+        entry["needs_file"] = True
+    src = _safe_source(raw.get("source")) or _safe_source(default_source)
+    if src:
+        entry["source"] = src
     return entry
 
 
 def _matches(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    """True when two safe candidates (or a candidate and filed metadata) refer to the same item."""
+    """True when two safe candidates (or a candidate and filed metadata) refer to the same item.
+
+    Strong identifiers (DOI, arXiv) prevent matching by title alone against a record lacking that identifier.
+    """
     a_doi, b_doi = a.get("doi"), b.get("doi")
     a_arx, b_arx = a.get("arxiv"), b.get("arxiv")
-    if a_doi and b_doi:
-        return a_doi == b_doi
-    if a_arx and b_arx:
-        return a_arx == b_arx
+    if a_doi or b_doi:
+        if a_doi and b_doi:
+            return a_doi == b_doi
+        return bool(a_arx and b_arx and a_arx == b_arx)
+    if a_arx or b_arx:
+        return bool(a_arx and b_arx and a_arx == b_arx)
     a_title = _norm_title(a.get("title"))
     b_title = _norm_title(b.get("title"))
     return bool(a_title and b_title and a_title == b_title)
 
 
-def _read_bucket(state: dict[str, Any] | None) -> tuple[list[dict[str, str]], int]:
+def _is_satisfied(candidate: dict[str, Any], filed_probe: dict[str, Any]) -> bool:
+    """True when `filed_probe` satisfies `candidate` (respecting `needs_file` vs metadata-only)."""
+    if not _matches(candidate, filed_probe):
+        return False
+    if needs_file(candidate) and not filed_probe.get("has_file"):
+        return False
+    return True
+
+
+def _read_bucket(state: dict[str, Any] | None) -> tuple[list[dict[str, Any]], int]:
     """Read raw `(items, dropped)` safely from a task state (handles missing/historical/malformed values)."""
     if not isinstance(state, dict):
         return [], 0
@@ -239,7 +323,7 @@ def _read_bucket(state: dict[str, Any] | None) -> tuple[list[dict[str, str]], in
     return items, dropped
 
 
-def _store(state: dict[str, Any], items: list[dict[str, str]], dropped: int) -> dict[str, Any] | None:
+def _store(state: dict[str, Any], items: list[dict[str, Any]], dropped: int) -> dict[str, Any] | None:
     if not items and dropped <= 0:
         state.pop(STATE_KEY, None)
         return None
@@ -248,26 +332,72 @@ def _store(state: dict[str, Any], items: list[dict[str, str]], dropped: int) -> 
     return bucket
 
 
-def _add_entry(items: list[dict[str, str]], dropped: int, entry: dict[str, str], *, limit: int) -> tuple[bool, int]:
-    """Deduplicate/enrich or append `entry` within `limit`. Returns `(kept_or_merged, dropped)`."""
+def _add_entry(items: list[dict[str, Any]], dropped: int, entry: dict[str, Any], *, limit: int) -> tuple[str, int]:
+    """Deduplicate/enrich or append `entry` within `limit`. Returns `(status, dropped)`."""
     for existing in items:
         if _matches(existing, entry):
-            for field in ("title", "doi", "arxiv", "kind"):
+            for field in ("title", "doi", "arxiv", "kind", "source"):
                 if not existing.get(field) and entry.get(field):
                     existing[field] = entry[field]
-            return True, dropped
+            if needs_file(entry):
+                existing["needs_file"] = True
+            return "merged", dropped
     if len(items) >= limit:
-        return False, dropped + 1
+        return "dropped", dropped + 1
     items.append(entry)
-    return True, dropped
+    return "kept", dropped
+
+
+def _meta_for_file(path: str, cache: FileMetaCache | None = None) -> dict[str, Any] | None:
+    p = Path(path)
+    try:
+        st = p.stat()
+        key = (st.st_mtime_ns, st.st_size)
+    except (OSError, ValueError):
+        if cache is not None:
+            cache.pop(path, None)
+        return None
+    if cache is not None:
+        hit = cache.get(path)
+        if hit is not None and hit[0] == key[0] and hit[1] == key[1]:
+            return hit[2] or None
+    try:
+        raw = read_front_matter(p)
+    except (OSError, ValueError, yaml.YAMLError, RecursionError):
+        return None
+    meta: dict[str, Any] = {}
+    if isinstance(raw, dict):
+        cand = {
+            "title": _clean_title(raw.get("title")) if isinstance(raw.get("title"), str) else None,
+            "doi": _clean_doi(raw.get("doi")) if isinstance(raw.get("doi"), str) else None,
+            "arxiv": _clean_arxiv(raw.get("arxiv")) if isinstance(raw.get("arxiv"), str) else None,
+            "has_file": bool(raw.get("file")),
+        }
+        if cand["title"] or cand["doi"] or cand["arxiv"]:
+            meta = cand
+    if cache is not None:
+        cache[path] = (key[0], key[1], meta)
+    return meta or None
+
+
+def load_filed_meta(files: list[str], *, cache: FileMetaCache | None = None) -> list[dict[str, Any]]:
+    """Read safe identifying metadata + `has_file` for `files`, using an optional `(mtime_ns, size)` cache."""
+    out: list[dict[str, Any]] = []
+    for f in files:
+        if not isinstance(f, str) or not f:
+            continue
+        meta = _meta_for_file(f, cache)
+        if meta is not None:
+            out.append(meta)
+    return out
 
 
 def has_any(state: dict[str, Any] | None) -> bool:
-    items, dropped = _read_bucket(state)
-    return bool(items or dropped)
+    _, dropped = _read_bucket(state)
+    return bool(entries(state) or dropped)
 
 
-def entries(state: dict[str, Any] | None) -> list[dict[str, str]]:
+def entries(state: dict[str, Any] | None) -> list[dict[str, Any]]:
     """Sanitized list of stored deferred candidates (does not mutate state)."""
     raw_items, _ = _read_bucket(state)
     out = []
@@ -279,9 +409,44 @@ def entries(state: dict[str, Any] | None) -> list[dict[str, str]]:
 
 
 def counts(state: dict[str, Any] | None) -> tuple[int, int]:
-    """Return `(count, dropped)` without mutating state."""
+    """Return `(count, dropped)` for valid entries without mutating state."""
+    _, dropped = _read_bucket(state)
+    return len(entries(state)), dropped
+
+
+def record_outcome(
+    state: dict[str, Any],
+    tool: str,
+    args: Any,
+    *,
+    reason: str = "step-cap",
+    scrub: Callable[[str], str] | None = None,
+    limit: int = MAX_CANDIDATES,
+    filed: list[dict[str, Any]] | None = None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Record one safe unfiled candidate into `state[STATE_KEY]` with a truthful outcome status.
+
+    Returns `(status, entry)` where `status` is one of:
+    - `"kept"`: newly appended within `limit`
+    - `"merged"`: matched/enriched an existing deferred candidate
+    - `"dropped"`: distinct candidate discarded because `limit` was reached (`dropped` incremented)
+    - `"already-filed"`: already satisfied by an entry in `filed` (respecting `needs_file`)
+    - `"none"`: ineligible tool, non-dict args, or no surviving safe metadata
+    """
+    entry = sanitize_candidate(tool, args, reason=reason, scrub=scrub)
+    if entry is None:
+        return "none", None
+    if filed and any(_is_satisfied(entry, probe) for probe in filed):
+        return "already-filed", entry
     raw_items, dropped = _read_bucket(state)
-    return len(raw_items), dropped
+    items: list[dict[str, Any]] = []
+    for existing in raw_items:
+        clean = _sanitize_stored(existing, scrub=scrub)
+        if clean is not None:
+            _, dropped = _add_entry(items, dropped, clean, limit=limit)
+    status, dropped = _add_entry(items, dropped, entry, limit=limit)
+    _store(state, items, dropped)
+    return status, entry
 
 
 def record(
@@ -292,24 +457,15 @@ def record(
     reason: str = "step-cap",
     scrub: Callable[[str], str] | None = None,
     limit: int = MAX_CANDIDATES,
-) -> dict[str, str] | None:
-    """Record one safe unfiled candidate from a skipped tool call into `state[STATE_KEY]`.
+    filed: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Record one safe unfiled candidate into `state[STATE_KEY]`.
 
-    Returns the sanitized candidate dict if it was eligible (even if deduplicated or dropped by the cap),
-    or None if the call was ineligible or had no safe identifying metadata.
+    Returns the sanitized candidate dict only when kept or merged into the deferred list; returns None when
+    ineligible, empty, already satisfied in `filed`, or dropped at `limit`.
     """
-    entry = sanitize_candidate(tool, args, reason=reason, scrub=scrub)
-    if entry is None:
-        return None
-    raw_items, dropped = _read_bucket(state)
-    items: list[dict[str, str]] = []
-    for existing in raw_items:
-        clean = _sanitize_stored(existing, scrub=scrub)
-        if clean is not None:
-            _, dropped = _add_entry(items, dropped, clean, limit=limit)
-    _, dropped = _add_entry(items, dropped, entry, limit=limit)
-    _store(state, items, dropped)
-    return entry
+    status, entry = record_outcome(state, tool, args, reason=reason, scrub=scrub, limit=limit, filed=filed)
+    return entry if status in ("kept", "merged") else None
 
 
 def _merge_into(
@@ -319,18 +475,19 @@ def _merge_into(
     *,
     limit: int = MAX_CANDIDATES,
     scrub: Callable[[str], str] | None = None,
+    child_source: str | None = None,
 ) -> dict[str, Any] | None:
     parent_raw, parent_dropped = _read_bucket(parent_state)
     if not parent_raw and not parent_dropped and not child_items and not child_dropped:
         return None
-    items: list[dict[str, str]] = []
+    items: list[dict[str, Any]] = []
     dropped = parent_dropped + child_dropped
     for existing in parent_raw:
         clean = _sanitize_stored(existing, scrub=scrub)
         if clean is not None:
             _, dropped = _add_entry(items, dropped, clean, limit=limit)
     for raw in child_items:
-        clean = _sanitize_stored(raw, scrub=scrub)
+        clean = _sanitize_stored(raw, scrub=scrub, default_source=child_source)
         if clean is not None:
             _, dropped = _add_entry(items, dropped, clean, limit=limit)
     return _store(parent_state, items, dropped)
@@ -342,12 +499,19 @@ def merge(
     *,
     limit: int = MAX_CANDIDATES,
     scrub: Callable[[str], str] | None = None,
+    child_id: str | None = None,
+    part: int | None = None,
 ) -> dict[str, Any] | None:
-    """Merge safe unfiled candidates from `child_state` into `parent_state`, deduplicating within `limit`."""
+    """Merge safe unfiled candidates from `child_state` into `parent_state`, deduplicating within `limit`.
+
+    Child provenance (when `part` or `child_id` is supplied) is encoded as a bounded safe reference
+    (`part-<n>` or `child-<sha256[:8]>`), never a raw child ID or arbitrary text.
+    """
     child_items, child_dropped = _read_bucket(child_state)
     if not child_items and not child_dropped:
         return parent_state.get(STATE_KEY) if isinstance(parent_state, dict) else None
-    return _merge_into(parent_state, child_items, child_dropped, limit=limit, scrub=scrub)
+    src = source_ref(part=part, child_id=child_id)
+    return _merge_into(parent_state, child_items, child_dropped, limit=limit, scrub=scrub, child_source=src)
 
 
 def mark_filed(
@@ -356,8 +520,9 @@ def mark_filed(
     title: str | None = None,
     doi: str | None = None,
     arxiv: str | None = None,
+    has_file: bool = False,
 ) -> int:
-    """Remove any deferred candidate matching an item that was just filed. Returns how many were removed."""
+    """Remove any deferred candidate satisfied by an item that was just filed. Returns how many were removed."""
     raw_items, dropped = _read_bucket(state)
     if not raw_items:
         return 0
@@ -365,34 +530,68 @@ def mark_filed(
         "title": _clean_title(title) if isinstance(title, str) else None,
         "doi": _clean_doi(doi) if isinstance(doi, str) else None,
         "arxiv": _clean_arxiv(arxiv) if isinstance(arxiv, str) else None,
+        "has_file": bool(has_file),
     }
     if not (probe["title"] or probe["doi"] or probe["arxiv"]):
         return 0
-    kept = [item for item in raw_items if not _matches(item, probe)]
-    removed = len(raw_items) - len(kept)
-    if removed:
+    kept: list[dict[str, Any]] = []
+    removed = 0
+    dirty = False
+    for raw in raw_items:
+        clean = _sanitize_stored(raw)
+        if clean is None:
+            dirty = True
+            continue
+        if _is_satisfied(clean, probe):
+            removed += 1
+            dirty = True
+            continue
+        kept.append(clean)
+    if dirty:
         _store(state, kept, dropped)
     return removed
 
 
-def prune_filed(state: dict[str, Any], files: list[str]) -> int:
-    """Remove deferred candidates that match items already filed in `files` (reading front matter)."""
-    raw_items, _ = _read_bucket(state)
-    if not raw_items or not files:
+def prune_filed(
+    state: dict[str, Any],
+    files: list[str],
+    *,
+    cache: FileMetaCache | None = None,
+) -> int:
+    """Remove deferred candidates satisfied by items already filed in `files` (reading front matter once)."""
+    raw_items, dropped = _read_bucket(state)
+    if not raw_items:
         return 0
-    removed = 0
-    for f in files:
-        try:
-            meta = read_front_matter(Path(f))
-        except OSError:
+    valid_items: list[dict[str, Any]] = []
+    dirty = False
+    for raw in raw_items:
+        clean = _sanitize_stored(raw)
+        if clean is None:
+            dirty = True
             continue
-        if not meta:
-            continue
-        removed += mark_filed(state, title=meta.get("title"), doi=meta.get("doi"), arxiv=meta.get("arxiv"))
+        valid_items.append(clean)
+    if not valid_items:
+        if dirty:
+            _store(state, [], dropped)
+        return 0
+    if not files:
+        if dirty:
+            _store(state, valid_items, dropped)
+        return 0
+    filed_meta = load_filed_meta(files, cache=cache)
+    if not filed_meta:
+        if dirty:
+            _store(state, valid_items, dropped)
+        return 0
+    kept = [item for item in valid_items if not any(_is_satisfied(item, probe) for probe in filed_meta)]
+    removed = len(valid_items) - len(kept)
+    if removed or dirty:
+        _store(state, kept, dropped)
     return removed
 
 
-def _format_item(entry: dict[str, str], *, quote_title: bool = False) -> str:
+def format_candidate(entry: dict[str, Any], *, quote_title: bool = False) -> str:
+    """Format one safe candidate for reports, CLI show, or untrusted model context."""
     parts: list[str] = []
     if entry.get("title"):
         parts.append(json.dumps(entry["title"], ensure_ascii=False) if quote_title else entry["title"])
@@ -401,10 +600,20 @@ def _format_item(entry: dict[str, str], *, quote_title: bool = False) -> str:
         ids.append(f"doi:{entry['doi']}")
     if entry.get("arxiv"):
         ids.append(f"arXiv:{entry['arxiv']}")
+    if entry.get("needs_file") is True and entry.get("tool") == "save_to_library":
+        ids.append("file needed")
     label = " ".join(parts) if parts else "(no title)"
     if ids:
         label += f" ({', '.join(ids)})"
-    return f"- [{entry['tool']}] {label} [{entry['reason']}]"
+    tags = [entry["reason"]]
+    src = _safe_source(entry.get("source"))
+    if src:
+        tags.append(f"from {src}")
+    return f"- [{entry['tool']}] {label} [{', '.join(tags)}]"
+
+
+def _format_item(entry: dict[str, Any], *, quote_title: bool = False) -> str:
+    return format_candidate(entry, quote_title=quote_title)
 
 
 def _header_counts(count: int, dropped: int, *, limit: int = MAX_CANDIDATES) -> str:

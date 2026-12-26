@@ -139,10 +139,12 @@ def test_multi_call_turn_enforces_step_cap_2_of_5():
     assert "Deferred unfiled candidates (not saved or verified): 3 kept." in out.report
     assert "Paper 3" in out.report and "Paper 5" in out.report
 
-    # Transient remaining step count was shown on regular turn, omitted on final turn, never mutated history.
-    assert "Budget: 2 steps remaining (0/2 used)." in llm.seen[0][0]["content"]
-    assert "Budget:" not in llm.seen[1][0]["content"]
-    assert "Budget:" not in out.messages[0]["content"]
+    # Transient remaining step count was shown at the end of the regular turn, never in system or history,
+    # and omitted on the final turn.
+    assert "Budget:" not in llm.seen[0][0]["content"]
+    assert "Budget: 2 steps remaining (0/2 used)." in llm.seen[0][-1]["content"]
+    assert "Budget:" not in json.dumps(llm.seen[1])
+    assert "Budget:" not in json.dumps(out.messages)
 
 
 def test_finish_handoff_approval_and_subtasks_blocked_above_cap():
@@ -316,7 +318,8 @@ def test_deferred_sanitizes_urls_credentials_secrets_and_arbitrary_args():
     dc = state["deferred_candidates"]
     assert dc["count"] == 1
     item = dc["items"][0]
-    assert set(item.keys()) == {"tool", "reason", "status", "title", "kind"}
+    assert set(item.keys()) == {"tool", "reason", "status", "title", "kind", "needs_file"}
+    assert item["needs_file"] is True
     assert "doi" not in item and "arxiv" not in item
     assert item["status"] == "unfiled"
 
@@ -370,7 +373,7 @@ def test_resume_shows_deferred_as_untrusted_no_auto_replay_and_clears_when_filed
     still_capped = scout_same.run()
     assert still_capped.pause_reason == "step-cap"
     assert len(still_capped.steps) == 1 and len(still_capped.files) == 1
-    assert "Budget:" not in llm_same.seen[0][0]["content"]  # final-report-only path
+    assert "Budget:" not in json.dumps(llm_same.seen[0])  # final-report-only path
 
     # Resume with higher max_steps: planner receives deferred candidates as UNTRUSTED DATA once, no auto replay.
     reloaded2 = TaskRecord.load(ended.id)
@@ -442,8 +445,9 @@ def test_campaign_preserves_deferred_candidates_across_compaction():
     # Still not saved/verified (only Paper 1 is in files) and not duplicated in session 2 messages.
     assert len(ended2.files) == 1
     assert sum("UNTRUSTED DATA" in str(m.get("content")) for m in llm2.seen[0]) == 1
-    # Budget note present on session 2 regular turn with session label.
-    assert "Budget: 5 session steps remaining (0/5 used)." in llm2.seen[0][0]["content"]
+    # Budget note appended to the transient compacted user message with session label, preserving roles.
+    assert "Budget:" not in llm2.seen[0][0]["content"]
+    assert "Budget: 5 session steps remaining (0/5 used)." in llm2.seen[0][-1]["content"]
 
 
 # -- 7. Child propagation and merge pruning ------------------------------------------------------------
@@ -501,3 +505,354 @@ def test_already_in_library_save_clears_stale_deferred_claim():
     out = scout.run()
     assert out.status == "done"
     assert "deferred_candidates" not in out.state
+
+
+# -- 8. V2.1 follow-up regression tests ----------------------------------------------------------------
+
+def test_same_batch_save_then_skipped_duplicate_doi_is_pruned_and_truthful():
+    batch = [
+        save_call(1),
+        raw_call(
+            "save_to_library",
+            json.dumps({"title": "Paper 1", "kind": "paper", "doi": "10.1234/paper-1", "source": "crossref"}),
+            "cid_dup_doi",
+        ),
+    ]
+    rec = TaskRecord.create("Save same DOI twice at cap 1.", tor=False)
+    scout, _ = make_scout(rec, [batch, [call("finish", report="[partial]")]], max_steps=1)
+    out = scout.run()
+
+    assert out.pause_reason == "step-cap"
+    assert len(out.files) == 1
+    assert "deferred_candidates" not in out.state
+    replies = assert_tool_adjacency(out.messages, [c.id for c in batch])
+    assert json.loads(replies[batch[0].id])["saved"] is True
+    assert replies[batch[1].id].startswith("NOT RUN:")
+    assert "already saved" in replies[batch[1].id].lower()
+    assert "Recorded as an unfiled deferred candidate" not in replies[batch[1].id]
+
+
+def test_51st_skipped_save_gets_truthful_dropped_notice_not_recorded():
+    batch = [save_call(i) for i in range(1, deferred.MAX_CANDIDATES + 3)]  # 1 run + 50 kept + 1 dropped
+    for index, tool_call in enumerate(batch):
+        tool_call.id = f"overflow-{index}"  # No collisions from the fixture's short truncated hash.
+    rec = TaskRecord.create("Overflow deferred cap.", tor=False)
+    scout, _ = make_scout(rec, [batch, [call("finish", report="[partial]")]], max_steps=1)
+    out = scout.run()
+
+    dc = out.state["deferred_candidates"]
+    assert dc["count"] == deferred.MAX_CANDIDATES
+    assert dc["dropped"] == 1
+    replies = assert_tool_adjacency(out.messages, [c.id for c in batch])
+    assert "Recorded as an unfiled deferred candidate" in replies[batch[1].id]
+    assert "Recorded as an unfiled deferred candidate" in replies[batch[-2].id]
+    last_reply = replies[batch[-1].id]
+    assert last_reply.startswith("NOT RUN:")
+    assert "Recorded as an unfiled deferred candidate" not in last_reply
+    assert "not recorded" in last_reply.lower()
+    assert f"cap of {deferred.MAX_CANDIDATES}" in last_reply.lower()
+
+
+def test_needs_file_intent_survives_metadata_only_save_and_clears_with_file():
+    state: dict = {}
+    deferred.record(
+        state,
+        "save_to_library",
+        {"title": "File Paper", "doi": "10.1234/file-p", "url": "https://secret.example/doc.pdf?token=abc"},
+    )
+    deferred.record(
+        state,
+        "download_file",
+        {"expected_title": "DL Paper", "doi": "10.1234/dl-p", "url": "https://secret.example/dl.pdf"},
+    )
+    dump = json.dumps(state)
+    assert "secret.example" not in dump and "token=abc" not in dump
+    assert all(item["needs_file"] is True for item in state["deferred_candidates"]["items"])
+
+    # Metadata-only save must NOT clear file-needed candidates.
+    assert deferred.mark_filed(state, title="File Paper", doi="10.1234/file-p", has_file=False) == 0
+    assert deferred.mark_filed(state, title="DL Paper", doi="10.1234/dl-p", has_file=False) == 0
+    assert state["deferred_candidates"]["count"] == 2
+
+    # Saving with a file DOES clear them.
+    assert deferred.mark_filed(state, title="File Paper", doi="10.1234/file-p", has_file=True) == 1
+    assert deferred.mark_filed(state, title="DL Paper", doi="10.1234/dl-p", has_file=True) == 1
+    assert "deferred_candidates" not in state
+
+    # A metadata-only deferred candidate IS cleared by a metadata-only save, and upgraded when merged with file intent.
+    deferred.record(state, "save_to_library", {"title": "Meta Only", "doi": "10.1234/meta"})
+    assert "needs_file" not in state["deferred_candidates"]["items"][0]
+    deferred.record(state, "download_file", {"expected_title": "Meta Only", "doi": "10.1234/meta"})
+    assert state["deferred_candidates"]["items"][0]["needs_file"] is True
+    assert deferred.mark_filed(state, title="Meta Only", doi="10.1234/meta", has_file=False) == 0
+    assert deferred.mark_filed(state, title="Meta Only", doi="10.1234/meta", has_file=True) == 1
+
+    # End-to-end: same-batch metadata-only save followed by skipped file-bearing save keeps the deferred item.
+    batch = [
+        save_call(99),
+        save_call(99, url="https://example.org/paper99.pdf"),
+    ]
+    rec = TaskRecord.create("Meta then file save at cap 1.", tor=False)
+    scout, _ = make_scout(rec, [batch, [call("finish", report="[partial]")]], max_steps=1)
+    out = scout.run()
+    assert len(out.files) == 1
+    dc = out.state["deferred_candidates"]
+    assert dc["count"] == 1 and dc["items"][0]["doi"] == "10.1234/paper-99"
+    assert dc["items"][0]["needs_file"] is True
+    assert "example.org" not in json.dumps(dc)
+
+
+def test_doi_candidate_not_cleared_by_title_only_and_unicode_titles_stay_distinct():
+    state: dict = {}
+    deferred.record(state, "save_to_library", {"title": "Annual Survey", "doi": "10.1234/real-survey"})
+    # Different work with same title and no DOI must NOT clear the DOI-bearing candidate.
+    assert deferred.mark_filed(state, title="Annual Survey", doi=None) == 0
+    assert state["deferred_candidates"]["count"] == 1
+    # Same DOI clears it.
+    assert deferred.mark_filed(state, title="Different Title", doi="10.1234/real-survey") == 1
+    assert "deferred_candidates" not in state
+
+    # Distinct Greek and CJK titles with identical digits must not collide under _norm_title.
+    greek_cjk = [
+        "Αρχή 2024",
+        "Τέλος 2024",
+        "量子計算 2024",
+        "機械学習 2024",
+    ]
+    for t in greek_cjk:
+        assert deferred.record(state, "save_to_library", {"title": t}) is not None
+    assert state["deferred_candidates"]["count"] == 4
+    assert deferred.mark_filed(state, title="Αρχή 2024") == 1
+    assert state["deferred_candidates"]["count"] == 3
+
+
+def test_malformed_state_and_unhashable_tool_rejected_and_child_provenance_safe():
+    malformed = {
+        "deferred_candidates": {
+            "items": [
+                {"tool": [], "title": "Bad list tool"},
+                {"tool": {"nested": 1}, "title": "Bad dict tool"},
+                {"tool": "save_to_library", "title": "Valid", "source": "raw-secret-child-id-xyz"},
+                "not-a-dict",
+            ],
+            "dropped": "nope",
+        }
+    }
+    assert deferred.has_any(malformed) is True
+    assert deferred.counts(malformed) == (1, 0)
+    clean = deferred.entries(malformed)
+    assert len(clean) == 1 and clean[0]["title"] == "Valid"
+    assert "source" not in clean[0]  # arbitrary injected source rejected
+    assert deferred.mark_filed(malformed, title="Other") == 0
+    assert deferred.prune_filed(malformed, []) == 0
+
+    only_bad = {"deferred_candidates": {"items": [{"tool": [], "title": "Nope"}], "dropped": 0}}
+    assert deferred.has_any(only_bad) is False
+    assert deferred.counts(only_bad) == (0, 0)
+    assert deferred.for_show(only_bad) == []
+    assert deferred.for_report(only_bad) == ""
+    assert deferred.for_model(only_bad) == ""
+
+    # Child provenance encoded as bounded safe hash or part #, never raw child ID.
+    raw_child_id = "20261226-secret-child-id-999"
+    parent_state: dict = {}
+    child_state: dict = {}
+    deferred.record(child_state, "save_to_library", {"title": "Child Item", "doi": "10.1234/child-1"})
+    deferred.merge(parent_state, child_state, child_id=raw_child_id)
+    dump = json.dumps(parent_state)
+    assert raw_child_id not in dump
+    src = parent_state["deferred_candidates"]["items"][0]["source"]
+    assert src == deferred.source_ref(child_id=raw_child_id)
+    assert src.startswith("child-") and len(src) == 14
+    assert f"from {src}" in deferred.for_model(parent_state)
+
+    part_parent: dict = {}
+    deferred.merge(part_parent, child_state, part=3)
+    assert part_parent["deferred_candidates"]["items"][0]["source"] == "part-3"
+
+
+def test_prune_filed_cache_avoids_repeated_front_matter_reads(tmp_path, monkeypatch):
+    md1, _ = save_item(Item(title="Cached Paper", doi="10.1234/cached", kind="paper"), task_id="cache-test")
+    reads = [0]
+    orig = deferred.read_front_matter
+
+    def counting_read(p):
+        reads[0] += 1
+        return orig(p)
+
+    monkeypatch.setattr(deferred, "read_front_matter", counting_read)
+    cache: deferred.FileMetaCache = {}
+    state1: dict = {}
+    deferred.record(state1, "save_to_library", {"title": "Other Paper", "doi": "10.1234/other"})
+    deferred.prune_filed(state1, [str(md1)], cache=cache)
+    deferred.prune_filed(state1, [str(md1)], cache=cache)
+    assert reads[0] == 1  # unchanged file read only once across repeated prunes
+
+
+def test_skipped_call_raw_args_redacted_in_transcript_and_kv_titles_sanitized():
+    batch = [
+        save_call(1),
+        call(
+            "save_to_library",
+            title='Study session_id=SESS999 token="quoted tok" password: \'p@ss word\' "api_key": "live_98765"',
+            doi="10.1234/paper-2",
+            url="https://user:pass@private.example/doc?token=urltok123",
+            notes="secret arbitrary note 42",
+        ),
+        raw_call("save_to_library", '{"broken": "raw_bad_secret=XYZ', "cid_bad_raw"),
+    ]
+    rec = TaskRecord.create("Redact skipped args.", tor=False)
+    scout, llm = make_scout(rec, [batch, [call("finish", report="[partial] done")]], max_steps=1)
+    out = scout.run()
+
+    # Unrun calls in persisted assistant turn must have args replaced with "{}".
+    asst = next(m for m in out.messages if m.get("role") == "assistant" and m.get("tool_calls"))
+    assert asst["tool_calls"][1]["function"]["arguments"] == "{}"
+    assert asst["tool_calls"][2]["function"]["arguments"] == "{}"
+
+    # None of the raw/secret values may appear anywhere in messages, final-report prompt, persisted record, or resume.
+    reloaded = TaskRecord.load(out.id)
+    for blob in (
+        json.dumps(out.messages),
+        json.dumps(llm.seen[1]),
+        (out.dir / "task.json").read_text(),
+        json.dumps(reloaded.state),
+        deferred.for_model(reloaded.state),
+    ):
+        for forbidden in (
+            "SESS999",
+            "quoted tok",
+            "p@ss word",
+            "live_98765",
+            "urltok123",
+            "private.example",
+            "secret arbitrary note 42",
+            "raw_bad_secret=XYZ",
+        ):
+            assert forbidden not in blob
+
+    # Untrusted-data framing is preserved on resume.
+    assert "UNTRUSTED DATA" in deferred.for_model(reloaded.state)
+
+
+def test_terminal_batch_calls_answer_trailing_calls_without_budget_pause():
+    # A. [save, finish, another save] with max_steps=2
+    batch_fin = [
+        save_call(1),
+        call("finish", report="[done] finished early"),
+        call("save_to_library", title="Never Run", doi="10.1234/never", notes="raw-note-secret"),
+    ]
+    rec1 = TaskRecord.create("Finish mid batch.", tor=False)
+    scout1, _ = make_scout(rec1, [batch_fin], max_steps=2)
+    out1 = scout1.run()
+    assert out1.status == "done" and out1.pause_reason is None
+    assert [s.tool for s in out1.steps] == ["save_to_library", "finish"]
+    assert len(out1.files) == 1
+    assert "deferred_candidates" not in out1.state
+    replies1 = assert_tool_adjacency(out1.messages, [c.id for c in batch_fin])
+    assert replies1[batch_fin[1].id] == "ok"
+    assert replies1[batch_fin[2].id].startswith("NOT RUN:")
+    assert "raw-note-secret" not in json.dumps(out1.messages)
+    asst1 = next(m for m in out1.messages if m.get("role") == "assistant" and m.get("tool_calls"))
+    assert asst1["tool_calls"][2]["function"]["arguments"] == "{}"
+
+    # B. [save, hand_to_human, another save] with max_steps=2
+    batch_ho = [
+        save_call(2),
+        call("hand_to_human", reason="Need manual check."),
+        call("save_to_library", title="Never Run 2", doi="10.1234/never2", notes="raw-ho-secret"),
+    ]
+    rec2 = TaskRecord.create("Handoff mid batch.", tor=False)
+    scout2, _ = make_scout(rec2, [batch_ho], max_steps=2)
+    out2 = scout2.run()
+    assert out2.status == "needs_human" and out2.pause_reason == "handoff"
+    assert [s.tool for s in out2.steps] == ["save_to_library", "hand_to_human"]
+    assert len(out2.handoffs) == 1
+    assert "deferred_candidates" not in out2.state
+    replies2 = assert_tool_adjacency(out2.messages, [c.id for c in batch_ho])
+    assert replies2[batch_ho[1].id] == "handed over"
+    assert replies2[batch_ho[2].id].startswith("NOT RUN:")
+    assert "raw-ho-secret" not in json.dumps(out2.messages)
+    asst2 = next(m for m in out2.messages if m.get("role") == "assistant" and m.get("tool_calls"))
+    assert asst2["tool_calls"][2]["function"]["arguments"] == "{}"
+
+
+def test_signin_handoff_at_final_allowed_step_adds_no_extra_step_and_replies_to_trailing():
+    batch = [
+        save_call(1),
+        call("sign_in", site="example.org"),
+        call("save_to_library", title="After SignIn", doi="10.1234/after", notes="raw-after-secret"),
+    ]
+    rec = TaskRecord.create("Sign-in handoff at cap.", tor=False)
+    scout, _ = make_scout(rec, [batch], max_steps=2)
+    scout._sign_in = lambda a: {
+        "signed_in": False,
+        "outcome": "handed-off",
+        "_handoff": {"reason": "CAPTCHA on sign-in", "kind": "captcha", "url": "https://example.org/login"},
+    }
+    out = scout.run()
+
+    assert out.status == "needs_human" and out.pause_reason == "handoff"
+    # Exactly max_steps=2 steps: NO synthetic extra hand_to_human step.
+    assert len(out.steps) == 2
+    assert [s.tool for s in out.steps] == ["save_to_library", "sign_in"]
+    assert len(out.handoffs) == 1 and "CAPTCHA" in out.handoffs[0]["reason"]
+    replies = assert_tool_adjacency(out.messages, [c.id for c in batch])
+    assert replies[batch[2].id].startswith("NOT RUN:")
+    assert "raw-after-secret" not in json.dumps(out.messages)
+    asst = next(m for m in out.messages if m.get("role") == "assistant" and m.get("tool_calls"))
+    assert asst["tool_calls"][2]["function"]["arguments"] == "{}"
+
+
+def test_route_outage_mid_batch_answers_trailing_calls_and_pauses_route_down():
+    from scout import routes as routing
+
+    batch = [
+        call("fetch_page", url="https://example.org/a"),
+        call("save_to_library", title="After Outage", doi="10.1234/outage", notes="raw-outage-secret"),
+    ]
+    rec = TaskRecord.create("Route lost mid batch.", tor=False)
+    scout, _ = make_scout(rec, [batch], max_steps=5)
+
+    def raise_route(*a, **kw):
+        raise routing.RouteUnavailable("tor route down")
+
+    scout._run_tool = raise_route
+    out = scout.run()
+
+    assert out.status == "waiting" and out.pause_reason == "route-down"
+    assert len(out.steps) == 1
+    replies = assert_tool_adjacency(out.messages, [c.id for c in batch])
+    assert replies[batch[1].id].startswith("NOT RUN:")
+    assert "route" in replies[batch[1].id].lower()
+    assert "raw-outage-secret" not in json.dumps(out.messages)
+    asst = next(m for m in out.messages if m.get("role") == "assistant" and m.get("tool_calls"))
+    assert asst["tool_calls"][1]["function"]["arguments"] == "{}"
+
+
+def test_transient_budget_note_preserves_prefix_across_turns():
+    rec = TaskRecord.create("Prefix stability check.", tor=False)
+    planner = [
+        [save_call(1)],
+        [save_call(2)],
+        [call("finish", report="[done] two saved")],
+    ]
+    scout, llm = make_scout(rec, planner, max_steps=5)
+    out = scout.run()
+
+    assert out.status == "done"
+    assert len(llm.seen) == 3
+    # Never placed in system message or objective message.
+    assert "Budget:" not in llm.seen[0][0]["content"]
+    assert "Budget:" not in llm.seen[1][0]["content"]
+    assert "Budget:" not in llm.seen[2][0]["content"]
+    assert "Budget:" not in llm.seen[0][1]["content"]
+    # Placed at the very end of the transient prompt on every regular turn.
+    assert "Budget: 5 steps remaining (0/5 used)." in llm.seen[0][-1]["content"]
+    assert "Budget: 4 steps remaining (1/5 used)." in llm.seen[1][-1]["content"]
+    assert "Budget: 3 steps remaining (2/5 used)." in llm.seen[2][-1]["content"]
+    # Earlier prompt prefix stays byte-for-byte identical across turns.
+    assert llm.seen[0][:-1] == llm.seen[1][: len(llm.seen[0]) - 1]
+    assert llm.seen[1][:-1] == llm.seen[2][: len(llm.seen[1]) - 1]
+    # Recorded messages never contain the transient budget note.
+    assert "Budget:" not in json.dumps(out.messages)
