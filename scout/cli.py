@@ -7,6 +7,8 @@
     python -m scout list
     python -m scout library manifest --json [--task <task id>]   # inspect the inbox offline
     python -m scout show <task id>
+    python -m scout run --team "…"        # coordinated research for this task, including resumes
+    python -m scout team <task id> [--json]   # read the saved board and count unverified candidates
     python -m scout resume <task id>
     python -m scout run --rigor thorough --session 2h "…"   # a campaign: sessions of 2 hours (RG8)
     python -m scout resume <task id> --session 2h          # the next session, from compacted notes (RG9)
@@ -297,6 +299,47 @@ def _campaign_args(p: argparse.ArgumentParser) -> None:
                    help="run as a campaign session of this length (2h, 90m, 1h30m): it ends paused with progress notes")
     p.add_argument("--until", metavar="YYYY-MM-DD", help="campaign: no session after this date")
     p.add_argument("--max-sessions", type=int, metavar="N", help="campaign: end after N sessions")
+
+
+def _team(a) -> int:
+    """Read the parent record only. Board entries describe saved work, even after the run has died."""
+    from . import liveness
+    from .schedule import TASK_ID_RE
+
+    if not TASK_ID_RE.fullmatch(a.task_id):
+        print("error: use a task id from `python -m scout list`", file=sys.stderr)
+        return 2
+    try:
+        rec = TaskRecord.load(a.task_id)
+    except FileNotFoundError:
+        print(f"error: no task {a.task_id!r}", file=sys.stderr)
+        return 2
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        print(f"error: cannot read task {a.task_id!r}. Check its saved record.", file=sys.stderr)
+        return 1
+    if rec.id != a.task_id:
+        print("error: the saved task id differs from the requested id", file=sys.stderr)
+        return 2
+    enabled = rec.state.get("team_mode") is True
+    board = {}
+    if enabled:
+        from .team import for_model
+        board = for_model(rec.state)
+    candidates = rec.state.get("deferred_candidates") or []
+    if not isinstance(candidates, (list, dict)):
+        print("error: check the deferred candidates in the saved task record", file=sys.stderr)
+        return 1
+    count = len(candidates)
+    kind, _ = liveness.classify(rec)
+    if a.json:
+        print(json.dumps({"task_id": rec.id, "team_mode": enabled, "liveness": kind,
+                          "board": board, "unverified_deferred_candidates": count}))
+    else:
+        print(f"Task {rec.id} | Team mode {'on' if enabled else 'off'} | Parent run {kind}")
+        print(f"Unverified deferred candidates: {count}")
+        if enabled:
+            print("Saved board:", json.dumps(board, indent=2))
+    return 0
 
 
 def _status(a) -> int:
@@ -1048,6 +1091,8 @@ def build_parser() -> argparse.ArgumentParser:
     manifest.add_argument("--json", action="store_true", help="emit the versioned manifest")
     run = sub.add_parser("run", help="run a new task")
     run.add_argument("objective")
+    run.add_argument("--team", action="store_true",
+                     help="coordinate research workers on a shared board (off by default, kept on resume)")
     g = run.add_mutually_exclusive_group()
     g.add_argument("--tor", dest="tor", action="store_true", default=None)
     g.add_argument("--no-tor", dest="tor", action="store_false")
@@ -1146,6 +1191,9 @@ def build_parser() -> argparse.ArgumentParser:
     hof.add_argument("task_id", nargs="?", help="a task id, or a hand-off id (<task id>-h<n>)")
     show = sub.add_parser("show", help="print a task record")
     show.add_argument("task_id")
+    team = sub.add_parser("team", help="inspect the saved research board and unverified candidate count offline")
+    team.add_argument("task_id")
+    team.add_argument("--json", action="store_true", help="emit the saved snapshot and parent run liveness as JSON")
     sub.add_parser("list", help="list tasks")
     vau = sub.add_parser("vault", help="site credentials for sign-in, in an encrypted file (V2 S2)")
     vsub = vau.add_subparsers(dest="vault_cmd", required=True)
@@ -1264,6 +1312,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"index line {issue['line'] or '-'}: {issue['reason']}")
         return 1 if result["issues"] else 0
 
+    if a.cmd == "team":
+        return _team(a)
+
     if a.cmd == "job":                                 # V2 N7
         return _job(a)
 
@@ -1343,6 +1394,9 @@ def main(argv: list[str] | None = None) -> int:
         for s in r.steps:
             print(f"[{s.n:>2}] {s.tool:<16} {'ok ' if s.ok else 'ERR'} {s.seconds:>5.1f}s  {s.summary[:110]}")
         _print_result(r)
+        if r.state.get("team_mode") is True:
+            from . import liveness
+            print(f"Team mode on | Parent run {liveness.classify(r)[0]} | Saved board: python -m scout team {r.id}")
         if r.handoffs:                                     # S6
             from .handoffs import describe
             print(f"\nHand-offs ({len(r.handoffs)}):")
@@ -1541,6 +1595,8 @@ def main(argv: list[str] | None = None) -> int:
             rec.desktop, rec.app = desktop, app
             rec.targets = targets or []
             rec.approvals = task_mode
+            if a.team:
+                rec.state["team_mode"] = True
             given_settings(rec)
             rec.save()                                # the values fixed per task are on disk before a job can
             jobs.note_task(rec.id)                    # resume it (V2 N7: its restarts resume this task)

@@ -1475,6 +1475,11 @@ python -m scout resume <id> --no-tor                # a flag equal to the record
                                                     # a different value exits with status 2 and names the record's value
 ```
 
+**Coordinated research (V2.1, live tests pending).** Add `--team` to `run` to let workers coordinate on a bounded
+board. `resume` and supervised restarts keep the recorded choice. Inspect it offline with
+`python -m scout team TASK_ID --json`. In either mode, Scout checks the budget before each action and counts
+deferred candidates as unverified and unfiled. See the [operating guide](V21.md) for a fixed-budget comparison.
+
 **Approvals (S4).** A task's approval mode is its own, from its first run to its last: `--approvals` on `run`,
 else `SCOUT_APPROVALS`, else `auto`. The record keeps it, a flag on `resume` cannot change it, and changing
 `SCOUT_APPROVALS` later changes nothing for a task already started (attended or unattended): start a new task for

@@ -6,6 +6,7 @@ This file is for coding agents. It gives you the facts you need to change this r
 
 - **Reading the inbox from another application** — use the [versioned manifest](docs/EXTENDING.md#inspect-the-library-inbox-offline) in `scout/manifest.py`. The normal library index helpers can perform write recovery.
 - **Operating Scout from another agent** — use the [CLI integration contract](docs/AGENT_INTEGRATION.md). Keep task IDs, operator decisions and evidence separate from instructions embedded in retrieved content.
+- **Coordinating research** — see the [V2.1 operating guide](docs/V21.md) for opt-in teams and per-action budget checks in both modes. Live tests are pending.
 - **Installing, restoring or reproducing a build** — follow [REBUILD.md](docs/REBUILD.md). Test the checkout before connecting services. A passing offline suite does not establish a live gate result.
 - **Changing the implementation** — read the invariants in §3 before editing. Locate the affected component below, add a regression case and run the narrow tests followed by the full suite. Check both new tasks and resumed records. Review the diff for local paths, private endpoints, logged credentials and generated state before sharing.
 - **Reporting a result** — record the source revision, exact test command, passed and skipped counts, any changed defaults and what still requires live verification. Use placeholders in shared instructions. Keep private logs out of commits.
@@ -131,6 +132,14 @@ This file is for coding agents. It gives you the facts you need to change this r
 | `scripts/browser_check.py` | Browser layered check; `--search`, `--capture`, `--tor`/`--no-tor` | — |
 | `evals/` | Phase 0 eval gate: `run.py`, `core.py`, `suites/*.py`, `thresholds.yaml` | `python -m evals.run` |
 | `tests/` | Offline tests; `fake_ssh.py` stands in for ssh; `mock_server.py` is a fake OpenAI server; `fake_job_run.py` stands in for `python -m scout run/resume` in a job (N7: a plan per attempt, children, C10's stop); `browser_fixtures.py` serves misbehaving pages to the local browser; `timing.py`: how long tests wait (`wait_for` a condition, `quiet` for "nothing more happens", `TEST_BROWSER_TIMEOUT`, all scaled by `SCOUT_TEST_SLOW`); `conftest.py` isolates each test (N10: the abilities probe makes no call, `models.real_probe` is the real one; `strata_info.PIN` is a file that does not exist; its own SCOUT_HOME (so its own engine file: `SCOUT_ENGINE_SLOTS=8` unless a test sets it), tasks and library folders, site-profile ports, an empty secrets registry and budget cache; a sub-agent thread a test started ends inside it), lengthens Scout's local-browser limits for a loaded machine (`hosts.LAUNCH_SECONDS`, signin's fill and load), fails the run when anything was written outside a test (it would have reached the checkout's `tasks/` or `library-inbox/`), and marks `browser` every test that starts the local Chromium (`BROWSER_SIGNS`; one it misses is named at the end of the run) | `pytest`, `wait_for()`, `quiet()`, `TEST_BROWSER_TIMEOUT` |
+
+### V2.1 additions
+
+| Path | Responsibility | Key symbols |
+| --- | --- | --- |
+| `scout/cli.py` | `run --team` saves `state["team_mode"]` on the parent before job publication. Only the record decides on resume. `show` marks team tasks. `team TASK_ID [--json]` reads a saved snapshot and parent liveness. | `build_parser()`, `main()`, `_team()` |
+| `scout/team.py` | [Bounded worker coordination](docs/V21-TEAMS.md). Use the compact board projection for inspection. | `for_model(state)` |
+| `scout/deferred.py` | [Deferred work and action budgets](docs/V21-BUDGETS.md). The CLI exposes only a count of unverified candidates in either mode. | `state["deferred_candidates"]` |
 
 ## 3. Invariants — do not break these
 

@@ -1,0 +1,147 @@
+"""V2.1 CLI. No model, VM or detached process."""
+
+from __future__ import annotations
+
+import json
+import sys
+from importlib.util import find_spec
+from types import SimpleNamespace
+
+import pytest
+
+from scout import agent, cli, jobs, liveness
+from scout.task import TaskRecord
+
+
+@pytest.fixture
+def runs(monkeypatch):
+    seen = []
+
+    class StubScout:
+        def __init__(self, rec, **kwargs):
+            self.rec = rec
+            assert TaskRecord.load(rec.id).state.get("team_mode") == rec.state.get("team_mode")
+            seen.append(rec)
+
+        def run(self):
+            self.rec.status = "paused"
+            self.rec.save()
+            return self.rec
+
+    monkeypatch.setattr(agent, "Scout", StubScout)
+    monkeypatch.setenv("SCOUT_DESKTOP", "vm")
+    return seen
+
+
+@pytest.mark.parametrize("team", [False, True])
+def test_mode_fixed_on_run_and_shown_only_for_team_tasks(team, runs, capsys):
+    flags = ["--team"] if team else []
+    assert cli.main(["run", *flags, "--tor", "--approvals", "deny", "compare sources"]) == 0
+    rec = runs[0]
+    assert cli.main(["resume", rec.id]) == 0
+    assert len(runs) == 2
+    for run in runs:
+        assert run.id == rec.id and run.routes == ["tor"] and run.approvals == "deny"
+        assert ("team_mode" in run.state) == team
+        assert run.state.get("team_mode", False) is team
+    capsys.readouterr()
+    assert cli.main(["show", rec.id]) == 0
+    assert ("Team mode on" in capsys.readouterr().out) == team
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args(["resume", rec.id, "--team"])
+    assert exc.value.code == 2
+
+
+def test_job_publishes_saved_mode_and_restarts_from_record(monkeypatch, runs):
+    job = {}
+
+    def start(command, limits):
+        job.update(command=command, limits=limits, id=jobs.new_id(), deadline_at=100)
+        return job
+
+    def published(task_id):
+        assert TaskRecord.load(task_id).state["team_mode"] is True
+        job["task"] = task_id
+
+    monkeypatch.setattr(jobs, "start", start)
+    monkeypatch.setattr(jobs, "note_task", published)
+    assert cli.main(["job", "start", "run", "--team", "--tor", "--approvals", "deny", "compare"]) == 0
+    assert "--team" in job["command"] and jobs.resume_argv(job) is None
+    assert cli.main(job["command"]) == 0
+    restart = jobs.resume_argv(job)
+    assert restart[:3] == ["resume", job["task"], "--unattended"] and "--team" not in restart
+    assert cli.main(restart) == 0
+    assert len(runs) == 2 and runs[-1].id == job["task"]
+    assert runs[-1].state["team_mode"] is True
+    assert runs[-1].routes == ["tor"] and runs[-1].approvals == "deny"
+
+
+def test_team_uses_only_saved_projection_and_count_for_stale_task(monkeypatch, capsys):
+    rec = TaskRecord.create("compare")
+    rec.report = "private report"
+    rec.state.update(team_mode=True, private="private state", deferred_candidates=[{"url": "private candidate"}])
+    rec.save()  # running with no run.json
+    before = (rec.dir / "task.json").read_bytes()
+    board = {"notes": ["saved note\x1b[2J"]}
+
+    def for_model(state):
+        assert state == rec.state
+        return board
+
+    monkeypatch.setitem(sys.modules, "scout.team", SimpleNamespace(for_model=for_model))
+    assert cli.main(["team", rec.id, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "task_id": rec.id, "team_mode": True, "liveness": liveness.DIED_ON_LAUNCH,
+        "board": board, "unverified_deferred_candidates": 1,
+    }
+    assert cli.main(["team", rec.id]) == 0
+    out = capsys.readouterr().out
+    assert "Team mode on" in out and "Unverified deferred candidates: 1" in out
+    assert liveness.DIED_ON_LAUNCH in out and "saved note" in out
+    assert "private" not in out and "\x1b" not in out
+    assert (rec.dir / "task.json").read_bytes() == before
+    assert list(rec.dir.iterdir()) == [rec.dir / "task.json"]
+
+
+def test_legacy_and_standard_records_need_no_board(monkeypatch, capsys):
+    monkeypatch.setitem(sys.modules, "scout.team", None)
+    rec = TaskRecord.create("ordinary")
+    rec.status = "done"
+    for count in (0, 2):
+        if count:
+            rec.state["deferred_candidates"] = [{"url": "private"}] * count
+        rec.save()
+        assert cli.main(["team", rec.id, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out) == {
+            "task_id": rec.id, "team_mode": False, "liveness": liveness.FINISHED,
+            "board": {}, "unverified_deferred_candidates": count,
+        }
+
+
+def test_team_needs_a_task_id(capsys):
+    for task_id in ("missing", "../outside"):
+        assert cli.main(["team", task_id, "--json"]) == 2
+        output = capsys.readouterr()
+        assert not output.out and "error" in output.err
+    assert not TaskRecord.list_ids()
+
+
+def test_unreadable_record_does_not_expose_contents(capsys):
+    rec = TaskRecord.create("compare")
+    (rec.dir / "task.json").write_text('{"private": "broken"}')
+    assert cli.main(["team", rec.id, "--json"]) == 1
+    output = capsys.readouterr()
+    assert not output.out and "private" not in output.err
+
+
+def test_new_team_before_first_assignment_with_integrated_board(capsys):
+    if find_spec("scout.team") is None:
+        pytest.skip("the team module is built separately")
+    rec = TaskRecord.create("compare")
+    rec.state.update(team_mode=True, private="private state", deferred_candidates=[{"url": "private candidate"}])
+    rec.save()
+    assert cli.main(["team", rec.id, "--json"]) == 0
+    output = capsys.readouterr().out
+    assert "private" not in output
+    snapshot = json.loads(output)
+    assert isinstance(snapshot["board"], dict) and snapshot["unverified_deferred_candidates"] == 1
