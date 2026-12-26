@@ -712,6 +712,7 @@ def _reported_children(record: dict) -> tuple[set[str], bool]:
     for step in record["steps"]:
         if not _fanout_step(step):
             continue
+        found = False
         for raw in (step.get("summary"), replies.get(step.get("call_id"))):
             if not isinstance(raw, str):
                 continue
@@ -719,12 +720,17 @@ def _reported_children(record: dict) -> tuple[set[str], bool]:
                 result = json.loads(raw)
             except ValueError:
                 continue
-            if isinstance(result, dict) and isinstance(result.get("parts"), list):
-                children.update(part["task_id"] for part in result["parts"]
-                                if isinstance(part, dict) and isinstance(part.get("task_id"), str))
-                break
-        else:
-            incomplete = True  # Both copies clipped, or a damaged record.
+            if not isinstance(result, dict) or not isinstance(result.get("parts"), list):
+                continue
+            # A clipped or damaged summary must not mask IDs in the full reply.
+            # Unserved parts legitimately have no child record.
+            rows = result["parts"]
+            if any(not isinstance(p, dict) or ("task_id" in p and
+                   (not isinstance(p["task_id"], str) or not p["task_id"])) for p in rows):
+                continue
+            children.update(p["task_id"] for p in rows if "task_id" in p)
+            found = True
+        incomplete |= not found
     return children, incomplete
 
 

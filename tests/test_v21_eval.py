@@ -207,12 +207,13 @@ def test_each_fanout_parent_needs_its_own_child_observation(tmp_path):
     assert "Partial observations" in summary
 
 
-def test_missing_named_child_is_visible_even_with_another_child_present(tmp_path):
+@pytest.mark.parametrize("short", ['{"parts": [', '{"parts": [{"task_id":"left"},{"task_id":17}]}'])
+def test_missing_named_child_is_visible_even_with_another_child_present(tmp_path, short):
     parent = tmp_path / "tasks" / "sample"
     parent.mkdir(parents=True)
     reply = json.dumps({"parts": [{"task_id": "left"}, {"task_id": "right"}]})
     record = {"id": "sample", "state": {"team_mode": True},
-              "steps": [{"tool": "research_subtasks", "ok": True, "summary": reply[:12], "call_id": "q"}],
+              "steps": [{"tool": "research_subtasks", "ok": True, "summary": short, "call_id": "q"}],
               "messages": [{"role": "tool", "tool_call_id": "q", "content": reply}]}
     (parent / "task.json").write_text(json.dumps(record))
     o = pt.Outcome("sample", 4, record=str(parent))

@@ -559,6 +559,7 @@ class Scout:
         self._set_cap(task_cap_minutes, hard_limit_minutes)   # V2 N8: how far the time budget may grow
         # C10: a top-level run watches its stop file (`scout stop <id>`, scout/stop.py); a part has its stop flag
         self._stop_watch: stopping.Watcher | None = None
+        self._parent_stop: threading.Event | None = None
         self._tool_now: str | None = None        # Q8: the tool being run, for the denial hints its gates record
         self._hints_shown = False                # Q8: the record's hints are shown once per run
         self._deferred_shown = False             # V2.1: unfiled deferred candidates are shown once per run
@@ -1665,10 +1666,16 @@ class Scout:
                     "next": "Continue in the browser, or hand_to_human."}
         return {**out, **started}
 
+    def _part_stopped(self) -> bool:
+        # The parent watcher signals all workers at once, before it takes any
+        # child's record lock. A stall sets only this part's individual flag.
+        return ((self.stop is not None and self.stop.is_set()) or
+                (self._parent_stop is not None and self._parent_stop.is_set()))
+
     def _run_over(self) -> bool:
         """C10 review: the run has ended, or was asked to stop (its stop file, SIGTERM, a parent giving it up)."""
         return self._run_ended or (self._stop_watch is not None and self._stop_watch.request is not None) \
-            or (self.stop is not None and self.stop.is_set())
+            or self._part_stopped()
 
     def _adopt_desktop(self, d: Any) -> bool:
         """A desktop just started becomes the task's, unless the run ended or was asked to stop meanwhile (a tool
@@ -2196,7 +2203,7 @@ class Scout:
                                   "summary": "not started: the task's (or session's) time is nearly used up"})
                 break
             with part.lock:
-                if part.stop.is_set():
+                if part.stop.is_set() or (self._stop_watch is not None and self._stop_watch.event.is_set()):
                     break
                 previous = child
                 child = TaskRecord.new(objective + attempt_note, routes=self.rec.routes)
@@ -2226,6 +2233,7 @@ class Scout:
                                          else (self.rec.slot or self.browser_profile)))     # before it opened one
             # S3 (R6): the part browses signed in, so it keeps the task's request guards (the same objects) and
             # hides the wide secret fields on the same domains, in its page listings and screenshots
+            sub._parent_stop = self._stop_watch.event if self._stop_watch is not None else None
             sub._guards = self._guards
             sub._secret_domains = self._secret_domains
             if team_session is not None:
@@ -2310,7 +2318,7 @@ class Scout:
         its next model turn or tool call) and its record frozen; the parent writes it stopped, with who and why, and
         keeps its items. A part that had just finished is merged as usual."""
         with part.lock:
-            finished = part.done and not part.stop.is_set()
+            finished = part.done and part.result is not None
             if finished:
                 child = None
             else:
@@ -2371,9 +2379,7 @@ class Scout:
                 self._stop_watch.trigger(e.request, e.where)   # SIGTERM: the waits and a desktop turn end too
             # Stop every attempt before board persistence or any one child's cleanup can block.
             for p in active:
-                with p.lock:
-                    if not p.done:
-                        p.stop.set()
+                p.stop.set()
             unserved_queued: list[Part] = []
             if team_session is not None:
                 unserved_queued = team_session.stop_all(e.request.reason)
@@ -2787,7 +2793,7 @@ class Scout:
     def _check_stop(self, where: str = "between-steps") -> None:
         """Q7: a part given up by its parent raises PartStopped. C10: a run asked to stop (its stop file, read here:
         `where` is one of stop.CHECKS) raises stop.Stopped."""
-        if self.stop is not None and self.stop.is_set():
+        if self._part_stopped():
             raise PartStopped(f"part {self.rec.id} was given up by its parent")
         w = self._stop_watch
         if w is not None:
@@ -2797,7 +2803,7 @@ class Scout:
 
     def _stop_requested(self, where: str) -> bool:
         """Whether this run (or this part) was asked to stop, without raising: for the waits that must end first."""
-        if self.stop is not None and self.stop.is_set():
+        if self._part_stopped():
             return True
         return self._stop_watch is not None and self._stop_watch.check(where) is not None
 
@@ -3379,7 +3385,7 @@ class Scout:
             raise
         finally:
             self._release_model_change()               # N10: switch notices go to the task running then
-            if self.stop is None or not self.stop.is_set():     # a part given up: its parent wrote its end
+            if not self._part_stopped():     # a part given up: its parent wrote its end
                 trace.event(rec.dir, "end", status=rec.status, pause_reason=rec.pause_reason, steps=len(rec.steps), files=len(rec.files))
                 self._learn_routes()                   # N3: what this run learned about its hosts, for later tasks
             if rec.status == "done" and rec.state.get("desktop_turns"):

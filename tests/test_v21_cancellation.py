@@ -86,3 +86,32 @@ def test_stalled_part_cannot_start_publication_during_stop_grace(monkeypatch):
     assert errors and "before publication" in errors[0]
     assert not parent.rec.files and not TaskRecord.load(rec.id).files
     assert library.find_existing(doi="10.1234/frozen") is None
+
+
+def test_sibling_cannot_publish_while_parent_cleanup_is_blocked(monkeypatch):
+    from scout import stop
+
+    parent, _ = make_scout(TaskRecord.create("Parent", tor=False), [[save_call(1)], "Stopped"])
+    parent._stop_watch = stop.Watcher.for_run(parent.rec.dir)
+    first, second = Part(1, "First sibling"), Part(2, "Second sibling")
+    original = library.begin_commit
+    outcomes = []
+
+    def interrupted():
+        # Simulate the parent observing the stop before the first sibling
+        # releases its startup lock. Neither per-part flag has been set yet.
+        with first.lock:
+            request = stop.write(parent.rec.dir, who="fixture", reason="end research")
+            parent._stop_watch.trigger(request, "sub-agents")
+            assert not second.stop.is_set()
+            try:
+                original()
+            except resilience.DeadlineExceeded:
+                outcomes.append("cancelled")
+                raise
+            outcomes.append("published")
+
+    monkeypatch.setattr(library, "begin_commit", interrupted)
+    parent._run_sub(second)
+    assert outcomes == ["cancelled"]
+    assert library.find_existing(doi="10.1234/paper-1") is None

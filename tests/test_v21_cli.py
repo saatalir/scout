@@ -212,7 +212,7 @@ def test_unknown_liveness_from_corrupt_run_json(capsys):
     assert json.loads(capsys.readouterr().out)["liveness"] == liveness.UNKNOWN
 
 
-@pytest.mark.parametrize("stamp", [[], "", "not a process start"])
+@pytest.mark.parametrize("stamp", [[], "", "not a process start", "Mon Dec 26 10:11:12 2026"])
 def test_malformed_start_cannot_prove_liveness(capsys, stamp):
     import os
     rec = TaskRecord.create("uncertain")
@@ -222,3 +222,15 @@ def test_malformed_start_cannot_prove_liveness(capsys, stamp):
     assert json.loads(capsys.readouterr().out)["liveness"] == liveness.UNKNOWN
     run.write_text(json.dumps({"host": liveness.host(), "pid": 0, "steps_at_start": float("inf")}))
     assert liveness.classify(rec)[0] == liveness.DIED_ON_LAUNCH
+
+
+def test_ps_uses_english_names_even_if_the_reader_uses_another_locale(monkeypatch):
+    def no_local_parsing(*args, **kwargs):
+        raise AssertionError("The host locale can differ from ps")
+
+    monkeypatch.setattr(liveness.time, "strptime", no_local_parsing)
+    monkeypatch.setattr(liveness, "pid_exists", lambda pid: True)
+    stamp = "Sat Dec 26 10:11:12 2026"
+    monkeypatch.setattr(liveness, "process_start", lambda pid: stamp)
+    info = {"host": liveness.host(), "pid": 42, "started": stamp}
+    assert liveness.classify_snapshot(TaskRecord.create("Reading a timestamp"), info)[0] == liveness.LIVE

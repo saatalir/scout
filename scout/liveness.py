@@ -10,6 +10,7 @@ another host cannot be checked from here: its state is unknown, and the host is 
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 import socket
@@ -49,14 +50,27 @@ def process_start(pid: int) -> str | None:
     return text if out.returncode == 0 and text else None
 
 
+def _parse_start(recorded: str) -> dt.datetime:
+    """Parse the C-locale UTC stamp produced by process_start, regardless of the reader's locale."""
+    days = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+    months = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    if not isinstance(recorded, str):
+        raise ValueError("invalid process start time")
+    day, month, date, clock, year = recorded.split()
+    hour, minute, second = map(int, clock.split(":"))
+    stamp = dt.datetime(int(year), months.index(month) + 1, int(date), hour, minute, second, tzinfo=dt.timezone.utc)
+    if " ".join(recorded.split()) != f"{days[stamp.weekday()]} {month} {stamp.day} {stamp:%H:%M:%S %Y}":
+        raise ValueError("inconsistent process start time")
+    return stamp
+
+
 def shown_start(recorded: str | None) -> str:
     """A recorded start time (`ps`'s lstart, read in UTC by process_start) as this machine's local time, for people.
     Comparisons always use the recorded text; only what is shown changes. Text that is not lstart's is shown as is."""
     if not recorded:
         return "?"
-    import calendar
     try:
-        utc = calendar.timegm(time.strptime(" ".join(str(recorded).split()), "%a %b %d %H:%M:%S %Y"))
+        utc = _parse_start(recorded).timestamp()
     except (ValueError, OverflowError):
         return str(recorded)
     return time.strftime("%Y-%m-%d %H:%M:%S %Z", time.localtime(utc))
@@ -163,7 +177,7 @@ def classify_snapshot(rec, info: dict | None) -> tuple[str, str]:
         # A missing start means ps was unavailable. A malformed one proves neither life nor death.
         if (stamp := info.get("started")) is not None:
             try:
-                time.strptime(stamp, "%a %b %d %H:%M:%S %Y")
+                _parse_start(stamp)
             except (TypeError, ValueError, OverflowError):
                 return UNKNOWN, "run.json has an unreadable process start time"
         live = alive(info)
