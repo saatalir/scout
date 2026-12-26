@@ -365,7 +365,7 @@ def _team(a) -> int:
     bucket = rec.state.get("deferred_candidates", {"items": []})
     candidates = bucket.get("items") if isinstance(bucket, dict) else None
     if (not isinstance(candidates, list) or not all(isinstance(item, dict) for item in candidates)
-            or bucket.get("count", len(candidates)) != len(candidates)):
+            or type(bucket.get("count", 0)) is not int or bucket.get("count", len(candidates)) != len(candidates)):
         print("error: check the deferred candidates in the saved task record", file=sys.stderr)
         return 1
     count = len(candidates)

@@ -120,9 +120,10 @@ def test_legacy_and_standard_records_need_no_board(monkeypatch, capsys):
         }
 
 
-def test_corrupt_candidate_bucket_is_not_a_count(capsys):
+@pytest.mark.parametrize("bucket", [{"items": "private", "count": 99}, {"items": [], "count": False}])
+def test_corrupt_candidate_bucket_is_not_a_count(capsys, bucket):
     rec = TaskRecord.create("compare")
-    rec.state["deferred_candidates"] = {"items": "private", "count": 99}
+    rec.state["deferred_candidates"] = bucket
     rec.save()
     assert cli.main(["team", rec.id, "--json"]) == 1
     output = capsys.readouterr()
@@ -212,3 +213,14 @@ def test_unknown_liveness_from_corrupt_run_json(capsys):
     (rec.dir / "run.json").write_bytes(b"\xff")
     assert cli.main(["team", rec.id, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["liveness"] == liveness.UNKNOWN
+
+
+def test_malformed_start_cannot_prove_liveness(capsys):
+    import os
+    rec = TaskRecord.create("uncertain")
+    run = rec.dir / "run.json"
+    run.write_text(json.dumps({"host": liveness.host(), "pid": os.getpid(), "started": []}))
+    assert cli.main(["team", rec.id, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["liveness"] == liveness.UNKNOWN
+    run.write_text(json.dumps({"host": liveness.host(), "pid": 0, "steps_at_start": float("inf")}))
+    assert liveness.classify(rec)[0] == liveness.DIED_ON_LAUNCH

@@ -150,12 +150,18 @@ def alive(info: dict) -> bool | None:
 
 def classify(rec) -> tuple[str, str]:
     """What the record's last run is doing: (kind, detail)."""
-    return classify_snapshot(rec, read(rec.dir))
+    try:
+        info = read(rec.dir)
+    except (UnicodeError, RecursionError):
+        return UNKNOWN, "cannot read run.json"
+    return classify_snapshot(rec, info)
 
 
 def classify_snapshot(rec, info: dict | None) -> tuple[str, str]:
     """Classify a run using the metadata read alongside this task."""
     if info is not None:
+        if info.get("started") is not None and not isinstance(info["started"], str):
+            return UNKNOWN, "run.json has an unreadable process start time"
         live = alive(info)
         if live is None:
             return UNKNOWN, f"run.json was written on another host ({info.get('host')}); check there"
@@ -165,7 +171,7 @@ def classify_snapshot(rec, info: dict | None) -> tuple[str, str]:
         return FINISHED, f"status {rec.status}" + (f", pause reason {rec.pause_reason}" if rec.pause_reason else "")
     try:
         base = int(info.get("steps_at_start") or 0) if info else 0
-    except (TypeError, ValueError):       # a damaged run.json: count every step as that run's
+    except (TypeError, ValueError, OverflowError):  # a damaged run.json: count every step as that run's
         base = 0
     how = f"pid {info.get('pid')} is gone" if info else "no run.json (the run left none)"
     if len(rec.steps) <= base:
