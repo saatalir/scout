@@ -1778,6 +1778,11 @@ def test_visible_ranking_requires_leaders_and_allows_duplicate_mentions():
     ar.check_visible(ranked, "\n".join(lines))
     with pytest.raises(ar.Refused, match="visible order"):
         ar.check_visible(ranked, "\n".join([*titles[:2], "1. " + titles[1], "2. " + titles[0], *titles[2:]]))
+    pair = ar.Answer(rows[:2])
+    header = "\n".join(titles[:2])
+    ar.check_visible(pair, f"{header}\n1. {titles[0]}\n2. {titles[1]}")
+    with pytest.raises(ar.Refused, match="visible order"):
+        ar.check_visible(pair, f"{header}\n1. {titles[1]}\n2. {titles[0]}")
     spotlight = "Spotlight " + rows[0]["title"] + " "
     ar.check_visible(ranked, spotlight + visible(size=10))
     with pytest.raises(ar.Refused, match="visible order"):

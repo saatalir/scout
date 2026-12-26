@@ -1268,9 +1268,9 @@ def on_page(answer: Answer, visible: str) -> tuple[int, int]:
             break
         else:
             break
-    # A spotlight can supply a false first match. Within the matched span, a later
-    # repeat of a leader after its successor makes the apparent order ambiguous.
-    last = [page.rfind(key, 0, cursor + 1) for key in anchors]
+    # Spotlight links may match the entire answer before the ranked rows begin.
+    # Check for conflicting order across the whole bounded snapshot.
+    last = [page.rfind(key) for key in anchors]
     if last != sorted(last):
         # Disambiguate prose mentions only when each matched anchor appears on
         # its own unique line. Otherwise the rendered order is uncertain.
