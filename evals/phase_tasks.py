@@ -705,6 +705,8 @@ def _fanout_step(step: dict) -> bool:
 
 def _reported_children(record: dict) -> tuple[set[str], bool]:
     """Collect IDs from intact step summaries or tool replies. Never interpret IDs as paths."""
+    from scout.schedule import TASK_ID_RE
+
     replies = {m["tool_call_id"]: m.get("content") for m in record.get("messages", [])
                if m.get("role") == "tool" and m.get("tool_call_id")}
     children = set()
@@ -726,7 +728,7 @@ def _reported_children(record: dict) -> tuple[set[str], bool]:
             # Unserved parts legitimately have no child record.
             rows = result["parts"]
             if any(not isinstance(p, dict) or ("task_id" in p and
-                   (not isinstance(p["task_id"], str) or not p["task_id"])) for p in rows):
+                   (not isinstance(p["task_id"], str) or not TASK_ID_RE.fullmatch(p["task_id"]))) for p in rows):
                 continue
             children.update(p["task_id"] for p in rows if "task_id" in p)
             found = True

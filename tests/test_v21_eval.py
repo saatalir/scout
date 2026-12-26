@@ -207,7 +207,9 @@ def test_each_fanout_parent_needs_its_own_child_observation(tmp_path):
     assert "Partial observations" in summary
 
 
-@pytest.mark.parametrize("short", ['{"parts": [', '{"parts": [{"task_id":"left"},{"task_id":17}]}'])
+@pytest.mark.parametrize("short", [
+    '{"parts": [', '{"parts": [{"task_id":"left"},{"task_id":17}]}', '{"parts": [{"task_id":"  "}]}',
+])
 def test_missing_named_child_is_visible_even_with_another_child_present(tmp_path, short):
     parent = tmp_path / "tasks" / "sample"
     parent.mkdir(parents=True)

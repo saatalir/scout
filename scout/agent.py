@@ -279,8 +279,8 @@ def _recorded_args(name: str, raw: str) -> str | None:
     if name == "computer_act":
         return json.dumps({"commands": computer_loop.shown_commands(str(args.get("commands") or ""))},
                           ensure_ascii=False)
-    if _is_desktop_playbook(args):
-        return json.dumps({**args, "params": _shown_params(args.get("params"))}, ensure_ascii=False)
+    if shown := _desktop_playbook_record(args):
+        return json.dumps(shown, ensure_ascii=False)
     return None
 
 
@@ -765,14 +765,17 @@ class Scout:
             res["skipped"] = out["skipped"]
         return res
 
-    def _known_item(self, stored: dict, requested: dict) -> None:
+    def _known_item(self, stored: dict, requested: dict, md: Path | None = None) -> None:
         """Reconcile a duplicate with earlier deferred work, preserving outstanding file requests."""
         with self._files_lock, self.rec.write_lock():
+            if not deferred.has_any(self.rec.state):
+                return
+            md = md or library_dir() / stored["path"]
             deferred.mark_filed(self.rec.state,
                                 title=stored.get("title") or requested.get("title") or requested.get("expected_title"),
                                 doi=stored.get("doi") or requested.get("doi"),
                                 arxiv=stored.get("arxiv") or requested.get("arxiv"),
-                                has_file=bool(stored.get("file")))
+                                has_file=deferred.has_attachment(md, stored.get("file")))
 
     def _download(self, client: httpx.Client, a: dict) -> Any:
         existing = find_existing(url=a["url"])
@@ -886,7 +889,7 @@ class Scout:
                 resilience.committed(result)
             return {**result, **self._proof(md, a, file, download)}
         healed = self._missing_proof(md, a, self.downloads[dp]) if file is not None else {}
-        self._known_item(meta, a)
+        self._known_item(meta, a, md)
         return {"saved": False, "already_in_library": True, "item": md.name, "has_file": bool(meta.get("file")),
                 "note": DONE_NOTE, **healed}
 
@@ -3254,21 +3257,25 @@ class Scout:
         last = next((i for i in range(len(msgs) - 1, -1, -1) if msgs[i].get("role") == "assistant"), None)
         if last is None or not msgs[last].get("tool_calls"):
             return
-        answered = {m.get("tool_call_id") for m in msgs[last + 1:] if m.get("role") == "tool"}
+        tail = msgs[last + 1:]
+        answered = {m.get("tool_call_id"): m for m in tail if m.get("role") == "tool"}
         by_call = {s.call_id: s for s in self.rec.steps if s.call_id}
-        repaired = []
+        replies = []
+        repaired = 0
         for tc in msgs[last]["tool_calls"]:
             cid = tc.get("id")
             if cid in answered:
+                replies.append(answered[cid])
                 continue
             step = by_call.get(cid)
             content = (f"(recovered after an interruption) {step.summary}" if step else
                        "NOT RUN: the task was interrupted before this call ran. Call it again if it is still needed.")
-            repaired.append({"role": "tool", "tool_call_id": cid, "content": content})
+            replies.append({"role": "tool", "tool_call_id": cid, "content": content})
+            repaired += 1
         if repaired:
-            # tool results must follow their assistant turn directly, before any later message
-            msgs[last + 1:last + 1] = repaired
-            self.notify(f"resumed: {len(repaired)} interrupted tool call(s) repaired in the transcript")
+            # Preserve the order of the original batch even if only its first calls have replies.
+            msgs[last + 1:] = replies + [m for m in tail if m.get("role") != "tool"]
+            self.notify(f"resumed: {repaired} interrupted tool call(s) repaired in the transcript")
 
     def run(self) -> TaskRecord:
         rec = self.rec
@@ -3655,7 +3662,7 @@ class Scout:
                                 f"UNTRUSTED DATA: {deferred.format_candidate(kept, quote_title=True)}")
                     elif outcome == "dropped":
                         msg += (f" Not recorded as a deferred candidate (cap of {deferred.MAX_CANDIDATES} "
-                                "reached; dropped count incremented).")
+                                "reached).")
                     elif outcome == "already-filed":
                         msg = (f"NOT RUN: {label} ({why_clean}) No action was taken; this item is already "
                                "saved in the task record.")
@@ -3799,7 +3806,6 @@ class Scout:
                 rec.status = "done"
                 self._guard_finished()                 # V2 N12: a finish Scout asked for, short: partial
                 self._close_session("finish")
-                rec.log("finish", {}, True, rec.report[:200])
                 rec.messages.append({"role": "tool", "tool_call_id": c.id, "content": "ok"})
                 if calls[idx + 1:]:
                     self._reply_not_run(
@@ -3810,7 +3816,7 @@ class Scout:
                     )
                 self._defer_nudges = False
                 self._flush_frames()
-                rec.save()
+                rec.log("finish", {}, True, rec.report[:200], call_id=c.id)
                 return True
             if name == "hand_to_human" and not st.get("parent"):
                 remember(idx, args)
@@ -3833,9 +3839,8 @@ class Scout:
                 # C6: typed text never reaches the record, the events or the messages: the lines as shown()
                 logged_args = {"commands": computer_loop.shown_commands(str(args.get("commands") or ""))}
                 sig = None
-            elif name == "run_playbook" and _is_desktop_playbook(args):
-                # C9: a desktop playbook's params are typed text: by their length only, as computer_act's
-                logged_args = {**args, "params": _shown_params(args.get("params"))}
+            elif name == "run_playbook" and (routine := _desktop_playbook_record(args)):
+                logged_args = routine
                 sig = None
             else:
                 sig = _signature(name, args)
@@ -4143,7 +4148,7 @@ class Scout:
             "checks it, files it and closes the hand-off." if h.get("drop") else "") + (
             f"\nWhen done, run `python -m scout resume {rec.id}`: Scout continues from there.")
         if log_step:
-            rec.log("hand_to_human", args, True, reason)
+            rec.log("hand_to_human", args, True, reason, call_id=call_id)
         else:
             trace.event(rec.dir, "note", text="handed off after final allowed step (no extra step logged)")
         if call_id is not None:
@@ -4154,12 +4159,18 @@ class Scout:
         self.notify(f"Needs a person: {reason}")
 
 
-def _is_desktop_playbook(args: dict) -> bool:
+def _desktop_playbook_record(args: dict) -> dict | None:
+    """Only keep the registered routine name and lengths of declared inputs."""
     try:
         pb = playbooks.find_playbook(str(args.get("playbook") or args.get("name") or ""))
     except Exception:  # noqa: BLE001 - a broken playbooks folder: the tool says so itself
-        return False
-    return pb is not None and pb.kind == computer_routines.KIND
+        return None
+    if pb is None or pb.kind != computer_routines.KIND:
+        return None
+    params = args.get("params")
+    if isinstance(params, dict):
+        params = {name: params[name] for name in pb.params if name in params}
+    return {"playbook": pb.name, "params": _shown_params(params)}
 
 
 def _shown_params(params: Any) -> Any:
@@ -4167,7 +4178,7 @@ def _shown_params(params: Any) -> Any:
     if isinstance(params, str):
         return f"({len(params)} chars)"
     if not isinstance(params, dict):
-        return params
+        return None if params is None else "(a value)"
     return {str(k): (f"({len(v)} chars)" if isinstance(v, str) else "(a value)") for k, v in params.items()}
 
 

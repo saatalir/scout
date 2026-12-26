@@ -70,7 +70,9 @@ This example shows a skipped request for a file.
   DOI or arXiv identifier. Scout omits URL arguments, file paths, free-form notes and credentials.
   A merged candidate can carry a short source reference to a child.
 - Scout checks identifiers before titles. Without strong identifiers, it uses normalized Unicode titles.
-  A sibling's filing frees a place before the 50-candidate limit applies. Overflow increments `dropped`.
+  A file request stays open if the attachment is missing, empty, a symlink or an invalid path.
+  A sibling's filing frees a place before the 50-candidate limit applies. Scout keeps up to 50
+  short hashes in `recent_drops` so repeated overflow within that window only increments `dropped` once.
 - Scout records future call IDs and names with safe placeholders. Each skipped call gets an adjacent
   reply before any queued images or reminders. The record is saved before the closing model turn.
   Calls after a finish, handoff or route outage get replies without creating budget candidates.

@@ -20,6 +20,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import stat
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable
@@ -302,6 +303,9 @@ def _matches(a: dict[str, Any], b: dict[str, Any]) -> bool:
 
 def _is_satisfied(candidate: dict[str, Any], filed_probe: dict[str, Any]) -> bool:
     """True when `filed_probe` satisfies `candidate` (respecting `needs_file` vs metadata-only)."""
+    if not candidate.get("doi") and not candidate.get("arxiv"):
+        # A known item may have richer metadata than the original title-only lead.
+        filed_probe = {**filed_probe, "doi": None, "arxiv": None}
     if not _matches(candidate, filed_probe):
         return False
     if needs_file(candidate) and not filed_probe.get("has_file"):
@@ -323,29 +327,69 @@ def _read_bucket(state: dict[str, Any] | None) -> tuple[list[dict[str, Any]], in
     return items, dropped
 
 
-def _store(state: dict[str, Any], items: list[dict[str, Any]], dropped: int) -> dict[str, Any] | None:
+def _recent_drops(state: dict | None) -> list[str]:
+    """Remember a bounded window of overflow identities, never the dropped arguments."""
+    bucket = state.get(STATE_KEY) if isinstance(state, dict) else None
+    raw = bucket.get("recent_drops") if isinstance(bucket, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return [v for v in raw[-MAX_CANDIDATES:] if isinstance(v, str) and re.fullmatch(r"[a-f0-9]{24}", v)]
+
+
+def _store(state: dict[str, Any], items: list[dict[str, Any]], dropped: int,
+           recent: list[str] | None = None) -> dict[str, Any] | None:
     if not items and dropped <= 0:
         state.pop(STATE_KEY, None)
         return None
     bucket = {"items": items, "count": len(items), "dropped": max(0, int(dropped))}
+    if dropped and (keys := recent if recent is not None else _recent_drops(state)):
+        bucket["recent_drops"] = keys[-MAX_CANDIDATES:]
     state[STATE_KEY] = bucket
     return bucket
 
 
-def _add_entry(items: list[dict[str, Any]], dropped: int, entry: dict[str, Any], *, limit: int) -> tuple[str, int]:
-    """Deduplicate/enrich or append `entry` within `limit`. Returns `(status, dropped)`."""
-    for existing in items:
-        if _matches(existing, entry):
+def _add_entry(items: list[dict[str, Any]], dropped: int, entry: dict[str, Any], *,
+               limit: int, recent: list[str]) -> tuple[str, int]:
+    """One new item can link a DOI-only record and an arXiv-only record."""
+    matches = [i for i, existing in enumerate(items) if _matches(existing, entry)]
+    if matches:
+        existing = items[matches[0]]
+        for other in [entry, *(items.pop(i) for i in reversed(matches[1:]))]:
             for field in ("title", "doi", "arxiv", "kind", "source"):
-                if not existing.get(field) and entry.get(field):
-                    existing[field] = entry[field]
-            if needs_file(entry):
+                if not existing.get(field) and other.get(field):
+                    existing[field] = other[field]
+            if needs_file(other):
                 existing["needs_file"] = True
-            return "merged", dropped
+        return "merged", dropped
     if len(items) >= limit:
-        return "dropped", dropped + 1
+        key = entry.get("doi") or entry.get("arxiv") or _norm_title(entry.get("title"))
+        fingerprint = hashlib.sha256(key.encode()).hexdigest()[:24]
+        if fingerprint not in recent:
+            recent.append(fingerprint)
+            del recent[:-MAX_CANDIDATES]
+            dropped += 1
+        return "dropped", dropped
     items.append(entry)
     return "kept", dropped
+
+
+def has_attachment(md: Path, name: Any) -> bool:
+    """A file request needs an actual, non-empty attachment beside the item."""
+    if (not isinstance(name, str) or name in ("", ".", "..") or name.casefold() == md.name.casefold()
+            or any(c in name for c in ("/", "\\", "\0", ":"))):
+        return False
+    try:
+        info = (md.parent / name).lstat()
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISREG(info.st_mode) and info.st_size > 0
+
+
+def _with_attachment(md: Path, meta: dict[str, Any]) -> dict[str, Any] | None:
+    if not meta:
+        return None
+    # The attachment can disappear without changing the Markdown or its cache key.
+    return {**meta, "has_file": has_attachment(md, meta.get("file"))}
 
 
 def _meta_for_file(path: str, cache: FileMetaCache | None = None) -> dict[str, Any] | None:
@@ -360,7 +404,7 @@ def _meta_for_file(path: str, cache: FileMetaCache | None = None) -> dict[str, A
     if cache is not None:
         hit = cache.get(path)
         if hit is not None and hit[0] == key:
-            return hit[1] or None
+            return _with_attachment(p, hit[1])
     try:
         raw = read_front_matter(p)
     except (OSError, ValueError, yaml.YAMLError, RecursionError):
@@ -371,13 +415,13 @@ def _meta_for_file(path: str, cache: FileMetaCache | None = None) -> dict[str, A
             "title": _clean_title(raw.get("title")) if isinstance(raw.get("title"), str) else None,
             "doi": _clean_doi(raw.get("doi")) if isinstance(raw.get("doi"), str) else None,
             "arxiv": _clean_arxiv(raw.get("arxiv")) if isinstance(raw.get("arxiv"), str) else None,
-            "has_file": bool(raw.get("file")),
+            "file": raw.get("file"),
         }
         if cand["title"] or cand["doi"] or cand["arxiv"]:
             meta = cand
     if cache is not None:
         cache[path] = (key, meta)
-    return meta or None
+    return _with_attachment(p, meta)
 
 
 def load_filed_meta(files: list[str], *, cache: FileMetaCache | None = None) -> list[dict[str, Any]]:
@@ -454,13 +498,14 @@ def record_outcome(
     if filed and any(_is_satisfied(entry, probe) for probe in filed):
         return "already-filed", entry
     raw_items, dropped = _read_bucket(state)
+    recent = _recent_drops(state)
     items: list[dict[str, Any]] = []
     for existing in raw_items:
         clean = _sanitize_stored(existing, scrub=scrub)
         if clean is not None:
-            _, dropped = _add_entry(items, dropped, clean, limit=limit)
-    status, dropped = _add_entry(items, dropped, entry, limit=limit)
-    _store(state, items, dropped)
+            _, dropped = _add_entry(items, dropped, clean, limit=limit, recent=recent)
+    status, dropped = _add_entry(items, dropped, entry, limit=limit, recent=recent)
+    _store(state, items, dropped, recent)
     return status, entry
 
 
@@ -491,21 +536,24 @@ def _merge_into(
     limit: int = MAX_CANDIDATES,
     scrub: Callable[[str], str] | None = None,
     child_source: str | None = None,
+    child_recent: list[str],
 ) -> dict[str, Any] | None:
     parent_raw, parent_dropped = _read_bucket(parent_state)
     if not parent_raw and not parent_dropped and not child_items and not child_dropped:
         return None
     items: list[dict[str, Any]] = []
-    dropped = parent_dropped + child_dropped
+    recent = _recent_drops(parent_state)
+    dropped = parent_dropped + child_dropped - min(child_dropped, len(set(child_recent) & set(recent)))
+    recent = list(dict.fromkeys(recent + child_recent))[-MAX_CANDIDATES:]
     for existing in parent_raw:
         clean = _sanitize_stored(existing, scrub=scrub)
         if clean is not None:
-            _, dropped = _add_entry(items, dropped, clean, limit=limit)
+            _, dropped = _add_entry(items, dropped, clean, limit=limit, recent=recent)
     for raw in child_items:
         clean = _sanitize_stored(raw, scrub=scrub, default_source=child_source)
         if clean is not None:
-            _, dropped = _add_entry(items, dropped, clean, limit=limit)
-    return _store(parent_state, items, dropped)
+            _, dropped = _add_entry(items, dropped, clean, limit=limit, recent=recent)
+    return _store(parent_state, items, dropped, recent)
 
 
 def merge(
@@ -526,7 +574,8 @@ def merge(
     if not child_items and not child_dropped:
         return parent_state.get(STATE_KEY) if isinstance(parent_state, dict) else None
     src = source_ref(part=part, child_id=child_id)
-    return _merge_into(parent_state, child_items, child_dropped, limit=limit, scrub=scrub, child_source=src)
+    return _merge_into(parent_state, child_items, child_dropped, limit=limit, scrub=scrub, child_source=src,
+                       child_recent=_recent_drops(child_state))
 
 
 def mark_filed(

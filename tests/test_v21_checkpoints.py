@@ -136,20 +136,31 @@ def test_local_paths_in_titles_stay_out_of_candidates(title):
 
 
 @pytest.mark.parametrize("tool", ["save_to_library", "download_file"])
-def test_existing_url_reconciles_file_request_only_if_attachment_exists(monkeypatch, tool):
+@pytest.mark.parametrize("title_only", [True, False])
+def test_existing_url_reconciles_file_request_only_if_attachment_exists(monkeypatch, tool, title_only):
     from scout import agent
 
     rec = TaskRecord.create("Check a known URL", tor=False)
     scout = Scout(rec, llm=FakeLLM([]), client_factory=mock_client, verify=False)
     args = {"title": "Known item", "doi": "10.1234/file", "url": "https://example.invalid/item"}
-    deferred.record(rec.state, tool, args)
     stored = {"path": "known.md", "doi": args["doi"], "title": args["title"]}
+    if title_only:
+        del args["doi"]
+    if tool == "download_file":
+        args["expected_title"] = args.pop("title")
+    deferred.record(rec.state, tool, args)
+    assert deferred.has_any(rec.state)
     monkeypatch.setattr(agent, "find_existing", lambda **kw: stored)
     monkeypatch.setattr(scout, "_missing_proof", lambda *a: {})
     if tool == "download_file":
         assert scout.call(object(), tool, args)["already_in_library"]
         assert deferred.has_any(rec.state)
     stored["file"] = "file.pdf"
+    assert scout.call(object(), tool, args)["already_in_library"]
+    assert deferred.has_any(rec.state)
+    folder = agent.library_dir()
+    folder.mkdir(exist_ok=True, parents=True)
+    (folder / "file.pdf").write_bytes(b"fixture")
     assert scout.call(object(), tool, args)["already_in_library"]
     assert not deferred.has_any(rec.state)
 
@@ -167,3 +178,89 @@ def test_replaced_metadata_cannot_reuse_old_file_cache(tmp_path):
     new.replace(item)
     assert item.stat().st_size == stamp.st_size and item.stat().st_mtime_ns == stamp.st_mtime_ns
     assert deferred.load_filed_meta([str(item)], cache=cache)[0]["title"] == "Other"
+
+
+def test_malformed_desktop_routine_cannot_leak_through_an_earlier_checkpoint(monkeypatch):
+    from scout import playbooks
+
+    rec = TaskRecord.create("Routine example", tor=False)
+    routine = playbooks.Playbook("fixture", kind="desktop", params={"file_name": {}})
+    monkeypatch.setattr(playbooks, "find_playbook", lambda name: routine)
+    batch = [filing(55), call("run_playbook", playbook="fixture", params=["private-token"], extra="private-extra")]
+    snapshots = []
+    real_save = TaskRecord.save
+
+    def capture(record):
+        real_save(record)
+        snapshots.append((record.dir / "task.json").read_text())
+
+    monkeypatch.setattr(TaskRecord, "save", capture)
+    llm = FakeLLM([batch, "Partial inventory."])
+    Scout(rec, llm=llm, client_factory=mock_client, verify=False, max_steps=1).run()
+    assert any(json.loads(s)["files"] and not json.loads(s)["steps"] for s in snapshots)
+    for data in [*snapshots, json.dumps(llm.seen)]:
+        assert "private-token" not in data and "private-extra" not in data
+
+
+def test_finish_checkpoint_and_repaired_replies_preserve_call_order(monkeypatch):
+    rec = TaskRecord.create("Catalog", tor=False)
+    batch = [filing(1), call("finish", report="Finished catalog."), filing(2)]
+    checkpoints = []
+    original = TaskRecord.log
+
+    def checkpoint(record, tool, *a, **kw):
+        step = original(record, tool, *a, **kw)
+        if tool == "finish":
+            checkpoints.append(TaskRecord.load(record.id))
+        return step
+
+    monkeypatch.setattr(TaskRecord, "log", checkpoint)
+    Scout(rec, llm=FakeLLM([batch]), client_factory=mock_client, verify=False).run()
+    [saved] = checkpoints
+    assert saved.status == "done" and saved.steps[-1].call_id == batch[1].id
+    turn = next(i for i, m in enumerate(saved.messages) if m.get("tool_calls"))
+    block = saved.messages[turn + 1:turn + 4]
+    assert [r["tool_call_id"] for r in block] == [c.id for c in batch]
+    assert block[1]["content"] == "ok" and block[2]["content"].startswith("NOT RUN")
+    # Also recover snapshots that have an audited step but no matching tool reply.
+    saved.messages.pop(turn + 2)
+    Scout(saved, llm=FakeLLM([]), client_factory=mock_client, verify=False)._repair_transcript()
+    repaired = saved.messages[turn + 1:turn + 4]
+    assert [r["tool_call_id"] for r in repaired] == [c.id for c in batch]
+    assert "Finished catalog." in repaired[1]["content"] and "NOT RUN" not in repaired[1]["content"]
+    assert block[0] == repaired[0] and block[2] == repaired[2]
+
+
+def test_cached_metadata_requires_a_real_attachment_to_close_a_file_request(tmp_path):
+    item = tmp_path / "item.md"
+    file = tmp_path / "attachment.pdf"
+    state, cache = {}, {}
+    deferred.record(state, "download_file", {"doi": "10.1234/attachment"})
+    for field in ("true", "item.md", "attachment.pdf"):
+        item.write_text(f"---\ndoi: 10.1234/attachment\nfile: {field}\n---\n")
+        assert deferred.prune_filed(state, [str(item)], cache=cache) == 0
+    file.symlink_to(item)
+    assert deferred.prune_filed(state, [str(item)], cache=cache) == 0
+    file.unlink()
+    file.touch()
+    assert deferred.prune_filed(state, [str(item)], cache=cache) == 0
+    file.write_bytes(b"fixture")
+    assert deferred.prune_filed(state, [str(item)], cache=cache) == 1
+    file.unlink()
+    deferred.record(state, "download_file", {"doi": "10.1234/attachment"})
+    assert deferred.prune_filed(state, [str(item)], cache=cache) == 0
+
+
+def test_linked_identifiers_coalesce_and_repeat_overflow_is_counted_once():
+    state = {}
+    doi = {"doi": "10.1234/link"}
+    arxiv = {"arxiv": "2401.12345"}
+    deferred.record(state, "save_to_library", doi)
+    deferred.record(state, "download_file", arxiv)
+    deferred.record(state, "save_to_library", {**doi, **arxiv})
+    [item] = deferred.entries(state)
+    assert item["doi"] == doi["doi"] and item["arxiv"] == arxiv["arxiv"] and item["needs_file"]
+    for _ in range(2):
+        deferred.record(state, "save_to_library", {"title": "Another paper"}, limit=1)
+    assert deferred.counts(state) == (1, 1)
+    assert "Another paper" not in json.dumps(state)
