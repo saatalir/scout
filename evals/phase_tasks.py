@@ -737,6 +737,7 @@ def _reported_children(record: dict) -> tuple[set[str], bool]:
 def _team_summary(ran: list[Outcome], repeats: int, out_dir: Path) -> list[str]:
     """Observations only. Inspect the runner's own repeat folders, never open a path from a record."""
     from scout.agent import SUB_STEPS
+    from scout.deferred import snapshot_count
 
     if not ran:
         return ["No tasks ran. Team observations unavailable.", ""]
@@ -771,16 +772,12 @@ def _team_summary(ran: list[Outcome], repeats: int, out_dir: Path) -> list[str]:
                         expected.update((folder.name, child) for child in named)
                     fanouts += observed
                     parents += 1
-                    # No bucket is written when there are no outstanding candidates.
-                    bucket = state.get("deferred_candidates", {"items": []})
-                    candidates = bucket.get("items") if isinstance(bucket, dict) else None
-                    if (isinstance(candidates, list) and all(isinstance(item, dict) for item in candidates)
-                            and type(bucket.get("count", 0)) is int
-                            and bucket.get("count", len(candidates)) == len(candidates)):
-                        reported += 1
-                        deferred += len(candidates)
-                    else:
+                    count = snapshot_count(state)
+                    if count is None:
                         unreadable += 1
+                    else:
+                        reported += 1
+                        deferred += count
                 elif state.get("parent") in ids:
                     child_parents.add(state["parent"])
                     found.add((state["parent"], folder.name))

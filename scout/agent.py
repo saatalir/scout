@@ -565,7 +565,7 @@ class Scout:
         self._tool_now: str | None = None        # Q8: the tool being run, for the denial hints its gates record
         self._hints_shown = False                # Q8: the record's hints are shown once per run
         self._deferred_shown = False             # V2.1: unfiled deferred candidates are shown once per run
-        self._filed_meta_cache: deferred.FileMetaCache = {}   # V2.1: (mtime_ns, size) cache for prune_filed
+        self._filed_meta_cache: deferred.FileMetaCache = {}
         st = self.rec.state
         st.setdefault("calls", {})              # signature -> times called
         st.setdefault("fail_streak", 0)

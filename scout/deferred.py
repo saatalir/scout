@@ -64,7 +64,7 @@ _PLACEHOLDER_ONLY_RE = re.compile(r"^(?:\[(?:url omitted|redacted|secret)\]|\s|[
 
 _SAFE_SOURCE_RE = re.compile(r"^(?:part-[1-9]\d{0,5}|child-[0-9a-f]{8})$")
 
-FileMetaCache = dict[str, tuple[int, int, dict[str, Any]]]
+FileMetaCache = dict[str, tuple[tuple[int, ...], dict[str, Any]]]
 
 _DOI_URL_PREFIX_RE = re.compile(r"^https?://(?:dx\.)?doi\.org/", re.I)
 _DOI_FULL_RE = re.compile(r"^10\.\d{4,9}/[A-Za-z0-9._;()/:+-]{1,180}$")
@@ -352,15 +352,15 @@ def _meta_for_file(path: str, cache: FileMetaCache | None = None) -> dict[str, A
     p = Path(path)
     try:
         st = p.stat()
-        key = (st.st_mtime_ns, st.st_size)
+        key = (st.st_dev, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
     except (OSError, ValueError):
         if cache is not None:
             cache.pop(path, None)
         return None
     if cache is not None:
         hit = cache.get(path)
-        if hit is not None and hit[0] == key[0] and hit[1] == key[1]:
-            return hit[2] or None
+        if hit is not None and hit[0] == key:
+            return hit[1] or None
     try:
         raw = read_front_matter(p)
     except (OSError, ValueError, yaml.YAMLError, RecursionError):
@@ -376,12 +376,12 @@ def _meta_for_file(path: str, cache: FileMetaCache | None = None) -> dict[str, A
         if cand["title"] or cand["doi"] or cand["arxiv"]:
             meta = cand
     if cache is not None:
-        cache[path] = (key[0], key[1], meta)
+        cache[path] = (key, meta)
     return meta or None
 
 
 def load_filed_meta(files: list[str], *, cache: FileMetaCache | None = None) -> list[dict[str, Any]]:
-    """Read safe identifying metadata + `has_file` for `files`, using an optional `(mtime_ns, size)` cache."""
+    """Read safe identifying metadata + `has_file` for `files`, caching only unchanged file identities."""
     out: list[dict[str, Any]] = []
     for f in files:
         if not isinstance(f, str) or not f:
@@ -406,6 +406,21 @@ def entries(state: dict[str, Any] | None) -> list[dict[str, Any]]:
         if clean is not None:
             out.append(clean)
     return out
+
+
+def snapshot_count(state: dict[str, Any]) -> int | None:
+    """Count retained rows for offline inspection. A missing bucket is empty, a damaged one is unknown."""
+    if STATE_KEY not in state:
+        return 0
+    bucket = state[STATE_KEY]
+    items = bucket.get("items") if isinstance(bucket, dict) else None
+    if not isinstance(items, list) or len(items) > MAX_CANDIDATES or not all(isinstance(row, dict) for row in items):
+        return None
+    count = bucket.get("count", len(items))
+    dropped = bucket.get("dropped", 0)
+    if type(count) is not int or count != len(items) or type(dropped) is not int or dropped < 0:
+        return None
+    return count
 
 
 def counts(state: dict[str, Any] | None) -> tuple[int, int]:

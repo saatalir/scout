@@ -152,3 +152,18 @@ def test_existing_url_reconciles_file_request_only_if_attachment_exists(monkeypa
     stored["file"] = "file.pdf"
     assert scout.call(object(), tool, args)["already_in_library"]
     assert not deferred.has_any(rec.state)
+
+
+def test_replaced_metadata_cannot_reuse_old_file_cache(tmp_path):
+    import os
+    item = tmp_path / "paper.md"
+    item.write_text("---\ntitle: First\n---\n")
+    stamp = item.stat()
+    cache = {}
+    assert deferred.load_filed_meta([str(item)], cache=cache)[0]["title"] == "First"
+    new = tmp_path / "replacement.md"
+    new.write_text("---\ntitle: Other\n---\n")
+    os.utime(new, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    new.replace(item)
+    assert item.stat().st_size == stamp.st_size and item.stat().st_mtime_ns == stamp.st_mtime_ns
+    assert deferred.load_filed_meta([str(item)], cache=cache)[0]["title"] == "Other"

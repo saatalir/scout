@@ -333,6 +333,7 @@ def _team_snapshot(task_id: str) -> tuple[TaskRecord, str]:
 
 def _team(a) -> int:
     """Read the parent record only. Board entries describe saved work, even after the run has died."""
+    from .deferred import snapshot_count
     from .schedule import TASK_ID_RE
 
     if not TASK_ID_RE.fullmatch(a.task_id):
@@ -362,13 +363,10 @@ def _team(a) -> int:
     if enabled:
         from .team import for_model
         board = for_model(rec.state)
-    bucket = rec.state.get("deferred_candidates", {"items": []})
-    candidates = bucket.get("items") if isinstance(bucket, dict) else None
-    if (not isinstance(candidates, list) or not all(isinstance(item, dict) for item in candidates)
-            or type(bucket.get("count", 0)) is not int or bucket.get("count", len(candidates)) != len(candidates)):
+    count = snapshot_count(rec.state)
+    if count is None:
         print("error: check the deferred candidates in the saved task record", file=sys.stderr)
         return 1
-    count = len(candidates)
     if a.json:
         print(json.dumps({"task_id": rec.id, "team_mode": enabled, "liveness": kind,
                           "board": board, "unverified_deferred_candidates": count}))
