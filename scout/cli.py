@@ -320,13 +320,17 @@ def _team(a) -> int:
     if rec.id != a.task_id:
         print("error: the saved task id differs from the requested id", file=sys.stderr)
         return 2
+    if not isinstance(rec.state, dict):
+        print("error: check the saved task state", file=sys.stderr)
+        return 1
     enabled = rec.state.get("team_mode") is True
     board = {}
     if enabled:
         from .team import for_model
         board = for_model(rec.state)
-    candidates = rec.state.get("deferred_candidates") or []
-    if not isinstance(candidates, (list, dict)):
+    bucket = rec.state.get("deferred_candidates", {})
+    candidates = bucket.get("items", []) if isinstance(bucket, dict) else None
+    if not isinstance(candidates, list) or not all(isinstance(item, dict) for item in candidates):
         print("error: check the deferred candidates in the saved task record", file=sys.stderr)
         return 1
     count = len(candidates)

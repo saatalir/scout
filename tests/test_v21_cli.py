@@ -79,7 +79,8 @@ def test_job_publishes_saved_mode_and_restarts_from_record(monkeypatch, runs):
 def test_team_uses_only_saved_projection_and_count_for_stale_task(monkeypatch, capsys):
     rec = TaskRecord.create("compare")
     rec.report = "private report"
-    rec.state.update(team_mode=True, private="private state", deferred_candidates=[{"url": "private candidate"}])
+    rec.state.update(team_mode=True, private="private state",
+                     deferred_candidates={"items": [{"title": "private candidate"}], "count": 1, "dropped": 0})
     rec.save()  # running with no run.json
     before = (rec.dir / "task.json").read_bytes()
     board = {"notes": ["saved note\x1b[2J"]}
@@ -109,13 +110,23 @@ def test_legacy_and_standard_records_need_no_board(monkeypatch, capsys):
     rec.status = "done"
     for count in (0, 2):
         if count:
-            rec.state["deferred_candidates"] = [{"url": "private"}] * count
+            rec.state["deferred_candidates"] = {"items": [{"title": "private"}] * count,
+                                                 "count": count, "dropped": 3}
         rec.save()
         assert cli.main(["team", rec.id, "--json"]) == 0
         assert json.loads(capsys.readouterr().out) == {
             "task_id": rec.id, "team_mode": False, "liveness": liveness.FINISHED,
             "board": {}, "unverified_deferred_candidates": count,
         }
+
+
+def test_corrupt_candidate_bucket_is_not_a_count(capsys):
+    rec = TaskRecord.create("compare")
+    rec.state["deferred_candidates"] = {"items": "private", "count": 99}
+    rec.save()
+    assert cli.main(["team", rec.id, "--json"]) == 1
+    output = capsys.readouterr()
+    assert not output.out and "private" not in output.err
 
 
 def test_team_needs_a_task_id(capsys):
@@ -138,7 +149,8 @@ def test_new_team_before_first_assignment_with_integrated_board(capsys):
     if find_spec("scout.team") is None:
         pytest.skip("the team module is built separately")
     rec = TaskRecord.create("compare")
-    rec.state.update(team_mode=True, private="private state", deferred_candidates=[{"url": "private candidate"}])
+    rec.state.update(team_mode=True, private="private state",
+                     deferred_candidates={"items": [{"title": "private candidate"}], "count": 1, "dropped": 0})
     rec.save()
     assert cli.main(["team", rec.id, "--json"]) == 0
     output = capsys.readouterr().out
