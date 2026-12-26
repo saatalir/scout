@@ -41,7 +41,7 @@ import re
 import threading
 import time
 from contextlib import AsyncExitStack
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 from urllib.parse import urlparse
@@ -401,6 +401,13 @@ def form_facts(f: Any) -> FormFacts | None:
                      scripted=f.get("scripted"), submitter=f.get("submitter"), action_url=f.get("action_url"))
 
 
+@dataclass(frozen=True)
+class SortSnapshot:
+    page_id: int
+    text: str
+    captured: tuple[float, ...]
+
+
 class BrowserRunner:
     """One browser session for a task, on its own event-loop thread."""
 
@@ -440,6 +447,7 @@ class BrowserRunner:
         # V2 N11: the JSON calls of Scout's own pages (scout/api_recipes.py), in memory only; the agent sets the
         # task's scrubber, so a call carrying a secret of the task is never kept
         self.api_capture = api_recipes.Capture()
+        self._pending_sort: SortSnapshot | None = None
         self.api_secrets: Any = None
         self._api_pending: set[Any] = set()
         self._api_slots = asyncio.Semaphore(api_recipes.MAX_CAPTURES)
@@ -558,6 +566,10 @@ class BrowserRunner:
         except Exception:  # noqa: BLE001 - a page that went away, a body that cannot be read: nothing kept
             pass
 
+    @property
+    def sort_pending(self) -> bool:
+        return self._pending_sort is not None
+
     def api_calls(self, wait: float = 0.0) -> list:
         """The JSON calls the current page made so far (in memory); `wait`: at most this long for the script requests
         in flight and the captures in progress to finish first."""
@@ -587,7 +599,8 @@ class BrowserRunner:
             pending = [f for f in list(self._api_pending) if not f.done()]
             if pending:
                 await asyncio.wait(pending, timeout=5)
-            view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
+            view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains),
+                                  keep_lines=True)
             return self.api_capture.calls(id(page)), view
         return self.run(go(), timeout=60)
 
@@ -853,7 +866,30 @@ class BrowserRunner:
         return {"note": "The click opened a new tab or popup; this is it. browser_back returns to the previous page.",
                 **await self._read()}
 
-    async def _read(self, opened: bool = False) -> dict:
+    async def _listing_view(self, page, before: SortSnapshot | None) -> PageView:
+        """Allow delayed script requests and rendering before publishing ids. A SPA can already be networkidle."""
+        end = time.monotonic() + api_recipes.SETTLE_SECONDS
+        quiet, since = None, 0.0
+        while time.monotonic() < end:
+            calls = self.api_capture.calls(id(page))
+            fresh = api_recipes.listing_calls([c for c in calls if before is None or c.at not in before.captured])
+            if self._api_inflight or self._api_pending or not fresh:
+                quiet = None
+            elif quiet != (key := tuple(c.at for c in fresh)):
+                quiet, since = key, time.monotonic()
+            elif time.monotonic() - since >= 0.5:
+                view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains),
+                                      keep_lines=before is not None)
+                flat = " ".join(view.text.split())
+                if not re.search(r"\bloading\b", view.text, re.I) and (
+                        before is None or (flat != before.text and api_recipes.rendered_sample(fresh, view.text))):
+                    self._pending_sort = None
+                    return replace(view, text=flat)
+                since = time.monotonic()
+            await asyncio.sleep(0.1)
+        return await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
+
+    async def _read(self, opened: bool = False, sort_before: SortSnapshot | None = None) -> dict:
         page = await self._ensure()
         try:
             await page.wait_for_load_state("domcontentloaded", timeout=10000)
@@ -867,6 +903,15 @@ class BrowserRunner:
             while time.monotonic() - t0 < wait and not await consent.banner_present(page):
                 await asyncio.sleep(0.5)
             self.view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
+        dynamic = opened and (self._api_inflight or self._api_pending or self.api_capture.calls(id(page))
+                              or any(e.sort_control for e in self.view.elements)
+                              or re.search(r"\bloading\b", self.view.text, re.I))
+        if opened or (self._pending_sort and self._pending_sort.page_id != id(page)):
+            self._pending_sort = None
+        if sort_before is not None:
+            self._pending_sort = sort_before
+        if self._pending_sort is not None or dynamic:
+            self.view = await self._listing_view(page, self._pending_sort)
         consent_note = None
         if self.view.url not in self._consent_tried and self.view.url.startswith("http"):
             from . import consent
@@ -874,6 +919,9 @@ class BrowserRunner:
                 self._consent_tried.add(self.view.url)
                 consent_note = await self._decline_cookies(page) or NO_SAFE_CHOICE
         out = self.view.for_model()
+        if self._pending_sort:
+            out = {"sort_pending": "No changed listing with a matching response yet. Use browser_read to check.",
+                   **out}
         if consent_note == NO_SAFE_CHOICE:
             self._denied("cookie", f"accept the consent banner on {self.view.url}", self.view.url)
             out.pop("cookie_banner", None)
@@ -943,6 +991,10 @@ class BrowserRunner:
     async def _act(self, eid: str, action: Callable[[Any], Awaitable[None]]) -> dict:
         page = await self._ensure()
         loc = locator_for(page, eid)
+        el = self.view.element(eid) if self.view else None
+        before = None
+        if el and el.sort_control:
+            before = SortSnapshot(id(page), self.view.text, tuple(c.at for c in self.api_capture.calls(id(page))))
         try:
             if await loc.count() == 0:
                 return {"error": f"element {eid} is no longer on the page (it changed): call browser_read"}
@@ -956,8 +1008,9 @@ class BrowserRunner:
             await page.wait_for_load_state("domcontentloaded", timeout=15000)
         except PWTimeout:
             pass
-        await asyncio.sleep(0.5)                       # let script-driven changes settle
-        return await self._follow_popup(await self._read())
+        if before is None:
+            await asyncio.sleep(0.5)                   # let script-driven changes settle
+        return await self._follow_popup(await self._read(sort_before=before))
 
     def is_submit_like(self, eid: str) -> bool:
         el = self.view.element(eid) if self.view else None

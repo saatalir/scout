@@ -1132,8 +1132,21 @@ Scout counts Chromium's decoded bytes and reads the completed answer from the bo
 when it fits. Missing headers, failed loads, evicted bodies and size mismatches are skipped. Passive capture
 makes no extra request. Each runner keeps at most two listing observers, detaching the oldest as popups open.
 Scout hints at `api_query` only for eligible GETs returning lists of objects. The hint precedes long page listings
-so it survives clipping. For ranked results, calling `api_query` without parameters keeps the filters and sort
-of the latest matching request, even when an earlier request finishes later.
+so it survives clipping. On dynamic listings Scout allows up to three seconds for requests and rendering
+on open and after a sort action. Visible sort controls and a short preview precede the full element list.
+Scout prioritizes sorting widgets over repeated links. A radio can take its visible label from an
+unambiguous adjacent label even when the page has no matching radio ID. After a sort, Scout waits for
+a changed listing and a fresh matching response before suggesting an API query.
+While a sort is pending, use `browser_read` to refresh the page. Scout refuses API replay
+until the sort settles. It checks the first five results in order, or all results for a shorter answer.
+For ranked results, choose the requested order with the page's own control first. Use `browser_read` if
+the page is still loading. Then call `api_query` without parameters to keep the filters and sort of the
+latest matching request, even when an earlier request finishes later. Use the returned `next_parameters`
+for further pages. For a report-only ranking, Scout is prompted to finish after verification and the required
+rigor checks. Explicit requests to file items still apply. Learning and parameter-free replay on a captured
+listing both check the leading items in order, preferring visible identifiers over titles. Scout skips
+prefetched pages whose items do not match and retains the recipe if no capture matches. A changed set of request
+fields requires fresh verification.
 Replay reads a bounded stream and keeps rate-limit headers even for oversized answers.
 Scout keeps captures with their original
 document and reuses the values from one matching listing request before applying explicit parameter changes.

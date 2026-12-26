@@ -91,7 +91,7 @@ PAGE_TEXT_CHARS = 1500           # the visible page text the extractor is shown
 MAX_RESULTS = 25                 # results returned per api_query
 RESULT_TEXT = 300                # characters per result field
 CHECK_ITEMS = 10                 # items of an answer compared with the visible page
-MIN_MATCHES = 3                  # ... at least this many (or all, when fewer) must be on the page, and half of them
+MIN_MATCHES = 5                  # verify the leading five, or every item in a shorter answer
 MIN_SPACING_SECONDS = 1.0        # between two calls to one host
 MAX_CAPTURES = 2                 # concurrent response body reads per browser
 VALUE_CHARS = 500                # a parameter value given by the model, at most
@@ -104,9 +104,9 @@ TOOL = {"type": "function", "function": {
     "description": (
         "Read the JSON API behind a page instead of clicking through it: structured results, other pages, sorts and "
         "page sizes in one step each. With no recipe for the site yet, Scout learns one from the page open in the "
-        "browser (the JSON requests it made), checks it against what the page shows, and answers. Give parameters by "
-        "name (e.g. {\"page\": 2, \"sort\": \"cited\"}); the others keep the values the page used. A result's file "
-        "still goes through download_file or save_to_library."),
+        "browser (the JSON requests it made), checks it against what the page shows, and answers. For rankings "
+        "first select the visible sort control, then call api_query without parameters. Never guess sort or paging "
+        "values. Verify the visible order. A file still goes through download_file or save_to_library."),
     "parameters": {"type": "object", "properties": {
         "site": {"type": "string", "description": "The site (host) whose recipe to use; default: the browser's page."},
         "recipe": {"type": "string", "description": "A recipe id Scout named."},
@@ -125,6 +125,10 @@ class Refused(ValueError):
     def __init__(self, reason: str, why: str):
         super().__init__(f"{reason}: {why}")
         self.reason, self.why = reason, why
+
+
+class _MovedListing(Refused):
+    """A possible replacement needs independent verification before eviction."""
 
 
 # -- the credentials dropped at capture --------------------------------------------------------------------------------
@@ -500,23 +504,29 @@ class Capture:
 
 
 def _has_item_text(value: Any) -> bool:
-    """A boolean status flag cannot supply a title or a verifiable identifier."""
+    """Ignore flag-only responses and numeric histograms (years and counts)."""
     if isinstance(value, dict):
         return any(_has_item_text(v) for v in value.values())
     if isinstance(value, list):
         return any(_has_item_text(v) for v in value)
-    return type(value) in (str, int) and len(_norm_text(str(value))) >= 3
+    return isinstance(value, str) and len(_norm_text(value)) >= 3 and not value.strip().isdigit()
+
+
+def listing_calls(calls: list[Captured]) -> list[Captured]:
+    return [c for c in calls if c.method == "GET" and not c.body_kind and 200 <= c.status < 300
+            and any(_has_item_text(items) for items in _item_lists(c.sample))]
 
 
 def hint(calls: list[Captured]) -> str | None:
     """What a browser tool's result says when its page loaded data from a JSON API."""
-    calls = [c for c in calls if c.method == "GET" and not c.body_kind and 200 <= c.status < 300
-             and any(_has_item_text(items) for items in _item_lists(c.sample))]
+    calls = listing_calls(calls)
     if not calls:
         return None
     shown = ", ".join(dict.fromkeys(f"{c.method} {c.host}{c.path}" for c in calls))[:300]
     return (f"This page loaded its data from {len(calls)} JSON API call(s) ({shown}). api_query reads that API "
-            "directly (other pages, sorts, page sizes) in one step each, instead of clicking through the page.")
+            "directly. For rankings first choose the requested visible sort with browser_click or browser_select, "
+            "then call api_query without parameters. Check the leading results against the visible ranking. "
+            "Never guess sort or paging values.")
 
 
 # -- the recipe ---------------------------------------------------------------------------------------------------------
@@ -726,11 +736,11 @@ PROMPT = (
     "The JSON calls the page made:\n{calls}\n\n"
     "Which call returns the items the goal needs (a list of results)? Give its endpoint exactly as above "
     "(scheme://host/path), its method, every parameter of that call that changes what comes back, each with its "
-    "kind ({kinds}) and for a sort the other values you know it takes, where the list of items is (a path such as "
+    "kind ({kinds}) and for a sort only choices observed in these requests, where the list of items is (a path such as "
     "results[*] or data.items[*]; [*] means every item of a list) and the path of each field inside one item "
-    "({fields}; count and next are paths in the whole answer). The call may list the items in another order, "
-    "page or page size than the goal asks: Scout changes those through the parameters you name, so choose the call "
-    "that lists the items the page shows and name its sort, order, page and page-size parameters. "
+    "({fields}; count and next are paths in the whole answer). Prefer the latest call matching the visible items in "
+    "their current order. Ignore statistics, facets and older calls in another order. Name only parameters sent "
+    "in that call, including any sort, order, page or cursor. Never infer API values from UI labels. "
     "If no call holds such a list, answer "
     '{{"recipe": null, "why": "..."}}.')
 SHAPE = ('{"endpoint": "scheme://host/path", "method": "GET", "params": [{"name": "q", "kind": "query", '
@@ -899,19 +909,20 @@ def matching_calls(method: str, endpoint: str, calls: list[Captured]) -> list[Ca
 SET_ON_PAGE = ("sort", "order", "page", "offset", "cursor", "page_size", "filter")
 
 
+def _listing_matches(call: Captured, results: str, fields: dict) -> bool:
+    """Ignore facet and statistics responses to the same endpoint."""
+    items = [i for i in resolve(call.sample, results) if isinstance(i, dict)]
+    return any(resolve(i, path) for k, path in fields.items() if RESULT_FIELDS[k].identifies for i in items)
+
+
 def _fitting(proposal: dict, seen: list[Captured]) -> Captured:
-    """Of the captured calls to the proposal's endpoint, the latest that holds every parameter it names and whose
-    answer has items at its results path (a page may call one endpoint for its results and again for its facets or
-    counts); else the latest, whose check then says what does not hold."""
-    names = [p["name"] for p in proposal.get("params") or [] if not re.search(r"\{" + re.escape(p["name"]) + r"\}",
-                                                                              urlsplit(proposal["endpoint"]).path)]
+    """A later listing can add or remove a parameter. Never go back to an old sort to fit a guessed name."""
     for c in reversed(seen):
-        if all(n in c.query or n in c.body for n in names):
-            try:
-                if any(isinstance(i, dict) for i in resolve(c.sample, proposal.get("results") or "")):
-                    return c
-            except ValueError:
-                break
+        try:
+            if _listing_matches(c, proposal["results"], proposal["fields"]):
+                return c
+        except ValueError:
+            break
     return seen[-1]
 
 
@@ -920,7 +931,7 @@ def check(proposal: dict, calls: list[Captured]) -> Recipe:
     return check_call(proposal, calls)[0]
 
 
-def check_call(proposal: dict, calls: list[Captured]) -> tuple[Recipe, Captured]:
+def check_call(proposal: dict, calls: list[Captured], visible: str | None = None) -> tuple[Recipe, Captured]:
     """`check`, with the captured call the recipe was checked against."""
     try:
         e = urlsplit(proposal["endpoint"])
@@ -935,7 +946,14 @@ def check_call(proposal: dict, calls: list[Captured]) -> tuple[Recipe, Captured]
         raise Refused("invented", f"no captured {proposal['method']} call to {host}{path}")
     if proposal["method"] != "GET":
         raise Refused("changes", "only GET can be replayed")
-    call = _fitting(proposal, seen)                   # the latest that fits: what the page shows now
+    call = _fitting(proposal, seen)
+    if visible is not None:
+        try:
+            call = _visible_capture(seen, proposal["results"], proposal["fields"], visible) or call
+        except Refused:
+            raise
+        except ValueError:
+            raise Refused("malformed", "invalid result or field path") from None
     path_names = re.findall(r"\{([A-Za-z_][\w-]{0,40})\}", path)
     params, named = [], set()
     for p in proposal["params"]:
@@ -1226,17 +1244,89 @@ def _norm_text(s: str) -> str:
 
 
 def on_page(answer: Answer, visible: str) -> tuple[int, int]:
-    """How many of the answer's first items the visible page shows (by title or an identifier), of how many."""
+    """Count a contiguous leading run. A repeated mention can match again later in the listing."""
     page = " " + _norm_text(visible) + " "
     first = answer.items[:CHECK_ITEMS]
-    hits = 0
+    cursor = hits = 0
+    anchors = []
     for item in first:
-        for k in ("title", "doi", "arxiv", "isbn", "id"):
+        for k in ("doi", "arxiv", "isbn", "id", "title"):
             v = _norm_text(item.get(k) or "")
-            if len(v) >= (3 if k != "title" else 4) and (" " + v[:80] + " " in page or (len(v) > 20 and v[:60] in page)):
-                hits += 1
-                break
+            if len(v) < (4 if k == "title" else 3):
+                continue
+            needle = " " + v + " "
+            if needle not in page:
+                if k != "title" or len(v) <= 60 or " " + v[:60] not in page:
+                    continue
+                needle = " " + v[:60]
+            pos = page.find(needle, cursor)
+            if pos < 0:
+                raise Refused("mismatch", "the results do not follow the visible order; check the page's sort control")
+            anchors.append(needle)
+            cursor = pos + len(needle) - 1
+            hits += 1
+            break
+        else:
+            break
+    # Spotlight links may match the entire answer before the ranked rows begin.
+    # Check for conflicting order across the whole bounded snapshot.
+    last = [page.rfind(key) for key in anchors]
+    if last != sorted(last):
+        # Disambiguate prose mentions only when each matched anchor appears on
+        # its own unique line. Otherwise the rendered order is uncertain.
+        lines = [_norm_text(re.sub(r"^\s*\d+[.)]\s+", "", line)) for line in visible.splitlines()]
+        keys = [key.strip() for key in anchors]
+        if (len(set(keys)) != len(keys) or any(lines.count(k) != 1 for k in keys)
+                or [line for line in lines if line in keys] != keys):
+            raise Refused("mismatch", "the results do not follow the visible order; check the page's sort control")
     return hits, len(first)
+
+
+def check_visible(answer: Answer, visible: str) -> None:
+    hits, of = on_page(answer, visible)
+    if of == 0 or hits < min(MIN_MATCHES, of) or hits * 2 < of:
+        raise Refused("mismatch", f"{hits} leading items of the first {of} are on the page")
+
+
+def visible_listing(view: Any) -> str:
+    # Appending all links would let an out-of-order match wrap around to a second copy of the list.
+    return view.text.strip() or " ".join(e.name for e in view.elements)
+
+
+def rendered_sample(calls: list[Captured], visible: str) -> bool:
+    """Before extraction, look for a column of distinct labels in the new listing's order."""
+    for call in calls:
+        for rows in _item_lists(call.sample):
+            for key in rows[0]:
+                labels = [_text_of(row.get(key)) for row in rows]
+                if len(set(labels)) < min(MIN_MATCHES, len(rows)):
+                    continue
+                try:
+                    check_visible(Answer([{"title": label} for label in labels]), visible)
+                except Refused:
+                    continue
+                return True
+    return False
+
+
+def _visible_capture(calls: list[Captured], results: str, fields: dict, visible: str) -> Captured | None:
+    """Choose by rendered order before binding parameters. A prefetch is not evidence of recipe drift."""
+    candidates = False
+    for call in reversed(calls):
+        if call.body_kind or not 200 <= call.status < 300 or not _listing_matches(call, results, fields):
+            continue
+        candidates = True
+        rows = [{k: _text_of(next(iter(resolve(item, path)), None))
+                 for k, path in fields.items() if RESULT_FIELDS[k].identifies}
+                for item in resolve(call.sample, results) if isinstance(item, dict)]
+        try:
+            check_visible(Answer(rows), visible)
+        except Refused:
+            continue
+        return call
+    if candidates:
+        raise Refused("no-recipe", "no captured listing matches the visible order yet; browser_read and check again")
+    return None
 
 
 @dataclass(frozen=True)
@@ -1293,9 +1383,7 @@ def verify(recipe: Recipe, fetch: Fetch, visible: str) -> Answer:
     """The two checks (the values seen give what the page shows; one change gives a well-formed different answer).
     Returns the first answer; Refused with the reason otherwise."""
     first = answer_of(recipe, fetch(recipe, values_for(recipe, None)))
-    hits, of = on_page(first, visible)
-    if of == 0 or hits < min(MIN_MATCHES, of) or hits * 2 < of:
-        raise Refused("mismatch", f"{hits} of the first {of} items are on the page")
+    check_visible(first, visible)
     for var in VARIATIONS:
         p = recipe.param(var.kind)
         if p is None or p.value is None:
@@ -1775,6 +1863,8 @@ class Session:
     # -- the tool ------------------------------------------------------------------------------------------------
     def query(self, client: Any, a: dict) -> dict:
         from .redact import of_record
+        if getattr(self.browser(), "sort_pending", False):
+            return {"error": "The sort is still loading. Use browser_read before api_query.", "reason": "no-recipe"}
         given = a.get("parameters") or {}
         if contains_secret(a, of_record(self.rec)):
             return {"error": "task secret in API parameters", "reason": "invented"}
@@ -1799,10 +1889,21 @@ class Session:
                 learnt = True
             try:
                 recipe, answer = self._replay(recipe, client, given, first)
+            except _MovedListing as e:
+                if a.get("recipe") or learnt:
+                    raise
+                replacement, first = self._learn(client, a)
+                if replacement.id == recipe.id:
+                    raise
+                self._forget(recipe, e, stored)
+                recipe, learnt = replacement, True
+                recipe, answer = self._replay(recipe, client, given, first)
             except Refused as e:
                 if not NOT_USED.get(e.reason, NOT_USED["invented"]).drops or learnt:
                     raise
                 self._forget(recipe, e, stored)                  # verified again from the page, or dropped
+                if e.reason == "mismatch":
+                    raise  # repeating verification against the same page would replay the same wrong listing
                 if not self._on_site(recipe):
                     return {"error": f"api_query: the recipe {recipe.id} for {recipe.site} failed ({e.reason}: "
                                      f"{e.why}) and was dropped. Open the page in the browser and call api_query "
@@ -1815,11 +1916,11 @@ class Session:
         check_deadline()
         return self._result(recipe, answer, given, learnt)
 
-    def _on_site(self, recipe: Recipe) -> bool:
+    def _on_site(self, recipe: Recipe, wait: float = 0.0) -> bool:
         """The browser's page is on the recipe's site (or the page it was learnt on), with JSON calls captured."""
         b = self.browser()
         url = getattr(b, "current_url", lambda: None)() if b is not None else None
-        return bool(url) and site_key(url) in (recipe.site, site_key(recipe.page)) and bool(b.api_calls())
+        return bool(url) and site_key(url) in (recipe.site, site_key(recipe.page)) and bool(b.api_calls(wait=wait))
 
     def _site_asked(self, a: dict) -> str:
         """The site api_query is about: the one given, else the browser's page."""
@@ -1893,8 +1994,8 @@ class Session:
             raise Refused("no-recipe", f"the recipe proposal was malformed ({e})") from None
         if proposal is None:
             raise Refused("no-recipe", "no JSON call of this page holds a list of items")
-        recipe, call = check_call(proposal, usable)
-        visible = " ".join([view.title, view.text, *(e.name for e in view.elements)])
+        visible = visible_listing(view)
+        recipe, call = check_call(proposal, usable, visible)
         try:
             first = self._verify_either(recipe, call, client, runner, visible, view.url)
         except Refused as e:
@@ -1923,28 +2024,62 @@ class Session:
         values again) and its answer."""
         if first is not None and not given:
             return recipe, first
-        recipe = self._page_values(recipe)
+        runner = self.browser()
+        view = None
+        if not given and self._on_site(recipe, wait=SETTLE_SECONDS):
+            calls, view = runner.api_snapshot()
+            recipe = self._page_values(recipe, calls, visible_listing(view))
+        else:
+            recipe = self._page_values(recipe)
         fetch = self._fetcher(recipe, client)
-        return recipe, answer_of(recipe, fetch(recipe, values_for(recipe, given)))
+        answer = answer_of(recipe, fetch(recipe, values_for(recipe, given)))
+        if view is not None:
+            check_visible(answer, visible_listing(view))
+        return recipe, answer
 
-    def _page_values(self, recipe: Recipe) -> Recipe:
+    def _page_values(self, recipe: Recipe, calls: list[Captured] | None = None,
+                     visible: str | None = None) -> Recipe:
         """A stored recipe keeps no private value (search terms, filters): when the browser's page made the same
         call, its values stand in for the missing ones."""
-        b = self.browser()
-        try:
-            calls = b.api_calls(wait=SETTLE_SECONDS) if b is not None else []
-        except Exception:  # noqa: BLE001 - no current call available
-            return recipe
+        current = calls is not None
+        if calls is None:
+            b = self.browser()
+            try:
+                calls = b.api_calls(wait=SETTLE_SECONDS) if b is not None else []
+            except Exception:  # noqa: BLE001 - no current call available
+                return recipe
+        calls = self.eligible_calls(calls)
         expected = {p.name for p in recipe.params if p.where == "query"}
         changed = False
-        for call in reversed(matching_calls(recipe.method, recipe.endpoint, calls)):
-            if set(call.query) != expected or call.body or not 200 <= call.status < 300:
+        matches = matching_calls(recipe.method, recipe.endpoint, calls)
+        if visible is not None:
+            try:
+                selected = _visible_capture(matches, recipe.results, recipe.fields, visible)
+            except Refused as error:
+                if error.reason != "no-recipe":
+                    raise
+                selected = None
+            if selected:
+                matches = [selected]
+            else:
+                # A stale capture can coexist with a moved endpoint on a SPA.
+                alternatives = [c for c in listing_calls(calls) if c not in matches]
+                if rendered_sample(alternatives, visible):
+                    raise _MovedListing("no-recipe", "a different endpoint may supply the visible listing")
+                if any(_listing_matches(c, recipe.results, recipe.fields) for c in matches):
+                    raise Refused("no-recipe", "no captured listing matches the visible order yet")
+        for call in reversed(matches):
+            if call.body_kind or not 200 <= call.status < 300:
                 continue
-            items = [i for i in resolve(call.sample, recipe.results) if isinstance(i, dict)]
-            if not items or not all(any(resolve(i, path) for i in items)
-                                    for k, path in recipe.fields.items() if RESULT_FIELDS[k].scope == "item"):
+            if not _listing_matches(call, recipe.results, recipe.fields):
                 changed = True
                 continue
+            items = [i for i in resolve(call.sample, recipe.results) if isinstance(i, dict)]
+            if not all(any(resolve(i, path) for i in items)
+                       for k, path in recipe.fields.items() if RESULT_FIELDS[k].scope == "item"):
+                raise Refused("malformed", "the latest listing is missing result fields")
+            if set(call.query) != expected:
+                raise Refused("malformed", "the latest listing uses different parameters; learn its current sort")
             values = dict(call.query)
             for part, actual in zip(recipe.path.split("/"), call.path.split("/")):
                 if part.startswith("{"):
@@ -1953,11 +2088,13 @@ class Session:
                 params = [replace(p, value=int(values[p.name]) if p.integer else values[p.name])
                           for p in recipe.params]
             except (KeyError, ValueError):
-                continue
+                raise Refused("malformed", "the latest listing uses different parameter types") from None
             self._from_page = {p.name: p.value for old, p in zip(recipe.params, params) if old.value != p.value}
             return replace(recipe, params=params)
         if changed:
             raise Refused("malformed", "the current listing has a different result shape")
+        if current:
+            raise Refused("no-recipe", "no matching listing yet; browser_read and check the visible order")
         return recipe
 
     def _forget(self, recipe: Recipe, e: Refused, stored: bool) -> None:
@@ -1997,10 +2134,9 @@ class Session:
         if page_sent:
             out["from_page"] = page_sent
         out["note"] = (("Learnt from the page and verified against what it shows: " if learnt else "")
-                       + (f"{', '.join(page_sent)}: the value the site's own page sent with this call, so the "
-                          "results are what the site itself shows for it. " if page_sent else "")
+                       + (f"{', '.join(page_sent)}: the value the site's own page sent with this call. " if page_sent else "")
                        + f"{recipe.describe()}. Structured results from the site's own API: call api_query again "
-                         "with other parameters instead of clicking through the page; files still go through "
+                         "with next_parameters for more. For a new ranking use the visible sort first; files go through "
                          "download_file or save_to_library.")
         # Publish only once the entire query (including any requested override) has answered.
         check_deadline()

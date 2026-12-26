@@ -212,7 +212,9 @@ How to work
 - Use the cheapest tool that can do the step: search_papers (academic APIs) first for papers and their metadata;
   fetch_page for a URL you know; web_search only for pages the APIs do not cover. Download a PDF only when the
   objective asks for files, using the pdf_url from search results.
-- Save every item the objective asks for with save_to_library, with full metadata (title, authors, year, doi or
+- For a report-only ranked listing, do not call save_to_library. Once the ranking is verified and the required
+  rigor checks are met, finish promptly with the requested report. Always honor explicit filing requests.
+- Save every item the objective asks you to file with save_to_library, with full metadata (title, authors, year, doi or
   arxiv id, source_url, source) and short notes (abstract or summary). To file a PDF or dataset, give save_to_library
   its url: Scout downloads, verifies and files it in one step (or pass download_path after download_file).
   A large file may need several calls: when a result says partial, call the same tool again with the same arguments.
@@ -226,7 +228,7 @@ How to work
   difference; do not search for your own answer.
 - For a dataset, download the archive its own page offers (the dataset page's Download link, often a .zip) rather
   than single files, unless the objective names a file.
-- Be efficient: decide what the objective needs, get it, save it, finish. Metadata from search_papers is enough to
+- Be efficient: decide what the objective needs, get it, save as requested, finish. Metadata from search_papers is enough to
   save a paper: do not fetch its page or web-search it again to "confirm". Fetch a page only when the objective needs
   its content. Two or three searches are usually enough; refine the query instead of repeating similar ones.
   Stop as soon as the objective is met.
@@ -239,8 +241,10 @@ How to work
   site in the vault call sign_in (Scout fills it; you never see the credentials); otherwise use hand_to_human.
   A file behind a signed-in page: browser_download (click its link). A click that opens a new tab continues
   there; browser_back returns. When Scout names a playbook for the objective, start with run_playbook.
-  For a sorted or ranked listing, when Scout reports a JSON API and api_query is available, use it before
-  paging through the listing. Call it with no parameters to keep the page's current filters and sort.
+  For ranked results, first set the requested order with the visible browser_click or browser_select control
+  unless already selected. If still loading or an id changed, browser_read for fresh ids. Then use api_query
+  with no parameters on the fresh listing. Never guess sort values, page numbers or cursors. Check the leading
+  items and ranking against the visible page before reporting. Use next_parameters only for subsequent pages.
 - Vision: when a page says "visual" (a chart, map or widget drawn rather than written), or what you need is not in
   its elements and text, use vision_look to read the screen and vision_click / vision_type to act on what you
   describe. Prefer element ids whenever the element is listed. Only when the real browser cannot do a step (a
@@ -1239,18 +1243,22 @@ class Scout:
         return self._api
 
     def _api_hint(self, out: Any) -> Any:
-        """A browser tool's result says, once per page, that the page loaded its data from a JSON API (api_query)."""
+        """A browser tool's result says, once per listing, that the page loaded its data from a JSON API (api_query)."""
         b = self._browser
         if b is None or not isinstance(out, dict) or out.get("error") or "browser_open" not in self._tool_names():
+            return out
+        if out.get("sort_pending"):
             return out
         try:
             calls = b.api_calls(wait=API_HINT_WAIT)
             url = b.current_url() or ""
         except Exception:  # noqa: BLE001 - a hint never breaks a tool
             return out
-        text = api_recipes.hint(self.api.eligible_calls(calls)) if calls else None
-        if text and self.__dict__.get("_api_hinted") != url:
-            self.__dict__["_api_hinted"] = url
+        calls = api_recipes.listing_calls(self.api.eligible_calls(calls)) if calls else []
+        text = api_recipes.hint(calls)
+        key = (url, calls[-1].at) if calls else None
+        if text and self.__dict__.get("_api_hinted") != key:
+            self.__dict__["_api_hinted"] = key
             out = {"api": text, **out}  # before long listings are clipped by _short
         return out
 

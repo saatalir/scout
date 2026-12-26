@@ -23,7 +23,7 @@ from typing import Any
 from playwright.async_api import Page
 
 SNAPSHOT_JS = r"""
-(maxElements, wideSecrets) => {
+(maxElements, wideSecrets, keepLines) => {
   const isVisible = (el) => {
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
@@ -66,6 +66,17 @@ SNAPSHOT_JS = r"""
     const inner = text(el.innerText || el.textContent);
     if (inner) return inner.slice(0, 120);
     const img = el.querySelector('img[alt]'); if (img) return text(img.alt);
+    // Some radios have a sibling label keyed by value instead of id. Use only its visible
+    // text, never publish the value or redirect the click to the label.
+    if (el.tagName === 'INPUT' && el.type === 'radio' && el.parentElement?.children.length === 2) {
+      const label = el.nextElementSibling || el.previousElementSibling;
+      if (label?.tagName === 'LABEL' && !label.control && !label.querySelector(sel) &&
+          (!label.htmlFor || label.htmlFor === el.getAttribute('value')) &&
+          isVisible(label) && !label.closest('[aria-hidden=true]')) {
+        const name = ownText(label);
+        if (sortLabel.test(name)) return name.slice(0, 120) + (el.name ? ` [${el.name}]` : '');
+      }
+    }
     return el.name ? `[${el.name}]` : '';
   };
   const sel = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], ' +
@@ -75,8 +86,34 @@ SNAPSHOT_JS = r"""
   const signInPage = !!wideSecrets || !!document.querySelector('input[type=password i]');
   let next = Number(document.documentElement.getAttribute('data-scout-next') || '1');
   const elements = [];
+  // Presentation only. All actions still use the full element and the live approval checks.
+  const sortLabel = /^(?:sort(?:ing|ed)?\b|order by\b|relevance\b|(?:times|most) cited\b|citations?\b|newest\b|oldest\b|ascending\b|descending\b|publication date\b)/i;
+  const promoted = new Map();
+  const rank = item => item.type === 'radio' || item.tag === 'select' || item.role === 'radio' ? 2 :
+                       item.tag === 'a' || item.role === 'link' ? 0 : 1;
+  const add = item => {
+    const widget = item.tag !== 'textarea' && (item.tag !== 'input' ||
+        ['radio', 'checkbox', 'button', 'submit'].includes(item.type));
+    if (widget && (sortLabel.test(item.name) || item.options?.some(o => sortLabel.test(o)))) {
+      const key = item.name.toLowerCase();
+      const previous = promoted.get(key);
+      const weakest = previous || (promoted.size >= 12 &&
+          [...promoted.values()].sort((a, b) => rank(a) - rank(b))[0]);
+      if (!weakest || rank(item) > rank(weakest)) {
+        if (weakest) {
+          promoted.delete(weakest.name.toLowerCase());
+          delete weakest.sort_control;
+        }
+        promoted.set(key, item);
+        item.sort_control = true;
+      }
+    }
+    if (item.sort_control || elements.length < maxElements) elements.push(item);
+  };
+  let inspected = 0;
   for (const el of document.querySelectorAll(sel)) {
-    if (elements.length >= maxElements) break;
+    if (++inspected > 4000) break;
+    if (elements.length >= maxElements && el.tagName !== 'SELECT' && !sortLabel.test(labelFor(el))) continue;
     if (!isVisible(el) || el.closest('[aria-hidden=true]')) continue;
     let id = el.getAttribute('data-scout-id');
     if (!id) { id = 'e' + next++; el.setAttribute('data-scout-id', id); }
@@ -84,6 +121,7 @@ SNAPSHOT_JS = r"""
     const type = tag === 'input' ? (el.type || 'text') : null;
     const item = {id, tag, role: el.getAttribute('role') || null, type, name: labelFor(el),
                   disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true'};
+    if (el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true') item.selected = true;
     if (tag === 'a') item.href = el.href;
     // S3: a password, a one-time code, a sign-in user name or any field sign_in filled (data-scout-secret): only
     // whether it is filled, never its value.
@@ -106,7 +144,7 @@ SNAPSHOT_JS = r"""
     // A form's own methods and properties can be shadowed by its controls' names (<input name="method">):
     // read them through the prototypes.
     if (form) { const E = Element.prototype; if (!E.hasAttribute.call(form, 'data-scout-form')) E.setAttribute.call(form, 'data-scout-form', 'f' + (document.querySelectorAll('form[data-scout-form]').length + 1)); item.form = E.getAttribute.call(form, 'data-scout-form'); }
-    elements.push(item);
+    add(item);
   }
   // N11 live (OpenAlex, 2026-12-24): a framework's click handler (Vue, React) leaves no attribute, so a menu entry
   // that is a plain div was not listed. Elements the page shows as clickable (cursor: pointer) are listed too: the
@@ -114,18 +152,23 @@ SNAPSHOT_JS = r"""
   const POINTER_SCAN = 4000;
   let scanned = 0;
   for (const el of document.querySelectorAll('div, span, li, td, label, p, img')) {
-    if (elements.length >= maxElements || scanned++ >= POINTER_SCAN) break;
+    if (scanned++ >= POINTER_SCAN) break;
     if (el.closest(sel) || el.querySelector(sel)) continue;
     const parent = el.parentElement;
     if (getComputedStyle(el).cursor !== 'pointer' || (parent && getComputedStyle(parent).cursor === 'pointer')) continue;
     if (!isVisible(el) || el.closest('[aria-hidden=true]')) continue;
     const name = labelFor(el);
-    if (!name) continue;
+    if (!name || (elements.length >= maxElements && !sortLabel.test(name))) continue;
     let id = el.getAttribute('data-scout-id');
     if (!id) { id = 'e' + next++; el.setAttribute('data-scout-id', id); }
-    elements.push({id, tag: el.tagName.toLowerCase(), role: el.getAttribute('role') || null, type: null, name,
+    add({id, tag: el.tagName.toLowerCase(), role: el.getAttribute('role') || null, type: null, name,
                    disabled: el.getAttribute('aria-disabled') === 'true'});
   }
+  // Reserve room for late controls without changing the order of the other elements.
+  for (let i = elements.length - 1; i >= 0 && elements.length > maxElements; --i) {
+    if (!elements[i].sort_control && elements[i].type !== 'password') elements.splice(i, 1);
+  }
+  if (elements.length > maxElements) elements.length = maxElements;
   document.documentElement.setAttribute('data-scout-next', String(next));
   const main = document.querySelector('main, article, [role=main]') || document.body;
   const bannerRe = /cookie|consent|gdpr|privacy choices|we use cookies/i;
@@ -143,8 +186,9 @@ SNAPSHOT_JS = r"""
     visual.push({tag: n.tagName.toLowerCase(), w: Math.round(r.width), h: Math.round(r.height),
                  label: text(n.getAttribute('aria-label') || n.getAttribute('title') || '').slice(0, 80)});
   }
+  const body = main ? main.innerText : '';
   return {url: location.href, title: document.title, elements,
-          text: text(main ? main.innerText : '').slice(0, 6000),
+          text: (keepLines ? body.split(/\n+/).map(text).filter(Boolean).join('\n') : text(body)).slice(0, 6000),
           forms: [...document.querySelectorAll('form[data-scout-form]')].map(f => {
                   const attr = (a) => Element.prototype.getAttribute.call(f, a);
                   let action = null;
@@ -169,6 +213,8 @@ class Element:
     disabled: bool = False
     required: bool = False
     form: str | None = None
+    sort_control: bool = False
+    selected: bool = False
 
     def line(self) -> str:
         """One compact line for the model, e.g. `e7 button "Submit" form=f1`."""
@@ -182,6 +228,8 @@ class Element:
             parts.append("checked" if self.checked else "unchecked")
         if self.options:
             parts.append("options=" + "|".join(o[:30] for o in self.options[:12]))
+        if self.selected:
+            parts.append("selected")
         if self.required:
             parts.append("required")
         if self.disabled:
@@ -213,6 +261,10 @@ class PageView:
         out: dict[str, Any] = {"url": self.url, "title": self.title,
                                "elements": [e.line() for e in self.elements],
                                "text": self.text[:text_chars]}
+        controls = [e.line() for e in sorted(self.elements, key=lambda e: e.tag == "a" or e.role == "link")
+                    if e.sort_control]
+        if controls:
+            out = {"sort_controls": controls, "listing_preview": self.text[:800], **out}
         if self.forms:
             out["forms"] = self.forms
         if self.cookie_banner:
@@ -232,10 +284,11 @@ class PageView:
         return out
 
 
-async def snapshot(page: Page, max_elements: int = 150, wide_secrets: bool = False) -> PageView:
+async def snapshot(page: Page, max_elements: int = 150, wide_secrets: bool = False, *,
+                   keep_lines: bool = False) -> PageView:
     """The page model. `wide_secrets` (S3): the page belongs to a site sign_in used in this task, so e-mail,
     user-name and code fields show only whether they are filled (as on any page with a password field)."""
-    raw = await page.evaluate(f"(a) => ({SNAPSHOT_JS.strip()})(a[0], a[1])", [max_elements, bool(wide_secrets)])
+    raw = await page.evaluate(f"(a) => ({SNAPSHOT_JS.strip()})(...a)", [max_elements, bool(wide_secrets), keep_lines])
     els = [Element(**{k: v for k, v in e.items() if k in Element.__dataclass_fields__}) for e in raw["elements"]]
     return PageView(url=raw["url"], title=raw["title"], elements=els, text=raw["text"], forms=raw["forms"],
                     cookie_banner=raw["cookie_banner"], dialog_open=raw["dialog_open"], truncated=raw["truncated"],

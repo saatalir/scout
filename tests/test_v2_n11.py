@@ -1385,6 +1385,8 @@ def test_api_secret_checks_cover_decoded_samples_templates_prompts_and_evidence(
         ar.Recipe.from_template({**template, "method": "POST"})
     runner = catalogue()
     runner.view.url += "?access_token=" + TOKEN
+    # The leading title is scrubbed on replay. Its DOI still verifies the first result.
+    runner.view.text = ITEMS[0]["ids"]["doi"] + " " + runner.view.text
     ex, evidence = Extractor(proposal(1)), []
     s = session(runner, ex, evidence=lambda *args: evidence.append(args))
     def reply(req):
@@ -1603,3 +1605,301 @@ def test_page_read_failure_preserves_rate_limit():
     recipe = ar.check(ar.read_proposal(proposal(1)), [captured(1)])
     reply = ar.page_fetch(SimpleNamespace(page_fetch=lambda *args: got))(recipe, ar.values_for(recipe, {}))
     assert reply.status == 429 and reply.retry_after == "87" and ar.judge(reply)[0] == "rate-limited"
+
+
+@pytest.mark.parametrize("widget", ["button", "radio"])
+def test_delayed_listing_replaces_sort_control_and_keeps_encoded_order(site, monkeypatch, widget):
+    from test_phase1 import call
+    original = Site.do_GET
+    requests, seen = [], []
+
+    def serve(self):
+        if self.path == "/dynamic":
+            control = ('<button>Times cited</button>' if widget == "button" else
+                       '<div style="display: flex; align-items: baseline;"><input type="radio" name="option" '
+                       'value="CITED+desc"><label for="CITED+desc">Times cited<sup></sup></label></div>')
+            return self._send(200, b"""<main>Loading...</main><section></section><script>
+                const main = document.querySelector('main');
+                const links = '<a href="/detail">Citations</a>'.repeat(12) +
+                              '<a href="/detail">Supplementary study material</a>'.repeat(180);
+                async function render(sorted) {
+                    const order = sorted ? '&sortBy=CITED%2Bdesc' : '';
+                    const r = await fetch('/api/search?q=hydrogen&page=1&size=5' + order);
+                    const d = await r.json();
+                    await new Promise(resolve => setTimeout(resolve, 650));
+                    if (sorted) history.replaceState(null, '', '?sortBy=CITED%2Bdesc');
+                    main.innerHTML = d.results.map(x => x.title + ' (' + x.cites + ')').join('<br>');
+                    document.querySelector('section').innerHTML = links + 'WIDGET';
+                    const control = document.querySelector('button,input');
+                    control.checked = sorted;
+                    control.onclick = () => {
+                        main.insertAdjacentHTML('afterbegin', 'New order selected ');
+                        setTimeout(() => render(true), 800);
+                    };
+                }
+                fetch('/years').then(() => setTimeout(() => render(false), 800));
+                </script>""".replace(b"WIDGET", control.encode()), "text/html")
+        if self.path == "/years":
+            return self._send(200, b'{"buckets":[{"year":"2020","count":400}]}', "application/json")
+        if self.path.startswith("/api/search?"):
+            requests.append(self.path)
+            q = parse_qs(urlsplit(self.path).query)
+            sort = "cited" if q.get("sortBy") == ["CITED+desc"] else "relevance"
+            data = answer(page=int(q["page"][0]), sort=sort)
+            return self._send(200, json.dumps(data).encode(), "application/json")
+        return original(self)
+
+    def choose(messages):
+        text = next(m["content"] for m in reversed(messages) if m["role"] == "tool")
+        seen.append(text)
+        kind = "button" if widget == "button" else "input:radio"
+        match = re.search(r'(e\d+) ' + kind + r' .{0,6}Times cited', text)
+        return [call("browser_click", element_id=match[1])] if match else [call("finish", report="missing control")]
+
+    def read(messages):
+        seen.append(next(m["content"] for m in reversed(messages) if m["role"] == "tool"))
+        return [call("api_query")]
+
+    def finish(messages):
+        out = json.loads(next(m["content"] for m in reversed(messages) if m["role"] == "tool"))
+        return [call("finish", report="[done] " + ", ".join(
+            f"{i['title']} ({i['cited_by']})" for i in out["results"][:5]))]
+
+    monkeypatch.setattr(Site, "do_GET", serve)
+    p = proposal(site)
+    p["params"][2] = {"name": "sortBy", "kind": "sort"}
+    rec, llm = run_task(site, [("browser_open", {"url": url(site, "/dynamic")}), choose, read, finish],
+                        lambda m: json.dumps(p))
+    assert len(seen) == 2 and all("[cut:" in t and "api_query without parameters" in t for t in seen)
+    assert rec.status == "done" and len(rec.steps) <= 6
+    assert not any(step.tool == "save_to_library" for step in rec.steps)
+    assert ", ".join(f"{i['title']} ({i['cites']})" for i in answer(sort="cited")["results"]) in rec.report
+    if widget == "radio":
+        assert "unchecked" in seen[0] and "checked" in seen[1] and "unchecked" not in seen[1]
+        assert "CITED+desc" not in seen[0] and seen[0].index("Times cited") < seen[0].index("Citations")
+    assert "/years" not in seen[0] and "/api/search" in seen[0]
+    assert ITEMS[0]["title"] in seen[0] and "sortBy=CITED%2Bdesc" in seen[1]
+    assert answer(sort="cited")["results"][0]["title"] in seen[1]
+    [out] = results(rec)
+    assert out["parameters"]["sortBy"] == "CITED+desc"
+    assert [i["title"] for i in out["results"]] == [i["title"] for i in answer(sort="cited")["results"]]
+    assert len(requests) == 4 and all("sortBy=CITED%2Bdesc" in r for r in requests[1:])
+    assert CSRF not in str(llm.asked)
+    no_secret_in(rec.dir)
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_same_items_in_wrong_order_are_refused_without_another_request(reuse):
+    runner = catalogue()
+    if reuse:
+        with mock_client(json_reply) as c:
+            assert session(runner, Extractor(proposal(1))).query(c, {})["results"]
+    sent = []
+
+    def reversed_reply(request):
+        sent.append(request)
+        data = answer()
+        data["results"].reverse()
+        return httpx.Response(200, json=data)
+
+    with mock_client(reversed_reply) as c:
+        out = session(runner, Extractor(proposal(1))).query(c, {})
+    assert out["reason"] == "mismatch" and "visible order" in out["error"]
+    assert len(sent) == 1 and not ar.load()
+
+
+def test_resumed_recipe_relearns_new_sort_field_before_replay():
+    runner = catalogue()
+    s = session(runner, Extractor(proposal(1)))
+    with mock_client(json_reply) as c:
+        assert s.query(c, {})["results"]
+    runner.calls.append(captured(1, query="q=hydrogen&page=1&size=5&rank=POPULAR%2Bdown", data=answer(sort="cited")))
+    runner.view.text = visible(sort="cited")
+    p = proposal(1)
+    p["params"][2] = {"name": "rank", "kind": "sort"}
+    resumed = ar.Session(s.rec, Extractor(p), browser=lambda: runner, notify=lambda m: None,
+                         deny=lambda *a, **kw: None, sleep=lambda _: None)
+    sent = []
+
+    def reply(request):
+        sent.append(str(request.url))
+        return httpx.Response(200, json=answer(sort="cited", page=int(request.url.params["page"])))
+
+    with mock_client(reply) as c:
+        out = resumed.query(c, {})
+        again = resumed.query(c, {})
+    assert out["lookup"] == "learned" and again["lookup"] == "reused"
+    assert again["parameters"]["rank"] == "POPULAR+down"
+    assert len(sent) == 3 and all("rank=POPULAR%2Bdown" in u for u in sent)
+
+
+def test_latest_listing_cannot_fall_back_to_an_old_sort_parameter():
+    old = captured(1)
+    current = captured(1, query="q=hydrogen&page=1&size=5&rank=POPULAR%2Bdown", data=answer(sort="cited"))
+    with pytest.raises(ar.Refused, match="did not send it"):
+        ar.check(ar.read_proposal(proposal(1)), [old, current])
+
+
+def test_ranked_report_prompt_preserves_rigor_and_explicit_filing():
+    prompt = " ".join(scout.agent.SYSTEM.split())
+    assert "report-only ranked listing, do not call save_to_library" in prompt
+    assert "required rigor checks are met, finish promptly" in prompt
+    assert "honor explicit filing requests" in prompt
+
+
+def test_stored_listing_restores_private_filter_and_encoded_sort_from_one_call():
+    p = proposal(1)
+    p["params"].append({"name": "expand", "kind": "filter"})
+    old = captured(1, query="q=hydrogen&page=1&size=5&sort=relevance&expand=FALSE")
+    recipe = ar.check(ar.read_proposal(p), [old])
+    ar.keep(recipe)
+    assert ar.Recipe.from_template(recipe.template()).param("filter").value is None
+    latest = captured(1, query="q=fuel&page=1&size=5&sort=POPULAR%2Bdown&expand=TRUE", data=answer(sort="cited"))
+    runner = Runner([old, latest], visible(sort="cited"), old.page_url)
+    sent = []
+
+    def reply(request):
+        sent.append(dict(request.url.params))
+        return httpx.Response(200, json=answer(sort="cited"))
+
+    with mock_client(reply) as c:
+        out = session(runner, Extractor(None)).query(c, {})
+    assert out["lookup"] == "reused" and sent == [latest.query]
+    assert out["parameters"]["expand"] == "TRUE" and out["parameters"]["sort"] == "POPULAR+down"
+
+
+def test_visible_ranking_requires_leaders_and_allows_duplicate_mentions():
+    rows = answer(size=10)["results"]
+    ranked = ar.Answer(rows)
+    with pytest.raises(ar.Refused, match="leading"):
+        ar.check_visible(ar.Answer(rows[:5]), visible(size=3))
+    titles = [r["title"] for r in rows]
+    lines = titles[:2] + ["See also " + titles[0]] + titles[2:]
+    ar.check_visible(ranked, "\n".join(lines))
+    with pytest.raises(ar.Refused, match="visible order"):
+        ar.check_visible(ranked, "\n".join([*titles[:2], "1. " + titles[1], "2. " + titles[0], *titles[2:]]))
+    pair = ar.Answer(rows[:2])
+    header = "\n".join(titles[:2])
+    ar.check_visible(pair, f"{header}\n1. {titles[0]}\n2. {titles[1]}")
+    with pytest.raises(ar.Refused, match="visible order"):
+        ar.check_visible(pair, f"{header}\n1. {titles[1]}\n2. {titles[0]}")
+    spotlight = "Spotlight " + rows[0]["title"] + " "
+    ar.check_visible(ranked, spotlight + visible(size=10))
+    with pytest.raises(ar.Refused, match="visible order"):
+        ar.check_visible(ranked, spotlight + " ".join(r["title"] for r in [rows[1], rows[0], *rows[2:]]))
+    with pytest.raises(ar.Refused, match="leading"):
+        ar.check_visible(ranked, visible(page=2, size=5))
+    ar.check_visible(ranked, "Spotlight " + rows[3]["title"] + " " + visible(size=10))
+    ids = [{"title": "Shared study title", "doi": row["ids"]["doi"]} for row in rows]
+    listing = " ".join(i["title"] + " " + i["doi"] for i in ids)
+    ar.check_visible(ar.Answer(ids), listing)
+    with pytest.raises(ar.Refused, match="visible order"):
+        ar.check_visible(ar.Answer(ids[::-1]), listing)
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_prefetched_page_is_not_replayed_as_the_visible_listing(reuse):
+    runner = catalogue()
+    if reuse:
+        ar.keep(ar.check(ar.read_proposal(proposal(1)), runner.calls))
+    runner.calls.append(captured(1, query="q=hydrogen&page=2&sort=relevance&size=5", data=answer(page=2)))
+    sent = []
+
+    def reply(request):
+        sent.append(request.url.params["page"])
+        return json_reply(request)
+
+    with mock_client(reply) as c:
+        out = session(runner, Extractor(proposal(1))).query(c, {})
+        assert out["parameters"]["page"] == 1
+        assert sent == (["1"] if reuse else ["1", "2"])  # learning also verifies a variation
+        runner.calls.pop(0)
+        with pytest.raises(ar.Refused, match="no captured listing matches"):
+            ar.check_call(ar.read_proposal(proposal(1)), runner.calls, visible())
+        sent.clear()
+        mismatch = session(runner, Extractor(None)).query(c, {})
+        runner.calls = [replace(runner.calls[0], path="/recommendations",
+                                url=runner.calls[0].url.replace("/api/search", "/recommendations"))]
+        unrelated = session(runner, Extractor(None)).query(c, {})
+        assert unrelated["reason"] == "no-recipe" and not sent
+    assert mismatch["reason"] == "no-recipe" and not sent
+    assert [r.id for r in ar.load()] == [out["recipe"]]
+
+
+def test_unsettled_sort_withholds_stale_api_hint_and_preserves_gate(site, monkeypatch):
+    from test_phase1 import call
+    original = Site.do_GET
+    seen = []
+
+    def serve(self):
+        if self.path == "/unchanged":
+            body = listing("/api/search?q=hydrogen&page=1&sort=relevance&size=5")
+            return self._send(200, body + b"""
+                <div><input type="radio" name="delete" value="private"><label for="private">Newest</label></div>
+                <div><input type="radio" name="option" value="opaque"><label for="opaque">Oldest</label></div>
+                <div><input type="radio" name="ambiguous"><label>Most cited</label><label>Newest</label></div>
+                <div><input type="radio" name="unrelated"><label for="other">Times cited</label></div>
+                <input type="text" id="other">
+                <script>document.querySelector('[name=option]').onclick = () =>
+                    history.replaceState(null, '', '?sort=waiting');</script>
+                """, "text/html")
+        return original(self)
+
+    def click(messages):
+        out = json.loads(next(m["content"] for m in reversed(messages) if m["role"] == "tool"))
+        seen.append(out)
+        controls = out["sort_controls"] if len(seen) == 1 else seen[0]["sort_controls"]
+        label = "Newest" if len(seen) == 1 else "Oldest"
+        return [call("browser_click", element_id=next(c.split()[0] for c in controls if label in c))]
+
+    def finish(messages):
+        seen.append(json.loads(next(m["content"] for m in reversed(messages) if m["role"] == "tool")))
+        return [call("finish", report="[done] checked")]
+
+    monkeypatch.setattr(Site, "do_GET", serve)
+    monkeypatch.setattr(ar, "SETTLE_SECONDS", 1.0)
+    def query(messages):
+        seen.append(json.loads(next(m["content"] for m in reversed(messages) if m["role"] == "tool")))
+        return [call("api_query", goal="Read the sorted list")]
+
+    run_task(site, [("browser_open", {"url": url(site, "/unchanged")}), click, click, query, finish], lambda m: "")
+    opened, refused, unchanged, blocked = seen
+    assert "sort is still loading" in blocked["error"]
+    assert "api" in opened and len(opened["sort_controls"]) == 2
+    assert "private" not in str(opened) and "opaque" not in str(opened)
+    assert "click_submit" in refused["error"]
+    assert "sort_pending" in unchanged and "api" not in unchanged
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_visible_listing_moves_endpoint_and_is_verified_again(stale):
+    runner = catalogue()
+    ar.keep(ar.check(ar.read_proposal(proposal(1)), runner.calls))
+    call = runner.calls[0]
+    runner.calls = [replace(call, path="/new", url=call.url.replace("/api/search", "/new"))]
+    if stale:
+        runner.calls.insert(0, captured(1, data=answer(page=2)))
+    moved = proposal(1, endpoint="http://open.localhost:1/new")
+    sent = []
+
+    def reply(request):
+        sent.append(request.url.path)
+        return json_reply(request)
+
+    with mock_client(reply) as client:
+        out = session(runner, Extractor(moved)).query(client, {})
+    assert out["lookup"] == "learned" and sent == ["/new", "/new"]
+    assert [r.id for r in ar.load()] == [out["recipe"]]
+
+
+def test_unverified_widget_cannot_evict_saved_recipe():
+    runner = catalogue()
+    recipe = ar.check(ar.read_proposal(proposal(1)), runner.calls)
+    ar.keep(recipe)
+    runner.view.text += " Open Access"
+    call = captured(1, data=[{"label": "Open Access"}])
+    runner.calls = [replace(call, path="/widget", url=call.url.replace("/api/search", "/widget"))]
+    with mock_client(json_reply) as client:
+        out = session(runner, Extractor(None)).query(client, {})
+    assert "error" in out
+    assert [r.id for r in ar.load()] == [recipe.id]
