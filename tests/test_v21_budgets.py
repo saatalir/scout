@@ -260,17 +260,17 @@ def test_deferred_sanitizes_urls_credentials_secrets_and_arbitrary_args():
     rec = TaskRecord.create("Secrets test.", tor=False)
     secrets = redact.attach(rec)
     secrets.add("SuperSecretPassword!99", "password")
-    secrets.add("alice_99@example.com", "username")
+    secrets.add("worker_99@example.invalid", "username")
 
     state: dict = {}
     deferred.record(
         state,
         "save_to_library",
         {
-            "title": "Study https://user:pass@secret.example/private/path?token=abc sk-1234567890abcdef SuperSecretPassword!99",
+            "title": "Study https://user:pass@secret.example/private/path?token=abc sk-fixture12 SuperSecretPassword!99",
             "doi": "https://user:pass@doi.org/10.1234/bad?token=xyz",
             "arxiv": "https://arxiv.org/abs/2401.12345?secret=1",
-            "url": "https://admin:hunter2@internal.example/doc.pdf",
+            "url": "https://demo:fixture@internal.example/doc.pdf",
             "source_url": "https://internal.example/token=999",
             "notes": "private note with SuperSecretPassword!99",
             "arbitrary": "never-store-me",
@@ -283,7 +283,7 @@ def test_deferred_sanitizes_urls_credentials_secrets_and_arbitrary_args():
     assert deferred.record(
         state,
         "download_file",
-        {"url": "https://alice:secret@host.example/file.pdf?api_key=zzz"},
+        {"url": "https://demo:fixture@host.example/file.pdf?api_key=zzz"},
         reason="wall",
         scrub=secrets.scrub,
     ) is None
@@ -302,12 +302,11 @@ def test_deferred_sanitizes_urls_credentials_secrets_and_arbitrary_args():
         "user:pass",
         "secret.example",
         "private/path",
-        "sk-1234567890abcdef",
-        "hunter2",
+        "sk-fixture12",
+        "demo:fixture",
         "internal.example",
         "never-store-me",
         "private note",
-        "alice:secret",
         "api_key",
         "token=abc",
         "token=xyz",

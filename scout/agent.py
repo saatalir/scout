@@ -329,7 +329,7 @@ SUB_RESERVE_SHARE, SUB_RESERVE_MIN = 0.15, 180   # parent time kept back from su
 SUB_MIN_SECONDS = 120              # a part with less time than this left is not started
 SUB_EXCLUDED = ("research_subtasks", "request_approval", "hand_to_human",  # sub-agents report, never hand off,
                 *BROWSER_TOOL_NAMES, "sign_in", "sign_up", *VISION_TOOL_NAMES, *DESKTOP_TOOL_NAMES, "run_playbook",
-                "computer_act", *(t.name for t in RESEARCH.values() if not t.subtasks))
+                "computer_act", "api_query", *(t.name for t in RESEARCH.values() if not t.subtasks))
 
 
 RIGOR_NOTES = {

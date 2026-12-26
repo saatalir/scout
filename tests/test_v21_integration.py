@@ -18,19 +18,21 @@ def test_resumed_worker_cannot_dispatch_parent_tools(team_mode):
     rec.save()
     llm = FakeLLM([
         [call("research_subtasks", subtasks=["One topic", "Second topic"]),
-         call("hand_to_human", reason="fixture"), call("request_approval", action_summary="fixture")],
+         call("hand_to_human", reason="fixture"), call("request_approval", action_summary="fixture"),
+         call("api_query", page=2)],
         [call("finish", report="Partial work.")], [call("finish", report="Partial work.")],
     ])
     worker = agent.Scout(TaskRecord.load(rec.id), llm=llm, client_factory=mock_client, verify=False)
     worker._subtasks = Mock(return_value={})
     worker._hand_over = Mock()
     worker._approval = Mock(return_value={})
+    worker._api_query = Mock(return_value={})
     out = worker.run()
-    for fn in (worker._subtasks, worker._hand_over, worker._approval):
+    for fn in (worker._subtasks, worker._hand_over, worker._approval, worker._api_query):
         fn.assert_not_called()
     assert not out.handoffs
-    assert [(s.tool, s.ok) for s in out.steps[:3]] == [
-        ("research_subtasks", False), ("hand_to_human", False), ("request_approval", False)]
+    assert [(s.tool, s.ok) for s in out.steps[:4]] == [
+        ("research_subtasks", False), ("hand_to_human", False), ("request_approval", False), ("api_query", False)]
 
 
 @pytest.mark.parametrize("team_mode", [False, True])

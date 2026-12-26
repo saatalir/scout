@@ -336,7 +336,7 @@ def test_atomic_claims_alternate_sources_independent_checks_expiry_and_url_dedup
 
 def test_sanitization_secret_scrubbing_no_urls_and_hard_bounds():
     secret_pw = "VaultPass!9876"
-    secret_user = "alice_42@example.org"
+    secret_user = "worker_42@example.invalid"
     rec = TaskRecord.create("Secret safety team test.", tor=False)
     rec.state["team_mode"] = True
     secrets = redact.attach(rec)
