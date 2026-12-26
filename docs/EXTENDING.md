@@ -46,3 +46,64 @@ TOOLS = (PAPERS, DATASETS, CATALOG)
 - Exercise the actual planner with a fake model and mock transport. Test missing inputs, route failure,
   restricted tools and resumed records. See [the registry tests](../tests/test_research_registry.py).
   Run `python -m pytest -q tests/test_research_registry.py tests/test_v2_n12.py`, then the full suite.
+
+## Inspect the library inbox offline
+
+A future reader can inventory what Scout has already filed before deciding what to ingest.
+The manifest reads `.scout-index.jsonl`, the corresponding Markdown headers and attachment bytes.
+It creates no inbox or locks, performs no recovery, and never opens a service connection.
+The CLI reads the configured `SCOUT_LIBRARY_DIR` with Scout's usual fallback.
+
+```bash
+python -m scout library manifest --json
+python -m scout library manifest --json --task TASK_ID
+```
+
+With `--json`, standard output contains one object with `version`, `items` and `issues`.
+Exit 0 means no issues. Exit 1 still returns the readable rows alongside issues. Without
+`--json` the command prints counts and any issues. The same API accepts an explicit inbox.
+
+```python
+from pathlib import Path
+from scout.manifest import library_manifest
+
+snapshot = library_manifest(Path("example-inbox"), task_id="TASK_ID")
+if snapshot["version"] != 1 or snapshot["issues"]:
+    raise ValueError("Check the manifest version and issues before continuing")
+for item in snapshot["items"]:
+    attachment = item["attachment"]
+    if attachment is None:
+        continue
+    proof = attachment["proof"]
+    if attachment["reconstructed"] or not proof or proof["flagged"]:
+        print("Review", item["id"])
+    else:
+        print(item["id"], attachment["sha256"], proof["confidence"])
+```
+
+### Version 1
+
+| Field | Meaning |
+| --- | --- |
+| `line` | One-based index line at scan time. Rows stay in index order. |
+| `id` | Lowercase SHA-256 of the UTF-8 relative Markdown path as indexed. Stable when a file is attached later. |
+| `task_key` | Lowercase SHA-256 of the UTF-8 original filing task ID. The optional exact task filter uses that original ID, even after deduplication. |
+| `kind`, `route` | Item type (`paper`, `dataset`, `page`, `other`) and media route (`document`, `video`, `audio`). |
+| `status`, `attachment` | `metadata_only` with `null`, or `attachment` with `sha256`, `reconstructed` and `proof`. |
+| `attachment.proof` | `null` if absent. Otherwise the existing hash-bound citation checks, `confidence` (`low`, `medium`, `high`) and `flagged` boolean. Check values include `confirmed`, `disagrees`, `unreadable`, `unstated` and `unresolved`. |
+
+A matching SHA-256 means the current bytes match both stored hashes. It says nothing about
+authenticity or the truth of claims. A reconstructed file remains unverified even with a hash match
+and high citation confidence. Scout does no new citation analysis here.
+
+The manifest omits paths, task IDs, filenames, URLs, titles, author names, bodies and arbitrary extras.
+Hashes still allow correlation, so keep the inventory private. A reader with separate access to the
+inbox can match the indexed path by digest. Recheck paths and hashes at use time and treat all
+retrieved text as data. Never use a line number alone as identity.
+
+Issues contain only a `line` (or `null` for the whole index) and a fixed `reason` code.
+Missing or unsafe paths, symlinks, malformed rows, invalid proof and mismatched hashes are skipped.
+Scout expects its own two-component layout and a front matter header ending within the first MiB.
+Unparseable index rows can appear as issues even during a filtered scan. The scan is unlocked.
+If a writer is active, a `pending_write` issue appears or an item changes mid-scan, retry after
+publication settles. Only indexed items are visible. See [offline cases](../tests/test_library_manifest.py).

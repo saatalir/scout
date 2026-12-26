@@ -1794,6 +1794,11 @@ missing or changed are flagged without the model. If the check itself fails, the
 that saved nothing is asked about only when its report has a word of saving, filing or editions (in five
 languages, accents ignored); the record line at the end of every report shows the count of items saved in any case.
 
+**Inspecting the inbox offline.** Run `python -m scout library manifest --json` to check the index and
+attachment hashes without changing the inbox. Add `--task TASK_ID` to select the original filing task.
+The [manifest guide](EXTENDING.md#inspect-the-library-inbox-offline) describes issue codes, proof and
+reconstructed files. A matching hash alone says nothing about a citation.
+
 **Proof from the file (V2 F3).** When a verified file is filed (`save_to_library` with a download, or a file a
 person dropped for a hand-off), Scout reads what the file says about itself, never what the page or the link said:
 a PDF's first pages (the eight Q6 reads; its metadata title is kept apart, a label, never page text), an EPUB's metadata (title, ISBN, publisher, date)

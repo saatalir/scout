@@ -48,12 +48,17 @@ AUDIO_EXT = (".mp3", ".m4a", ".wav", ".ogg", ".flac")
 VIDEO_EXT = (".mp4", ".mkv", ".webm", ".mov")
 
 
-def library_dir() -> Path:
+def library_path() -> Path:
+    """Configured inbox without creating it (also used by the read-only manifest)."""
     if os.environ.get("PYTEST_CURRENT_TEST") and not os.getenv("SCOUT_LIBRARY_DIR"):
         raise RuntimeError("SCOUT_LIBRARY_DIR is not set in a test: tests never write into the checkout's own folder "
                            "(tests/conftest.py sets it to a temporary folder)")
     load_dotenv(ROOT / ".env", override=False)
-    d = Path(os.getenv("SCOUT_LIBRARY_DIR") or ROOT / "library-inbox").expanduser()
+    return Path(os.getenv("SCOUT_LIBRARY_DIR") or ROOT / "library-inbox").expanduser()
+
+
+def library_dir() -> Path:
+    d = library_path()
     d.mkdir(parents=True, exist_ok=True)
     return d
 

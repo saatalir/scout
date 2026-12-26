@@ -5,6 +5,7 @@
     python -m scout run --routes tor,direct "…"   # the routes this task may use, in order (V2 N1)
     python -m scout run --where local "…"  # browsers on this machine, not the VM
     python -m scout list
+    python -m scout library manifest --json [--task <task id>]   # inspect the inbox offline
     python -m scout show <task id>
     python -m scout resume <task id>
     python -m scout run --rigor thorough --session 2h "…"   # a campaign: sessions of 2 hours (RG8)
@@ -1040,6 +1041,11 @@ def build_parser() -> argparse.ArgumentParser:
     rigor_help = ("how thoroughly to research: quick (concrete lookups), standard (sources kept, confidence shown), "
                   "thorough (corroboration and sufficiency checked before finishing); default: SCOUT_RIGOR, else quick")
     log_help = "append one line per step to FILE, flushed as it is written (task.json stays the record)"
+    library = sub.add_parser("library", help="inspect the local inbox offline")
+    manifest = library.add_subparsers(dest="library_cmd", required=True).add_parser(
+        "manifest", help="read the index and check attachment hashes without changing the inbox")
+    manifest.add_argument("--task", metavar="ID", help="only items originally filed under this task")
+    manifest.add_argument("--json", action="store_true", help="emit the versioned manifest")
     run = sub.add_parser("run", help="run a new task")
     run.add_argument("objective")
     g = run.add_mutually_exclusive_group()
@@ -1246,6 +1252,17 @@ def main(argv: list[str] | None = None) -> int:
     if bad_routes:
         print(bad_routes, file=sys.stderr)
         return 2
+
+    if a.cmd == "library":
+        from .manifest import library_manifest
+        result = library_manifest(task_id=a.task)
+        if a.json:
+            print(json.dumps(result))
+        else:
+            print(f"{len(result['items'])} items, {len(result['issues'])} issues")
+            for issue in result["issues"]:
+                print(f"index line {issue['line'] or '-'}: {issue['reason']}")
+        return 1 if result["issues"] else 0
 
     if a.cmd == "job":                                 # V2 N7
         return _job(a)
