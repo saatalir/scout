@@ -95,7 +95,9 @@ projection of up to 3,500 characters. Consult the task records, saved sources an
 [library manifest](EXTENDING.md#inspect-the-library-inbox-offline) for evidence.
 
 Keep notes short and use DOI, arXiv or opaque source identifiers. Keep credentials,
-private URLs and personal information out of notes. Scout scrubs known secrets and
+private URLs and personal information out of notes. A quoted URL parameter can hide
+where a credential ends, so Scout drops the rest of that note or candidate title.
+Scout scrubs known secrets and
 presents notes and handoffs as untrusted data. Workers retain the parent's route and
 approval choices. They cannot sign in, act on the desktop, approve an action, or
 schedule new jobs.

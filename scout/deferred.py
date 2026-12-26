@@ -28,6 +28,7 @@ from typing import Any, Callable
 import yaml
 
 from .library import norm_arxiv, norm_doi, read_front_matter
+from .redact import before_quoted_query
 
 STATE_KEY = "deferred_candidates"
 MAX_CANDIDATES = 50
@@ -103,7 +104,7 @@ def _clean_title(raw: Any, scrub: Callable[[str], str] | None = None) -> str | N
     s = " ".join(s.split())
     if not s:
         return None
-    s = _URL_RE.sub("[url omitted]", s)
+    s = _URL_RE.sub("[url omitted]", before_quoted_query(s))
     # Omit the full title if it carries a local path. Paths with spaces are ambiguous.
     if _PATH_RE.search(s):
         return None

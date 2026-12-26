@@ -2,7 +2,7 @@
 
 import json
 
-from scout import team
+from scout import deferred, team
 from scout.subtasks import Part
 
 
@@ -48,10 +48,21 @@ def test_query_values_in_quotes_do_not_outlive_their_resolver_url():
     session = team.TeamSession(state, [Part(1, "First"), Part(2, "Second")], parallel=1,
                                persist=lambda board, rev: state.update(team_board=board))
     worker = session.worker_handle(session.next_to_start())
-    for value in ("'synthetic-token'", '"synthetic-token with spaces"', "'synthetic-token"):
-        summary = "See https://doi.org/10.1234/paper?token=" + value
-        assert worker.call(dict(action="post", summary=summary, source_id="10.1234/paper"))["ok"]
-        assert "synthetic-token" not in json.dumps([state, team.for_model(state), team.prompt_message(state)])
+    for i, query in enumerate((
+        "?token='synthetic-token'", '?token="synthetic-token with spaces"', "?token='synthetic-token",
+        "?%74oken='synthetic-token'", "?%74oken=“private synthetic-token”",
+        "?page=1&session=‘private synthetic-token’", "%3Ftoken%3D%22private synthetic-token%22",
+        "#access_token=«private synthetic-token»", "?token=&quot;private synthetic-token&quot;",
+    )):
+        doi = f"10.1234/paper{i}"
+        summary = f"See https://doi.org/{doi}{query}"
+        reply = worker.call(dict(action="post", summary=summary, source_id=doi))
+        assert reply["ok"]
+        assert state["team_board"]["findings"][-1]["summary"] == "See doi:" + doi
+        assert "synthetic-token" not in json.dumps([reply, state, team.for_model(state), team.prompt_message(state)])
+        for tool, field in (("save_to_library", "title"), ("download_file", "expected_title")):
+            row = deferred.sanitize_candidate(tool, {field: summary})
+            assert row["title"] == "See [url omitted]"
     session.close()
 
 

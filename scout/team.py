@@ -29,6 +29,7 @@ from . import engine as engines
 from . import subtasks
 from .computer.prompt import plain as _plain_prompt
 from .library import norm_arxiv, norm_doi
+from .redact import before_quoted_query
 from .resilience import Deadline
 from .subtasks import Part, PartStopped
 from .tools.registry import schema as _tool
@@ -210,9 +211,6 @@ _ARXIV_ID_PAT = r"(?:[a-z-]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?"
 _ARXIV_PATH_RE = re.compile(rf"^/(?:abs/({_ARXIV_ID_PAT})|pdf/({_ARXIV_ID_PAT})(?:\.pdf)?)$", re.I)
 _ARXIV_RAW_RE = re.compile(rf"^(?:arxiv:\s*)?({_ARXIV_ID_PAT})(?:\.pdf)?$", re.I)
 
-# Redact a quoted parameter as a whole before splitting prose at quotes. Otherwise
-# the first half of a URL can be stripped while its quoted value survives.
-_QUOTED_URL_PARAM = re.compile(r"""([?&#][\w.-]+\s*=\s*)(?:"[^"]*(?:"|$)|'[^']*(?:'|$))""")
 _SCHEME_URL_RE = re.compile(
     r"(?:[a-z][a-z0-9+.-]{1,15}://|mailto:|javascript:|data:|file:)[^\s\"'<>[\]{}]+",
     re.I,
@@ -430,8 +428,7 @@ def _replace_urls_in_prose(text: str) -> str:
             return m.group(0)
         return "[url omitted]" + tail
 
-    text = _QUOTED_URL_PARAM.sub(r"\1omitted", text)
-    out = _SCHEME_URL_RE.sub(_scheme_sub, text)
+    out = _SCHEME_URL_RE.sub(_scheme_sub, before_quoted_query(text))
     out = _SCHEME_REL_RE.sub("[url omitted]", out)
     out = _WWW_URL_RE.sub("[url omitted]", out)
     out = _CRED_TOKEN_RE.sub("[url omitted]", out)
