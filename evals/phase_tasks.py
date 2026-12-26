@@ -697,26 +697,35 @@ def _strata() -> tuple[dict | None, str]:
         return None, f"unknown ({type(e).__name__})"
 
 
-def _reported_children(record: dict) -> set[str]:
-    """Collect IDs from intact tool replies or summaries. Never interpret IDs as paths."""
+def _fanout_step(step: dict) -> bool:
+    # A returned parts list also counts when every part failed. Refusals have no parts.
+    return step["tool"] == "research_subtasks" and (
+        step["ok"] is True or (step.get("summary") or "").startswith('{"parts":'))
+
+
+def _reported_children(record: dict) -> tuple[set[str], bool]:
+    """Collect IDs from intact step summaries or tool replies. Never interpret IDs as paths."""
     replies = {m["tool_call_id"]: m.get("content") for m in record.get("messages", [])
                if m.get("role") == "tool" and m.get("tool_call_id")}
     children = set()
+    incomplete = False
     for step in record["steps"]:
-        if step["tool"] != "research_subtasks":
+        if not _fanout_step(step):
             continue
-        raw = replies.get(step.get("call_id")) or step.get("summary")
-        if not isinstance(raw, str):
-            continue
-        try:
-            result = json.loads(raw)
-        except ValueError:  # Both a transcript reply and a step summary can be clipped.
-            continue
-        if isinstance(result, dict):
-            for part in result.get("parts", []):
-                if isinstance(part, dict) and isinstance(part.get("task_id"), str):
-                    children.add(part["task_id"])
-    return children
+        for raw in (step.get("summary"), replies.get(step.get("call_id"))):
+            if not isinstance(raw, str):
+                continue
+            try:
+                result = json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(result, dict) and isinstance(result.get("parts"), list):
+                children.update(part["task_id"] for part in result["parts"]
+                                if isinstance(part, dict) and isinstance(part.get("task_id"), str))
+                break
+        else:
+            incomplete = True  # Both copies clipped, or a damaged record.
+    return children, incomplete
 
 
 def _team_summary(ran: list[Outcome], repeats: int, out_dir: Path) -> list[str]:
@@ -748,13 +757,12 @@ def _team_summary(ran: list[Outcome], repeats: int, out_dir: Path) -> list[str]:
                     unreadable += 1
                     continue
                 if folder.name in ids and state.get("team_mode") is True:
-                    # A returned parts list also counts when every part failed. Refusals have no parts.
-                    observed = sum(s["tool"] == "research_subtasks" and
-                                   (s["ok"] is True or s["summary"].startswith('{"parts":'))
-                                   for s in steps)
+                    observed = sum(map(_fanout_step, steps))
                     if observed:
                         fanout_parents.add(folder.name)
-                        expected.update((folder.name, child) for child in _reported_children(raw))
+                        named, clipped = _reported_children(raw)
+                        incomplete |= clipped
+                        expected.update((folder.name, child) for child in named)
                     fanouts += observed
                     parents += 1
                     # No bucket is written when there are no outstanding candidates.

@@ -160,8 +160,12 @@ def classify(rec) -> tuple[str, str]:
 def classify_snapshot(rec, info: dict | None) -> tuple[str, str]:
     """Classify a run using the metadata read alongside this task."""
     if info is not None:
-        if info.get("started") is not None and not isinstance(info["started"], str):
-            return UNKNOWN, "run.json has an unreadable process start time"
+        # A missing start means ps was unavailable. A malformed one proves neither life nor death.
+        if (stamp := info.get("started")) is not None:
+            try:
+                time.strptime(stamp, "%a %b %d %H:%M:%S %Y")
+            except (TypeError, ValueError, OverflowError):
+                return UNKNOWN, "run.json has an unreadable process start time"
         live = alive(info)
         if live is None:
             return UNKNOWN, f"run.json was written on another host ({info.get('host')}); check there"

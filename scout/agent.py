@@ -296,6 +296,15 @@ def _recorded_turn(msg) -> dict[str, Any]:
     return d
 
 
+def _step_summary(name: str, result: Any) -> str:
+    """Keep the worker IDs even when both the transcript and step text would be clipped."""
+    if name == "research_subtasks" and isinstance(result, dict) and "team" in result and "parts" in result:
+        ids = [{"task_id": p["task_id"]} for p in result["parts"] if p.get("task_id")]
+        # At most six generated IDs. Keep this valid JSON within Step.summary's 500 characters.
+        return json.dumps({"parts": ids, "saved_total": result.get("saved_total")}, separators=(",", ":"))
+    return _short(result, 500)
+
+
 def _short(obj: Any, limit: int = TOOL_RESULT_CHARS) -> str:
     text = obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)
     return text if len(text) <= limit else text[:limit] + f"… [cut: {len(text) - limit} more characters]"
@@ -3794,7 +3803,7 @@ class Scout:
                 result = self._secrets.scrub_obj(result)
                 handoff = self._secrets.scrub_obj(handoff)
                 result = self._guard_judge(name, args, result, ok, pre)     # V2 N12: what the step added
-                step = rec.log(name, logged_args, ok, _short(result, 500), time.perf_counter() - t0, call_id=c.id)
+                step = rec.log(name, logged_args, ok, _step_summary(name, result), time.perf_counter() - t0, call_id=c.id)
                 if name != "research_subtasks":
                     self._stretch.tool(step.seconds)          # V2 N8: for the fan-out
             self._progress()

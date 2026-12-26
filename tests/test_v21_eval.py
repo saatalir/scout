@@ -222,3 +222,29 @@ def test_missing_named_child_is_visible_even_with_another_child_present(tmp_path
         (folder / "task.json").write_text(json.dumps({"id": name, "state": {"parent": "sample"}, "steps": []}))
         summary = " ".join(pt._team_summary([o], 1, tmp_path))
         assert ("Partial observations" in summary) == (name == "left")
+
+
+def test_six_long_replies_do_not_hide_missing_records(tmp_path):
+    from scout.agent import _short, _step_summary
+    from scout.task import new_task_id
+
+    parent = tmp_path / "tasks" / "sample"
+    parent.mkdir(parents=True)
+    ids = [new_task_id(f"Worker {i} " + "x" * 50) for i in range(6)]
+    result = {"parts": [{"task_id": name, "summary": "x" * 1500} for name in ids], "team": {}}
+    step = {"tool": "research_subtasks", "ok": True, "call_id": "q"}
+    record = {"id": "sample", "state": {"team_mode": True}, "steps": [step],
+              "messages": [{"role": "tool", "tool_call_id": "q", "content": _short(result)}]}
+    outcome = pt.Outcome("sample", 4, record=str(parent))
+    for name in ids[:-1]:
+        folder = parent.parent / name
+        folder.mkdir()
+        (folder / "task.json").write_text(json.dumps({"id": name, "state": {"parent": "sample"}, "steps": []}))
+    for summary in (_short(result, 500), _step_summary("research_subtasks", result)):
+        step["summary"] = summary[:500]
+        (parent / "task.json").write_text(json.dumps(record))
+        assert "Partial observations" in " ".join(pt._team_summary([outcome], 1, tmp_path))
+    folder = parent.parent / ids[-1]
+    folder.mkdir()
+    (folder / "task.json").write_text(json.dumps({"id": ids[-1], "state": {"parent": "sample"}, "steps": []}))
+    assert "Partial observations" not in " ".join(pt._team_summary([outcome], 1, tmp_path))

@@ -212,11 +212,12 @@ def test_unknown_liveness_from_corrupt_run_json(capsys):
     assert json.loads(capsys.readouterr().out)["liveness"] == liveness.UNKNOWN
 
 
-def test_malformed_start_cannot_prove_liveness(capsys):
+@pytest.mark.parametrize("stamp", [[], "", "not a process start"])
+def test_malformed_start_cannot_prove_liveness(capsys, stamp):
     import os
     rec = TaskRecord.create("uncertain")
     run = rec.dir / "run.json"
-    run.write_text(json.dumps({"host": liveness.host(), "pid": os.getpid(), "started": []}))
+    run.write_text(json.dumps({"host": liveness.host(), "pid": os.getpid(), "started": stamp}))
     assert cli.main(["team", rec.id, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["liveness"] == liveness.UNKNOWN
     run.write_text(json.dumps({"host": liveness.host(), "pid": 0, "steps_at_start": float("inf")}))
