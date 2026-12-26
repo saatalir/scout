@@ -1773,6 +1773,9 @@ def test_visible_ranking_requires_leaders_and_allows_duplicate_mentions():
     ranked = ar.Answer(rows)
     with pytest.raises(ar.Refused, match="leading"):
         ar.check_visible(ar.Answer(rows[:5]), visible(size=3))
+    titles = [r["title"] for r in rows]
+    lines = titles[:2] + ["See also " + titles[0]] + titles[2:]
+    ar.check_visible(ranked, "\n".join(lines))
     spotlight = "Spotlight " + rows[0]["title"] + " "
     ar.check_visible(ranked, spotlight + visible(size=10))
     with pytest.raises(ar.Refused, match="visible order"):
@@ -1859,3 +1862,21 @@ def test_unsettled_sort_withholds_stale_api_hint_and_preserves_gate(site, monkey
     assert "private" not in str(opened) and "opaque" not in str(opened)
     assert "click_submit" in refused["error"]
     assert "sort_pending" in unchanged and "api" not in unchanged
+
+
+def test_visible_listing_moves_endpoint_and_is_verified_again():
+    runner = catalogue()
+    ar.keep(ar.check(ar.read_proposal(proposal(1)), runner.calls))
+    call = runner.calls[0]
+    runner.calls = [replace(call, path="/new", url=call.url.replace("/api/search", "/new"))]
+    moved = proposal(1, endpoint="http://open.localhost:1/new")
+    sent = []
+
+    def reply(request):
+        sent.append(request.url.path)
+        return json_reply(request)
+
+    with mock_client(reply) as client:
+        out = session(runner, Extractor(moved)).query(client, {})
+    assert out["lookup"] == "learned" and sent == ["/new", "/new"]
+    assert [r.id for r in ar.load()] == [out["recipe"]]

@@ -599,7 +599,8 @@ class BrowserRunner:
             pending = [f for f in list(self._api_pending) if not f.done()]
             if pending:
                 await asyncio.wait(pending, timeout=5)
-            view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
+            view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains),
+                                  keep_lines=True)
             return self.api_capture.calls(id(page)), view
         return self.run(go(), timeout=60)
 

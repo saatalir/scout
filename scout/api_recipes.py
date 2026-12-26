@@ -1268,7 +1268,13 @@ def on_page(answer: Answer, visible: str) -> tuple[int, int]:
     # repeat of a leader after its successor makes the apparent order ambiguous.
     last = [page.rfind(key, 0, cursor + 1) for key in anchors]
     if last != sorted(last):
-        raise Refused("mismatch", "the results do not follow the visible order; check the page's sort control")
+        # Disambiguate prose mentions only when each matched anchor appears on
+        # its own unique line. Otherwise the rendered order is uncertain.
+        lines = [_norm_text(line) for line in visible.splitlines()]
+        keys = [key.strip() for key in anchors]
+        if (len(set(keys)) != len(keys) or any(lines.count(k) != 1 for k in keys)
+                or [line for line in lines if line in keys] != keys):
+            raise Refused("mismatch", "the results do not follow the visible order; check the page's sort control")
     return hits, len(first)
 
 
@@ -2062,6 +2068,8 @@ class Session:
             return replace(recipe, params=params)
         if changed:
             raise Refused("malformed", "the current listing has a different result shape")
+        if current and visible and not matches and rendered_sample(listing_calls(calls), visible):
+            raise Refused("malformed", "a different endpoint supplies the visible listing")
         if current:
             raise Refused("no-recipe", "no matching listing yet; browser_read and check the visible order")
         return recipe

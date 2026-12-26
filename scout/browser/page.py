@@ -23,7 +23,7 @@ from typing import Any
 from playwright.async_api import Page
 
 SNAPSHOT_JS = r"""
-(maxElements, wideSecrets) => {
+(maxElements, wideSecrets, keepLines) => {
   const isVisible = (el) => {
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
@@ -186,8 +186,9 @@ SNAPSHOT_JS = r"""
     visual.push({tag: n.tagName.toLowerCase(), w: Math.round(r.width), h: Math.round(r.height),
                  label: text(n.getAttribute('aria-label') || n.getAttribute('title') || '').slice(0, 80)});
   }
+  const body = main ? main.innerText : '';
   return {url: location.href, title: document.title, elements,
-          text: text(main ? main.innerText : '').slice(0, 6000),
+          text: (keepLines ? body.split(/\n+/).map(text).filter(Boolean).join('\n') : text(body)).slice(0, 6000),
           forms: [...document.querySelectorAll('form[data-scout-form]')].map(f => {
                   const attr = (a) => Element.prototype.getAttribute.call(f, a);
                   let action = null;
@@ -283,10 +284,11 @@ class PageView:
         return out
 
 
-async def snapshot(page: Page, max_elements: int = 150, wide_secrets: bool = False) -> PageView:
+async def snapshot(page: Page, max_elements: int = 150, wide_secrets: bool = False, *,
+                   keep_lines: bool = False) -> PageView:
     """The page model. `wide_secrets` (S3): the page belongs to a site sign_in used in this task, so e-mail,
     user-name and code fields show only whether they are filled (as on any page with a password field)."""
-    raw = await page.evaluate(f"(a) => ({SNAPSHOT_JS.strip()})(a[0], a[1])", [max_elements, bool(wide_secrets)])
+    raw = await page.evaluate(f"(a) => ({SNAPSHOT_JS.strip()})(...a)", [max_elements, bool(wide_secrets), keep_lines])
     els = [Element(**{k: v for k, v in e.items() if k in Element.__dataclass_fields__}) for e in raw["elements"]]
     return PageView(url=raw["url"], title=raw["title"], elements=els, text=raw["text"], forms=raw["forms"],
                     cookie_banner=raw["cookie_banner"], dialog_open=raw["dialog_open"], truncated=raw["truncated"],
