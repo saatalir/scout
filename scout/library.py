@@ -42,18 +42,24 @@ from .config import ROOT
 from .resilience import begin_commit
 
 INDEX = ".scout-index.jsonl"
+LOCK = ".scout-lock"
 _SAVE_LOCK = threading.Lock()         # sub-agents save in parallel: dedup check + write must be one step
 VIDEO_HOSTS = ("youtube.com", "youtu.be", "vimeo.com")
 AUDIO_EXT = (".mp3", ".m4a", ".wav", ".ogg", ".flac")
 VIDEO_EXT = (".mp4", ".mkv", ".webm", ".mov")
 
 
-def library_dir() -> Path:
+def library_path() -> Path:
+    """Configured inbox without creating it (also used by the read-only manifest)."""
     if os.environ.get("PYTEST_CURRENT_TEST") and not os.getenv("SCOUT_LIBRARY_DIR"):
         raise RuntimeError("SCOUT_LIBRARY_DIR is not set in a test: tests never write into the checkout's own folder "
                            "(tests/conftest.py sets it to a temporary folder)")
     load_dotenv(ROOT / ".env", override=False)
-    d = Path(os.getenv("SCOUT_LIBRARY_DIR") or ROOT / "library-inbox").expanduser()
+    return Path(os.getenv("SCOUT_LIBRARY_DIR") or ROOT / "library-inbox").expanduser()
+
+
+def library_dir() -> Path:
+    d = library_path()
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -176,7 +182,7 @@ def _exclusive(lib: Path):
     if not _SAVE_LOCK.acquire(timeout=LOCK_SECONDS):
         raise TimeoutError(message)
     try:
-        with open(lib / ".scout-lock", "a") as lock:
+        with open(lib / LOCK, "a") as lock:
             while True:
                 try:
                     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -30,6 +30,8 @@ You choose the model endpoint, browser location, permitted network routes and ap
 | Use a site that requires human attention | `show TASK_ID`, then follow the handoff instructions |
 | Automate a bounded run | [Agent integration](docs/AGENT_INTEGRATION.md) and `job start --help` |
 
+See [Extending Scout](docs/EXTENDING.md) to add a read-only research tool or [inspect the library inbox offline](docs/EXTENDING.md#inspect-the-library-inbox-offline).
+
 ## Quick start
 
 Use macOS or Linux, Python 3.11 or newer, and a checkout of this repository. Python 3.12 is a good starting point. Run commands from the checkout root. The first check needs no model or browser VM.
