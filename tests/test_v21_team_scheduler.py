@@ -174,8 +174,6 @@ def test_recruited_worker_inherits_routes_approvals_secrets_guards_and_blocks_ne
     secrets = redact.attach(rec)
     secrets.add(secret, "password")
 
-    observed_children: list[TaskRecord] = []
-
     llm = SchedulerLLM({
         "Survey hydrogen": [
             [call("research_subtasks", subtasks=["salt cavern storage sites", "LOHC hydrogen carrier options"])],
@@ -188,8 +186,9 @@ def test_recruited_worker_inherits_routes_approvals_secrets_guards_and_blocks_ne
         ],
         "LOHC hydrogen carrier options\n": [[call("finish", report="done")]],
         "ammonia safety regulations\n": [
-            # Attempted nested fan-out or privileged tool call must be unavailable/refused
-            [call("team_work", action="status")],
+            [call("team_work", action="status"),
+             call("research_subtasks", subtasks=["Nested topic one", "Nested topic two"]),
+             call("hand_to_human", reason="Worker request"), call("request_approval", action_summary="Send")],
             [call("finish", report="checked safely")],
         ],
     })
@@ -207,6 +206,19 @@ def test_recruited_worker_inherits_routes_approvals_secrets_guards_and_blocks_ne
     assert recruited_rec.routes == ["tor"]
     assert recruited_rec.approvals == "deny"
     assert recruited_rec.state["parent"] == rec.id
+    assert not recruited_rec.handoffs
+    assert [(step.tool, step.ok) for step in recruited_rec.steps[:4]] == [
+        ("team_work", True), ("research_subtasks", False), ("hand_to_human", False), ("request_approval", False)]
+    assert len(TaskRecord.list_ids()) == 4  # only the parent, two planned workers and one recruit
+    recruiter = TaskRecord.load(tool_res["parts"][0]["task_id"])
+    assert recruiter.steps[0].args == {"action": "recruit"}
+    assert "evil.example" not in json.dumps(llm.messages_seen)
+    for task_id in TaskRecord.list_ids():
+        record = TaskRecord.load(task_id)
+        for path in (record.dir / "task.json", record.dir / "events.jsonl"):
+            text = path.read_text()
+            assert "evil.example" not in text and secret not in text
+
 
     # Verify recruited worker tools exclude research_subtasks and all privileged actions
     offered = set(llm.tools_seen["ammonia safety regulations\n"])
