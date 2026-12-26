@@ -742,7 +742,7 @@ class Scout:
         """N4: what was just filed closes the open leads on it."""
         try:
             asked = self.__dict__.get("_asked_for", {}).get(a.get("download_path"))
-            with self._files_lock:
+            with self._files_lock, self.rec.write_lock():
                 leads.filed(self.rec, urls=[a.get("url"), a.get("source_url"), d.url if d else None, asked],
                             doi=a.get("doi"), arxiv=a.get("arxiv"), item=md.name)
                 deferred.mark_filed(self.rec.state, title=a.get("title"), doi=a.get("doi"), arxiv=a.get("arxiv"))
@@ -869,7 +869,7 @@ class Scout:
                 resilience.committed(result)
             return {**result, **self._proof(md, a, file, download)}
         healed = self._missing_proof(md, a, self.downloads[dp]) if file is not None else {}
-        with self._files_lock:
+        with self._files_lock, self.rec.write_lock():
             deferred.mark_filed(self.rec.state, title=meta.get("title") or a.get("title"),
                                 doi=meta.get("doi") or a.get("doi"), arxiv=meta.get("arxiv") or a.get("arxiv"))
         return {"saved": False, "already_in_library": True, "item": md.name, "has_file": bool(meta.get("file")),
@@ -2158,10 +2158,11 @@ class Scout:
     def _persist_team_board(self, snapshot: dict, rev: int) -> None:
         """Thread-safe parent persistence for rec.state['team_board'] during a team fan-out."""
         with self._files_lock:
-            cur = self.rec.state.get(team.BOARD_KEY)
-            if isinstance(cur, dict) and int(cur.get("revision", 0)) > rev:
-                return
-            self.rec.state[team.BOARD_KEY] = snapshot
+            with self.rec.write_lock():
+                cur = self.rec.state.get(team.BOARD_KEY)
+                if isinstance(cur, dict) and type(cur.get("revision")) is int and cur["revision"] > rev:
+                    return
+                self.rec.state[team.BOARD_KEY] = snapshot
             self.rec.save()
 
     def _run_sub(self, part: Part, team_session: team.TeamSession | None = None) -> Any:
@@ -2246,7 +2247,7 @@ class Scout:
         return child
 
     def _merge(self, child: TaskRecord) -> None:
-        with self._files_lock:
+        with self._files_lock, self.rec.write_lock():
             self.rec.files.extend(f for f in child.files if f not in self.rec.files)
             evidence.merge(self.rec.state, child.state.get("evidence", []))
             sufficiency.merge_searches(self.rec.state, child.state)
@@ -3596,7 +3597,7 @@ class Scout:
                 except Exception:  # noqa: BLE001 - invalid JSON never crashes or stores arbitrary args
                     parsed = None
                 if isinstance(parsed, dict):
-                    with self._files_lock:
+                    with self._files_lock, self.rec.write_lock():
                         kept = deferred.record(
                             rec.state,
                             name,

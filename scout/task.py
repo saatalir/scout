@@ -188,12 +188,13 @@ class TaskRecord:
                 pass
         return step
 
-    def _lock(self) -> threading.Lock:
+    def write_lock(self) -> threading.Lock:
+        """Serialize a worker's state changes with snapshots. Release before calling save or freeze."""
         # Not a field (never saved). dict.setdefault is atomic, so two threads get the same lock.
         return self.__dict__.setdefault("_save_lock", threading.Lock())
 
     def save(self) -> None:
-        with self._lock():                        # Q7: one writer at a time for this record object
+        with self.write_lock():                        # Q7: one writer at a time for this record object
             if self.__dict__.get("_frozen"):
                 return                            # given up by its parent (a stalled part): it writes nothing more
             for refusal in (self.state.get("refusing_hosts") or {}).values():
@@ -225,7 +226,7 @@ class TaskRecord:
     def freeze(self) -> None:
         """Q7: this record object writes nothing more. Waits for a save in progress, so the file on disk is whole
         and final for this object; whoever froze it may then load the record and write it from another object."""
-        with self._lock():
+        with self.write_lock():
             self.__dict__["_frozen"] = True
 
     @classmethod

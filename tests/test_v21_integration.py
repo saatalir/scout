@@ -86,3 +86,51 @@ def test_one_slot_cli_fanout_preserves_unfiled_candidates(team_mode, monkeypatch
     manifest = json.loads(capsys.readouterr().out)
     assert len(manifest["items"]) == len(parent.files) == 30
     assert not manifest["issues"]
+
+
+def test_merge_and_board_writes_wait_for_record_serialization(monkeypatch):
+    import threading
+    from scout import deferred, task
+    from timing import TEST_BROWSER_TIMEOUT
+
+    parent = TaskRecord.create("Parent", tor=False)
+    child = TaskRecord.create("Child", tor=False)
+    deferred.record(child.state, "save_to_library", {"title": "Retained item"})
+    scout = agent.Scout(parent, llm=FakeLLM([]), client_factory=mock_client, verify=False)
+    saving, tried, released = threading.Event(), threading.Event(), threading.Event()
+    real_asdict, real_lock = task.asdict, parent.write_lock()
+
+    def hold_snapshot(rec):
+        if rec is parent and not saving.is_set():
+            saving.set()
+            assert released.wait(TEST_BROWSER_TIMEOUT)
+        return real_asdict(rec)
+
+    def lock():
+        if saving.is_set():
+            tried.set()
+        return real_lock
+
+    monkeypatch.setattr(task, "asdict", hold_snapshot)
+    monkeypatch.setattr(parent, "write_lock", lock)
+
+    def publish():
+        scout._merge(child)
+        scout._persist_team_board({"revision": 1}, 1)
+
+    saver = threading.Thread(target=parent.save, daemon=True)
+    merger = threading.Thread(target=publish, daemon=True)
+    saver.start()
+    try:
+        assert saving.wait(TEST_BROWSER_TIMEOUT)
+        merger.start()
+        assert tried.wait(TEST_BROWSER_TIMEOUT)
+        assert not deferred.has_any(parent.state) and "team_board" not in parent.state
+    finally:
+        released.set()
+        saver.join(timeout=TEST_BROWSER_TIMEOUT)
+        merger.join(timeout=TEST_BROWSER_TIMEOUT)
+    assert not saver.is_alive() and not merger.is_alive()
+    result = TaskRecord.load(parent.id)
+    assert result.state["team_board"]["revision"] == 1
+    assert deferred.entries(result.state)[0]["title"] == "Retained item"
