@@ -160,11 +160,17 @@ class TaskRecord:
     # -- lifecycle -------------------------------------------------------------
     @classmethod
     def create(cls, objective: str, tor: bool | None = None, routes: list[str] | None = None) -> "TaskRecord":
+        rec = cls.new(objective, tor, routes)
+        rec.save()
+        return rec
+
+    @classmethod
+    def new(cls, objective: str, tor: bool | None = None, routes: list[str] | None = None) -> "TaskRecord":
+        """Build a record in memory so callers can set all fixed choices before publishing it."""
         rec = cls(id=new_task_id(objective), objective=objective.strip(),
                   routes=list(routes) if routes is not None else None)
         if routes is None and tor is not None:
             rec.tor = tor
-        rec.save()
         return rec
 
     def log(self, tool: str, args: dict, ok: bool, summary: str, seconds: float = 0.0,
@@ -224,7 +230,12 @@ class TaskRecord:
 
     @classmethod
     def load(cls, task_id: str) -> "TaskRecord":
-        raw = json.loads((tasks_dir() / task_id / "task.json").read_text())
+        return cls.from_dict(json.loads((tasks_dir() / task_id / "task.json").read_text()))
+
+    @classmethod
+    def from_dict(cls, data: dict) -> "TaskRecord":
+        """Decode a saved snapshot, including the version before route lists."""
+        raw = data.copy()
         raw["steps"] = [Step(**s) for s in raw.get("steps", [])]
         tor = raw.pop("tor", None)                 # V2 N1: a record made before routes: its Tor choice
         rec = cls(**raw)

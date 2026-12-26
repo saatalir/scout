@@ -157,3 +157,58 @@ def test_new_team_before_first_assignment_with_integrated_board(capsys):
     assert "private" not in output
     snapshot = json.loads(output)
     assert isinstance(snapshot["board"], dict) and snapshot["unverified_deferred_candidates"] == 1
+
+
+def test_first_saved_snapshot_keeps_team_and_operator_decisions(monkeypatch, runs):
+    save = TaskRecord.save
+    saved = []
+
+    def interrupted(rec):
+        save(rec)
+        saved.append(TaskRecord.load(rec.id))
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as m:
+        m.setattr(TaskRecord, "save", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            cli.main(["run", "--team", "--tor", "--approvals", "deny", "survey"])
+    first = saved[0]
+    assert first.state["team_mode"] is True and first.approvals == "deny" and first.routes == ["tor"]
+    monkeypatch.setenv("SCOUT_APPROVALS", "auto")
+    assert cli.main(["resume", first.id]) == 0
+    assert runs[-1].approvals == "deny" and runs[-1].state["team_mode"] is True
+
+
+def test_team_opt_in_needs_an_exact_flag():
+    for args in (["run", "--tea", "compare"], ["run", "--tea", "--", "--team"]):
+        with pytest.raises(SystemExit):
+            cli.parse_args(args)
+    assert not cli.parse_args(["run", "--", "--team"]).team
+
+
+def test_team_rejects_worker_id_and_reports_only_parent(capsys):
+    rec = TaskRecord.create("worker")
+    rec.state.update(parent="demo-parent", private="private content")
+    rec.save()
+    assert cli.main(["team", rec.id, "--json"]) == 2
+    out = capsys.readouterr()
+    assert not out.out and "demo-parent" in out.err and "private" not in out.err
+
+
+@pytest.mark.parametrize("filename", ["task.json", "run.json"])
+def test_team_refuses_links_outside_saved_task(tmp_path, capsys, filename):
+    rec = TaskRecord.create("test")
+    path = rec.dir / filename
+    outside = tmp_path / "outside"
+    outside.write_bytes((rec.dir / "task.json").read_bytes())
+    path.unlink(missing_ok=True)
+    path.symlink_to(outside)
+    assert cli.main(["team", rec.id, "--json"]) == 1
+    assert not capsys.readouterr().out
+
+
+def test_unknown_liveness_from_corrupt_run_json(capsys):
+    rec = TaskRecord.create("test")
+    (rec.dir / "run.json").write_bytes(b"\xff")
+    assert cli.main(["team", rec.id, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["liveness"] == liveness.UNKNOWN

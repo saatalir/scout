@@ -150,7 +150,11 @@ def alive(info: dict) -> bool | None:
 
 def classify(rec) -> tuple[str, str]:
     """What the record's last run is doing: (kind, detail)."""
-    info = read(rec.dir)
+    return classify_snapshot(rec, read(rec.dir))
+
+
+def classify_snapshot(rec, info: dict | None) -> tuple[str, str]:
+    """Classify a run using the metadata read alongside this task."""
     if info is not None:
         live = alive(info)
         if live is None:
