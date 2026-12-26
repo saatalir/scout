@@ -434,6 +434,14 @@ def test_dynamic_parallel_reevaluation_and_hard_concurrency_cap(monkeypatch):
 # -- parent stop during team wait/fan-out, stall timeout, time caps, reporting unserved/partial/stalled ----------
 
 def test_parent_stop_wakes_waiting_worker_releases_claims_and_marks_unserved(monkeypatch):
+    stop_all = team.TeamSession.stop_all
+
+    def check_signalled(session, reason):
+        active = [p for p in session.ordered_parts() if p.thread and not p.done]
+        assert active and all(p.stop.is_set() for p in active)
+        return stop_all(session, reason)
+
+    monkeypatch.setattr(team.TeamSession, "stop_all", check_signalled)
     rec = _team_parent()
     p1_waiting = threading.Event()
     p2_hung = threading.Event()

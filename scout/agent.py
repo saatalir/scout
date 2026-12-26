@@ -2309,7 +2309,8 @@ class Scout:
         its next model turn or tool call) and its record frozen; the parent writes it stopped, with who and why, and
         keeps its items. A part that had just finished is merged as usual."""
         with part.lock:
-            if part.done:
+            finished = part.done and not part.stop.is_set()
+            if finished:
                 child = None
             else:
                 part.stop.set()
@@ -2317,7 +2318,7 @@ class Scout:
                 if child is not None:
                     child.freeze()
                     liveness.remove(child.dir)
-        if part.done:
+        if finished:
             self._merge_part(part)
             return
         if child is None:
@@ -2367,6 +2368,11 @@ class Scout:
         except stopping.Stopped as e:                 # C10: the stop file or SIGTERM: one unwind for both
             if self._stop_watch is not None and self._stop_watch.request is None:
                 self._stop_watch.trigger(e.request, e.where)   # SIGTERM: the waits and a desktop turn end too
+            # Stop every attempt before board persistence or any one child's cleanup can block.
+            for p in active:
+                with p.lock:
+                    if not p.done:
+                        p.stop.set()
             unserved_queued: list[Part] = []
             if team_session is not None:
                 unserved_queued = team_session.stop_all(e.request.reason)
@@ -2840,8 +2846,10 @@ class Scout:
                 finally:
                     api_recipes.DEADLINE.reset(token)
             try:
+                part = engines.current_part.get()
                 return run_watched(invoke, (), limit, poll=stopping.POLL_SECONDS,
-                                   filing=name == "save_to_library",
+                                   filing=name == "save_to_library", start_by=self.deadline,
+                                   commit_lock=part.lock if part is not None else None,
                                    stopped=lambda: self._stop_requested("tool"), linger=stopping.STOP_WAIT_SECONDS)
             except DeadlineExceeded as e:
                 # The pool can cancel a queued call before invoke even runs.
