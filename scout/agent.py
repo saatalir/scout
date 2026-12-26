@@ -42,7 +42,9 @@ from . import routes as routing
 from . import stop as stopping
 from .subtasks import Part, PartStopped
 from .task import TaskRecord
-from .tools import academic, web
+from .tools import academic, research, web
+from .tools.registry import Reader, register, schema as _tool
+from .tools.research import PAPER_FALLBACK, PURPOSE
 from .tools import fetch as fetching, locations
 from . import leads
 from . import engine as engines
@@ -61,37 +63,7 @@ DONE_NOTE = ("Already in the library (saved earlier, possibly by another task): 
              "done. Do not download, save or open it again; report it as already in the library.")
 
 
-def _tool(name: str, description: str, properties: dict, required: list[str] | None = None) -> dict:
-    return {"type": "function", "function": {
-        "name": name, "description": description,
-        "parameters": {"type": "object", "properties": properties, "required": required or list(properties)}}}
-
-
-PURPOSE = {"type": "string", "enum": ["main", "counter"], "description": "counter: this search looks for disagreement, criticism, failed replications or newer data contradicting what you found (default main)."}
-
 TOOLS = [
-    _tool("search_papers",
-          "Tier 1. Search an academic index. Use first for papers and their metadata. Results include doi, arxiv id, "
-          "year, cited_by and pdf_url (open-access PDF) when known.",
-          {"query": {"type": "string", "description": "Search terms in English."},
-           "source": {"type": "string", "enum": list(academic.SOURCES),
-                      "description": "openalex: broad, citation counts; arxiv: preprints (use arxiv_id for a known paper); "
-                                     "crossref: DOIs and publisher metadata; semantic_scholar: broad, open-access PDFs "
-                                     "(often rate-limited); pubmed: biomedicine only."},
-           "year_from": {"type": "integer", "description": "Earliest publication year, inclusive."},
-           "max_results": {"type": "integer", "description": "1-25 (default 8)."},
-           "sort": {"type": "string", "enum": ["relevance", "cited"], "description": "openalex only."},
-           "arxiv_id": {"type": "string", "description": "arxiv only: fetch this exact paper, e.g. 1706.03762."},
-           "purpose": PURPOSE},
-          ["query", "source"]),
-    _tool("search_datasets",
-          "Tier 1. Find datasets (with downloadable files) in Zenodo or national open-data portals.",
-          {"query": {"type": "string"},
-           "source": {"type": "string", "enum": ["zenodo", "canada", "ireland", "switzerland"],
-                      "description": "zenodo: research datasets worldwide (default); the others: government open data."},
-           "year_from": {"type": "integer", "description": "zenodo only."},
-           "max_results": {"type": "integer", "description": "1-20 (default 8)."}},
-          ["query"]),
     _tool("web_search",
           "Tier 2. Search the web through a real browser (DuckDuckGo, Brave Search, Google). Use to find pages the "
           "academic APIs do not cover: official pages, reports, datasets.",
@@ -193,6 +165,10 @@ PLAYBOOK_TOOL = _tool(
      "params": {"type": "object", "description": "Values the playbook asks for."}})
 TOOLS = (TOOLS[:-3] + BROWSER_TOOLS + [signin.SIGN_IN_TOOL, signup.SIGN_UP_TOOL] + VISION_TOOLS + DESKTOP_TOOLS + [PLAYBOOK_TOOL]
          + TOOLS[-3:])   # keep request_approval, hand_to_human, finish last
+# Also reserve conditional tools, which are absent from TOOLS until a turn needs them.
+RESERVED_TOOLS = {t["function"]["name"] for t in TOOLS} | {"computer_act", "api_query", "vpn_region"}
+RESEARCH = register(research.TOOLS, reserved=RESERVED_TOOLS)
+TOOLS = [tool.schema for tool in RESEARCH.values()] + TOOLS
 TOOL_NAMES = [t["function"]["name"] for t in TOOLS]
 
 
@@ -313,7 +289,6 @@ def _short(obj: Any, limit: int = TOOL_RESULT_CHARS) -> str:
     return text if len(text) <= limit else text[:limit] + f"… [cut: {len(text) - limit} more characters]"
 
 
-PAPER_FALLBACK = ("openalex", "crossref", "semantic_scholar", "arxiv")   # pubmed only when asked: biomedicine
 TASK_MINUTES = 45                  # wall-clock budget per task (R3)
 THOROUGH_STEPS, THOROUGH_MINUTES = 80, 90   # the default budget at rigor thorough (docs/RIGOR.md)
 TOOL_SECONDS = 240                 # one tool call may not block the loop longer than this
@@ -333,7 +308,7 @@ SUB_RESERVE_SHARE, SUB_RESERVE_MIN = 0.15, 180   # parent time kept back from su
 SUB_MIN_SECONDS = 120              # a part with less time than this left is not started
 SUB_EXCLUDED = ("research_subtasks", "request_approval", "hand_to_human",  # sub-agents report, never hand off,
                 *BROWSER_TOOL_NAMES, "sign_in", "sign_up", *VISION_TOOL_NAMES, *DESKTOP_TOOL_NAMES, "run_playbook",
-                "computer_act")   # and research without the browser
+                "computer_act", *(t.name for t in RESEARCH.values() if not t.subtasks))
 
 
 RIGOR_NOTES = {
@@ -501,7 +476,9 @@ class Scout:
         self._timeout_learnt = False     # a smaller budget finished where a larger one timed out (in memory only)
         self.downloads: dict[str, web.Download] = {}
         self._files_lock = __import__("threading").Lock()
-        self.tools = tools or TOOLS
+        self.tools = TOOLS if tools is None else tools
+        if record.state.get("parent"):     # also when a child record is opened again
+            self.tools = [t for t in self.tools if t["function"]["name"] not in SUB_EXCLUDED]
         self.save_task_id = save_task_id or record.id        # sub-agents file items under the parent task
         self.verify = verify                                  # sub-agents skip it: the parent verifies the whole report
         self.browser_profile, self.browser_setup = browser_profile, browser_setup
@@ -564,68 +541,12 @@ class Scout:
         self._guard_init()                     # V2 N12: the no-progress guard
 
     # -- tools ------------------------------------------------------------------------------
+    # Keep the original method hooks for callers that replace a search or its library lookup.
     def _search_papers(self, client: httpx.Client, a: dict) -> Any:
-        wanted = a.get("source", "openalex")
-        order = [wanted] if a.get("arxiv_id") else [wanted] + [s for s in PAPER_FALLBACK if s != wanted]
-        tried, papers, used = [], [], wanted
-        for src in order:
-            try:
-                papers = academic.search_papers(client, a["query"], src, year_from=a.get("year_from"),
-                                                max_results=max(1, min(int(a.get("max_results") or 8), 25)),
-                                                sort=a.get("sort") or "relevance", arxiv_id=a.get("arxiv_id"))
-            except routing.RouteUnavailable:
-                raise
-            except Exception as e:  # noqa: BLE001 - try the next source (R2)
-                tried.append(f"{src}: {type(e).__name__}: {str(e)[:120]}")
-                continue
-            used = src
-            if papers:
-                break
-            tried.append(f"{src}: no results")
-        out = []
-        for p in papers:
-            d = p.to_dict()
-            if find_existing(doi=p.doi, arxiv=p.arxiv, url=p.url):
-                d["already_in_library"] = True
-            out.append(d)
-        res: dict[str, Any] = {"source": used, "count": len(out), "results": out}
-        if tried:
-            res["fallback"] = ("Tried before this: " + "; ".join(tried)) if out else ("All sources failed or were empty: " + "; ".join(tried))
-            if not out:
-                res["error"] = "no results from any source"
-        return res
+        return research.PAPERS.handler(client, a, existing=find_existing, fallback=PAPER_FALLBACK)
 
     def _search_datasets(self, client: httpx.Client, a: dict) -> Any:
-        from .tools.datasets import search_datasets
-        wanted = a.get("source") or "zenodo"
-        order = [wanted] + (["zenodo"] if wanted != "zenodo" else [])     # R2: a portal failing -> Zenodo
-        tried, found, used = [], [], wanted
-        for src in order:
-            try:
-                found = search_datasets(client, a["query"], src, year_from=a.get("year_from"),
-                                        max_results=max(1, min(int(a.get("max_results") or 8), 20)))
-            except routing.RouteUnavailable:
-                raise
-            except Exception as e:  # noqa: BLE001
-                tried.append(f"{src}: {type(e).__name__}: {str(e)[:120]}")
-                continue
-            used = src
-            if found:
-                break
-            tried.append(f"{src}: no results")
-        out = []
-        for d in found:
-            item = d.to_dict()
-            item["files"] = item.get("files", [])[:8]
-            if find_existing(doi=d.doi, url=d.url):
-                item["already_in_library"] = True
-            out.append(item)
-        res: dict[str, Any] = {"source": used, "count": len(out), "results": out}
-        if tried:
-            res["fallback"] = "; ".join(tried)
-            if not out:
-                res["error"] = "no datasets from any source"
-        return res
+        return research.DATASETS.handler(client, a, existing=find_existing)
 
     def _web_search(self, a: dict) -> Any:
         from .tools.search import web_search
@@ -2064,10 +1985,13 @@ class Scout:
         return {"decision": "approved" if d.approved else "denied", "by": d.how, "class": d.cls}
 
     def call(self, client: httpx.Client, name: str, a: dict) -> Any:
-        if name == "search_papers":
-            return self._logged("search_papers", a, self._search_papers(client, a))
-        if name == "search_datasets":
-            return self._search_datasets(client, a)
+        if tool := RESEARCH.get(name):
+            if name not in self._tool_names() or (self.rec.state.get("parent") and not tool.subtasks):
+                return {"error": f"{name} is unavailable for this task"}
+            # Only the two pre-registry searches have overridable Scout methods.
+            legacy = {research.PAPERS.name: self._search_papers, research.DATASETS.name: self._search_datasets}
+            result = legacy[name](client, a) if name in legacy else tool.handler(Reader(client.get), a)
+            return self._logged(name, a, result) if tool.log_search else result
         if name == "web_search":
             return self._logged("web_search", a, self._web_search(a))
         if name == "fetch_page":

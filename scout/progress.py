@@ -42,6 +42,8 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 from urllib.parse import urlsplit, urlunsplit
 
+from .tools import research
+
 # -- thresholds -------------------------------------------------------------------------------------------------------
 
 NUDGE_STREAK = 4            # stale steps in a row before the nudge (said once)
@@ -64,7 +66,8 @@ MAX_ACTIONS = 100
 NEW, STALE, NEUTRAL = "new", "stale", "neutral"
 DEAD_STATUS = frozenset({404, 410})
 URL_TOOLS = ("fetch_page", "browser_open", "download_file", "save_to_library")   # tools that take a URL to open
-SEARCH_TOOLS = ("web_search", "search_papers", "search_datasets")
+RESEARCH_NAMES = tuple(t.name for t in research.TOOLS)
+SEARCH_TOOLS = ("web_search", *RESEARCH_NAMES)
 FINISH_TOOLS = ("finish", "hand_to_human", "save_to_library")   # what the turns after "finish now" offer: filing what
                                                                  # was found stays possible
 SEEN_KINDS = ("page", "content", "result", "paper", "file", "answer", "link", "render")
@@ -398,7 +401,7 @@ NOVELTY: tuple[Novelty, ...] = (
             "already read adds nothing", _pages),
     Novelty("search-results", ("web_search",), "search results whose URLs are new; none, or all seen, add nothing",
             _web),
-    Novelty("papers", ("search_papers", "search_datasets", "api_query"),
+    Novelty("papers", (*RESEARCH_NAMES, "api_query"),
             "papers, datasets or API results (N11) new by DOI, arXiv id, else normalised title (or URL)", _papers),
     Novelty("files", ("download_file", "browser_download"),
             "a verified file new by sha256, or more bytes of a download that resumes (F1)", _download),
