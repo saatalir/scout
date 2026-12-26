@@ -534,14 +534,11 @@ def _enforce_bounds(board: dict[str, Any]) -> None:
             board["gaps_dropped"] = int(board.get("gaps_dropped", 0)) + drop
     if len(board["recruits"]) > MAX_RECRUITS_LOG:
         del board["recruits"][:-MAX_RECRUITS_LOG]
-    if len(board["parts"]) > MAX_BOARD_PARTS:
-        cur_fanout = int(board.get("fanout", 0))
-        old_pids = [
-            pid for pid, p in sorted(board["parts"].items(), key=lambda kv: (kv[1].get("fanout", 0), kv[1].get("n", 0)))
-            if int(p.get("fanout", 0)) < cur_fanout and p.get("status") in TERMINAL_STATUSES
-        ]
-        while len(board["parts"]) > MAX_BOARD_PARTS and old_pids:
-            board["parts"].pop(old_pids.pop(0), None)
+    # Prior runs are history. Current parts are also live scheduler records.
+    previous = [pid for pid, row in board["parts"].items()
+                if row.get("fanout") != board["fanout"] and row.get("status") in TERMINAL_STATUSES]
+    while len(board["parts"]) > MAX_BOARD_PARTS and previous:
+        del board["parts"][previous.pop(0)]
 
     def _size() -> int:
         return len(json.dumps(board, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
@@ -569,9 +566,33 @@ def _enforce_bounds(board: dict[str, Any]) -> None:
             board["gaps"].pop(0)
             board["gaps_dropped"] = int(board.get("gaps_dropped", 0)) + 1
             continue
+        if previous:
+            del board["parts"][previous.pop(0)]
+            continue
+        # Labels and display text can cost four bytes per character. Preserve
+        # the keys needed for release, and the original tasks in the session.
+        if any(c.get("label") for c in board["claims"].values()):
+            for claim in board["claims"].values():
+                claim["label"] = ""
+            continue
         if board["revisions"]:
             board["revisions"].pop(0)
             board["revisions_dropped"] = int(board.get("revisions_dropped", 0)) + 1
+            continue
+        if board["recruits"]:
+            board["recruits"].pop(0)
+            continue
+        if board["findings"]:
+            board["findings"].pop(0)
+            board["findings_dropped"] += 1
+            continue
+        for row in board["parts"].values():
+            for field in ("question", "handoff", "detail"):
+                if isinstance(row.get(field), str):
+                    row[field] = row[field][:60]
+        if _size() > MAX_BOARD_BYTES and board["gaps"]:
+            board["gaps"].pop(0)
+            board["gaps_dropped"] += 1
             continue
         break
 
@@ -1740,7 +1761,7 @@ class TeamSession:
         kind = str(args.get("kind") or "source").strip().lower()
         if kind not in CLAIM_KINDS:
             kind = "source"
-        independent = bool(args.get("independent_check"))
+        independent = args.get("independent_check") is True
         label = clean_text(args.get("label") or args.get("detail"), MAX_LABEL_CHARS, scrub=self._secrets)
         try:
             ttl = _parse_number(args.get("ttl_seconds"), default=self._claim_ttl,
