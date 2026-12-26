@@ -853,7 +853,26 @@ class BrowserRunner:
         return {"note": "The click opened a new tab or popup; this is it. browser_back returns to the previous page.",
                 **await self._read()}
 
-    async def _read(self, opened: bool = False) -> dict:
+    async def _listing_view(self, page, before: tuple | None) -> PageView:
+        """Allow delayed script requests and rendering before publishing ids. A SPA can already be networkidle."""
+        end = time.monotonic() + api_recipes.SETTLE_SECONDS
+        quiet, since = None, 0.0
+        while time.monotonic() < end:
+            calls = self.api_capture.calls(id(page))
+            fresh = api_recipes.listing_calls([c for c in calls if not before or c.at not in before])
+            if self._api_inflight or self._api_pending or not fresh:
+                quiet = None
+            elif quiet != (key := tuple(c.at for c in fresh)):
+                quiet, since = key, time.monotonic()
+            elif time.monotonic() - since >= 0.5:
+                view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
+                if not re.search(r"\bloading\b", view.text, re.I) and (before is None or view.text != self.view.text):
+                    return view
+                since = time.monotonic()
+            await asyncio.sleep(0.1)
+        return await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
+
+    async def _read(self, opened: bool = False, sort_before: tuple | None = None) -> dict:
         page = await self._ensure()
         try:
             await page.wait_for_load_state("domcontentloaded", timeout=10000)
@@ -867,6 +886,11 @@ class BrowserRunner:
             while time.monotonic() - t0 < wait and not await consent.banner_present(page):
                 await asyncio.sleep(0.5)
             self.view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
+        dynamic = opened and (self._api_inflight or self._api_pending or self.api_capture.calls(id(page))
+                              or any(e.sort_control for e in self.view.elements)
+                              or re.search(r"\bloading\b", self.view.text, re.I))
+        if sort_before is not None or dynamic:
+            self.view = await self._listing_view(page, sort_before)
         consent_note = None
         if self.view.url not in self._consent_tried and self.view.url.startswith("http"):
             from . import consent
@@ -943,6 +967,8 @@ class BrowserRunner:
     async def _act(self, eid: str, action: Callable[[Any], Awaitable[None]]) -> dict:
         page = await self._ensure()
         loc = locator_for(page, eid)
+        el = self.view.element(eid) if self.view else None
+        before = tuple(c.at for c in self.api_capture.calls(id(page))) if el and el.sort_control else None
         try:
             if await loc.count() == 0:
                 return {"error": f"element {eid} is no longer on the page (it changed): call browser_read"}
@@ -956,8 +982,9 @@ class BrowserRunner:
             await page.wait_for_load_state("domcontentloaded", timeout=15000)
         except PWTimeout:
             pass
-        await asyncio.sleep(0.5)                       # let script-driven changes settle
-        return await self._follow_popup(await self._read())
+        if before is None:
+            await asyncio.sleep(0.5)                   # let script-driven changes settle
+        return await self._follow_popup(await self._read(sort_before=before))
 
     def is_submit_like(self, eid: str) -> bool:
         el = self.view.element(eid) if self.view else None

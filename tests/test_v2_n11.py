@@ -1603,3 +1603,115 @@ def test_page_read_failure_preserves_rate_limit():
     recipe = ar.check(ar.read_proposal(proposal(1)), [captured(1)])
     reply = ar.page_fetch(SimpleNamespace(page_fetch=lambda *args: got))(recipe, ar.values_for(recipe, {}))
     assert reply.status == 429 and reply.retry_after == "87" and ar.judge(reply)[0] == "rate-limited"
+
+
+def test_delayed_listing_replaces_sort_control_and_keeps_encoded_order(site, monkeypatch):
+    from test_phase1 import call
+    original = Site.do_GET
+    requests, seen = [], []
+
+    def serve(self):
+        if self.path == "/dynamic":
+            return self._send(200, b"""<main>Loading...</main><button>Times cited</button><script>
+                const main = document.querySelector('main');
+                const links = '<a href="/detail">Supplementary study material</a>'.repeat(180);
+                async function render(sorted) {
+                    const order = sorted ? '&sortBy=POPULAR%2Bdown' : '';
+                    const r = await fetch('/api/search?q=hydrogen&page=1&size=5' + order);
+                    const d = await r.json();
+                    await new Promise(resolve => setTimeout(resolve, 650));
+                    if (sorted) history.replaceState(null, '', '?sortBy=POPULAR%2Bdown');
+                    document.querySelector('button').remove();
+                    main.innerHTML = d.results.map(x => x.title + ' (' + x.cites + ')').join('<br>');
+                    document.body.insertAdjacentHTML('beforeend', links + '<button>Times cited</button>');
+                    document.querySelector('button').onclick = () => setTimeout(() => render(true), 800);
+                }
+                fetch('/years').then(() => setTimeout(() => render(false), 800));
+                </script>""", "text/html")
+        if self.path == "/years":
+            return self._send(200, b'{"buckets":[{"year":"2020","count":400}]}', "application/json")
+        if self.path.startswith("/api/search?"):
+            requests.append(self.path)
+            q = parse_qs(urlsplit(self.path).query)
+            sort = "cited" if q.get("sortBy") == ["POPULAR+down"] else "relevance"
+            data = answer(page=int(q["page"][0]), sort=sort)
+            return self._send(200, json.dumps(data).encode(), "application/json")
+        return original(self)
+
+    def choose(messages):
+        text = next(m["content"] for m in reversed(messages) if m["role"] == "tool")
+        seen.append(text)
+        match = re.search(r'(e\d+) button .*?Times cited', text)
+        return [call("browser_click", element_id=match[1])] if match else [call("finish", report="missing control")]
+
+    def read(messages):
+        seen.append(next(m["content"] for m in reversed(messages) if m["role"] == "tool"))
+        return [call("api_query")]
+
+    monkeypatch.setattr(Site, "do_GET", serve)
+    p = proposal(site)
+    p["params"][2] = {"name": "sortBy", "kind": "sort"}
+    rec, llm = run_task(site, [("browser_open", {"url": url(site, "/dynamic")}), choose, read],
+                        lambda m: json.dumps(p))
+    assert len(seen) == 2 and all("[cut:" in t and "api_query without parameters" in t for t in seen)
+    assert "/years" not in seen[0] and "/api/search" in seen[0]
+    assert ITEMS[0]["title"] in seen[0] and "sortBy=POPULAR%2Bdown" in seen[1]
+    assert answer(sort="cited")["results"][0]["title"] in seen[1]
+    [out] = results(rec)
+    assert out["parameters"]["sortBy"] == "POPULAR+down"
+    assert [i["title"] for i in out["results"]] == [i["title"] for i in answer(sort="cited")["results"]]
+    assert len(requests) == 4 and all("sortBy=POPULAR%2Bdown" in r for r in requests[1:])
+    assert CSRF not in str(llm.asked)
+    no_secret_in(rec.dir)
+
+
+@pytest.mark.parametrize("reuse", [False, True])
+def test_same_items_in_wrong_order_are_refused_without_another_request(reuse):
+    runner = catalogue()
+    if reuse:
+        with mock_client(json_reply) as c:
+            assert session(runner, Extractor(proposal(1))).query(c, {})["results"]
+    sent = []
+
+    def reversed_reply(request):
+        sent.append(request)
+        data = answer()
+        data["results"].reverse()
+        return httpx.Response(200, json=data)
+
+    with mock_client(reversed_reply) as c:
+        out = session(runner, Extractor(proposal(1))).query(c, {})
+    assert out["reason"] == "mismatch" and "visible order" in out["error"]
+    assert len(sent) == 1 and not ar.load()
+
+
+def test_resumed_recipe_relearns_new_sort_field_before_replay():
+    runner = catalogue()
+    s = session(runner, Extractor(proposal(1)))
+    with mock_client(json_reply) as c:
+        assert s.query(c, {})["results"]
+    runner.calls.append(captured(1, query="q=hydrogen&page=1&size=5&rank=POPULAR%2Bdown", data=answer(sort="cited")))
+    runner.view.text = visible(sort="cited")
+    p = proposal(1)
+    p["params"][2] = {"name": "rank", "kind": "sort"}
+    resumed = ar.Session(s.rec, Extractor(p), browser=lambda: runner, notify=lambda m: None,
+                         deny=lambda *a, **kw: None, sleep=lambda _: None)
+    sent = []
+
+    def reply(request):
+        sent.append(str(request.url))
+        return httpx.Response(200, json=answer(sort="cited", page=int(request.url.params["page"])))
+
+    with mock_client(reply) as c:
+        out = resumed.query(c, {})
+        again = resumed.query(c, {})
+    assert out["lookup"] == "learned" and again["lookup"] == "reused"
+    assert again["parameters"]["rank"] == "POPULAR+down"
+    assert len(sent) == 3 and all("rank=POPULAR%2Bdown" in u for u in sent)
+
+
+def test_latest_listing_cannot_fall_back_to_an_old_sort_parameter():
+    old = captured(1)
+    current = captured(1, query="q=hydrogen&page=1&size=5&rank=POPULAR%2Bdown", data=answer(sort="cited"))
+    with pytest.raises(ar.Refused, match="did not send it"):
+        ar.check(ar.read_proposal(proposal(1)), [old, current])

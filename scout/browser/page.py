@@ -75,8 +75,20 @@ SNAPSHOT_JS = r"""
   const signInPage = !!wideSecrets || !!document.querySelector('input[type=password i]');
   let next = Number(document.documentElement.getAttribute('data-scout-next') || '1');
   const elements = [];
+  // Presentation only. All actions still use the full element and the live approval checks.
+  const sortLabel = /^(?:sort(?:ing|ed)?\b|order by\b|relevance\b|(?:times|most) cited\b|citations?\b|newest\b|oldest\b|ascending\b|descending\b|publication date\b)/i;
+  let priority = 0;
+  const add = item => {
+    if (priority < 12 && (sortLabel.test(item.name) || item.options?.some(o => sortLabel.test(o)))) {
+      item.sort_control = true;
+      priority++;
+      elements.push(item);
+    } else if (elements.length < maxElements) elements.push(item);
+  };
+  let inspected = 0;
   for (const el of document.querySelectorAll(sel)) {
-    if (elements.length >= maxElements) break;
+    if (++inspected > 4000 || (elements.length >= maxElements && priority >= 12)) break;
+    if (elements.length >= maxElements && el.tagName !== 'SELECT' && !sortLabel.test(labelFor(el))) continue;
     if (!isVisible(el) || el.closest('[aria-hidden=true]')) continue;
     let id = el.getAttribute('data-scout-id');
     if (!id) { id = 'e' + next++; el.setAttribute('data-scout-id', id); }
@@ -84,6 +96,7 @@ SNAPSHOT_JS = r"""
     const type = tag === 'input' ? (el.type || 'text') : null;
     const item = {id, tag, role: el.getAttribute('role') || null, type, name: labelFor(el),
                   disabled: !!el.disabled || el.getAttribute('aria-disabled') === 'true'};
+    if (el.getAttribute('aria-selected') === 'true' || el.getAttribute('aria-pressed') === 'true') item.selected = true;
     if (tag === 'a') item.href = el.href;
     // S3: a password, a one-time code, a sign-in user name or any field sign_in filled (data-scout-secret): only
     // whether it is filled, never its value.
@@ -106,7 +119,7 @@ SNAPSHOT_JS = r"""
     // A form's own methods and properties can be shadowed by its controls' names (<input name="method">):
     // read them through the prototypes.
     if (form) { const E = Element.prototype; if (!E.hasAttribute.call(form, 'data-scout-form')) E.setAttribute.call(form, 'data-scout-form', 'f' + (document.querySelectorAll('form[data-scout-form]').length + 1)); item.form = E.getAttribute.call(form, 'data-scout-form'); }
-    elements.push(item);
+    add(item);
   }
   // N11 live (OpenAlex, 2026-12-24): a framework's click handler (Vue, React) leaves no attribute, so a menu entry
   // that is a plain div was not listed. Elements the page shows as clickable (cursor: pointer) are listed too: the
@@ -114,18 +127,23 @@ SNAPSHOT_JS = r"""
   const POINTER_SCAN = 4000;
   let scanned = 0;
   for (const el of document.querySelectorAll('div, span, li, td, label, p, img')) {
-    if (elements.length >= maxElements || scanned++ >= POINTER_SCAN) break;
+    if ((priority >= 12 && elements.length >= maxElements) || scanned++ >= POINTER_SCAN) break;
     if (el.closest(sel) || el.querySelector(sel)) continue;
     const parent = el.parentElement;
     if (getComputedStyle(el).cursor !== 'pointer' || (parent && getComputedStyle(parent).cursor === 'pointer')) continue;
     if (!isVisible(el) || el.closest('[aria-hidden=true]')) continue;
     const name = labelFor(el);
-    if (!name) continue;
+    if (!name || (elements.length >= maxElements && !sortLabel.test(name))) continue;
     let id = el.getAttribute('data-scout-id');
     if (!id) { id = 'e' + next++; el.setAttribute('data-scout-id', id); }
-    elements.push({id, tag: el.tagName.toLowerCase(), role: el.getAttribute('role') || null, type: null, name,
+    add({id, tag: el.tagName.toLowerCase(), role: el.getAttribute('role') || null, type: null, name,
                    disabled: el.getAttribute('aria-disabled') === 'true'});
   }
+  // Reserve room for late controls without changing the order of the other elements.
+  for (let i = elements.length - 1; i >= 0 && elements.length > maxElements; --i) {
+    if (!elements[i].sort_control && elements[i].type !== 'password') elements.splice(i, 1);
+  }
+  if (elements.length > maxElements) elements.length = maxElements;
   document.documentElement.setAttribute('data-scout-next', String(next));
   const main = document.querySelector('main, article, [role=main]') || document.body;
   const bannerRe = /cookie|consent|gdpr|privacy choices|we use cookies/i;
@@ -169,6 +187,8 @@ class Element:
     disabled: bool = False
     required: bool = False
     form: str | None = None
+    sort_control: bool = False
+    selected: bool = False
 
     def line(self) -> str:
         """One compact line for the model, e.g. `e7 button "Submit" form=f1`."""
@@ -182,6 +202,8 @@ class Element:
             parts.append("checked" if self.checked else "unchecked")
         if self.options:
             parts.append("options=" + "|".join(o[:30] for o in self.options[:12]))
+        if self.selected:
+            parts.append("selected")
         if self.required:
             parts.append("required")
         if self.disabled:
@@ -213,6 +235,9 @@ class PageView:
         out: dict[str, Any] = {"url": self.url, "title": self.title,
                                "elements": [e.line() for e in self.elements],
                                "text": self.text[:text_chars]}
+        controls = [e.line() for e in self.elements if e.sort_control]
+        if controls:
+            out = {"sort_controls": controls, "listing_preview": self.text[:800], **out}
         if self.forms:
             out["forms"] = self.forms
         if self.cookie_banner:

@@ -239,8 +239,10 @@ How to work
   site in the vault call sign_in (Scout fills it; you never see the credentials); otherwise use hand_to_human.
   A file behind a signed-in page: browser_download (click its link). A click that opens a new tab continues
   there; browser_back returns. When Scout names a playbook for the objective, start with run_playbook.
-  For a sorted or ranked listing, when Scout reports a JSON API and api_query is available, use it before
-  paging through the listing. Call it with no parameters to keep the page's current filters and sort.
+  For ranked results, first set the requested order with the visible browser_click or browser_select control
+  unless already selected. If still loading or an id changed, browser_read for fresh ids. Then use api_query
+  with no parameters on the fresh listing. Never guess sort values, page numbers or cursors. Check the leading
+  items and ranking against the visible page before reporting. Use next_parameters only for subsequent pages.
 - Vision: when a page says "visual" (a chart, map or widget drawn rather than written), or what you need is not in
   its elements and text, use vision_look to read the screen and vision_click / vision_type to act on what you
   describe. Prefer element ids whenever the element is listed. Only when the real browser cannot do a step (a
@@ -1239,7 +1241,7 @@ class Scout:
         return self._api
 
     def _api_hint(self, out: Any) -> Any:
-        """A browser tool's result says, once per page, that the page loaded its data from a JSON API (api_query)."""
+        """A browser tool's result says, once per listing, that the page loaded its data from a JSON API (api_query)."""
         b = self._browser
         if b is None or not isinstance(out, dict) or out.get("error") or "browser_open" not in self._tool_names():
             return out
@@ -1248,9 +1250,11 @@ class Scout:
             url = b.current_url() or ""
         except Exception:  # noqa: BLE001 - a hint never breaks a tool
             return out
-        text = api_recipes.hint(self.api.eligible_calls(calls)) if calls else None
-        if text and self.__dict__.get("_api_hinted") != url:
-            self.__dict__["_api_hinted"] = url
+        calls = api_recipes.listing_calls(self.api.eligible_calls(calls)) if calls else []
+        text = api_recipes.hint(calls)
+        key = (url, calls[-1].at) if calls else None
+        if text and self.__dict__.get("_api_hinted") != key:
+            self.__dict__["_api_hinted"] = key
             out = {"api": text, **out}  # before long listings are clipped by _short
         return out
 
