@@ -1776,6 +1776,8 @@ def test_visible_ranking_requires_leaders_and_allows_duplicate_mentions():
     titles = [r["title"] for r in rows]
     lines = titles[:2] + ["See also " + titles[0]] + titles[2:]
     ar.check_visible(ranked, "\n".join(lines))
+    with pytest.raises(ar.Refused, match="visible order"):
+        ar.check_visible(ranked, "\n".join([*titles[:2], "1. " + titles[1], "2. " + titles[0], *titles[2:]]))
     spotlight = "Spotlight " + rows[0]["title"] + " "
     ar.check_visible(ranked, spotlight + visible(size=10))
     with pytest.raises(ar.Refused, match="visible order"):
@@ -1864,11 +1866,14 @@ def test_unsettled_sort_withholds_stale_api_hint_and_preserves_gate(site, monkey
     assert "sort_pending" in unchanged and "api" not in unchanged
 
 
-def test_visible_listing_moves_endpoint_and_is_verified_again():
+@pytest.mark.parametrize("stale", [False, True])
+def test_visible_listing_moves_endpoint_and_is_verified_again(stale):
     runner = catalogue()
     ar.keep(ar.check(ar.read_proposal(proposal(1)), runner.calls))
     call = runner.calls[0]
     runner.calls = [replace(call, path="/new", url=call.url.replace("/api/search", "/new"))]
+    if stale:
+        runner.calls.insert(0, captured(1, data=answer(page=2)))
     moved = proposal(1, endpoint="http://open.localhost:1/new")
     sent = []
 
@@ -1880,3 +1885,16 @@ def test_visible_listing_moves_endpoint_and_is_verified_again():
         out = session(runner, Extractor(moved)).query(client, {})
     assert out["lookup"] == "learned" and sent == ["/new", "/new"]
     assert [r.id for r in ar.load()] == [out["recipe"]]
+
+
+def test_unverified_widget_cannot_evict_saved_recipe():
+    runner = catalogue()
+    recipe = ar.check(ar.read_proposal(proposal(1)), runner.calls)
+    ar.keep(recipe)
+    runner.view.text += " Open Access"
+    call = captured(1, data=[{"label": "Open Access"}])
+    runner.calls = [replace(call, path="/widget", url=call.url.replace("/api/search", "/widget"))]
+    with mock_client(json_reply) as client:
+        out = session(runner, Extractor(None)).query(client, {})
+    assert "error" in out
+    assert [r.id for r in ar.load()] == [recipe.id]

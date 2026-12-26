@@ -878,11 +878,13 @@ class BrowserRunner:
             elif quiet != (key := tuple(c.at for c in fresh)):
                 quiet, since = key, time.monotonic()
             elif time.monotonic() - since >= 0.5:
-                view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))
+                view = await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains),
+                                      keep_lines=before is not None)
+                flat = " ".join(view.text.split())
                 if not re.search(r"\bloading\b", view.text, re.I) and (
-                        before is None or (view.text != before.text and api_recipes.rendered_sample(fresh, view.text))):
+                        before is None or (flat != before.text and api_recipes.rendered_sample(fresh, view.text))):
                     self._pending_sort = None
-                    return view
+                    return replace(view, text=flat)
                 since = time.monotonic()
             await asyncio.sleep(0.1)
         return await snapshot(page, wide_secrets=is_secret_page(page.url, self.secret_domains))

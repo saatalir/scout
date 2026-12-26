@@ -127,6 +127,10 @@ class Refused(ValueError):
         self.reason, self.why = reason, why
 
 
+class _MovedListing(Refused):
+    """A possible replacement needs independent verification before eviction."""
+
+
 # -- the credentials dropped at capture --------------------------------------------------------------------------------
 
 @dataclass(frozen=True)
@@ -1270,7 +1274,7 @@ def on_page(answer: Answer, visible: str) -> tuple[int, int]:
     if last != sorted(last):
         # Disambiguate prose mentions only when each matched anchor appears on
         # its own unique line. Otherwise the rendered order is uncertain.
-        lines = [_norm_text(line) for line in visible.splitlines()]
+        lines = [_norm_text(re.sub(r"^\s*\d+[.)]\s+", "", line)) for line in visible.splitlines()]
         keys = [key.strip() for key in anchors]
         if (len(set(keys)) != len(keys) or any(lines.count(k) != 1 for k in keys)
                 or [line for line in lines if line in keys] != keys):
@@ -1885,6 +1889,15 @@ class Session:
                 learnt = True
             try:
                 recipe, answer = self._replay(recipe, client, given, first)
+            except _MovedListing as e:
+                if a.get("recipe") or learnt:
+                    raise
+                replacement, first = self._learn(client, a)
+                if replacement.id == recipe.id:
+                    raise
+                self._forget(recipe, e, stored)
+                recipe, learnt = replacement, True
+                recipe, answer = self._replay(recipe, client, given, first)
             except Refused as e:
                 if not NOT_USED.get(e.reason, NOT_USED["invented"]).drops or learnt:
                     raise
@@ -2040,9 +2053,21 @@ class Session:
         changed = False
         matches = matching_calls(recipe.method, recipe.endpoint, calls)
         if visible is not None:
-            selected = _visible_capture(matches, recipe.results, recipe.fields, visible)
+            try:
+                selected = _visible_capture(matches, recipe.results, recipe.fields, visible)
+            except Refused as error:
+                if error.reason != "no-recipe":
+                    raise
+                selected = None
             if selected:
                 matches = [selected]
+            else:
+                # A stale capture can coexist with a moved endpoint on a SPA.
+                alternatives = [c for c in listing_calls(calls) if c not in matches]
+                if rendered_sample(alternatives, visible):
+                    raise _MovedListing("no-recipe", "a different endpoint may supply the visible listing")
+                if any(_listing_matches(c, recipe.results, recipe.fields) for c in matches):
+                    raise Refused("no-recipe", "no captured listing matches the visible order yet")
         for call in reversed(matches):
             if call.body_kind or not 200 <= call.status < 300:
                 continue
@@ -2068,8 +2093,6 @@ class Session:
             return replace(recipe, params=params)
         if changed:
             raise Refused("malformed", "the current listing has a different result shape")
-        if current and visible and not matches and rendered_sample(listing_calls(calls), visible):
-            raise Refused("malformed", "a different endpoint supplies the visible listing")
         if current:
             raise Refused("no-recipe", "no matching listing yet; browser_read and check the visible order")
         return recipe
