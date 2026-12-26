@@ -1247,6 +1247,8 @@ class Scout:
         b = self._browser
         if b is None or not isinstance(out, dict) or out.get("error") or "browser_open" not in self._tool_names():
             return out
+        if out.get("sort_pending"):
+            return out
         try:
             calls = b.api_calls(wait=API_HINT_WAIT)
             url = b.current_url() or ""

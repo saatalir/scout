@@ -927,7 +927,7 @@ def check(proposal: dict, calls: list[Captured]) -> Recipe:
     return check_call(proposal, calls)[0]
 
 
-def check_call(proposal: dict, calls: list[Captured]) -> tuple[Recipe, Captured]:
+def check_call(proposal: dict, calls: list[Captured], visible: str | None = None) -> tuple[Recipe, Captured]:
     """`check`, with the captured call the recipe was checked against."""
     try:
         e = urlsplit(proposal["endpoint"])
@@ -942,7 +942,14 @@ def check_call(proposal: dict, calls: list[Captured]) -> tuple[Recipe, Captured]
         raise Refused("invented", f"no captured {proposal['method']} call to {host}{path}")
     if proposal["method"] != "GET":
         raise Refused("changes", "only GET can be replayed")
-    call = _fitting(proposal, seen)                   # the latest that fits: what the page shows now
+    call = _fitting(proposal, seen)
+    if visible is not None:
+        try:
+            call = _visible_capture(seen, proposal["results"], proposal["fields"], visible) or call
+        except Refused:
+            raise
+        except ValueError:
+            raise Refused("malformed", "invalid result or field path") from None
     path_names = re.findall(r"\{([A-Za-z_][\w-]{0,40})\}", path)
     params, named = [], set()
     for p in proposal["params"]:
@@ -1233,34 +1240,76 @@ def _norm_text(s: str) -> str:
 
 
 def on_page(answer: Answer, visible: str) -> tuple[int, int]:
-    """How many of the answer's first items the visible page shows (by title or an identifier), of how many."""
+    """Count a contiguous leading run. A repeated mention can match again later in the listing."""
     page = " " + _norm_text(visible) + " "
     first = answer.items[:CHECK_ITEMS]
-    positions = []
+    cursor = hits = 0
     for item in first:
-        for k in ("title", "doi", "arxiv", "isbn", "id"):
+        for k in ("doi", "arxiv", "isbn", "id", "title"):
             v = _norm_text(item.get(k) or "")
-            if len(v) < (3 if k != "title" else 4):
+            if len(v) < (4 if k == "title" else 3):
                 continue
-            pos = page.find(" " + v + " ")
-            if pos < 0 and len(v) > 20:
-                pos = page.find(v[:60])
-            if pos >= 0:
-                positions.append(pos)
-                break
-    if any(a >= b for a, b in zip(positions, positions[1:])):
-        raise Refused("mismatch", "the results do not follow the visible order; check the page's sort control")
-    return len(positions), len(first)
+            needle = " " + v + " "
+            if needle not in page:
+                if k != "title" or len(v) <= 60 or " " + v[:60] not in page:
+                    continue
+                needle = " " + v[:60]
+            pos = page.find(needle, cursor)
+            if pos < 0:
+                raise Refused("mismatch", "the results do not follow the visible order; check the page's sort control")
+            cursor = pos + len(needle) - 1
+            hits += 1
+            break
+        else:
+            break
+    return hits, len(first)
 
 
 def check_visible(answer: Answer, visible: str) -> None:
     hits, of = on_page(answer, visible)
     if of == 0 or hits < min(MIN_MATCHES, of) or hits * 2 < of:
-        raise Refused("mismatch", f"{hits} of the first {of} items are on the page")
+        raise Refused("mismatch", f"{hits} leading items of the first {of} are on the page")
 
 
 def visible_listing(view: Any) -> str:
-    return " ".join([view.text, *(e.name for e in view.elements)])
+    # Appending all links would let an out-of-order match wrap around to a second copy of the list.
+    return view.text.strip() or " ".join(e.name for e in view.elements)
+
+
+def rendered_sample(calls: list[Captured], visible: str) -> bool:
+    """Before extraction, look for a column of distinct labels in the new listing's order."""
+    for call in calls:
+        for rows in _item_lists(call.sample):
+            for key in rows[0]:
+                labels = [_text_of(row.get(key)) for row in rows]
+                if len(set(labels)) < min(MIN_MATCHES, len(rows)):
+                    continue
+                try:
+                    check_visible(Answer([{"title": label} for label in labels]), visible)
+                except Refused:
+                    continue
+                return True
+    return False
+
+
+def _visible_capture(calls: list[Captured], results: str, fields: dict, visible: str) -> Captured | None:
+    """Choose by rendered order before binding parameters. A prefetch is not evidence of recipe drift."""
+    candidates = False
+    for call in reversed(calls):
+        if call.body_kind or not 200 <= call.status < 300 or not _listing_matches(call, results, fields):
+            continue
+        candidates = True
+        rows = [{k: _text_of(next(iter(resolve(item, path)), None))
+                 for k, path in fields.items() if RESULT_FIELDS[k].identifies}
+                for item in resolve(call.sample, results) if isinstance(item, dict)]
+        try:
+            check_visible(Answer(rows), visible)
+        except Refused:
+            continue
+        return call
+    if candidates:
+        raise Refused("no-recipe", "no captured listing matches the visible order yet; browser_read and check again")
+    return None
 
 
 @dataclass(frozen=True)
@@ -1917,8 +1966,8 @@ class Session:
             raise Refused("no-recipe", f"the recipe proposal was malformed ({e})") from None
         if proposal is None:
             raise Refused("no-recipe", "no JSON call of this page holds a list of items")
-        recipe, call = check_call(proposal, usable)
         visible = visible_listing(view)
+        recipe, call = check_call(proposal, usable, visible)
         try:
             first = self._verify_either(recipe, call, client, runner, visible, view.url)
         except Refused as e:
@@ -1951,7 +2000,7 @@ class Session:
         view = None
         if not given and self._on_site(recipe, wait=SETTLE_SECONDS):
             calls, view = runner.api_snapshot()
-            recipe = self._page_values(recipe, calls)
+            recipe = self._page_values(recipe, calls, visible_listing(view))
         else:
             recipe = self._page_values(recipe)
         fetch = self._fetcher(recipe, client)
@@ -1960,7 +2009,8 @@ class Session:
             check_visible(answer, visible_listing(view))
         return recipe, answer
 
-    def _page_values(self, recipe: Recipe, calls: list[Captured] | None = None) -> Recipe:
+    def _page_values(self, recipe: Recipe, calls: list[Captured] | None = None,
+                     visible: str | None = None) -> Recipe:
         """A stored recipe keeps no private value (search terms, filters): when the browser's page made the same
         call, its values stand in for the missing ones."""
         current = calls is not None
@@ -1973,7 +2023,12 @@ class Session:
         calls = self.eligible_calls(calls)
         expected = {p.name for p in recipe.params if p.where == "query"}
         changed = False
-        for call in reversed(matching_calls(recipe.method, recipe.endpoint, calls)):
+        matches = matching_calls(recipe.method, recipe.endpoint, calls)
+        if visible is not None:
+            selected = _visible_capture(matches, recipe.results, recipe.fields, visible)
+            if selected:
+                matches = [selected]
+        for call in reversed(matches):
             if call.body_kind or not 200 <= call.status < 300:
                 continue
             if not _listing_matches(call, recipe.results, recipe.fields):

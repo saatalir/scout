@@ -66,6 +66,17 @@ SNAPSHOT_JS = r"""
     const inner = text(el.innerText || el.textContent);
     if (inner) return inner.slice(0, 120);
     const img = el.querySelector('img[alt]'); if (img) return text(img.alt);
+    // Some radios have a sibling label keyed by value instead of id. Use only its visible
+    // text, never publish the value or redirect the click to the label.
+    if (el.tagName === 'INPUT' && el.type === 'radio' && el.parentElement?.children.length === 2) {
+      const label = el.nextElementSibling || el.previousElementSibling;
+      if (label?.tagName === 'LABEL' && !label.control && !label.querySelector(sel) &&
+          (!label.htmlFor || label.htmlFor === el.getAttribute('value')) &&
+          isVisible(label) && !label.closest('[aria-hidden=true]')) {
+        const name = ownText(label);
+        if (sortLabel.test(name)) return name.slice(0, 120) + (el.name ? ` [${el.name}]` : '');
+      }
+    }
     return el.name ? `[${el.name}]` : '';
   };
   const sel = 'a[href], button, input:not([type=hidden]), select, textarea, summary, [role=button], [role=link], ' +
@@ -77,17 +88,31 @@ SNAPSHOT_JS = r"""
   const elements = [];
   // Presentation only. All actions still use the full element and the live approval checks.
   const sortLabel = /^(?:sort(?:ing|ed)?\b|order by\b|relevance\b|(?:times|most) cited\b|citations?\b|newest\b|oldest\b|ascending\b|descending\b|publication date\b)/i;
-  let priority = 0;
+  const promoted = new Map();
+  const rank = item => item.type === 'radio' || item.tag === 'select' || item.role === 'radio' ? 2 :
+                       item.tag === 'a' || item.role === 'link' ? 0 : 1;
   const add = item => {
-    if (priority < 12 && (sortLabel.test(item.name) || item.options?.some(o => sortLabel.test(o)))) {
-      item.sort_control = true;
-      priority++;
-      elements.push(item);
-    } else if (elements.length < maxElements) elements.push(item);
+    const widget = item.tag !== 'textarea' && (item.tag !== 'input' ||
+        ['radio', 'checkbox', 'button', 'submit'].includes(item.type));
+    if (widget && (sortLabel.test(item.name) || item.options?.some(o => sortLabel.test(o)))) {
+      const key = item.name.toLowerCase();
+      const previous = promoted.get(key);
+      const weakest = previous || (promoted.size >= 12 &&
+          [...promoted.values()].sort((a, b) => rank(a) - rank(b))[0]);
+      if (!weakest || rank(item) > rank(weakest)) {
+        if (weakest) {
+          promoted.delete(weakest.name.toLowerCase());
+          delete weakest.sort_control;
+        }
+        promoted.set(key, item);
+        item.sort_control = true;
+      }
+    }
+    if (item.sort_control || elements.length < maxElements) elements.push(item);
   };
   let inspected = 0;
   for (const el of document.querySelectorAll(sel)) {
-    if (++inspected > 4000 || (elements.length >= maxElements && priority >= 12)) break;
+    if (++inspected > 4000) break;
     if (elements.length >= maxElements && el.tagName !== 'SELECT' && !sortLabel.test(labelFor(el))) continue;
     if (!isVisible(el) || el.closest('[aria-hidden=true]')) continue;
     let id = el.getAttribute('data-scout-id');
@@ -127,7 +152,7 @@ SNAPSHOT_JS = r"""
   const POINTER_SCAN = 4000;
   let scanned = 0;
   for (const el of document.querySelectorAll('div, span, li, td, label, p, img')) {
-    if ((priority >= 12 && elements.length >= maxElements) || scanned++ >= POINTER_SCAN) break;
+    if (scanned++ >= POINTER_SCAN) break;
     if (el.closest(sel) || el.querySelector(sel)) continue;
     const parent = el.parentElement;
     if (getComputedStyle(el).cursor !== 'pointer' || (parent && getComputedStyle(parent).cursor === 'pointer')) continue;
@@ -235,7 +260,8 @@ class PageView:
         out: dict[str, Any] = {"url": self.url, "title": self.title,
                                "elements": [e.line() for e in self.elements],
                                "text": self.text[:text_chars]}
-        controls = [e.line() for e in self.elements if e.sort_control]
+        controls = [e.line() for e in sorted(self.elements, key=lambda e: e.tag == "a" or e.role == "link")
+                    if e.sort_control]
         if controls:
             out = {"sort_controls": controls, "listing_preview": self.text[:800], **out}
         if self.forms:
